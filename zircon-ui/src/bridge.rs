@@ -29,6 +29,7 @@ pub struct TrainingLaunch {
     pub model_size: String,
     pub backend: String,
     pub tokenizer: String,
+    pub tokenizer_path: Option<PathBuf>,
     pub data: Option<PathBuf>,
     pub execution_plan: Option<PathBuf>,
     pub split_mode: String,
@@ -334,11 +335,22 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
                 .and_then(|mut addrs| addrs.next())
                 .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok());
             let message = match result {
-                Some(_) => match pollster::block_on(async {
-                    let mut client =
-                        DistributedCoordinatorClient::connect(endpoint.clone()).await?;
-                    client.probe_worker().await
-                }) {
+                Some(_) => match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| error.to_string())
+                    .and_then(|runtime| {
+                        runtime.block_on(async {
+                            let mut client =
+                                DistributedCoordinatorClient::connect(endpoint.clone())
+                                    .await
+                                    .map_err(|error| error.to_string())?;
+                            client
+                                .probe_worker()
+                                .await
+                                .map_err(|error| error.to_string())
+                        })
+                    }) {
                     Ok(info) => format!(
                         "{} ({}) | session={} step={} | {:.1} ms TCP, endpoint {}",
                         info.node_id,
@@ -1569,6 +1581,9 @@ fn run_cli(
         .arg(launch.d_ff.to_string())
         .arg("--vocab-size")
         .arg(launch.vocab_size.to_string());
+    if let Some(tokenizer_path) = launch.tokenizer_path {
+        command.arg("--tokenizer-path").arg(tokenizer_path);
+    }
     if let Some(data) = launch.data {
         command.arg("--data").arg(data);
     }

@@ -209,6 +209,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     .hint_text("http://10.77.0.2:50052"),
             );
 
+            ui.label("Tokenizer JSON");
+            path_with_browse(
+                ui,
+                &mut state.training.tokenizer_path,
+                275.0,
+                "optional tokenizer.json",
+                "Choose BPE tokenizer JSON",
+                false,
+            );
+            ui.end_row();
+
+            ui.label("");
+            ui.label("");
             ui.label("");
             let has_resume_or_warm = !state.training.resume.trim().is_empty()
                 || !state.training.warm_start.trim().is_empty();
@@ -633,6 +646,8 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
         model_size: state.training.model_size.clone(),
         backend: state.training.backend.clone(),
         tokenizer: state.training.tokenizer.clone(),
+        tokenizer_path: (!state.training.tokenizer_path.trim().is_empty())
+            .then(|| PathBuf::from(state.training.tokenizer_path.trim())),
         data: (!state.training.data.trim().is_empty())
             .then(|| PathBuf::from(state.training.data.trim())),
         execution_plan: (!state.training.execution_plan.trim().is_empty())

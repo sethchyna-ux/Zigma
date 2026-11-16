@@ -624,6 +624,9 @@ fn command_line(state: &UiState) -> String {
         t.eval_steps,
         t.checkpoint_dir
     );
+    if !t.tokenizer_path.trim().is_empty() {
+        command.push_str(&format!(" --tokenizer-path {}", t.tokenizer_path));
+    }
     if !t.data.trim().is_empty() {
         command.push_str(&format!(" --data {}", t.data));
     }
@@ -689,9 +692,11 @@ mod tests {
         state.training.vocab_size = "50257".into();
         state.training.split_mode = "row".into();
         state.training.execution_plan = "./plan.json".into();
+        state.training.tokenizer_path = "./tokenizer.json".into();
         assert!(command_line(&state).contains("--vocab-size 50257"));
         assert!(command_line(&state).contains("--split-mode row"));
         assert!(command_line(&state).contains("--from-plan ./plan.json"));
+        assert!(command_line(&state).contains("--tokenizer-path ./tokenizer.json"));
         assert!(!command_line(&state).contains("--arch-worker"));
         state.training.distributed = true;
         assert!(command_line(&state).contains("--arch-worker http://10.77.0.2:50052"));

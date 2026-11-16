@@ -149,6 +149,7 @@ pub struct TrainingForm {
     pub model_size: String,
     pub backend: String,
     pub tokenizer: String,
+    pub tokenizer_path: String,
     pub distributed: bool,
     pub split_mode: String,
     pub execution_plan: String,
@@ -180,6 +181,7 @@ impl Default for TrainingForm {
             model_size: "micro".into(),
             backend: "cpu".into(),
             tokenizer: "byte".into(),
+            tokenizer_path: String::new(),
             distributed: false,
             split_mode: "layer".into(),
             execution_plan: String::new(),
@@ -562,6 +564,10 @@ impl UiState {
                     self.training.tokenizer = value;
                     applied_flags += 1;
                 }
+                "--tokenizer-path" => {
+                    self.training.tokenizer_path = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
                 "--split-mode" => {
                     let value = take_val(&mut index)?;
                     self.training.split_mode = value.clone();
@@ -901,11 +907,12 @@ mod tests {
     #[test]
     fn hydrates_training_state_from_cli_command_string() {
         let mut state = UiState::default();
-        let cmd = r#"cargo run -p zigma-cli -- --train --training-backend wgpu --model-size 50m --seq-len 128 --batch-size 8 --steps 10000 --checkpoint-dir "/Users/yocan/Zigma/checkpoints/run 1" --arch-worker http://10.77.0.2:50052"#;
+        let cmd = r#"cargo run -p zigma-cli -- --train --training-backend wgpu --model-size 50m --tokenizer-path ./tok.json --seq-len 128 --batch-size 8 --steps 10000 --checkpoint-dir "/Users/yocan/Zigma/checkpoints/run 1" --arch-worker http://10.77.0.2:50052"#;
         let parsed = state.hydrate_from_command_str(cmd).expect("parse cmd");
-        assert!(parsed >= 6);
+        assert!(parsed >= 7);
         assert_eq!(state.training.backend, "wgpu");
         assert_eq!(state.training.model_size, "50m");
+        assert_eq!(state.training.tokenizer_path, "./tok.json");
         assert_eq!(state.training.seq_len, "128");
         assert_eq!(state.training.batch_size, "8");
         assert_eq!(state.training.steps, "10000");
