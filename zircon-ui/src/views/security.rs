@@ -156,17 +156,30 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("🔐 Audit checkpoint").clicked() {
                     let selected = if !state.inference_checkpoint.trim().is_empty() {
-                        Some(state.inference_checkpoint.trim().to_string())
+                        Some(PathBuf::from(state.inference_checkpoint.trim()))
+                    } else if let Some(path) = state
+                        .selected_checkpoint
+                        .and_then(|index| state.checkpoints.get(index))
+                        .map(|checkpoint| checkpoint.path.clone())
+                    {
+                        Some(path)
                     } else {
-                        state
-                            .selected_checkpoint
-                            .and_then(|index| state.checkpoints.get(index))
-                            .map(|checkpoint| checkpoint.path.display().to_string())
+                        rfd::FileDialog::new()
+                            .set_title("Choose checkpoint to audit")
+                            .pick_file()
                     };
-                    if let Some(path) = selected.filter(|path| !path.is_empty()) {
-                        bridge.send(BridgeCommand::InspectCheckpoint(PathBuf::from(path)));
-                    } else {
-                        state.last_error = Some("select a checkpoint before auditing".into());
+                    if let Some(path) = selected {
+                        state.inference_checkpoint = path.display().to_string();
+                        bridge.send(BridgeCommand::InspectCheckpoint(path));
+                    }
+                }
+                if ui.button("📂 Browse checkpoint…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Choose checkpoint to audit")
+                        .pick_file()
+                    {
+                        state.inference_checkpoint = path.display().to_string();
+                        bridge.send(BridgeCommand::InspectCheckpoint(path));
                     }
                 }
                 if ui.button("⚡ Run CubeCL/WGSL parity probe").clicked() {
@@ -198,7 +211,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             egui::ScrollArea::vertical()
                 .id_salt("security-output-scroll")
                 .auto_shrink([false, false])
-                .max_height((ui.available_height() - 28.0).max(260.0))
+                .max_height((ui.available_height() * 0.55).max(160.0))
                 .show(ui, |ui| {
                     if state.security_output.trim().is_empty() {
                         ui.label(
@@ -214,6 +227,59 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         ui.label(RichText::new(&state.security_output).monospace());
                     }
                 });
+        });
+
+        right.add_space(8.0);
+        right.horizontal(|ui| {
+            ui.label(RichText::new("Persistent SQLite Audit Ledger (.zigma/zircon.db)").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("⟳ Refresh").clicked() {
+                    bridge.send(BridgeCommand::LoadSecurityAudits);
+                }
+            });
+        });
+
+        egui::Frame::group(right.style()).show(right, |ui| {
+            if state.security_audit_history.is_empty() {
+                ui.small("No persisted audit events recorded in .zigma/zircon.db yet.");
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("security-ledger-scroll")
+                    .max_height((ui.available_height() - 20.0).max(120.0))
+                    .show(ui, |ui| {
+                        egui::Grid::new("security-ledger-grid")
+                            .striped(true)
+                            .num_columns(5)
+                            .spacing([12.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.strong("Action");
+                                ui.strong("Verdict");
+                                ui.strong("Tenant");
+                                ui.strong("DP ε");
+                                ui.strong("Target");
+                                ui.end_row();
+                                for row in &state.security_audit_history {
+                                    let verdict_color = match row.verdict.as_str() {
+                                        "PASS" => egui::Color32::from_rgb(80, 200, 120),
+                                        "REDACTED" => egui::Color32::from_rgb(235, 180, 70),
+                                        _ => egui::Color32::from_rgb(235, 95, 85),
+                                    };
+                                    ui.label(RichText::new(&row.action_type).small());
+                                    ui.colored_label(verdict_color, &row.verdict);
+                                    ui.label(RichText::new(&row.tenant).small());
+                                    ui.label(RichText::new(format!("{:.2}", row.dp_epsilon)).small());
+                                    let short_target = if row.target_ref.len() > 28 {
+                                        format!("…{}", &row.target_ref[row.target_ref.len() - 27..])
+                                    } else {
+                                        row.target_ref.clone()
+                                    };
+                                    ui.label(RichText::new(short_target).monospace().small())
+                                        .on_hover_text(&row.details_json);
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
         });
     });
 }

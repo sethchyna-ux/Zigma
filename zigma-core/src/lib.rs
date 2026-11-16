@@ -9,6 +9,7 @@ pub mod zgeneration {
 
 pub mod compute;
 pub mod config;
+pub mod db;
 pub mod evaluation;
 pub mod governance;
 pub mod inference;

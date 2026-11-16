@@ -19,6 +19,7 @@ impl ZirconApp {
         bridge.send(BridgeCommand::ProbeHardware);
         bridge.send(BridgeCommand::ProbeNode(state.worker_endpoint.clone()));
         bridge.send(BridgeCommand::ScanExternalRuns);
+        bridge.send(BridgeCommand::LoadSecurityAudits);
         bridge.send(BridgeCommand::SetCheckpointWatchDir {
             dir: PathBuf::from(state.checkpoints_dir.trim()),
             auto_watch: state.auto_watch_checkpoints,
@@ -82,60 +83,49 @@ impl ZirconApp {
                         .push("[SYNC] Detached from external CLI run.".into());
                 }
                 UiEvent::TelemetryStep(rec) => {
-                    self.state.current_step = rec.step;
-                    if rec.max_steps > 0 {
-                        self.state.target_steps = rec.max_steps;
-                    }
-                    self.state.tokens_per_second = rec.tok_per_sec;
-                    self.state.record_tok_per_sec(rec.tok_per_sec);
-                    self.state.step_time_ms = rec.step_time_ms;
-                    self.state.learning_rate = rec.learning_rate;
-                    self.state.gradient_norm = rec.gradient_norm;
-                    self.state.boundary_kib = rec.boundary_kib;
-                    self.state.rpc_ms = rec.rpc_ms;
-                    self.state.live_vram_bytes = rec.vram_bytes;
-
-                    if let Some(loss) = rec.train_loss {
-                        if let Some(msg) = self.state.check_circuit_breaker(rec.step, loss) {
-                            self.push_training_log(format!("[CIRCUIT BREAKER] {msg}"));
-                            self.state.last_error = Some(msg);
-                            self.trigger_circuit_breaker_pause();
-                        }
-                        if self
-                            .state
-                            .loss_points
-                            .last()
-                            .is_none_or(|last| (last[0] as usize) != rec.step)
-                        {
-                            self.state.loss_points.push([rec.step as f64, loss as f64]);
-                        }
-                    }
-                    if let Some(val_loss) = rec.val_loss {
-                        if self
-                            .state
-                            .validation_points
-                            .last()
-                            .is_none_or(|last| (last[0] as usize) != rec.step)
-                        {
-                            self.state
-                                .validation_points
-                                .push([rec.step as f64, val_loss as f64]);
+                    self.ingest_synced_step(SyncedStep {
+                        step: rec.step,
+                        max_steps: rec.max_steps,
+                        train_loss: rec.train_loss,
+                        val_loss: rec.val_loss,
+                        tok_per_sec: rec.tok_per_sec,
+                        step_time_ms: rec.step_time_ms,
+                        learning_rate: rec.learning_rate,
+                        gradient_norm: rec.gradient_norm,
+                        boundary_kib: rec.boundary_kib,
+                        rpc_ms: rec.rpc_ms,
+                        vram_bytes: rec.vram_bytes,
+                    });
+                }
+                UiEvent::TelemetryBatch { run_id, points } => {
+                    let max_steps = self
+                        .state
+                        .discovered_cli_runs
+                        .iter()
+                        .find(|r| r.run_id == run_id)
+                        .map(|r| r.max_steps)
+                        .unwrap_or(self.state.target_steps);
+                    if let Some(ref mut proc_state) = self.state.attached_process {
+                        if proc_state.run_id == run_id {
+                            if let Some(last) = points.last() {
+                                proc_state.last_seen_step = last.step;
+                            }
                         }
                     }
-                    if rec.step == 1 || rec.step % 10 == 0 || rec.val_loss.is_some() {
-                        let loss_txt = rec
-                            .train_loss
-                            .map(|l| format!("{l:.4}"))
-                            .unwrap_or_else(|| "n/a".into());
-                        self.push_training_log(format!(
-                            "[SYNC {:05}/{}] loss: {} | {:.1} tok/s | {:.1} ms | grad {:.4}",
-                            rec.step,
-                            rec.max_steps,
-                            loss_txt,
-                            rec.tok_per_sec,
-                            rec.step_time_ms,
-                            rec.gradient_norm
-                        ));
+                    for pt in points {
+                        self.ingest_synced_step(SyncedStep {
+                            step: pt.step as usize,
+                            max_steps,
+                            train_loss: Some(pt.train_loss as f32),
+                            val_loss: pt.val_loss.map(|v| v as f32),
+                            tok_per_sec: pt.tok_per_sec,
+                            step_time_ms: pt.step_ms,
+                            learning_rate: pt.lr,
+                            gradient_norm: pt.grad_norm,
+                            boundary_kib: pt.boundary_kib,
+                            rpc_ms: pt.rpc_ms,
+                            vram_bytes: (pt.vram_gib * 1024.0 * 1024.0 * 1024.0) as u64,
+                        });
                     }
                 }
                 UiEvent::Checkpoints(value) => {
@@ -203,6 +193,7 @@ impl ZirconApp {
                     self.state.planner_plan = *plan;
                 }
                 UiEvent::Security(value) => self.state.security_output = value,
+                UiEvent::SecurityAudits(rows) => self.state.security_audit_history = rows,
                 UiEvent::Error(value) => {
                     self.state.last_error = Some(value.clone());
                     self.push_training_log(value);
@@ -228,6 +219,78 @@ impl ZirconApp {
             }
         }
     }
+
+    fn ingest_synced_step(&mut self, data: SyncedStep) {
+        self.state.current_step = data.step;
+        if data.max_steps > 0 {
+            self.state.target_steps = data.max_steps;
+        }
+        self.state.tokens_per_second = data.tok_per_sec;
+        self.state.record_tok_per_sec(data.tok_per_sec);
+        self.state.step_time_ms = data.step_time_ms;
+        self.state.learning_rate = data.learning_rate;
+        self.state.gradient_norm = data.gradient_norm;
+        self.state.boundary_kib = data.boundary_kib;
+        self.state.rpc_ms = data.rpc_ms;
+        self.state.live_vram_bytes = data.vram_bytes;
+
+        if let Some(loss) = data.train_loss {
+            if let Some(msg) = self.state.check_circuit_breaker(data.step, loss) {
+                self.push_training_log(format!("[CIRCUIT BREAKER] {msg}"));
+                self.state.last_error = Some(msg);
+                self.trigger_circuit_breaker_pause();
+            }
+            if self
+                .state
+                .loss_points
+                .last()
+                .is_none_or(|last| (last[0] as usize) != data.step)
+            {
+                self.state.loss_points.push([data.step as f64, loss as f64]);
+            }
+        }
+        if let Some(val_loss) = data.val_loss {
+            if self
+                .state
+                .validation_points
+                .last()
+                .is_none_or(|last| (last[0] as usize) != data.step)
+            {
+                self.state
+                    .validation_points
+                    .push([data.step as f64, val_loss as f64]);
+            }
+        }
+        if data.step == 1 || data.step.is_multiple_of(10) || data.val_loss.is_some() {
+            let loss_txt = data
+                .train_loss
+                .map(|l| format!("{l:.4}"))
+                .unwrap_or_else(|| "n/a".into());
+            self.push_training_log(format!(
+                "[SYNC {:05}/{}] loss: {} | {:.1} tok/s | {:.1} ms | grad {:.4}",
+                data.step,
+                data.max_steps,
+                loss_txt,
+                data.tok_per_sec,
+                data.step_time_ms,
+                data.gradient_norm
+            ));
+        }
+    }
+}
+
+struct SyncedStep {
+    step: usize,
+    max_steps: usize,
+    train_loss: Option<f32>,
+    val_loss: Option<f32>,
+    tok_per_sec: f64,
+    step_time_ms: f64,
+    learning_rate: f64,
+    gradient_norm: f64,
+    boundary_kib: f64,
+    rpc_ms: f64,
+    vram_bytes: u64,
 }
 
 impl Drop for ZirconApp {

@@ -234,10 +234,18 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 });
 
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Plan JSON path");
-                ui.add(TextEdit::singleline(&mut state.planner_plan_path).desired_width(240.0));
+                ui.add(TextEdit::singleline(&mut state.planner_plan_path).desired_width(210.0));
                 if ui.button("Browse…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Choose execution plan JSON")
+                        .pick_file()
+                    {
+                        state.planner_plan_path = path.display().to_string();
+                    }
+                }
+                if ui.button("Save as…").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .set_title("Save execution plan JSON")
                         .save_file()

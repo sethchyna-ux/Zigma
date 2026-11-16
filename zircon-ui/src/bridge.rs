@@ -15,6 +15,7 @@ use zigma_core::compute::{
     InterconnectType, LoraAdapter, LoraApplyMode, ModelSpec, MultiGpuPlanner, SplitMode,
     WgpuEngine,
 };
+use zigma_core::db::{CheckpointRow, MetricPoint, SecurityAuditRow, ZirconDb};
 use zigma_core::security::privacy::{MaskingStrategy, PrivacyFilter};
 use zigma_core::security::tenant::TenantId;
 use zigma_core::security::SecretGuardrail;
@@ -110,6 +111,7 @@ pub enum BridgeCommand {
     AttachExternalRun(DiscoveredRun),
     DetachExternalRun,
     PauseExternalRun(u32),
+    LoadSecurityAudits,
     SetCheckpointWatchDir {
         dir: PathBuf,
         auto_watch: bool,
@@ -161,6 +163,10 @@ pub enum UiEvent {
     ExternalRunAttached(AttachedProcess),
     ExternalRunDetached,
     TelemetryStep(TelemetryRecord),
+    TelemetryBatch {
+        run_id: String,
+        points: Vec<MetricPoint>,
+    },
     Checkpoints(Vec<CheckpointInfo>),
     Fingerprint(String),
     TrainingLine(String),
@@ -174,6 +180,7 @@ pub enum UiEvent {
         plan: Box<Option<zigma_core::compute::MultiGpuExecutionPlan>>,
     },
     Security(String),
+    SecurityAudits(Vec<SecurityAuditRow>),
     KernelReport(String),
     Error(String),
 }
@@ -243,14 +250,17 @@ fn watcher_loop(
     attached_slot: Arc<Mutex<Option<AttachedProcess>>>,
     checkpoint_watch: Arc<Mutex<(PathBuf, bool, u64)>>,
 ) {
+    let persistent_db = ZirconDb::open_default().ok();
     let mut tick = 0u64;
     loop {
-        let runs = scan_external_runs();
+        let runs = scan_all_external_runs(persistent_db.as_ref());
         let _ = tx.send(UiEvent::ExternalRunsUpdated(runs));
 
         if let Ok(mut guard) = attached_slot.lock() {
             if let Some(ref mut proc_state) = *guard {
-                tail_attached_run(proc_state, &tx);
+                if !poll_attached_run_db(proc_state, persistent_db.as_ref(), &tx) {
+                    tail_attached_run(proc_state, &tx);
+                }
             }
         }
 
@@ -353,7 +363,10 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
             let _ = tx.send(UiEvent::ProbeFinished);
         }
         BridgeCommand::ScanExternalRuns => {
-            let _ = tx.send(UiEvent::ExternalRunsUpdated(scan_external_runs()));
+            let db = ZirconDb::open_default().ok();
+            let _ = tx.send(UiEvent::ExternalRunsUpdated(scan_all_external_runs(
+                db.as_ref(),
+            )));
         }
         BridgeCommand::AttachExternalRun(run) => {
             let mut proc_state = AttachedProcess {
@@ -362,13 +375,25 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
                 is_external: true,
                 cmdline: run.argv.clone(),
                 log_offset: 0,
+                last_seen_step: 0,
                 telemetry_jsonl: run.telemetry_jsonl.clone(),
+                db_path: run.db_path.clone(),
             };
-            tail_attached_run(&mut proc_state, &tx);
+            let db = ZirconDb::open_default().ok();
+            if !poll_attached_run_db(&mut proc_state, db.as_ref(), &tx) {
+                tail_attached_run(&mut proc_state, &tx);
+            }
             if let Ok(mut guard) = ctx.attached_slot.lock() {
                 *guard = Some(proc_state.clone());
             }
             let _ = tx.send(UiEvent::ExternalRunAttached(proc_state));
+        }
+        BridgeCommand::LoadSecurityAudits => {
+            if let Ok(db) = ZirconDb::open_default() {
+                if let Ok(rows) = db.recent_security_audits(30) {
+                    let _ = tx.send(UiEvent::SecurityAudits(rows));
+                }
+            }
         }
         BridgeCommand::DetachExternalRun => {
             if let Ok(mut guard) = ctx.attached_slot.lock() {
@@ -517,6 +542,155 @@ fn external_run_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn external_db_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    paths.push(ZirconDb::default_db_path());
+    paths.push(PathBuf::from(".zigma/zircon.db"));
+    if let Some(ws) = std::env::var_os("ZIGMA_WORKSPACE_DIR") {
+        paths.push(PathBuf::from(ws).join(".zigma/zircon.db"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        paths.push(PathBuf::from(home).join("Zigma/.zigma/zircon.db"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|path| {
+        if !path.is_file() {
+            return false;
+        }
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        seen.insert(canon)
+    });
+    paths
+}
+
+fn scan_all_external_runs(persistent_db: Option<&ZirconDb>) -> Vec<DiscoveredRun> {
+    let mut seen_run_ids = std::collections::HashSet::new();
+    let mut discovered = Vec::new();
+
+    for db_path in external_db_paths() {
+        let same_as_persistent = persistent_db.is_some_and(|db| {
+            std::fs::canonicalize(db.path()).ok() == std::fs::canonicalize(&db_path).ok()
+        });
+        let opened;
+        let db_ref = if same_as_persistent {
+            persistent_db
+        } else {
+            opened = ZirconDb::open(&db_path).ok();
+            opened.as_ref()
+        };
+        let Some(db) = db_ref else {
+            continue;
+        };
+        let Ok(rows) = db.list_recent_runs(25) else {
+            continue;
+        };
+        for (row, latest_step) in rows {
+            if !seen_run_ids.insert(row.run_id.clone()) {
+                continue;
+            }
+            let argv: Vec<String> = serde_json::from_str(&row.argv_json).unwrap_or_default();
+            let alive = is_pid_alive(row.pid);
+            let status = if !alive && row.status == "running" {
+                "stale".to_string()
+            } else {
+                row.status
+            };
+            discovered.push(DiscoveredRun {
+                manifest_path: db_path.clone(),
+                pid: row.pid,
+                run_id: row.run_id,
+                started_at_unix_ms: row.started_at_ms.max(0) as u64,
+                argv,
+                checkpoint_dir: row.checkpoint_dir,
+                plan_path: row.plan_path,
+                telemetry_jsonl: PathBuf::new(),
+                control_sock: format!("/tmp/zigma_ctrl_{}.sock", row.pid),
+                status,
+                max_steps: row.max_steps as usize,
+                current_step: latest_step as usize,
+                is_alive: alive,
+                db_path: Some(db_path.clone()),
+            });
+        }
+    }
+
+    for run in scan_external_runs() {
+        if seen_run_ids.insert(run.run_id.clone()) {
+            discovered.push(run);
+        }
+    }
+
+    discovered.sort_by(|left, right| {
+        right
+            .is_alive
+            .cmp(&left.is_alive)
+            .then_with(|| right.started_at_unix_ms.cmp(&left.started_at_unix_ms))
+    });
+    discovered
+}
+
+fn poll_attached_run_db(
+    proc_state: &mut AttachedProcess,
+    persistent_db: Option<&ZirconDb>,
+    tx: &mpsc::Sender<UiEvent>,
+) -> bool {
+    let Some(ref db_path) = proc_state.db_path else {
+        return false;
+    };
+    let same_as_persistent = persistent_db.is_some_and(|db| {
+        std::fs::canonicalize(db.path()).ok() == std::fs::canonicalize(db_path).ok()
+    });
+    let opened;
+    let db_ref = if same_as_persistent {
+        persistent_db
+    } else {
+        opened = ZirconDb::open(db_path).ok();
+        opened.as_ref()
+    };
+    let Some(db) = db_ref else {
+        return true;
+    };
+    if let Ok(points) = db.fetch_metrics_since(&proc_state.run_id, proc_state.last_seen_step) {
+        if let Some(last) = points.last() {
+            proc_state.last_seen_step = last.step;
+        }
+        if !points.is_empty() {
+            let _ = tx.send(UiEvent::TelemetryBatch {
+                run_id: proc_state.run_id.clone(),
+                points,
+            });
+        }
+    }
+    true
+}
+
+struct SecurityAuditEvent<'a> {
+    tenant: &'a str,
+    action_type: &'a str,
+    target_ref: &'a str,
+    verdict: &'a str,
+    dp_epsilon: f64,
+    hmac_signature: Option<&'a str>,
+    details_json: &'a str,
+}
+
+fn record_security_audit_and_emit(tx: &mpsc::Sender<UiEvent>, event: SecurityAuditEvent<'_>) {
+    if let Ok(db) = ZirconDb::open_default() {
+        let _ = db.record_security_audit(
+            event.tenant,
+            event.action_type,
+            event.target_ref,
+            event.verdict,
+            event.dp_epsilon,
+            event.hmac_signature,
+            event.details_json,
+        );
+        if let Ok(rows) = db.recent_security_audits(30) {
+            let _ = tx.send(UiEvent::SecurityAudits(rows));
+        }
+    }
+}
+
 fn scan_external_runs() -> Vec<DiscoveredRun> {
     discover_runs(&external_run_dirs())
         .into_iter()
@@ -534,6 +708,7 @@ fn scan_external_runs() -> Vec<DiscoveredRun> {
             max_steps: manifest.max_steps,
             current_step: manifest.current_step,
             is_alive,
+            db_path: None,
         })
         .collect()
 }
@@ -622,11 +797,29 @@ fn run_preflight_security_gate(
     let guardrail = SecretGuardrail::new();
     let findings = guardrail.detect_secrets(&text);
     if findings.is_empty() {
-        let _ = tx.send(UiEvent::Security(format!(
+        let report = format!(
             "Pre-flight security gate PASSED for {}\nFingerprint: {hash}\nScanned {} bytes: 0 credential patterns detected.",
             data_path.display(),
             buf.len()
-        )));
+        );
+        record_security_audit_and_emit(
+            tx,
+            SecurityAuditEvent {
+                tenant: "zircon-ui",
+                action_type: "preflight_gate",
+                target_ref: &data_path.display().to_string(),
+                verdict: "PASS",
+                dp_epsilon: 0.0,
+                hmac_signature: None,
+                details_json: &serde_json::json!({
+                    "fingerprint": hash,
+                    "bytes": buf.len(),
+                    "findings": 0
+                })
+                .to_string(),
+            },
+        );
+        let _ = tx.send(UiEvent::Security(report));
         Ok(())
     } else {
         let summary = findings
@@ -644,6 +837,22 @@ fn run_preflight_security_gate(
             "Pre-flight security gate BLOCKED training for {}\nFingerprint: {hash}\nDetected {} secret findings:\n{summary}",
             data_path.display(),
             findings.len()
+        );
+        record_security_audit_and_emit(
+            tx,
+            SecurityAuditEvent {
+                tenant: "zircon-ui",
+                action_type: "preflight_gate",
+                target_ref: &data_path.display().to_string(),
+                verdict: "VIOLATION",
+                dp_epsilon: 0.0,
+                hmac_signature: None,
+                details_json: &serde_json::json!({
+                    "fingerprint": hash,
+                    "findings": findings.len()
+                })
+                .to_string(),
+            },
         );
         let _ = tx.send(UiEvent::Security(report));
         Err(format!(
@@ -822,6 +1031,23 @@ fn run_cubecl_probe(tx: mpsc::Sender<UiEvent>) {
             if !output.status.success() {
                 report.push_str(&String::from_utf8_lossy(&output.stderr));
             }
+            record_security_audit_and_emit(
+                &tx,
+                SecurityAuditEvent {
+                    tenant: "zircon-ui",
+                    action_type: "cubecl_probe",
+                    target_ref: "wgpu",
+                    verdict: if output.status.success() {
+                        "PASS"
+                    } else {
+                        "VIOLATION"
+                    },
+                    dp_epsilon: 0.0,
+                    hmac_signature: None,
+                    details_json: &serde_json::json!({ "success": output.status.success() })
+                        .to_string(),
+                },
+            );
             let _ = tx.send(UiEvent::Security(report));
         }
         Err(error) => {
@@ -875,6 +1101,23 @@ fn run_deterministic_suite(tx: mpsc::Sender<UiEvent>) {
             if !output.status.success() {
                 report.push_str(&String::from_utf8_lossy(&output.stderr));
             }
+            record_security_audit_and_emit(
+                &tx,
+                SecurityAuditEvent {
+                    tenant: "zircon-ui",
+                    action_type: "det_suite",
+                    target_ref: "correct_training+pausable_training_test",
+                    verdict: if output.status.success() {
+                        "PASS"
+                    } else {
+                        "VIOLATION"
+                    },
+                    dp_epsilon: 0.0,
+                    hmac_signature: None,
+                    details_json: &serde_json::json!({ "success": output.status.success() })
+                        .to_string(),
+                },
+            );
             let _ = tx.send(UiEvent::Security(format!(
                 "Deterministic suite {}\n{}",
                 if output.status.success() {
@@ -918,11 +1161,12 @@ fn endpoint_link_class(endpoint: &str) -> &'static str {
 fn scan_secret_text(text: String, tx: mpsc::Sender<UiEvent>) {
     let guardrail = SecretGuardrail::new();
     let findings = guardrail.detect_secrets(&text);
-    let report = if findings.is_empty() {
-        "No credential patterns detected.".to_string()
+    let target_hash = format!("sha256:{:x}", Sha256::digest(text.as_bytes()));
+    let (verdict, report) = if findings.is_empty() {
+        ("PASS", "No credential patterns detected.".to_string())
     } else {
-        findings
-            .into_iter()
+        let msg = findings
+            .iter()
             .map(|finding| {
                 format!(
                     "{} at {}..{} ({})",
@@ -930,8 +1174,25 @@ fn scan_secret_text(text: String, tx: mpsc::Sender<UiEvent>) {
                 )
             })
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n");
+        ("VIOLATION", msg)
     };
+    record_security_audit_and_emit(
+        &tx,
+        SecurityAuditEvent {
+            tenant: "zircon-ui",
+            action_type: "secret_scan",
+            target_ref: &target_hash,
+            verdict,
+            dp_epsilon: 0.0,
+            hmac_signature: None,
+            details_json: &serde_json::json!({
+                "findings": findings.len(),
+                "bytes": text.len()
+            })
+            .to_string(),
+        },
+    );
     let _ = tx.send(UiEvent::Security(report));
 }
 
@@ -942,7 +1203,8 @@ fn redact_pii_text_with_budget(
     tx: mpsc::Sender<UiEvent>,
 ) {
     let filter = PrivacyFilter::default();
-    let tenant = TenantId::new(tenant_id);
+    let tenant = TenantId::new(tenant_id.clone());
+    let target_hash = format!("sha256:{:x}", Sha256::digest(text.as_bytes()));
     match filter.sanitize(
         &tenant,
         &text,
@@ -950,10 +1212,10 @@ fn redact_pii_text_with_budget(
         epsilon_cost.max(0.0),
     ) {
         Ok(report) => {
+            let found_count = report.detected_pii.len();
             let mut output = format!(
                 "Detected {} PII/credential items.\n\nSanitized text:\n{}",
-                report.detected_pii.len(),
-                report.sanitized_text
+                found_count, report.sanitized_text
             );
             if !report.detected_pii.is_empty() {
                 output.push_str("\n\nFindings:");
@@ -964,6 +1226,18 @@ fn redact_pii_text_with_budget(
                     ));
                 }
             }
+            record_security_audit_and_emit(
+                &tx,
+                SecurityAuditEvent {
+                    tenant: &tenant_id,
+                    action_type: "pii_redact",
+                    target_ref: &target_hash,
+                    verdict: if found_count > 0 { "REDACTED" } else { "PASS" },
+                    dp_epsilon: epsilon_cost.max(0.0),
+                    hmac_signature: None,
+                    details_json: &serde_json::json!({ "redacted_items": found_count }).to_string(),
+                },
+            );
             let _ = tx.send(UiEvent::Security(output));
         }
         Err(error) => {
@@ -1010,9 +1284,38 @@ fn inspect_checkpoint(path: PathBuf, tx: mpsc::Sender<UiEvent>) {
                     .unwrap_or("not recorded"),
                 topology
             );
+            record_security_audit_and_emit(
+                &tx,
+                SecurityAuditEvent {
+                    tenant: "zircon-ui",
+                    action_type: "ckpt_audit",
+                    target_ref: &path.display().to_string(),
+                    verdict: "PASS",
+                    dp_epsilon: 0.0,
+                    hmac_signature: checkpoint.resume.worker_snapshot_hash.as_deref(),
+                    details_json: &serde_json::json!({
+                        "step": checkpoint.step,
+                        "parameters": checkpoint.config.parameter_count(),
+                        "topology": topology,
+                    })
+                    .to_string(),
+                },
+            );
             let _ = tx.send(UiEvent::Security(report));
         }
         Err(error) => {
+            record_security_audit_and_emit(
+                &tx,
+                SecurityAuditEvent {
+                    tenant: "zircon-ui",
+                    action_type: "ckpt_audit",
+                    target_ref: &path.display().to_string(),
+                    verdict: "VIOLATION",
+                    dp_epsilon: 0.0,
+                    hmac_signature: None,
+                    details_json: &serde_json::json!({ "error": error.to_string() }).to_string(),
+                },
+            );
             let _ = tx.send(UiEvent::Error(format!(
                 "checkpoint audit {}: {error}",
                 path.display()
@@ -1028,10 +1331,23 @@ fn verify_audit_signature(
     tx: mpsc::Sender<UiEvent>,
 ) {
     let signer = zigma_core::security::crypto::AuditSigner::new(key.as_bytes());
-    let report = match signer.verify(payload.as_bytes(), signature.trim()) {
-        Ok(()) => "Audit signature: VALID (HMAC-SHA256)".to_string(),
-        Err(error) => format!("Audit signature: INVALID ({error})"),
+    let (verdict, report) = match signer.verify(payload.as_bytes(), signature.trim()) {
+        Ok(()) => ("PASS", "Audit signature: VALID (HMAC-SHA256)".to_string()),
+        Err(error) => ("VIOLATION", format!("Audit signature: INVALID ({error})")),
     };
+    let target_hash = format!("sha256:{:x}", Sha256::digest(payload.as_bytes()));
+    record_security_audit_and_emit(
+        &tx,
+        SecurityAuditEvent {
+            tenant: "zircon-ui",
+            action_type: "hmac_verify",
+            target_ref: &target_hash,
+            verdict,
+            dp_epsilon: 0.0,
+            hmac_signature: Some(signature.trim()),
+            details_json: &serde_json::json!({ "valid": verdict == "PASS" }).to_string(),
+        },
+    );
     let _ = tx.send(UiEvent::Security(report));
 }
 
@@ -1041,7 +1357,7 @@ fn verify_envelope(
     key_hex: String,
     tx: mpsc::Sender<UiEvent>,
 ) {
-    let result = (|| -> Result<String, String> {
+    let result = (|| -> Result<(String, String), String> {
         let envelope: zigma_core::security::crypto::EncryptedEnvelope =
             serde_json::from_str(&envelope_json)
                 .map_err(|error| format!("invalid envelope JSON: {error}"))?;
@@ -1054,13 +1370,39 @@ fn verify_envelope(
         let plaintext = encryptor
             .decrypt(&envelope)
             .map_err(|error| format!("envelope authentication failed: {error}"))?;
-        Ok(format!(
-            "Encrypted envelope: VALID (tenant {}, {} plaintext bytes)",
-            envelope.tenant_id,
-            plaintext.len()
+        Ok((
+            envelope.tenant_id.clone(),
+            format!(
+                "Encrypted envelope: VALID (tenant {}, {} plaintext bytes)",
+                envelope.tenant_id,
+                plaintext.len()
+            ),
         ))
     })();
-    let report = result.unwrap_or_else(|error| format!("Encrypted envelope: INVALID ({error})"));
+    let (tenant, verdict, report) = match result {
+        Ok((tenant, msg)) => (tenant, "PASS", msg),
+        Err(error) => (
+            "zircon-ui".into(),
+            "VIOLATION",
+            format!("Encrypted envelope: INVALID ({error})"),
+        ),
+    };
+    record_security_audit_and_emit(
+        &tx,
+        SecurityAuditEvent {
+            tenant: &tenant,
+            action_type: "envelope_verify",
+            target_ref: &key_id,
+            verdict,
+            dp_epsilon: 0.0,
+            hmac_signature: None,
+            details_json: &serde_json::json!({
+                "kek_id": key_id,
+                "valid": verdict == "PASS"
+            })
+            .to_string(),
+        },
+    );
     let _ = tx.send(UiEvent::Security(report));
 }
 
@@ -1082,12 +1424,13 @@ fn scan_checkpoints(
     dir: &PathBuf,
 ) -> Result<Vec<CheckpointInfo>, Box<dyn std::error::Error + Send + Sync>> {
     let manager = CheckpointManager::new(dir)?;
+    let db = ZirconDb::open_default().ok();
     let mut output = Vec::new();
     for path in manager.list()? {
         let checkpoint_path = path.join("checkpoint.json");
         let bytes = std::fs::metadata(&checkpoint_path)?.len();
         let checkpoint = CheckpointManager::load(&checkpoint_path)?;
-        output.push(CheckpointInfo {
+        let info = CheckpointInfo {
             path,
             step: checkpoint.step,
             loss: checkpoint.loss,
@@ -1102,7 +1445,34 @@ fn scan_checkpoints(
             execution_plan_hash: checkpoint.resume.execution_plan_hash,
             optimizer_tensors: checkpoint.optimizer_m.len() + checkpoint.optimizer_v.len(),
             bytes,
-        });
+        };
+        if let Some(ref db) = db {
+            let _ = db.upsert_checkpoint(&CheckpointRow {
+                checkpoint_path: info.path.display().to_string(),
+                run_id: None,
+                step: info.step as u64,
+                train_loss: f64::from(info.loss),
+                val_loss: info.validation_loss.map(f64::from),
+                dataset_sha256: info
+                    .dataset_identity
+                    .clone()
+                    .unwrap_or_else(|| "none".into()),
+                plan_hash: info
+                    .execution_plan_hash
+                    .clone()
+                    .unwrap_or_else(|| "none".into()),
+                zgs2_shards: if info.has_worker {
+                    info.worker_snapshot_hash
+                        .clone()
+                        .unwrap_or_else(|| "worker".into())
+                } else {
+                    "local".into()
+                },
+                verified_ok: true,
+                created_at_ms: 0,
+            });
+        }
+        output.push(info);
     }
     output.sort_by_key(|item| item.step);
     Ok(output)
@@ -1586,6 +1956,28 @@ fn run_generation(launch: GenerationLaunch, tx: mpsc::Sender<UiEvent>) {
             "\n\n[TTFT {:.1} ms | TPOT {:.2} ms/tok | {:.1} tok/s]\n",
             outcome.ttft_ms, outcome.tpot_ms, outcome.tok_per_sec
         )));
+        if let Ok(db) = ZirconDb::open_default() {
+            let prompt_hash = format!("sha256:{:x}", Sha256::digest(launch.prompt.as_bytes()));
+            let backend_label = gpu_opt
+                .as_ref()
+                .map(|g| {
+                    if launch.custom {
+                        format!("{} (custom WGSL)", g.adapter_info.name)
+                    } else {
+                        g.adapter_info.name.clone()
+                    }
+                })
+                .unwrap_or_else(|| "CPU SIMD KV-cache".into());
+            let _ = db.record_inference_benchmark(
+                &launch.checkpoint.display().to_string(),
+                launch.attention_tile,
+                &backend_label,
+                &prompt_hash,
+                outcome.ttft_ms,
+                outcome.tok_per_sec,
+                0.0,
+            );
+        }
         let _ = tx.send(UiEvent::TokenSamples(outcome.samples));
         Ok(())
     })();
@@ -1724,6 +2116,26 @@ fn run_arena_comparison(launch: ArenaLaunch, tx: mpsc::Sender<UiEvent>) {
 
     match result {
         Ok(report) => {
+            if let Ok(db) = ZirconDb::open_default() {
+                let prompt_hash = format!("sha256:{:x}", Sha256::digest(launch.prompt.as_bytes()));
+                let _ = db.record_inference_benchmark(
+                    &launch.checkpoint_a.display().to_string(),
+                    if launch.mode == "tile_16_vs_32" {
+                        32
+                    } else {
+                        16
+                    },
+                    &format!("{} vs {}", report.label_a, report.label_b),
+                    &prompt_hash,
+                    report.ttft_ms_b,
+                    report.tok_per_sec_b,
+                    if report.logit_max_abs_diff.is_finite() {
+                        report.logit_max_abs_diff
+                    } else {
+                        0.0
+                    },
+                );
+            }
             let _ = tx.send(UiEvent::ArenaReport(Box::new(report)));
         }
         Err(error) => {

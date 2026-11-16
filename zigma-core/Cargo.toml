@@ -39,6 +39,7 @@ tiktoken-rs = "0.12.1"
 naga = { version = "30", features = ["wgsl-in"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 libc = "0.2"
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 [build-dependencies]
 tonic-build = "0.11"

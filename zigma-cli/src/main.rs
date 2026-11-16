@@ -10,6 +10,7 @@ use zigma_core::{
         MultiGpuPlanner, PagedTensorStore, RuntimeOffloadStore, SplitMode,
     },
     config::Config,
+    db::{MetricPoint, RunRow, ZirconDb},
     rpc::server::GrpcServer,
     scheduler::Scheduler,
     training::{
@@ -424,6 +425,7 @@ async fn main() -> anyhow::Result<()> {
 
         let ckpt_dir = args
             .checkpoint_dir
+            .clone()
             .unwrap_or_else(|| PathBuf::from("./checkpoints"));
         let ckpt_path = match args.checkpoint {
             Some(p) => p,
@@ -888,6 +890,7 @@ async fn main() -> anyhow::Result<()> {
 
         let ckpt_dir = args
             .checkpoint_dir
+            .clone()
             .unwrap_or_else(|| PathBuf::from("./checkpoints"));
         let train_cfg = TrainerConfig {
             backend: args.training_backend.clone(),
@@ -1093,25 +1096,12 @@ async fn main() -> anyhow::Result<()> {
             }
         });
 
-        let mut run_registry = match RunRegistryWriter::start(
-            std::env::args().collect(),
-            &ckpt_dir,
-            args.from_plan.as_deref(),
-            trainer.config.max_steps,
-        ) {
-            Ok(writer) => {
-                println!(
-                    "[ZIGMA TELEMETRY] Run manifest: {} | stream: {}",
-                    writer.manifest_path().display(),
-                    writer.telemetry_path().display()
-                );
-                Some(writer)
-            }
-            Err(error) => {
-                eprintln!("[ZIGMA WARN] Unable to initialize run registry: {error}");
-                None
-            }
-        };
+        let tokens_per_step = args
+            .batch_size
+            .saturating_mul(args.micro_batches)
+            .saturating_mul(trainer.config.seq_len) as u64;
+        let mut telemetry_sink =
+            CliTelemetrySink::start(&args, &ckpt_dir, trainer.config.max_steps, tokens_per_step);
 
         if let Some(ref arch_addr) = args.arch_worker {
             anyhow::ensure!(
@@ -1239,9 +1229,7 @@ async fn main() -> anyhow::Result<()> {
                         args.keep_checkpoints,
                     )
                     .await?;
-                    if let Some(ref mut reg) = run_registry {
-                        let _ = reg.set_status("Paused", trainer.step);
-                    }
+                    telemetry_sink.finish("Paused", "paused", trainer.step);
                     println!(
                         "[ZIGMA] Distributed training paused at step {} (loss: {:.4})",
                         trainer.step, last_loss
@@ -1452,22 +1440,18 @@ async fn main() -> anyhow::Result<()> {
                         );
                     }
                 }
-                if let Some(ref mut reg) = run_registry {
-                    let _ = reg.append_telemetry(&TelemetryRecord {
-                        step: trainer.step,
-                        max_steps: trainer.config.max_steps,
-                        train_loss: Some(last_loss),
-                        val_loss: step_val_loss,
-                        tok_per_sec,
-                        step_time_ms: step_time * 1000.0,
-                        learning_rate: trainer.config.learning_rate,
-                        gradient_norm,
-                        boundary_kib,
-                        rpc_ms,
-                        vram_bytes: 0,
-                        timestamp_unix_ms: zigma_core::training::unix_timestamp_ms(),
-                    });
-                }
+                telemetry_sink.record_step(StepTelemetryInput {
+                    step: trainer.step,
+                    max_steps: trainer.config.max_steps,
+                    train_loss: last_loss,
+                    val_loss: step_val_loss,
+                    tok_per_sec,
+                    step_time_ms: step_time * 1000.0,
+                    learning_rate: trainer.config.learning_rate,
+                    gradient_norm,
+                    boundary_kib,
+                    rpc_ms,
+                });
                 let log_interval = if trainer.config.max_steps >= 500 {
                     50
                 } else {
@@ -1512,9 +1496,7 @@ async fn main() -> anyhow::Result<()> {
             )
             .await?;
             client.terminate_session("zigma-training-session").await?;
-            if let Some(ref mut reg) = run_registry {
-                let _ = reg.set_status("Completed", trainer.step);
-            }
+            telemetry_sink.finish("Completed", "completed", trainer.step);
             println!("[ZIGMA] Distributed training completed successfully at step {} (final loss: {:.4})", trainer.step, last_loss);
             println!(
                 "================================================================================"
@@ -1530,22 +1512,18 @@ async fn main() -> anyhow::Result<()> {
             args.eval_interval,
             args.eval_steps,
             |telemetry| {
-                if let Some(ref mut reg) = run_registry {
-                    let _ = reg.append_telemetry(&TelemetryRecord {
-                        step: telemetry.step,
-                        max_steps: args.steps,
-                        train_loss: Some(telemetry.loss),
-                        val_loss: telemetry.validation_loss,
-                        tok_per_sec: telemetry.tokens_per_second,
-                        step_time_ms: telemetry.step_time_ms,
-                        learning_rate: telemetry.learning_rate,
-                        gradient_norm: telemetry.gradient_norm,
-                        boundary_kib: 0.0,
-                        rpc_ms: 0.0,
-                        vram_bytes: 0,
-                        timestamp_unix_ms: zigma_core::training::unix_timestamp_ms(),
-                    });
-                }
+                telemetry_sink.record_step(StepTelemetryInput {
+                    step: telemetry.step,
+                    max_steps: args.steps,
+                    train_loss: telemetry.loss,
+                    val_loss: telemetry.validation_loss,
+                    tok_per_sec: telemetry.tokens_per_second,
+                    step_time_ms: telemetry.step_time_ms,
+                    learning_rate: telemetry.learning_rate,
+                    gradient_norm: telemetry.gradient_norm,
+                    boundary_kib: 0.0,
+                    rpc_ms: 0.0,
+                });
                 if let Some(val_loss) = telemetry.validation_loss {
                     println!(
                         "[EVAL step {:05}] validation loss: {:.4} perplexity: {:.4}",
@@ -1574,9 +1552,7 @@ async fn main() -> anyhow::Result<()> {
                 final_step,
                 final_loss,
             } => {
-                if let Some(ref mut reg) = run_registry {
-                    let _ = reg.set_status("Completed", final_step);
-                }
+                telemetry_sink.finish("Completed", "completed", final_step);
                 println!(
                     "[ZIGMA] Training completed successfully at step {} (final loss: {:.4})",
                     final_step, final_loss
@@ -1594,9 +1570,7 @@ async fn main() -> anyhow::Result<()> {
                 step,
                 loss,
             } => {
-                if let Some(ref mut reg) = run_registry {
-                    let _ = reg.set_status("Paused", step);
-                }
+                telemetry_sink.finish("Paused", "paused", step);
                 println!(
                     "[ZIGMA] Training paused gracefully at step {} (loss: {:.4}).",
                     step, loss
@@ -1611,9 +1585,7 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
             TrainExitStatus::Aborted(reason) => {
-                if let Some(ref mut reg) = run_registry {
-                    let _ = reg.set_status("Aborted", trainer.step);
-                }
+                telemetry_sink.finish("Aborted", "failed", trainer.step);
                 anyhow::bail!("Training aborted: {}", reason);
             }
         }
@@ -2147,6 +2119,163 @@ struct PlanningInput {
 async fn wgpu_adapters() -> Vec<String> {
     // Use the same enumeration as the node instead of inventing adapter identities.
     zigma_core::compute::WgpuEngine::adapter_names().await
+}
+
+struct StepTelemetryInput {
+    step: usize,
+    max_steps: usize,
+    train_loss: f32,
+    val_loss: Option<f32>,
+    tok_per_sec: f64,
+    step_time_ms: f64,
+    learning_rate: f64,
+    gradient_norm: f64,
+    boundary_kib: f64,
+    rpc_ms: f64,
+}
+
+struct CliTelemetrySink {
+    registry: Option<RunRegistryWriter>,
+    db: Option<ZirconDb>,
+    run_id: String,
+    tokens_per_step: u64,
+    active: bool,
+}
+
+impl CliTelemetrySink {
+    fn start(
+        args: &Args,
+        ckpt_dir: &std::path::Path,
+        max_steps: usize,
+        tokens_per_step: u64,
+    ) -> Self {
+        let argv: Vec<String> = std::env::args().collect();
+        let registry = match RunRegistryWriter::start(
+            argv.clone(),
+            ckpt_dir,
+            args.from_plan.as_deref(),
+            max_steps,
+        ) {
+            Ok(writer) => {
+                println!(
+                    "[ZIGMA TELEMETRY] Run manifest: {} | stream: {}",
+                    writer.manifest_path().display(),
+                    writer.telemetry_path().display()
+                );
+                Some(writer)
+            }
+            Err(error) => {
+                eprintln!("[ZIGMA WARN] Unable to initialize run registry: {error}");
+                None
+            }
+        };
+
+        let run_id = format!("run_{}_{}", std::process::id(), zigma_core::db::now_ms());
+        let db = match ZirconDb::open_default() {
+            Ok(db) => {
+                let row = RunRow {
+                    run_id: run_id.clone(),
+                    pid: std::process::id(),
+                    source: "cli".into(),
+                    status: "running".into(),
+                    preset: args.model_size.clone(),
+                    backend: args.training_backend.clone(),
+                    split_mode: args.split_mode.to_string(),
+                    worker_endpoint: args.arch_worker.clone(),
+                    data_path: args
+                        .data
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "synthetic".into()),
+                    val_data_path: args.val_data.as_ref().map(|p| p.display().to_string()),
+                    checkpoint_dir: ckpt_dir.display().to_string(),
+                    plan_path: args.from_plan.as_ref().map(|p| p.display().to_string()),
+                    argv_json: serde_json::to_string(&argv).unwrap_or_else(|_| "[]".into()),
+                    max_steps: max_steps as u64,
+                    started_at_ms: 0,
+                    heartbeat_ms: 0,
+                };
+                if let Err(error) = db.register_run(&row) {
+                    eprintln!("[ZIGMA WARN] Unable to register run in SQLite: {error}");
+                } else {
+                    println!(
+                        "[ZIGMA TELEMETRY] SQLite WAL ledger: {} (run_id={run_id})",
+                        db.path().display()
+                    );
+                }
+                Some(db)
+            }
+            Err(error) => {
+                eprintln!("[ZIGMA WARN] Unable to open SQLite WAL database: {error}");
+                None
+            }
+        };
+
+        Self {
+            registry,
+            db,
+            run_id,
+            tokens_per_step,
+            active: true,
+        }
+    }
+
+    fn record_step(&mut self, input: StepTelemetryInput) {
+        if let Some(ref mut reg) = self.registry {
+            let _ = reg.append_telemetry(&TelemetryRecord {
+                step: input.step,
+                max_steps: input.max_steps,
+                train_loss: Some(input.train_loss),
+                val_loss: input.val_loss,
+                tok_per_sec: input.tok_per_sec,
+                step_time_ms: input.step_time_ms,
+                learning_rate: input.learning_rate,
+                gradient_norm: input.gradient_norm,
+                boundary_kib: input.boundary_kib,
+                rpc_ms: input.rpc_ms,
+                vram_bytes: 0,
+                timestamp_unix_ms: zigma_core::training::unix_timestamp_ms(),
+            });
+        }
+        if let Some(ref db) = self.db {
+            let _ = db.insert_metric(
+                &self.run_id,
+                &MetricPoint {
+                    step: input.step as u64,
+                    tokens_seen: (input.step as u64).saturating_mul(self.tokens_per_step),
+                    train_loss: f64::from(input.train_loss),
+                    val_loss: input.val_loss.map(f64::from),
+                    tok_per_sec: input.tok_per_sec,
+                    step_ms: input.step_time_ms,
+                    lr: input.learning_rate,
+                    grad_norm: input.gradient_norm,
+                    boundary_kib: input.boundary_kib,
+                    rpc_ms: input.rpc_ms,
+                    vram_gib: 0.0,
+                },
+            );
+        }
+    }
+
+    fn finish(&mut self, registry_status: &str, db_status: &str, step: usize) {
+        if let Some(ref mut reg) = self.registry {
+            let _ = reg.set_status(registry_status, step);
+        }
+        if let Some(ref db) = self.db {
+            let _ = db.update_run_status(&self.run_id, db_status);
+        }
+        self.active = false;
+    }
+}
+
+impl Drop for CliTelemetrySink {
+    fn drop(&mut self) {
+        if self.active {
+            if let Some(ref db) = self.db {
+                let _ = db.update_run_status(&self.run_id, "stopped");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,483 @@
+================================================================================
+ZIRCON / ZIGMA: EMBEDDED SQLITE (WAL) TELEMETRY, SYNC & AUDIT SPECIFICATION
+================================================================================
+
+--------------------------------------------------------------------------------
+PART 1: ARCHITECTURE & CRATE CONFIGURATION
+--------------------------------------------------------------------------------
+
+WHY SQLITE IN WAL MODE (.zigma/zircon.db):
+1. Concurrent Multi-Process Sync:
+   SQLite Write-Ahead Logging (PRAGMA journal_mode = WAL) allows `zigma-cli` to 
+   stream training step metrics and heartbeats at high frequency while `zircon-ui` 
+   concurrently reads incremental steps (`step > last_seen_step`) on its background 
+   bridge worker threads without lock contention.
+2. Zero External Dependencies:
+   Using `rusqlite` with `features = ["bundled"]` statically compiles SQLite C 
+   sources directly into `zigma-core`, keeping `Zircon.app` and `zigma-cli` 
+   100% self-contained single binaries on macOS/Linux.
+3. Single Source of Truth Across All 5 Surfaces:
+   - Training Studio: Live CLI run discovery, incremental step polling, and 
+     historical multi-run loss comparison overlays.
+   - Checkpoints Manager: Persistent SHA-256 dataset & ZGS2 plan hash cache so 
+     directory scans are instantaneous.
+   - Inference / WGSL Lab: Historical TTFT, TPOT, and WGSL/CPU parity ledger.
+   - Compute Planner: Saved hardware profiles and observed peak VRAM telemetry.
+   - Security Center: Immutable, HMAC-signed security & determinism audit trail.
+
+CARGO.TOML CONFIGURATION:
+Add to `zigma-core/Cargo.toml`:
+
+```toml
+[dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+```
+
+
+--------------------------------------------------------------------------------
+PART 2: UNIFIED SQLITE SCHEMA (zigma-core/src/schema.sql)
+--------------------------------------------------------------------------------
+
+Save this schema in `zigma-core/src/schema.sql` (or inline inside `db.rs`):
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
+
+-- 1. Active & Historical CLI/UI Training Runs
+CREATE TABLE IF NOT EXISTS training_runs (
+    run_id          TEXT PRIMARY KEY,
+    pid             INTEGER NOT NULL,
+    source          TEXT NOT NULL,          -- 'cli' or 'zircon-ui'
+    status          TEXT NOT NULL,          -- 'running', 'paused', 'completed', 'failed', 'stopped'
+    preset          TEXT NOT NULL,
+    backend         TEXT NOT NULL,
+    split_mode      TEXT NOT NULL,
+    worker_endpoint TEXT,
+    data_path       TEXT NOT NULL,
+    val_data_path   TEXT,
+    checkpoint_dir  TEXT NOT NULL,
+    plan_path       TEXT,
+    argv_json       TEXT NOT NULL,          -- Full CLI flags for 1-click UI hydration
+    max_steps       INTEGER NOT NULL,
+    started_at_ms   INTEGER NOT NULL,
+    heartbeat_ms    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runs_status_hb ON training_runs(status, heartbeat_ms);
+
+-- 2. Time-Series Step Telemetry
+CREATE TABLE IF NOT EXISTS training_metrics (
+    run_id          TEXT NOT NULL REFERENCES training_runs(run_id) ON DELETE CASCADE,
+    step            INTEGER NOT NULL,
+    tokens_seen     INTEGER NOT NULL,
+    train_loss      REAL NOT NULL,
+    val_loss        REAL,
+    tok_per_sec     REAL NOT NULL,
+    step_ms         REAL NOT NULL,
+    lr              REAL NOT NULL,
+    grad_norm       REAL NOT NULL,
+    boundary_kib    REAL NOT NULL DEFAULT 0.0,
+    rpc_ms          REAL NOT NULL DEFAULT 0.0,
+    vram_gib        REAL NOT NULL DEFAULT 0.0,
+    recorded_at_ms  INTEGER NOT NULL,
+    PRIMARY KEY (run_id, step)
+);
+CREATE INDEX IF NOT EXISTS idx_metrics_run_step ON training_metrics(run_id, step);
+
+-- 3. Atomic Checkpoint Index & Fingerprints
+CREATE TABLE IF NOT EXISTS checkpoints (
+    checkpoint_path TEXT PRIMARY KEY,
+    run_id          TEXT,
+    step            INTEGER NOT NULL,
+    train_loss      REAL NOT NULL,
+    val_loss        REAL,
+    dataset_sha256  TEXT NOT NULL,
+    plan_hash       TEXT NOT NULL,
+    zgs2_shards     TEXT NOT NULL,
+    verified_ok     INTEGER NOT NULL DEFAULT 1,
+    created_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_step ON checkpoints(step DESC);
+
+-- 4. Inference & WGSL Kernel Parity Benchmarks
+CREATE TABLE IF NOT EXISTS inference_benchmarks (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    checkpoint_path TEXT NOT NULL,
+    attention_tile  INTEGER NOT NULL,       -- 16 or 32
+    backend         TEXT NOT NULL,
+    prompt_hash     TEXT NOT NULL,
+    ttft_ms         REAL NOT NULL,
+    tok_per_sec     REAL NOT NULL,
+    max_abs_diff    REAL NOT NULL DEFAULT 0.0,
+    created_at_ms   INTEGER NOT NULL
+);
+
+-- 5. Security & Governance Audit Ledger
+CREATE TABLE IF NOT EXISTS security_audits (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant          TEXT NOT NULL,
+    action_type     TEXT NOT NULL,          -- 'secret_scan', 'pii_redact', 'ckpt_audit', 'det_suite'
+    target_ref      TEXT NOT NULL,          -- File path or prompt SHA-256
+    verdict         TEXT NOT NULL,          -- 'PASS', 'REDACTED', 'VIOLATION'
+    dp_epsilon      REAL NOT NULL DEFAULT 0.0,
+    hmac_signature  TEXT,
+    details_json    TEXT NOT NULL,
+    created_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_security_created ON security_audits(created_at_ms DESC);
+```
+
+
+--------------------------------------------------------------------------------
+PART 3: DROP-IN RUST DATABASE MODULE (zigma-core/src/db.rs)
+--------------------------------------------------------------------------------
+
+```rust
+use rusqlite::{params, Connection, Result as SqlResult};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunRow {
+    pub run_id: String,
+    pub pid: u32,
+    pub source: String,
+    pub status: String,
+    pub preset: String,
+    pub backend: String,
+    pub split_mode: String,
+    pub worker_endpoint: Option<String>,
+    pub data_path: String,
+    pub val_data_path: Option<String>,
+    pub checkpoint_dir: String,
+    pub plan_path: Option<String>,
+    pub argv_json: String,
+    pub max_steps: u64,
+    pub started_at_ms: i64,
+    pub heartbeat_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetricPoint {
+    pub step: u64,
+    pub tokens_seen: u64,
+    pub train_loss: f64,
+    pub val_loss: Option<f64>,
+    pub tok_per_sec: f64,
+    pub step_ms: f64,
+    pub lr: f64,
+    pub grad_norm: f64,
+    pub boundary_kib: f64,
+    pub rpc_ms: f64,
+    pub vram_gib: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecurityAuditRow {
+    pub id: i64,
+    pub tenant: String,
+    pub action_type: String,
+    pub target_ref: String,
+    pub verdict: String,
+    pub dp_epsilon: f64,
+    pub hmac_signature: Option<String>,
+    pub details_json: String,
+    pub created_at_ms: i64,
+}
+
+pub struct ZirconDb {
+    conn: Connection,
+}
+
+impl ZirconDb {
+    /// Opens `.zigma/zircon.db` inside the workspace directory and enables WAL mode.
+    pub fn open_workspace(workspace_root: &Path) -> SqlResult<Self> {
+        let zigma_dir = workspace_root.join(".zigma");
+        let _ = std::fs::create_dir_all(&zigma_dir);
+        Self::open(&zigma_dir.join("zircon.db"))
+    }
+
+    pub fn open(db_path: &Path) -> SqlResult<Self> {
+        let conn = Connection::open(db_path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        let db = Self { conn };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn init_schema(&self) -> SqlResult<()> {
+        self.conn.execute_batch(include_str!("schema.sql"))
+    }
+
+    // =========================================================================
+    // 1. TRAINING RUN LIFECYCLE & HEARTBEATS
+    // =========================================================================
+
+    pub fn register_run(&self, run: &RunRow) -> SqlResult<()> {
+        let now = now_ms();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO training_runs (
+                run_id, pid, source, status, preset, backend, split_mode,
+                worker_endpoint, data_path, val_data_path, checkpoint_dir,
+                plan_path, argv_json, max_steps, started_at_ms, heartbeat_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                run.run_id,
+                run.pid,
+                run.source,
+                run.status,
+                run.preset,
+                run.backend,
+                run.split_mode,
+                run.worker_endpoint,
+                run.data_path,
+                run.val_data_path,
+                run.checkpoint_dir,
+                run.plan_path,
+                run.argv_json,
+                run.max_steps,
+                now,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_run_status(&self, run_id: &str, status: &str) -> SqlResult<()> {
+        let now = now_ms();
+        self.conn.execute(
+            "UPDATE training_runs SET status = ?2, heartbeat_ms = ?3 WHERE run_id = ?1",
+            params![run_id, status, now],
+        )?;
+        Ok(())
+    }
+
+    /// Returns all runs whose status is 'running' and whose heartbeat is within `stale_ms`
+    pub fn list_active_runs(&self, stale_ms: i64) -> SqlResult<Vec<RunRow>> {
+        let cutoff = now_ms() - stale_ms;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT run_id, pid, source, status, preset, backend, split_mode,
+                    worker_endpoint, data_path, val_data_path, checkpoint_dir,
+                    plan_path, argv_json, max_steps, started_at_ms, heartbeat_ms
+             FROM training_runs
+             WHERE status = 'running' AND heartbeat_ms >= ?1
+             ORDER BY started_at_ms DESC",
+        )?;
+        let rows = stmt.query_map(params![cutoff], |row| {
+            Ok(RunRow {
+                run_id: row.get(0)?,
+                pid: row.get(1)?,
+                source: row.get(2)?,
+                status: row.get(3)?,
+                preset: row.get(4)?,
+                backend: row.get(5)?,
+                split_mode: row.get(6)?,
+                worker_endpoint: row.get(7)?,
+                data_path: row.get(8)?,
+                val_data_path: row.get(9)?,
+                checkpoint_dir: row.get(10)?,
+                plan_path: row.get(11)?,
+                argv_json: row.get(12)?,
+                max_steps: row.get(13)?,
+                started_at_ms: row.get(14)?,
+                heartbeat_ms: row.get(15)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    // =========================================================================
+    // 2. STEP TELEMETRY STREAMING & INCREMENTAL UI POLLING
+    // =========================================================================
+
+    pub fn insert_metric(&self, run_id: &str, m: &MetricPoint) -> SqlResult<()> {
+        let now = now_ms();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO training_metrics (
+                run_id, step, tokens_seen, train_loss, val_loss,
+                tok_per_sec, step_ms, lr, grad_norm, boundary_kib,
+                rpc_ms, vram_gib, recorded_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                run_id,
+                m.step,
+                m.tokens_seen,
+                m.train_loss,
+                m.val_loss,
+                m.tok_per_sec,
+                m.step_ms,
+                m.lr,
+                m.grad_norm,
+                m.boundary_kib,
+                m.rpc_ms,
+                m.vram_gib,
+                now
+            ],
+        )?;
+        tx.execute(
+            "UPDATE training_runs SET heartbeat_ms = ?2 WHERE run_id = ?1",
+            params![run_id, now],
+        )?;
+        tx.commit()
+    }
+
+    /// Incremental fetch for `zircon-ui/src/bridge.rs` (only fetches steps > last_seen_step)
+    pub fn fetch_metrics_since(
+        &self,
+        run_id: &str,
+        last_seen_step: u64,
+    ) -> SqlResult<Vec<MetricPoint>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT step, tokens_seen, train_loss, val_loss, tok_per_sec,
+                    step_ms, lr, grad_norm, boundary_kib, rpc_ms, vram_gib
+             FROM training_metrics
+             WHERE run_id = ?1 AND step > ?2
+             ORDER BY step ASC",
+        )?;
+        let rows = stmt.query_map(params![run_id, last_seen_step], |row| {
+            Ok(MetricPoint {
+                step: row.get(0)?,
+                tokens_seen: row.get(1)?,
+                train_loss: row.get(2)?,
+                val_loss: row.get(3)?,
+                tok_per_sec: row.get(4)?,
+                step_ms: row.get(5)?,
+                lr: row.get(6)?,
+                grad_norm: row.get(7)?,
+                boundary_kib: row.get(8)?,
+                rpc_ms: row.get(9)?,
+                vram_gib: row.get(10)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    // =========================================================================
+    // 3. SECURITY & GOVERNANCE AUDIT LEDGER
+    // =========================================================================
+
+    pub fn record_security_audit(
+        &self,
+        tenant: &str,
+        action_type: &str,
+        target_ref: &str,
+        verdict: &str,
+        dp_epsilon: f64,
+        hmac_signature: Option<&str>,
+        details_json: &str,
+    ) -> SqlResult<i64> {
+        let now = now_ms();
+        self.conn.execute(
+            "INSERT INTO security_audits (
+                tenant, action_type, target_ref, verdict,
+                dp_epsilon, hmac_signature, details_json, created_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                tenant,
+                action_type,
+                target_ref,
+                verdict,
+                dp_epsilon,
+                hmac_signature,
+                details_json,
+                now
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn recent_security_audits(&self, limit: usize) -> SqlResult<Vec<SecurityAuditRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, tenant, action_type, target_ref, verdict,
+                    dp_epsilon, hmac_signature, details_json, created_at_ms
+             FROM security_audits
+             ORDER BY created_at_ms DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(SecurityAuditRow {
+                id: row.get(0)?,
+                tenant: row.get(1)?,
+                action_type: row.get(2)?,
+                target_ref: row.get(3)?,
+                verdict: row.get(4)?,
+                dp_epsilon: row.get(5)?,
+                hmac_signature: row.get(6)?,
+                details_json: row.get(7)?,
+                created_at_ms: row.get(8)?,
+            })
+        })?;
+        rows.collect()
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+```
+
+
+--------------------------------------------------------------------------------
+PART 4: WIRING SQLITE SYNC INTO zigma-cli AND zircon-ui/src/bridge.rs
+--------------------------------------------------------------------------------
+
+1. IN `zigma-cli` (TRAINING LOOP HOOK):
+   - On startup:
+     ```rust
+     let db = zigma_core::db::ZirconDb::open_workspace(std::path::Path::new("."))?;
+     let run_id = format!("run_{}_{}", std::process::id(), now_ms);
+     db.register_run(&run_row)?;
+     ```
+   - After each step:
+     ```rust
+     db.insert_metric(&run_id, &MetricPoint {
+         step,
+         tokens_seen,
+         train_loss,
+         val_loss,
+         tok_per_sec,
+         step_ms,
+         lr,
+         grad_norm,
+         boundary_kib,
+         rpc_ms,
+         vram_gib,
+     })?;
+     ```
+   - On exit / SIGINT handler:
+     ```rust
+     let _ = db.update_run_status(&run_id, "completed"); // or "paused" on SIGINT
+     ```
+
+2. IN `zircon-ui/src/bridge.rs` (BACKGROUND POLLING WORKER):
+   - Replace filesystem directory globbing with a single persistent `ZirconDb` 
+     connection inside the bridge thread:
+     ```rust
+     BridgeCommand::ScanExternalRuns => {
+         if let Ok(runs) = db.list_active_runs(10_000) {
+             let _ = ui_tx.send(UiEvent::ExternalRunsUpdated(runs));
+         }
+     }
+     BridgeCommand::PollAttachedRun { run_id, last_step } => {
+         if let Ok(new_points) = db.fetch_metrics_since(&run_id, last_step) {
+             if !new_points.is_empty() {
+                 let _ = ui_tx.send(UiEvent::TelemetryBatch { run_id, points: new_points });
+             }
+         }
+     }
+     ```
+================================================================================

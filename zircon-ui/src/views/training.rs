@@ -126,53 +126,79 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
             ui.label("Training data");
-            ui.horizontal(|ui| {
-                ui.add(
-                    TextEdit::singleline(&mut state.training.data)
-                        .desired_width(275.0)
-                        .hint_text("data/train.txt or .bin"),
-                );
-                if ui.button("Browse…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Choose training data")
-                        .pick_file()
-                    {
-                        state.training.data = path.display().to_string();
-                    }
-                }
-            });
+            path_with_browse(
+                ui,
+                &mut state.training.data,
+                275.0,
+                "data/train.txt or .bin",
+                "Choose training data",
+                false,
+            );
 
             ui.label("Validation data");
-            ui.horizontal(|ui| {
-                ui.add(
-                    TextEdit::singleline(&mut state.training.val_data)
-                        .desired_width(275.0)
-                        .hint_text("optional data/val.txt"),
-                );
-                if ui.button("Browse…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Choose validation data")
-                        .pick_file()
-                    {
-                        state.training.val_data = path.display().to_string();
-                    }
-                }
-            });
+            path_with_browse(
+                ui,
+                &mut state.training.val_data,
+                275.0,
+                "optional data/val.txt",
+                "Choose validation data",
+                false,
+            );
             ui.end_row();
 
             ui.label("Checkpoint dir");
-            ui.add(
-                TextEdit::singleline(&mut state.training.checkpoint_dir)
-                    .desired_width(345.0)
-                    .hint_text("./checkpoints"),
-            );
+            if path_with_browse(
+                ui,
+                &mut state.training.checkpoint_dir,
+                275.0,
+                "./checkpoints",
+                "Choose checkpoint directory",
+                true,
+            ) {
+                let dir_str = state.training.checkpoint_dir.clone();
+                state.checkpoints_dir = dir_str.clone();
+                state.record_recent_checkpoint_dir(&dir_str);
+                state.to_persisted().save();
+                bridge.send(BridgeCommand::SetCheckpointWatchDir {
+                    dir: PathBuf::from(dir_str.trim()),
+                    auto_watch: state.auto_watch_checkpoints,
+                });
+            }
 
             ui.label("Execution plan");
-            ui.add(
-                TextEdit::singleline(&mut state.training.execution_plan)
-                    .desired_width(345.0)
-                    .hint_text("optional plans/split_plan.json"),
+            path_with_browse(
+                ui,
+                &mut state.training.execution_plan,
+                275.0,
+                "optional plans/split_plan.json",
+                "Choose execution plan JSON",
+                false,
             );
+            ui.end_row();
+
+            ui.label("Exact resume");
+            if path_with_browse(
+                ui,
+                &mut state.training.resume,
+                275.0,
+                "Exact resume checkpoint.json",
+                "Choose checkpoint for exact resume",
+                false,
+            ) {
+                state.training.warm_start.clear();
+            }
+
+            ui.label("Warm start");
+            if path_with_browse(
+                ui,
+                &mut state.training.warm_start,
+                275.0,
+                "Warm start checkpoint.json",
+                "Choose checkpoint for warm start",
+                false,
+            ) {
+                state.training.resume.clear();
+            }
             ui.end_row();
 
             ui.label("Worker endpoint");
@@ -183,19 +209,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     .hint_text("http://10.77.0.2:50052"),
             );
 
-            ui.label("Resume / Warm start");
-            ui.horizontal(|ui| {
-                ui.add(
-                    TextEdit::singleline(&mut state.training.resume)
-                        .desired_width(168.0)
-                        .hint_text("Exact resume ckpt"),
-                );
-                ui.add(
-                    TextEdit::singleline(&mut state.training.warm_start)
-                        .desired_width(168.0)
-                        .hint_text("Warm start ckpt"),
-                );
-            });
+            ui.label("");
+            let has_resume_or_warm = !state.training.resume.trim().is_empty()
+                || !state.training.warm_start.trim().is_empty();
+            if ui
+                .add_enabled(
+                    has_resume_or_warm,
+                    egui::Button::new("Clear resume / warm start"),
+                )
+                .clicked()
+            {
+                state.training.resume.clear();
+                state.training.warm_start.clear();
+            }
             ui.end_row();
         });
 
@@ -525,6 +551,37 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 );
             }
         });
+}
+
+fn path_with_browse(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    width: f32,
+    hint: &str,
+    dialog_title: &str,
+    folder: bool,
+) -> bool {
+    let mut picked = false;
+    ui.horizontal(|ui| {
+        ui.add(
+            TextEdit::singleline(value)
+                .desired_width(width)
+                .hint_text(hint),
+        );
+        if ui.button("Browse…").clicked() {
+            let dialog = rfd::FileDialog::new().set_title(dialog_title);
+            let chosen = if folder {
+                dialog.pick_folder()
+            } else {
+                dialog.pick_file()
+            };
+            if let Some(path) = chosen {
+                *value = path.display().to_string();
+                picked = true;
+            }
+        }
+    });
+    picked
 }
 
 fn format_eta(seconds: f64) -> String {

@@ -45,6 +45,7 @@ pub struct DiscoveredRun {
     pub max_steps: usize,
     pub current_step: usize,
     pub is_alive: bool,
+    pub db_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -54,7 +55,9 @@ pub struct AttachedProcess {
     pub is_external: bool,
     pub cmdline: Vec<String>,
     pub log_offset: u64,
+    pub last_seen_step: u64,
     pub telemetry_jsonl: PathBuf,
+    pub db_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -322,6 +325,7 @@ pub struct UiState {
     pub security_envelope_key_id: String,
     pub security_envelope_key_hex: String,
     pub security_output: String,
+    pub security_audit_history: Vec<zigma_core::db::SecurityAuditRow>,
     pub last_error: Option<String>,
 }
 
@@ -417,6 +421,7 @@ impl Default for UiState {
             security_envelope_key_id: String::new(),
             security_envelope_key_hex: String::new(),
             security_output: String::new(),
+            security_audit_history: Vec::new(),
             last_error: None,
         }
     }
