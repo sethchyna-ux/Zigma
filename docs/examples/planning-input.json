@@ -1,0 +1,16 @@
+{
+  "adapters": [{"adapter_index": 0, "total_bytes": 8589934592, "free_bytes": 4294967296}],
+  "model": {
+    "model_name": "Explicit micro-model metadata",
+    "num_layers": 2,
+    "hidden_dim": 64,
+    "intermediate_dim": 160,
+    "num_attention_heads": 2,
+    "num_kv_heads": 2,
+    "bytes_per_param": 4.0,
+    "non_layer_weights_bytes": 65792,
+    "bytes_per_layer": 188928,
+    "single_layer_scratch_bytes": 20480
+  },
+  "links": []
+}

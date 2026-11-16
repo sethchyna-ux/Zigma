@@ -1,0 +1,636 @@
+use crate::bridge::{Bridge, BridgeCommand, UiEvent};
+use crate::state::{DiscoveredRun, PersistedWorkspaceState, UiState, View};
+use crate::views;
+use eframe::egui;
+use std::path::PathBuf;
+
+pub struct ZirconApp {
+    pub state: UiState,
+    pub bridge: Bridge,
+    pub selected_discovered_run_idx: usize,
+}
+
+impl ZirconApp {
+    pub fn new() -> Self {
+        let bridge = Bridge::new();
+        let mut state = UiState::default();
+        state.apply_persisted(PersistedWorkspaceState::load());
+        state.probe_in_flight = true;
+        bridge.send(BridgeCommand::ProbeHardware);
+        bridge.send(BridgeCommand::ProbeNode(state.worker_endpoint.clone()));
+        bridge.send(BridgeCommand::ScanExternalRuns);
+        bridge.send(BridgeCommand::SetCheckpointWatchDir {
+            dir: PathBuf::from(state.checkpoints_dir.trim()),
+            auto_watch: state.auto_watch_checkpoints,
+        });
+        Self {
+            state,
+            bridge,
+            selected_discovered_run_idx: 0,
+        }
+    }
+
+    fn attach_run(&mut self, run: DiscoveredRun) {
+        self.state.loss_points.clear();
+        self.state.validation_points.clear();
+        self.state.training_log.clear();
+        self.state.rolling_tok_per_sec.clear();
+        self.state.circuit_breaker_triggered = None;
+        self.state.current_step = run.current_step;
+        self.state.target_steps = run.max_steps;
+        let _ = self.state.hydrate_from_argv(&run.argv);
+        if self.state.training.execution_plan.trim().is_empty() {
+            if let Some(ref plan_path) = run.plan_path {
+                self.state.training.execution_plan = plan_path.clone();
+            }
+        }
+        if !run.checkpoint_dir.trim().is_empty() {
+            self.state.checkpoints_dir = run.checkpoint_dir.clone();
+            self.state.record_recent_checkpoint_dir(&run.checkpoint_dir);
+            self.bridge.send(BridgeCommand::SetCheckpointWatchDir {
+                dir: PathBuf::from(run.checkpoint_dir.trim()),
+                auto_watch: self.state.auto_watch_checkpoints,
+            });
+        }
+        self.bridge.send(BridgeCommand::AttachExternalRun(run));
+        self.state.view = View::Training;
+    }
+
+    fn apply_events(&mut self) {
+        for event in self.bridge.drain() {
+            match event {
+                UiEvent::Hardware(value) => self.state.hardware = value,
+                UiEvent::Worker(value) => self.state.worker_status = value,
+                UiEvent::ProbeFinished => self.state.probe_in_flight = false,
+                UiEvent::ExternalRunsUpdated(runs) => {
+                    self.state.discovered_cli_runs = runs;
+                    if self.selected_discovered_run_idx >= self.state.discovered_cli_runs.len() {
+                        self.selected_discovered_run_idx = 0;
+                    }
+                }
+                UiEvent::ExternalRunAttached(proc_state) => {
+                    self.state.training_log.push(format!(
+                        "[SYNC] Attached to external CLI PID {} ({})",
+                        proc_state.pid, proc_state.run_id
+                    ));
+                    self.state.attached_process = Some(proc_state);
+                }
+                UiEvent::ExternalRunDetached => {
+                    self.state.attached_process = None;
+                    self.state
+                        .training_log
+                        .push("[SYNC] Detached from external CLI run.".into());
+                }
+                UiEvent::TelemetryStep(rec) => {
+                    self.state.current_step = rec.step;
+                    if rec.max_steps > 0 {
+                        self.state.target_steps = rec.max_steps;
+                    }
+                    self.state.tokens_per_second = rec.tok_per_sec;
+                    self.state.record_tok_per_sec(rec.tok_per_sec);
+                    self.state.step_time_ms = rec.step_time_ms;
+                    self.state.learning_rate = rec.learning_rate;
+                    self.state.gradient_norm = rec.gradient_norm;
+                    self.state.boundary_kib = rec.boundary_kib;
+                    self.state.rpc_ms = rec.rpc_ms;
+                    self.state.live_vram_bytes = rec.vram_bytes;
+
+                    if let Some(loss) = rec.train_loss {
+                        if let Some(msg) = self.state.check_circuit_breaker(rec.step, loss) {
+                            self.push_training_log(format!("[CIRCUIT BREAKER] {msg}"));
+                            self.state.last_error = Some(msg);
+                            self.trigger_circuit_breaker_pause();
+                        }
+                        if self
+                            .state
+                            .loss_points
+                            .last()
+                            .is_none_or(|last| (last[0] as usize) != rec.step)
+                        {
+                            self.state.loss_points.push([rec.step as f64, loss as f64]);
+                        }
+                    }
+                    if let Some(val_loss) = rec.val_loss {
+                        if self
+                            .state
+                            .validation_points
+                            .last()
+                            .is_none_or(|last| (last[0] as usize) != rec.step)
+                        {
+                            self.state
+                                .validation_points
+                                .push([rec.step as f64, val_loss as f64]);
+                        }
+                    }
+                    if rec.step == 1 || rec.step % 10 == 0 || rec.val_loss.is_some() {
+                        let loss_txt = rec
+                            .train_loss
+                            .map(|l| format!("{l:.4}"))
+                            .unwrap_or_else(|| "n/a".into());
+                        self.push_training_log(format!(
+                            "[SYNC {:05}/{}] loss: {} | {:.1} tok/s | {:.1} ms | grad {:.4}",
+                            rec.step,
+                            rec.max_steps,
+                            loss_txt,
+                            rec.tok_per_sec,
+                            rec.step_time_ms,
+                            rec.gradient_norm
+                        ));
+                    }
+                }
+                UiEvent::Checkpoints(value) => {
+                    self.state.worker_snapshot_status = value
+                        .iter()
+                        .rev()
+                        .find_map(|checkpoint| {
+                            checkpoint.worker_snapshot_hash.as_ref().map(|hash| {
+                                format!(
+                                    "step {} acknowledged · ZGS2 {}",
+                                    checkpoint.step,
+                                    &hash[..hash.len().min(16)]
+                                )
+                            })
+                        })
+                        .unwrap_or_else(|| "No checkpoint snapshot observed".into());
+                    self.state.checkpoints = value;
+                    self.state.selected_checkpoint = None;
+                    self.state.compare_checkpoint = None;
+                }
+                UiEvent::Fingerprint(value) => {
+                    self.state.dataset_fingerprint = value;
+                    self.state.checkpoint_verification =
+                        "Dataset fingerprint calculated; select a checkpoint to verify.".into();
+                }
+                UiEvent::TrainingLine(value) => {
+                    if let Some((step, loss)) = parse_loss(&value) {
+                        self.state.current_step = step;
+                        if let Some(msg) = self.state.check_circuit_breaker(step, loss) {
+                            self.push_training_log(format!("[CIRCUIT BREAKER] {msg}"));
+                            self.state.last_error = Some(msg);
+                            self.trigger_circuit_breaker_pause();
+                        }
+                        self.state.loss_points.push([step as f64, loss as f64]);
+                    }
+                    if let Some((step, loss)) = parse_eval(&value) {
+                        self.state
+                            .validation_points
+                            .push([step as f64, loss as f64]);
+                    }
+                    if let Some(metrics) = parse_telemetry(&value) {
+                        self.state.tokens_per_second = metrics.0;
+                        self.state.record_tok_per_sec(metrics.0);
+                        self.state.step_time_ms = metrics.1;
+                        self.state.learning_rate = metrics.2;
+                        self.state.gradient_norm = metrics.3;
+                    }
+                    if let Some((boundary_kib, rpc_ms)) = parse_pipeline_telemetry(&value) {
+                        self.state.boundary_kib = boundary_kib;
+                        self.state.rpc_ms = rpc_ms;
+                    }
+                    self.push_training_log(value);
+                }
+                UiEvent::TrainingFinished(value) => {
+                    self.state.training_running = false;
+                    self.push_training_log(format!("Training process finished: {value}"));
+                }
+                UiEvent::Generation(value) => self.state.inference_output.push_str(&value),
+                UiEvent::TokenSamples(samples) => self.state.inference_token_heatmap = samples,
+                UiEvent::GenerationFinished => self.state.inference_running = false,
+                UiEvent::ArenaReport(report) => self.state.arena_report = Some(*report),
+                UiEvent::KernelReport(value) => self.state.inference_kernel_report = value,
+                UiEvent::Planner { report, plan } => {
+                    self.state.planner_output = report;
+                    self.state.planner_plan = *plan;
+                }
+                UiEvent::Security(value) => self.state.security_output = value,
+                UiEvent::Error(value) => {
+                    self.state.last_error = Some(value.clone());
+                    self.push_training_log(value);
+                }
+            }
+        }
+    }
+
+    fn push_training_log(&mut self, line: String) {
+        if self.state.training_log.len() >= 2000 {
+            self.state.training_log.drain(0..200);
+        }
+        self.state.training_log.push(line);
+    }
+
+    fn trigger_circuit_breaker_pause(&self) {
+        if self.state.training_running {
+            self.bridge.send(BridgeCommand::PauseTraining);
+        } else if let Some(ref proc_state) = self.state.attached_process {
+            if !self.state.attach_read_only {
+                self.bridge
+                    .send(BridgeCommand::PauseExternalRun(proc_state.pid));
+            }
+        }
+    }
+}
+
+impl Drop for ZirconApp {
+    fn drop(&mut self) {
+        self.state.to_persisted().save();
+    }
+}
+
+impl eframe::App for ZirconApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.apply_events();
+
+        let is_active = self.state.training_running
+            || self.state.attached_process.is_some()
+            || self.state.inference_running
+            || self.state.probe_in_flight;
+        let repaint_ms = if is_active { 100 } else { 1000 };
+        ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
+
+        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+            let adapter_ok = !self.state.hardware.contains("pending")
+                && !self.state.hardware.contains("unavailable");
+            let adapter_err = self.state.hardware.contains("unavailable");
+            let worker_ok = self.state.worker_status.contains("session=");
+            let worker_err = self.state.worker_status.starts_with("unreachable")
+                || self.state.worker_status.contains("failed");
+
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("Zircon / Zigma");
+                ui.separator();
+                status_dot(ui, adapter_ok, adapter_err);
+                ui.label(format!("Adapter: {}", self.state.hardware));
+                if ui.button("Refresh hardware").clicked() {
+                    self.state.probe_in_flight = true;
+                    self.bridge.send(BridgeCommand::ProbeHardware);
+                }
+                ui.separator();
+                status_dot(ui, worker_ok, worker_err);
+                ui.label(format!("Worker: {}", self.state.worker_status));
+                ui.label(format!("Snapshot: {}", self.state.worker_snapshot_status));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.state.worker_endpoint)
+                            .desired_width(210.0),
+                    )
+                    .changed()
+                {
+                    self.state.to_persisted().save();
+                }
+                if ui.button("Probe node").clicked() {
+                    self.state.probe_in_flight = true;
+                    self.bridge
+                        .send(BridgeCommand::ProbeNode(self.state.worker_endpoint.clone()));
+                }
+            });
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                let alive_count = self
+                    .state
+                    .discovered_cli_runs
+                    .iter()
+                    .filter(|run| run.is_alive)
+                    .count();
+                status_dot(
+                    ui,
+                    alive_count > 0 || self.state.attached_process.is_some(),
+                    false,
+                );
+                let badge_color = if alive_count > 0 {
+                    egui::Color32::from_rgb(80, 200, 120)
+                } else {
+                    egui::Color32::GRAY
+                };
+                ui.colored_label(badge_color, format!("Active CLI Sessions ({alive_count})"));
+
+                if self.state.discovered_cli_runs.is_empty() {
+                    ui.label("No .zigma/runs manifests discovered");
+                } else {
+                    let selected_label = self
+                        .state
+                        .discovered_cli_runs
+                        .get(self.selected_discovered_run_idx)
+                        .map(|run| {
+                            format!(
+                                "{} PID {} · step {}/{} ({})",
+                                if run.is_alive { "[LIVE]" } else { "[EXIT]" },
+                                run.pid,
+                                run.current_step,
+                                run.max_steps,
+                                run.status
+                            )
+                        })
+                        .unwrap_or_else(|| "Select run".into());
+                    let hovered_run = self
+                        .state
+                        .discovered_cli_runs
+                        .get(self.selected_discovered_run_idx)
+                        .cloned();
+                    let combo_resp = egui::ComboBox::from_id_salt("discovered-cli-runs")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for (idx, run) in self.state.discovered_cli_runs.iter().enumerate() {
+                                let label = format!(
+                                    "{} PID {} · {} · step {}/{}",
+                                    if run.is_alive { "[LIVE]" } else { "[EXIT]" },
+                                    run.pid,
+                                    run.status,
+                                    run.current_step,
+                                    run.max_steps
+                                );
+                                ui.selectable_value(
+                                    &mut self.selected_discovered_run_idx,
+                                    idx,
+                                    label,
+                                );
+                            }
+                        });
+                    if let Some(run) = hovered_run {
+                        combo_resp.response.on_hover_ui(|ui| {
+                            ui.small(format!("Manifest: {}", run.manifest_path.display()));
+                            ui.small(format!("Started (unix ms): {}", run.started_at_unix_ms));
+                            ui.small(format!(
+                                "Plan: {}",
+                                run.plan_path.as_deref().unwrap_or("none")
+                            ));
+                            ui.small(format!("Control sock: {}", run.control_sock));
+                        });
+                    }
+                    if ui.button("Attach / Sync").clicked() {
+                        if let Some(run) = self
+                            .state
+                            .discovered_cli_runs
+                            .get(self.selected_discovered_run_idx)
+                            .cloned()
+                        {
+                            self.attach_run(run);
+                        }
+                    }
+                }
+
+                if self.state.attached_process.is_some() && ui.button("Detach").clicked() {
+                    self.bridge.send(BridgeCommand::DetachExternalRun);
+                }
+
+                ui.checkbox(&mut self.state.attach_read_only, "Read-Only attach");
+                if ui.button("Scan runs").clicked() {
+                    self.bridge.send(BridgeCommand::ScanExternalRuns);
+                }
+                ui.small(if is_active {
+                    "Repaint: 100 ms (active)"
+                } else {
+                    "Repaint: 1000 ms (idle)"
+                });
+            });
+        });
+
+        egui::SidePanel::left("navigation")
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.heading("Surfaces");
+                ui.selectable_value(&mut self.state.view, View::Training, "Training studio");
+                ui.selectable_value(&mut self.state.view, View::Checkpoints, "Checkpoints");
+                ui.selectable_value(&mut self.state.view, View::Inference, "Inference / WGSL");
+                ui.selectable_value(&mut self.state.view, View::Planner, "Compute planner");
+                ui.selectable_value(&mut self.state.view, View::Security, "Security center");
+                ui.separator();
+                ui.label("All operations run through background bridge workers.");
+                if let Some(ref attached) = self.state.attached_process {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(80, 200, 120),
+                        format!(
+                            "Synced: PID {} ({})",
+                            attached.pid,
+                            if self.state.attach_read_only {
+                                "read-only"
+                            } else {
+                                "control"
+                            }
+                        ),
+                    );
+                }
+                if let Some(error) = &self.state.last_error {
+                    ui.colored_label(egui::Color32::RED, error);
+                }
+            });
+
+        egui::TopBottomPanel::bottom("command")
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.collapsing("CLI equivalence & bidirectional sync", |ui| {
+                    let command = command_line(&self.state);
+                    ui.horizontal(|ui| {
+                        if ui.button("Copy command").clicked() {
+                            ui.ctx().copy_text(command.clone());
+                        }
+                        if ui.button("Save workspace defaults").clicked() {
+                            self.state.to_persisted().save();
+                            self.state.cli_parse_status =
+                                Some("Saved workspace settings to .zigma/zircon_ui_state.json".into());
+                        }
+                    });
+                    ui.monospace(command);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Paste CLI command to populate UI:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.state.cli_paste_buffer)
+                                .desired_width(540.0)
+                                .hint_text("zigma-cli --train --model-size 50m --training-backend wgpu ..."),
+                        );
+                        if ui.button("Apply to UI").clicked() {
+                            let input = self.state.cli_paste_buffer.clone();
+                            match self.state.hydrate_from_command_str(&input) {
+                                Ok(count) => {
+                                    self.state.cli_parse_status = Some(format!(
+                                        "Hydrated {count} flags into Training Studio & Planner."
+                                    ));
+                                    self.bridge.send(BridgeCommand::SetCheckpointWatchDir {
+                                        dir: PathBuf::from(self.state.checkpoints_dir.trim()),
+                                        auto_watch: self.state.auto_watch_checkpoints,
+                                    });
+                                    self.state.to_persisted().save();
+                                    self.state.view = View::Training;
+                                }
+                                Err(err) => {
+                                    self.state.cli_parse_status = Some(format!("Parse error: {err}"));
+                                }
+                            }
+                        }
+                    });
+                    if let Some(ref status) = self.state.cli_parse_status {
+                        ui.small(status);
+                    }
+                });
+            });
+
+        egui::CentralPanel::default().show(ctx, |ui| match self.state.view {
+            View::Training => views::training::draw(ui, &mut self.state, &self.bridge),
+            View::Checkpoints => views::checkpoints::draw(ui, &mut self.state, &self.bridge),
+            View::Inference => views::inference::draw(ui, &mut self.state, &self.bridge),
+            View::Planner => views::planner::draw(ui, &mut self.state, &self.bridge),
+            View::Security => views::security::draw(ui, &mut self.state, &self.bridge),
+        });
+    }
+}
+
+fn status_dot(ui: &mut egui::Ui, is_active: bool, is_error: bool) {
+    let color = if is_active {
+        egui::Color32::from_rgb(60, 210, 110)
+    } else if is_error {
+        egui::Color32::from_rgb(235, 160, 50)
+    } else {
+        egui::Color32::from_rgb(130, 135, 145)
+    };
+    ui.label(egui::RichText::new("●").color(color));
+}
+
+fn parse_loss(line: &str) -> Option<(usize, f32)> {
+    let step_start = line.find("[STEP ")? + 6;
+    let step_end = line[step_start..].find('/')? + step_start;
+    let step = line[step_start..step_end].trim().parse().ok()?;
+    let loss_start = line.find("loss:")? + 5;
+    let loss_token = line[loss_start..].split_whitespace().next()?;
+    let loss = loss_token.parse().ok()?;
+    Some((step, loss))
+}
+
+fn parse_eval(line: &str) -> Option<(usize, f32)> {
+    let step_start = line.find("[EVAL step ")? + 11;
+    let step_end = line[step_start..].find(']')? + step_start;
+    let step = line[step_start..step_end].trim().parse().ok()?;
+    let loss_start = line.find("validation loss:")? + "validation loss:".len();
+    let loss = line[loss_start..].split_whitespace().next()?.parse().ok()?;
+    Some((step, loss))
+}
+
+fn parse_telemetry(line: &str) -> Option<(f64, f64, f64, f64)> {
+    let tokens = line.split('|').map(str::trim).collect::<Vec<_>>();
+    if tokens.len() < 5 || !tokens[0].starts_with("[STEP ") {
+        return None;
+    }
+    let parse_metric = |prefix: &str, value: &str| {
+        value
+            .strip_prefix(prefix)
+            .and_then(|value| value.split_whitespace().next())
+            .and_then(|value| value.parse::<f64>().ok())
+    };
+    Some((
+        parse_metric("", tokens[1])?,
+        parse_metric("", tokens[2])?,
+        parse_metric("lr ", tokens[3])?,
+        parse_metric("grad ", tokens[4])?,
+    ))
+}
+
+fn parse_pipeline_telemetry(line: &str) -> Option<(f64, f64)> {
+    let mut boundary = None;
+    let mut rpc = None;
+    for field in line.split('|').map(str::trim) {
+        if let Some(value) = field.strip_prefix("boundary ") {
+            boundary = value
+                .split_whitespace()
+                .next()
+                .and_then(|value| value.parse::<f64>().ok());
+        } else if let Some(value) = field.strip_prefix("rpc ") {
+            rpc = value
+                .split_whitespace()
+                .next()
+                .and_then(|value| value.parse::<f64>().ok());
+        }
+    }
+    boundary.zip(rpc)
+}
+
+fn command_line(state: &UiState) -> String {
+    let t = &state.training;
+    let mut command = format!(
+        "cargo run -p zigma-cli -- --train --training-backend {} --model-size {} --tokenizer {} --vocab-size {} --split-mode {} --seq-len {} --batch-size {} --micro-batches {} --steps {} --checkpoint-interval {} --keep-checkpoints {} --eval-interval {} --eval-steps {} --checkpoint-dir {}",
+        t.backend,
+        t.model_size,
+        t.tokenizer,
+        t.vocab_size,
+        t.split_mode,
+        t.seq_len,
+        t.batch_size,
+        t.micro_batches,
+        t.steps,
+        t.interval,
+        t.keep,
+        t.eval_interval,
+        t.eval_steps,
+        t.checkpoint_dir
+    );
+    if !t.data.trim().is_empty() {
+        command.push_str(&format!(" --data {}", t.data));
+    }
+    if !t.execution_plan.trim().is_empty() {
+        command.push_str(&format!(" --from-plan {}", t.execution_plan));
+    }
+    if !t.val_data.trim().is_empty() {
+        command.push_str(&format!(" --val-data {}", t.val_data));
+    }
+    if t.distributed && !t.worker.trim().is_empty() {
+        command.push_str(&format!(" --arch-worker {}", t.worker));
+    }
+    if !t.resume.trim().is_empty() {
+        command.push_str(&format!(" --resume {}", t.resume));
+    }
+    if !t.warm_start.trim().is_empty() {
+        command.push_str(&format!(" --warm-start {}", t.warm_start));
+    }
+    command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{command_line, parse_eval, parse_loss, parse_pipeline_telemetry, parse_telemetry};
+    use crate::state::UiState;
+
+    #[test]
+    fn parses_training_and_validation_telemetry_separately() {
+        assert_eq!(
+            parse_loss("[STEP 00012/100] loss: 1.2345"),
+            Some((12, 1.2345))
+        );
+        assert_eq!(
+            parse_loss("[STEP 00012/100] loss: 1.2345 | 512.0 tok/s | 8.0 ms"),
+            Some((12, 1.2345))
+        );
+        assert_eq!(
+            parse_eval("[EVAL step 00012] validation loss: 1.5678 perplexity: 4.796"),
+            Some((12, 1.5678))
+        );
+        assert_eq!(
+            parse_loss("[EVAL step 00012] validation loss: 1.5678"),
+            None
+        );
+        assert_eq!(
+            parse_telemetry(
+                "[STEP 00012/100] loss: 1.2345 | 512.0 tok/s | 8.0 ms | lr 3.000e-4 | grad 0.2500"
+            ),
+            Some((512.0, 8.0, 3.0e-4, 0.25))
+        );
+        assert_eq!(
+            parse_pipeline_telemetry(
+                "[STEP 00012/100] loss: 1.2345 | 512.0 tok/s | 8.0 ms | lr 3.000e-4 | grad 0.2500 | boundary 16.0 KiB | rpc 2.5 ms"
+            ),
+            Some((16.0, 2.5))
+        );
+    }
+
+    #[test]
+    fn command_drawer_honors_explicit_topology_toggle() {
+        let mut state = UiState::default();
+        state.training.worker = "http://10.77.0.2:50052".into();
+        state.training.vocab_size = "50257".into();
+        state.training.split_mode = "row".into();
+        state.training.execution_plan = "./plan.json".into();
+        assert!(command_line(&state).contains("--vocab-size 50257"));
+        assert!(command_line(&state).contains("--split-mode row"));
+        assert!(command_line(&state).contains("--from-plan ./plan.json"));
+        assert!(!command_line(&state).contains("--arch-worker"));
+        state.training.distributed = true;
+        assert!(command_line(&state).contains("--arch-worker http://10.77.0.2:50052"));
+    }
+}

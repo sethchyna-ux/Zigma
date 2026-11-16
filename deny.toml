@@ -1,0 +1,63 @@
+# Zigma cargo-deny configuration for Level 1-2 ADLC Supply Chain Security
+# Enforces automated Software Composition Analysis (SCA) gates
+
+[graph]
+targets = []
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+# In cargo-deny 0.20+, all advisories are denied by default.
+# Warn on yanked crate versions
+yanked = "warn"
+unmaintained = "none"
+ignore = [
+    # tonic 0.11 / hyper 0.14 pins h2 ~0.3; low-severity unbounded empty data frames
+    "RUSTSEC-2026-0258",
+    # candle-core 0.11.0 strictly pins zip 8.6.0; zip archive extraction is not exposed to untrusted user input
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+]
+
+[licenses]
+# Explicitly allowed permissive and standard open-source licenses
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "ISC",
+    "Unicode-DFS-2016",
+    "Unicode-3.0",
+    "OpenSSL",
+    "Zlib",
+    "CC0-1.0",
+    "MPL-2.0",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+ignore = true
+
+[bans]
+# Warn when multiple versions of the same dependency are present
+multiple-versions = "warn"
+# Deny wildcard dependency versioning from external registries
+wildcards = "deny"
+# Permit path dependencies within the workspace
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+[sources]
+# Deny dependencies coming from untrusted or unknown registries
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = []

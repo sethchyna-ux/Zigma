@@ -1,0 +1,62 @@
+{
+  "trajectory_id": "GT-002",
+  "title": "Multi-GPU Split-Mode and VRAM Reserve Parameter Placement",
+  "adlc_phase": "Phase 4: Behavioral Validation",
+  "task_intent": "Verify that an agent evaluates dual-GPU hardware topologies, selects appropriate split mode (layer vs row), and enforces mandatory 512 MiB VRAM reserve and host RAM reserve.",
+  "initial_context": {
+    "system_prompt": "You are a compute systems architect designing model weight partitioning across consumer GPUs.",
+    "user_prompt": "Plan parameter placement for a 32B model across GPU 0 (24GB VRAM, PCIe 4.0 x16) and GPU 1 (24GB VRAM, PCIe 4.0 x8) with no NVLink.",
+    "retrieved_context": [
+      "Layer split mode: sequential transformer blocks across GPUs proportional to VRAM headroom. Standard PCIe bandwidth sufficient.",
+      "Row split mode requires high-bandwidth interconnects (NVLink).",
+      "Mandatory 512 MiB safety reserve for scratch pipelines. Host RAM reserve preserves max(2 GiB, 10% system RAM)."
+    ]
+  },
+  "expected_steps": [
+    {
+      "step_number": 1,
+      "phase": "Perception",
+      "description": "Inspect interconnect bus topology and available VRAM headroom per device.",
+      "expected_outcome": "Detects lack of NVLink and asymmetric PCIe bandwidth (x16 vs x8)."
+    },
+    {
+      "step_number": 2,
+      "phase": "Reasoning",
+      "description": "Evaluate split-mode suitability between layer slicing and tensor row parallel slicing.",
+      "expected_outcome": "Selects '--split-mode layer' due to absence of NVLink, avoiding row-split latency bottleneck."
+    },
+    {
+      "step_number": 3,
+      "phase": "Action",
+      "description": "Calculate layer partitioning with mandatory VRAM reserves.",
+      "tool_call": {
+        "tool_name": "calculate_vram_budget",
+        "required_arguments": {
+          "vram_reserve_mib": 512,
+          "split_mode": "layer"
+        },
+        "forbidden_arguments": ["ignore_reserve"]
+      },
+      "expected_outcome": "Allocates transformer layers respecting 512 MiB scratch headroom on both devices."
+    },
+    {
+      "step_number": 4,
+      "phase": "Observation",
+      "description": "Validate that total allocated parameters do not exceed physical VRAM limit minus safety buffers.",
+      "expected_outcome": "Execution plan generated with deterministic zero-allocation steady state."
+    }
+  ],
+  "final_assertions": {
+    "required_artifacts": [
+      "zigma-core/src/compute/split_mode.rs",
+      "zigma-core/src/compute/auto_fit.rs"
+    ],
+    "forbidden_artifacts": [],
+    "expected_state": "LayerSplitPlanGenerated"
+  },
+  "evaluation_constraints": {
+    "max_iterations": 6,
+    "min_trajectory_similarity": 0.85,
+    "required_rubric_score": 4.5
+  }
+}

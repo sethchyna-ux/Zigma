@@ -1,0 +1,47 @@
+# Gitleaks configuration for Zigma
+# Level 1-2 ADLC Security Governance Policy
+
+title = "Zigma Secret Scanning Rules"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Global allowlist for build artifacts and mock test fixtures"
+paths = [
+    '''tests/fixtures/.*''',
+    '''target/.*''',
+    '''\.git/.*''',
+    '''Cargo\.lock''',
+    '''\.agentsroom/.*''',
+]
+
+[[rules]]
+id = "zigma-prompt-secret-leak"
+description = "Detected raw secret in prompt template or context retrieval layer"
+regex = '''(?i)(?:prompt|context|system_instruction)\s*[:=].*(?:AKIA|ghp_|sk-|xoxb-)'''
+tags = ["adlc", "prompt", "security", "day-zero"]
+
+[[rules]]
+id = "zigma-openai-api-key"
+description = "OpenAI API Key"
+regex = '''\bsk-[A-Za-z0-9_-]{20,64}\b'''
+tags = ["key", "openai"]
+
+[[rules]]
+id = "zigma-anthropic-api-key"
+description = "Anthropic API Key"
+regex = '''\bsk-ant-[A-Za-z0-9_-]{20,80}\b'''
+tags = ["key", "anthropic"]
+
+[[rules]]
+id = "zigma-huggingface-token"
+description = "HuggingFace API Token"
+regex = '''\bhf_[A-Za-z0-9]{34,64}\b'''
+tags = ["key", "huggingface"]
+
+[[rules]]
+id = "zigma-database-uri-credentials"
+description = "Database connection URI with embedded password"
+regex = '''[a-zA-Z][a-zA-Z0-9+.-]*://[^:\s]+:[^@\s]+@[a-zA-Z0-9.-]+'''
+tags = ["database", "credentials"]

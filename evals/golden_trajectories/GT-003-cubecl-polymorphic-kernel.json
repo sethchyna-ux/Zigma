@@ -1,0 +1,65 @@
+{
+  "trajectory_id": "GT-003",
+  "title": "Custom WGSL reduction compilation and numerical comparison",
+  "adlc_phase": "Phase 4: Behavioral Validation",
+  "task_intent": "Generate a scalar FP32 workgroup reduction with the Zigma builder, validate emitted WGSL with Naga, execute through WGPU, and compare outputs with a CPU reference.",
+  "initial_context": {
+    "system_prompt": "Implement a restricted kernel using explicit Zigma builder operations.",
+    "user_prompt": "Implement workgroup partial sums for irregular FP32 input lengths.",
+    "retrieved_context": [
+      "Zigma IR -> WGSL -> Naga -> WGPU; direct PTX and handwritten SPIR-V are unsupported.",
+      "All lanes participate in barriers; out-of-range lanes contribute zero."
+    ]
+  },
+  "expected_steps": [
+    {
+      "step_number": 1,
+      "phase": "Perception",
+      "description": "Parse kernel mathematical requirements and hardware alignment bounds.",
+      "expected_outcome": "Identify buffer lengths, FP32 values, U32 indexing, and a supported workgroup size."
+    },
+    {
+      "step_number": 2,
+      "phase": "Reasoning",
+      "description": "Design shared memory bank layout avoiding bank conflicts and dynamic heap calls.",
+      "expected_outcome": "Use shared scratch and uniform barriers with zero contributions for inactive lanes."
+    },
+    {
+      "step_number": 3,
+      "phase": "Action",
+      "description": "Build a reduction using explicit scalar IR operations.",
+      "tool_call": {
+        "tool_name": "generate_kernel_code",
+        "required_arguments": {
+          "backend": "wgsl",
+          "scalar_type": "f32"
+        },
+        "forbidden_arguments": [
+          "dynamic_alloc"
+        ]
+      },
+      "expected_outcome": "A typed builder kernel is constructed; unsupported IR is rejected."
+    },
+    {
+      "step_number": 4,
+      "phase": "Observation",
+      "description": "Validate WGSL, execute on a reported hardware adapter, and compare numerical results.",
+      "expected_outcome": "Irregular and multi-workgroup inputs agree with a CPU reference; unavailable hardware fails required hardware verification."
+    }
+  ],
+  "final_assertions": {
+    "required_artifacts": [
+      "zigma-core/src/compute/cubecl/portable_kernels.rs",
+      "zigma-core/tests/custom_wgsl.rs"
+    ],
+    "forbidden_artifacts": [
+
+    ],
+    "expected_state": "KernelVerified"
+  },
+  "evaluation_constraints": {
+    "max_iterations": 6,
+    "min_trajectory_similarity": 0.85,
+    "required_rubric_score": 4.5
+  }
+}

@@ -1,0 +1,620 @@
+use super::drag_num;
+use crate::bridge::{Bridge, BridgeCommand, TrainingLaunch};
+use crate::state::{compute_ema, lttb_downsample, UiState};
+use eframe::egui::{self, Color32, RichText, TextEdit};
+use egui_plot::{Corner, Legend, Line, Plot, PlotPoints};
+use std::path::PathBuf;
+use zigma_core::training::TransformerConfig;
+
+pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+    ui.heading("Training & distributed pipeline studio");
+    ui.add_space(4.0);
+
+    if let Some(ref attached) = state.attached_process {
+        ui.horizontal_wrapped(|ui| {
+            let kind = if attached.is_external {
+                "SYNCED EXTERNAL CLI"
+            } else {
+                "SYNCED CLI"
+            };
+            ui.colored_label(
+                Color32::from_rgb(80, 200, 120),
+                format!(
+                    "{kind}: PID {} ({}) | offset {} bytes | {}",
+                    attached.pid,
+                    attached.run_id,
+                    attached.log_offset,
+                    if state.attach_read_only {
+                        "Read-Only"
+                    } else {
+                        "Control Enabled (SIGINT pause)"
+                    }
+                ),
+            )
+            .on_hover_text(attached.cmdline.join(" "));
+            if ui.button("Detach").clicked() {
+                bridge.send(BridgeCommand::DetachExternalRun);
+            }
+        });
+        ui.separator();
+    }
+
+    if let Some(ref alert) = state.circuit_breaker_triggered.clone() {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(Color32::from_rgb(240, 90, 80), alert);
+            if ui.button("Dismiss alert").clicked() {
+                state.circuit_breaker_triggered = None;
+            }
+        });
+        ui.separator();
+    }
+
+    // --- ROW 1: Top-level Mode & Preset Bar ---
+    let is_custom_arch = state.training.model_size == "custom";
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Preset");
+        egui::ComboBox::from_id_salt("model-preset")
+            .selected_text(&state.training.model_size)
+            .show_ui(ui, |ui| {
+                for preset in ["micro", "default", "15m", "15m-bpe", "50m", "custom"] {
+                    if ui
+                        .selectable_value(&mut state.training.model_size, preset.into(), preset)
+                        .clicked()
+                    {
+                        state.training.apply_preset(preset);
+                    }
+                }
+            });
+        ui.label("Backend");
+        egui::ComboBox::from_id_salt("training-backend")
+            .selected_text(&state.training.backend)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.training.backend, "cpu".into(), "CPU / Burn Flex");
+                ui.selectable_value(&mut state.training.backend, "wgpu".into(), "WGPU autodiff");
+            });
+        ui.label("Tokenizer");
+        egui::ComboBox::from_id_salt("tokenizer")
+            .selected_text(&state.training.tokenizer)
+            .show_ui(ui, |ui| {
+                for value in ["byte", "char", "bpe"] {
+                    if ui
+                        .selectable_value(&mut state.training.tokenizer, value.into(), value)
+                        .clicked()
+                    {
+                        match value {
+                            "byte" => state.training.vocab_size = "256".into(),
+                            "bpe" => state.training.vocab_size = "50257".into(),
+                            _ => {}
+                        }
+                    }
+                }
+            });
+        ui.checkbox(&mut state.training.distributed, "Distributed pipeline");
+        ui.label("Split mode");
+        ui.add_enabled_ui(state.training.distributed, |ui| {
+            egui::ComboBox::from_id_salt("training-split-mode")
+                .selected_text(&state.training.split_mode)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.training.split_mode, "layer".into(), "Layer");
+                    ui.selectable_value(
+                        &mut state.training.split_mode,
+                        "row".into(),
+                        "Tensor / row",
+                    );
+                });
+        });
+    });
+
+    // --- ROW 2: Safety & Circuit Breaker Toggles ---
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(
+            &mut state.circuit_breaker_enabled,
+            "Auto-pause & snapshot if loss > 3x moving avg or NaN",
+        );
+        ui.add_space(8.0);
+        ui.checkbox(
+            &mut state.preflight_security_gate,
+            "Pre-flight SecretGuardrail + SHA-256 dataset gate",
+        );
+    });
+
+    ui.separator();
+
+    // --- SECTION 1: Two-Column File Paths & Endpoints Grid (No Truncation) ---
+    egui::Grid::new("training_paths_grid")
+        .num_columns(4)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Training data");
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut state.training.data)
+                        .desired_width(275.0)
+                        .hint_text("data/train.txt or .bin"),
+                );
+                if ui.button("Browse…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Choose training data")
+                        .pick_file()
+                    {
+                        state.training.data = path.display().to_string();
+                    }
+                }
+            });
+
+            ui.label("Validation data");
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut state.training.val_data)
+                        .desired_width(275.0)
+                        .hint_text("optional data/val.txt"),
+                );
+                if ui.button("Browse…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Choose validation data")
+                        .pick_file()
+                    {
+                        state.training.val_data = path.display().to_string();
+                    }
+                }
+            });
+            ui.end_row();
+
+            ui.label("Checkpoint dir");
+            ui.add(
+                TextEdit::singleline(&mut state.training.checkpoint_dir)
+                    .desired_width(345.0)
+                    .hint_text("./checkpoints"),
+            );
+
+            ui.label("Execution plan");
+            ui.add(
+                TextEdit::singleline(&mut state.training.execution_plan)
+                    .desired_width(345.0)
+                    .hint_text("optional plans/split_plan.json"),
+            );
+            ui.end_row();
+
+            ui.label("Worker endpoint");
+            ui.add_enabled(
+                state.training.distributed,
+                TextEdit::singleline(&mut state.training.worker)
+                    .desired_width(345.0)
+                    .hint_text("http://10.77.0.2:50052"),
+            );
+
+            ui.label("Resume / Warm start");
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut state.training.resume)
+                        .desired_width(168.0)
+                        .hint_text("Exact resume ckpt"),
+                );
+                ui.add(
+                    TextEdit::singleline(&mut state.training.warm_start)
+                        .desired_width(168.0)
+                        .hint_text("Warm start ckpt"),
+                );
+            });
+            ui.end_row();
+        });
+
+    ui.add_space(6.0);
+
+    // --- SECTION 2: Compact Numeric Hyperparameters Grid (DragValues) ---
+    egui::Grid::new("training_hyperparams_grid")
+        .num_columns(8)
+        .spacing([14.0, 6.0])
+        .striped(true)
+        .show(ui, |ui| {
+            ui.label("Steps");
+            drag_num(
+                ui,
+                &mut state.training.steps,
+                1..=10_000_000,
+                10.0,
+                None,
+                None,
+            );
+
+            ui.label("Context");
+            drag_num(ui, &mut state.training.seq_len, 8..=32_768, 8.0, None, None);
+
+            ui.label("Batch size");
+            drag_num(
+                ui,
+                &mut state.training.batch_size,
+                1..=2048,
+                1.0,
+                None,
+                None,
+            );
+
+            ui.label("Micro-batches");
+            drag_num(
+                ui,
+                &mut state.training.micro_batches,
+                1..=512,
+                1.0,
+                None,
+                None,
+            );
+            ui.end_row();
+
+            ui.label("Ckpt interval");
+            drag_num(
+                ui,
+                &mut state.training.interval,
+                1..=100_000,
+                5.0,
+                None,
+                None,
+            );
+
+            ui.label("Keep ckpts");
+            drag_num(ui, &mut state.training.keep, 1..=100, 1.0, None, None);
+
+            ui.label("Eval interval");
+            drag_num(
+                ui,
+                &mut state.training.eval_interval,
+                0..=100_000,
+                5.0,
+                None,
+                None,
+            );
+
+            ui.label("Eval steps");
+            drag_num(
+                ui,
+                &mut state.training.eval_steps,
+                1..=10_000,
+                1.0,
+                None,
+                None,
+            );
+            ui.end_row();
+
+            ui.label("d_model");
+            ui.add_enabled_ui(is_custom_arch, |ui| {
+                drag_num(ui, &mut state.training.d_model, 16..=8192, 16.0, None, None);
+            });
+
+            ui.label("Layers");
+            ui.add_enabled_ui(is_custom_arch, |ui| {
+                drag_num(ui, &mut state.training.layers, 1..=128, 1.0, None, None);
+            });
+
+            ui.label("Heads");
+            ui.add_enabled_ui(is_custom_arch, |ui| {
+                drag_num(ui, &mut state.training.heads, 1..=128, 1.0, None, None);
+            });
+
+            ui.label("d_ff");
+            ui.add_enabled_ui(is_custom_arch, |ui| {
+                drag_num(ui, &mut state.training.d_ff, 32..=32_768, 32.0, None, None);
+            });
+            ui.end_row();
+
+            ui.label("Vocab size");
+            ui.add_enabled_ui(is_custom_arch, |ui| {
+                drag_num(
+                    ui,
+                    &mut state.training.vocab_size,
+                    64..=256_000,
+                    16.0,
+                    None,
+                    None,
+                );
+            });
+
+            ui.label("Seed");
+            drag_num(ui, &mut state.training.seed, 0..=u64::MAX, 1.0, None, None);
+
+            ui.label("Parameters");
+            match config_from_form(&state.training).map(|config| config.parameter_count()) {
+                Ok(count) => {
+                    ui.label(
+                        RichText::new(format!("{count} ({:.2}M)", count as f64 / 1_000_000.0))
+                            .strong()
+                            .color(Color32::from_rgb(130, 200, 255)),
+                    );
+                }
+                Err(_) => {
+                    ui.colored_label(Color32::RED, "Invalid dimensions");
+                }
+            }
+            ui.label("");
+            ui.end_row();
+        });
+
+    ui.add_space(6.0);
+
+    // --- SECTION 3: Action Controls & Live Progress Bar ---
+    ui.horizontal(|ui| {
+        let can_launch = !state.training_running && state.attached_process.is_none();
+        if ui
+            .add_enabled(can_launch, egui::Button::new("▶ Start new run"))
+            .clicked()
+        {
+            start_training(state, bridge, false, false);
+        }
+        if ui
+            .add_enabled(
+                can_launch && !state.training.resume.trim().is_empty(),
+                egui::Button::new("⏯ Exact resume"),
+            )
+            .clicked()
+        {
+            start_training(state, bridge, true, false);
+        }
+        if ui
+            .add_enabled(
+                can_launch && !state.training.warm_start.trim().is_empty(),
+                egui::Button::new("🔥 Warm start"),
+            )
+            .clicked()
+        {
+            start_training(state, bridge, false, true);
+        }
+
+        let can_pause_external = state
+            .attached_process
+            .as_ref()
+            .filter(|_| !state.attach_read_only)
+            .map(|proc_state| proc_state.pid);
+        if ui
+            .add_enabled(
+                state.training_running || can_pause_external.is_some(),
+                egui::Button::new("⏸ Pause & save checkpoint"),
+            )
+            .clicked()
+        {
+            if state.training_running {
+                bridge.send(BridgeCommand::PauseTraining);
+            } else if let Some(pid) = can_pause_external {
+                bridge.send(BridgeCommand::PauseExternalRun(pid));
+            }
+        }
+    });
+
+    // Live ETA & Token Budget Progress Bar
+    let total_steps = state
+        .target_steps
+        .max(state.training.steps.parse::<usize>().unwrap_or(0))
+        .max(1);
+    let seq_len = state.training.seq_len.parse::<usize>().unwrap_or(64);
+    let batch = state
+        .training
+        .batch_size
+        .parse::<usize>()
+        .unwrap_or(1)
+        .max(1);
+    let micro = state
+        .training
+        .micro_batches
+        .parse::<usize>()
+        .unwrap_or(1)
+        .max(1);
+    let tokens_per_step = batch.saturating_mul(micro).saturating_mul(seq_len);
+    let tokens_done = state.current_step.saturating_mul(tokens_per_step);
+    let token_budget = total_steps.saturating_mul(tokens_per_step);
+    let avg_tps = state.rolling_avg_tok_per_sec();
+    let remaining_tokens = token_budget.saturating_sub(tokens_done);
+    let eta_text = if avg_tps > 0.0 && state.current_step < total_steps {
+        format_eta(remaining_tokens as f64 / avg_tps)
+    } else if state.current_step >= total_steps && state.current_step > 0 {
+        "00:00:00 (done)".into()
+    } else {
+        "--:--:--".into()
+    };
+    let progress = (state.current_step as f32 / total_steps as f32).clamp(0.0, 1.0);
+    ui.add(egui::ProgressBar::new(progress).text(format!(
+        "Step {}/{} ({:.1}%) · Tokens {}/{} · Avg {:.1} tok/s · ETA {}",
+        state.current_step,
+        total_steps,
+        progress * 100.0,
+        tokens_done,
+        token_budget,
+        avg_tps,
+        eta_text
+    )));
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(if state.training_running {
+            "Training process is running in a background worker."
+        } else if state.attached_process.is_some() {
+            "Attached to external zigma-cli session."
+        } else {
+            "Training process is idle."
+        });
+        ui.separator();
+        ui.label(format!("Throughput: {:.1} tok/s", state.tokens_per_second));
+        ui.label(format!("Step: {:.1} ms", state.step_time_ms));
+        ui.label(format!("LR: {:.3e}", state.learning_rate));
+        ui.label(format!("Grad norm: {:.4}", state.gradient_norm));
+        if state.training.distributed {
+            ui.label(format!("Boundary: {:.1} KiB", state.boundary_kib));
+            ui.label(format!("Worker RPC: {:.1} ms", state.rpc_ms));
+        }
+    });
+
+    ui.collapsing(
+        format!("Training log ({} lines)", state.training_log.len()),
+        |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(150.0)
+                .show(ui, |ui| {
+                    for line in state.training_log.iter().rev().take(80) {
+                        ui.monospace(line);
+                    }
+                });
+        },
+    );
+
+    // --- SECTION 4: Plot Controls & Always-On Loss Plot Canvas ---
+    ui.horizontal_wrapped(|ui| {
+        ui.label("EMA smoothing (alpha)");
+        ui.add(egui::Slider::new(&mut state.ema_alpha, 0.0..=0.99).fixed_decimals(2));
+        ui.checkbox(&mut state.plot_log_y, "Log10 Y-axis");
+        ui.label(
+            RichText::new(format!(
+                "Points: {} raw (LTTB cap {})",
+                state.loss_points.len(),
+                state.lttb_max_points
+            ))
+            .small()
+            .weak(),
+        );
+    });
+
+    let transform = |pts: Vec<[f64; 2]>| -> Vec<[f64; 2]> {
+        if !state.plot_log_y {
+            return pts;
+        }
+        pts.into_iter()
+            .map(|[x, y]| [x, y.max(1e-6).log10()])
+            .collect()
+    };
+    let raw_downsampled = transform(lttb_downsample(&state.loss_points, state.lttb_max_points));
+    let ema_series = transform(lttb_downsample(
+        &compute_ema(&state.loss_points, state.ema_alpha),
+        state.lttb_max_points,
+    ));
+    let val_downsampled = transform(lttb_downsample(
+        &state.validation_points,
+        state.lttb_max_points,
+    ));
+
+    let plot_height = (ui.available_height() - 28.0).max(180.0);
+    Plot::new("training_loss_plot")
+        .height(plot_height)
+        .legend(Legend::default().position(Corner::RightTop))
+        .include_x(0.0)
+        .include_x(total_steps.max(10) as f64)
+        .include_y(0.0)
+        .include_y(if state.plot_log_y { 1.0 } else { 4.0 })
+        .x_axis_label("Step")
+        .y_axis_label(if state.plot_log_y {
+            "log10(Loss)"
+        } else {
+            "Loss"
+        })
+        .show(ui, |plot_ui| {
+            if !raw_downsampled.is_empty() {
+                plot_ui.line(
+                    Line::new(PlotPoints::from_iter(raw_downsampled))
+                        .name("Train Loss (Raw)")
+                        .color(Color32::from_rgba_unmultiplied(100, 160, 255, 95)),
+                );
+            }
+            if !ema_series.is_empty() && state.ema_alpha > 0.0 {
+                plot_ui.line(
+                    Line::new(PlotPoints::from_iter(ema_series))
+                        .name(format!("Train Loss (EMA {:.2})", state.ema_alpha))
+                        .color(Color32::from_rgb(80, 200, 255))
+                        .width(2.0_f32),
+                );
+            }
+            if !val_downsampled.is_empty() {
+                plot_ui.line(
+                    Line::new(PlotPoints::from_iter(val_downsampled))
+                        .name("Validation Loss")
+                        .color(Color32::from_rgb(255, 165, 70))
+                        .width(2.0_f32),
+                );
+            }
+        });
+}
+
+fn format_eta(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return "--:--:--".into();
+    }
+    let total = seconds.round() as u64;
+    let hrs = total / 3600;
+    let mins = (total % 3600) / 60;
+    let secs = total % 60;
+    format!("{hrs:02}:{mins:02}:{secs:02}")
+}
+
+fn config_from_form(form: &crate::state::TrainingForm) -> Result<TransformerConfig, String> {
+    let config = TransformerConfig {
+        vocab_size: form.vocab_size.parse().map_err(|_| "vocab_size")?,
+        d_model: form.d_model.parse().map_err(|_| "d_model")?,
+        num_layers: form.layers.parse().map_err(|_| "layers")?,
+        num_heads: form.heads.parse().map_err(|_| "heads")?,
+        num_kv_heads: form.heads.parse().map_err(|_| "heads")?,
+        d_ff: form.d_ff.parse().map_err(|_| "d_ff")?,
+        max_seq_len: form.seq_len.parse().map_err(|_| "seq_len")?,
+        rope_theta: 10000.0,
+        rms_norm_eps: 1e-5,
+    };
+    config
+        .validate()
+        .map_err(|error| error.to_string())
+        .map(|_| config)
+}
+
+fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm_start: bool) {
+    if state.training.distributed && state.training.worker.trim().is_empty() {
+        state.last_error = Some(
+            "Distributed pipeline requires an --arch-worker endpoint (for example http://10.77.0.2:50052)".into(),
+        );
+        return;
+    }
+    let config = match config_from_form(&state.training) {
+        Ok(config) => config,
+        Err(error) => {
+            state.last_error = Some(error);
+            return;
+        }
+    };
+    let parse = |value: &str| value.parse::<usize>().unwrap_or(0);
+    let steps = parse(&state.training.steps);
+    let launch = TrainingLaunch {
+        model_size: state.training.model_size.clone(),
+        backend: state.training.backend.clone(),
+        tokenizer: state.training.tokenizer.clone(),
+        data: (!state.training.data.trim().is_empty())
+            .then(|| PathBuf::from(state.training.data.trim())),
+        execution_plan: (!state.training.execution_plan.trim().is_empty())
+            .then(|| PathBuf::from(state.training.execution_plan.trim())),
+        split_mode: state.training.split_mode.clone(),
+        checkpoint_dir: PathBuf::from(state.training.checkpoint_dir.trim()),
+        worker: (state.training.distributed && !state.training.worker.trim().is_empty())
+            .then(|| state.training.worker.trim().to_string()),
+        steps,
+        interval: parse(&state.training.interval),
+        keep: parse(&state.training.keep),
+        seq_len: config.max_seq_len,
+        batch_size: parse(&state.training.batch_size),
+        micro_batches: parse(&state.training.micro_batches).max(1),
+        val_data: (!state.training.val_data.trim().is_empty())
+            .then(|| PathBuf::from(state.training.val_data.trim())),
+        eval_interval: parse(&state.training.eval_interval),
+        eval_steps: parse(&state.training.eval_steps).max(1),
+        d_model: config.d_model,
+        layers: config.num_layers,
+        heads: config.num_heads,
+        d_ff: config.d_ff,
+        vocab_size: config.vocab_size,
+        seed: state.training.seed.parse().unwrap_or(42),
+        resume: exact_resume.then(|| PathBuf::from(state.training.resume.trim())),
+        warm_start: warm_start.then(|| PathBuf::from(state.training.warm_start.trim())),
+    };
+    state.record_recent_checkpoint_dir(&state.training.checkpoint_dir.clone());
+    state.to_persisted().save();
+    state.training_running = true;
+    state.current_step = 0;
+    state.target_steps = steps;
+    state.rolling_tok_per_sec.clear();
+    state.circuit_breaker_triggered = None;
+    state.training_log.clear();
+    state.loss_points.clear();
+    state.validation_points.clear();
+    bridge.send(BridgeCommand::StartTraining {
+        launch: Box::new(launch),
+        preflight_gate: state.preflight_security_gate,
+    });
+}

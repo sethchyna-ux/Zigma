@@ -1,0 +1,402 @@
+//! Scalar FP32 kernels expressed exclusively in Zigma's builder IR.
+use super::{builder::KernelBuilder, ir::*, wgsl};
+fn conditional(b: &mut KernelBuilder, condition: &Variable, body: impl FnOnce(&mut KernelBuilder)) {
+    b.branch(condition, body, None::<fn(&mut KernelBuilder)>);
+}
+fn dim(b: &mut KernelBuilder, dims: &Variable, index: u32) -> Variable {
+    let i = b.constant_u32(index);
+    b.load_global(dims, &i)
+}
+
+pub fn fma_ir() -> KernelIR {
+    let mut b = KernelBuilder::new("vector_fma");
+    b.set_local_size(64, 1, 1);
+    let x = b.input_tensor("x", ElemType::F32, VectorWidth::Scalar);
+    let a = b.input_tensor("a", ElemType::F32, VectorWidth::Scalar);
+    let c = b.input_tensor("c", ElemType::F32, VectorWidth::Scalar);
+    let dims = b.input_tensor("dims", ElemType::U32, VectorWidth::Scalar);
+    let y = b.output_tensor("y", ElemType::F32, VectorWidth::Scalar);
+    let gid = b.builtin(BuiltinVariable::GlobalInvocationId(Axis::X));
+    let n = dim(&mut b, &dims, 0);
+    let valid = b.binary_op(BinaryOperator::LessThan, &gid, &n);
+    conditional(&mut b, &valid, |b| {
+        let x = b.load_global(&x, &gid);
+        let a = b.load_global(&a, &gid);
+        let c = b.load_global(&c, &gid);
+        let v = b.fma(&a, &x, &c);
+        b.store_global(&y, &gid, &v);
+    });
+    b.build()
+}
+pub fn gemm_ir() -> KernelIR {
+    gemm_ir_tiled(8, 8)
+}
+
+pub fn gemm_ir_tiled(tile_m: u32, tile_n: u32) -> KernelIR {
+    let mut b = KernelBuilder::new("gemm");
+    b.set_local_size(tile_n.max(1), tile_m.max(1), 1);
+    let a = b.input_tensor("a", ElemType::F32, VectorWidth::Scalar);
+    let w = b.input_tensor("b", ElemType::F32, VectorWidth::Scalar);
+    let dims = b.input_tensor("dims", ElemType::U32, VectorWidth::Scalar);
+    let out = b.output_tensor("c", ElemType::F32, VectorWidth::Scalar);
+    let m = dim(&mut b, &dims, 0);
+    let k = dim(&mut b, &dims, 1);
+    let n = dim(&mut b, &dims, 2);
+    let col = b.builtin(BuiltinVariable::GlobalInvocationId(Axis::X));
+    let row = b.builtin(BuiltinVariable::GlobalInvocationId(Axis::Y));
+    let validrow = b.binary_op(BinaryOperator::LessThan, &row, &m);
+    conditional(&mut b, &validrow, |b| {
+        let validcol = b.binary_op(BinaryOperator::LessThan, &col, &n);
+        conditional(b, &validcol, |b| {
+            let zero = b.constant_f32(0.0);
+            let acc = b.local_variable(ElemType::F32, VectorWidth::Scalar);
+            b.assign(&acc, &zero);
+            let start = b.constant_u32(0);
+            let i = b.local_variable(ElemType::U32, VectorWidth::Scalar);
+            b.loop_range(&i, &start, &k, 1, |b| {
+                let r = b.mul(&row, &k);
+                let ai = b.add(&r, &i);
+                let r = b.mul(&i, &n);
+                let bi = b.add(&r, &col);
+                let av = b.load_global(&a, &ai);
+                let bv = b.load_global(&w, &bi);
+                let sum = b.fma(&av, &bv, &acc);
+                b.assign(&acc, &sum);
+            });
+            let r = b.mul(&row, &n);
+            let ci = b.add(&r, &col);
+            b.store_global(&out, &ci, &acc);
+        });
+    });
+    b.build()
+}
+/// One output per workgroup. All lanes participate in every barrier; out-of-range
+/// lanes contribute zero. Host sums the partials for the initial probe API.
+pub fn reduction_ir() -> KernelIR {
+    let mut b = KernelBuilder::new("sum_partials");
+    b.set_local_size(64, 1, 1);
+    let x = b.input_tensor("x", ElemType::F32, VectorWidth::Scalar);
+    let dims = b.input_tensor("dims", ElemType::U32, VectorWidth::Scalar);
+    let out = b.output_tensor("sum", ElemType::F32, VectorWidth::Scalar);
+    let shared = b.shared_memory("scratch", ElemType::F32, 64);
+    let gid = b.builtin(BuiltinVariable::GlobalInvocationId(Axis::X));
+    let lid = b.builtin(BuiltinVariable::LocalInvocationId(Axis::X));
+    let wid = b.builtin(BuiltinVariable::WorkgroupId(Axis::X));
+    let n = dim(&mut b, &dims, 0);
+    let zero = b.constant_f32(0.0);
+    b.store_shared(&shared, &lid, &zero);
+    let valid = b.binary_op(BinaryOperator::LessThan, &gid, &n);
+    conditional(&mut b, &valid, |b| {
+        let v = b.load_global(&x, &gid);
+        b.store_shared(&shared, &lid, &v);
+    });
+    b.sync_workgroup();
+    for width in [32, 16, 8, 4, 2, 1] {
+        let width = b.constant_u32(width);
+        let active = b.binary_op(BinaryOperator::LessThan, &lid, &width);
+        conditional(&mut b, &active, |b| {
+            let other = b.add(&lid, &width);
+            let x = b.load_shared(&shared, &lid);
+            let y = b.load_shared(&shared, &other);
+            let sum = b.add(&x, &y);
+            b.store_shared(&shared, &lid, &sum);
+        });
+        b.sync_workgroup();
+    }
+    let zero = b.constant_u32(0);
+    let first = b.binary_op(BinaryOperator::Equal, &lid, &zero);
+    conditional(&mut b, &first, |b| {
+        let sum = b.load_shared(&shared, &zero);
+        b.store_global(&out, &wid, &sum);
+    });
+    b.build()
+}
+fn bytes<T: bytemuck::Pod>(x: &[T]) -> Vec<u8> {
+    bytemuck::cast_slice(x).to_vec()
+}
+fn output(result: wgsl::Execution) -> Vec<f32> {
+    result.outputs[0]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_ne_bytes(*c))
+        .collect()
+}
+fn dimension(n: usize) -> wgsl::Result<u32> {
+    u32::try_from(n).map_err(|_| wgsl::CompileError::Execution("dimension exceeds u32".into()))
+}
+pub async fn gemm(
+    engine: &crate::compute::WgpuEngine,
+    a: &[f32],
+    b: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) -> wgsl::Result<Vec<f32>> {
+    gemm_tiled(engine, a, b, m, k, n, 8, 8).await
+}
+
+pub async fn gemm_tiled(
+    engine: &crate::compute::WgpuEngine,
+    a: &[f32],
+    b: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    tile_m: u32,
+    tile_n: u32,
+) -> wgsl::Result<Vec<f32>> {
+    if m == 0
+        || k == 0
+        || n == 0
+        || m.checked_mul(k) != Some(a.len())
+        || k.checked_mul(n) != Some(b.len())
+    {
+        return Err(wgsl::CompileError::Execution(
+            "invalid GEMM dimensions".into(),
+        ));
+    }
+    let dims = [dimension(m)?, dimension(k)?, dimension(n)?];
+    let tile_m = tile_m.max(1);
+    let tile_n = tile_n.max(1);
+    let kernel = wgsl::compile(&gemm_ir_tiled(tile_m, tile_n))?;
+    Ok(output(
+        kernel
+            .execute(
+                engine,
+                &[bytes(a), bytes(b), bytes(&dims)],
+                &[m.checked_mul(n)
+                    .ok_or_else(|| wgsl::CompileError::Execution("output size overflow".into()))?],
+                [dims[2].div_ceil(tile_n), dims[0].div_ceil(tile_m), 1],
+            )
+            .await?,
+    ))
+}
+pub async fn fma(
+    engine: &crate::compute::WgpuEngine,
+    x: &[f32],
+    a: &[f32],
+    b: &[f32],
+) -> wgsl::Result<Vec<f32>> {
+    if x.is_empty() || x.len() != a.len() || x.len() != b.len() {
+        return Err(wgsl::CompileError::Execution(
+            "invalid FMA dimensions".into(),
+        ));
+    }
+    let n = dimension(x.len())?;
+    Ok(output(
+        wgsl::compile(&fma_ir())?
+            .execute(
+                engine,
+                &[bytes(x), bytes(a), bytes(b), bytes(&[n])],
+                &[x.len()],
+                [n.div_ceil(64), 1, 1],
+            )
+            .await?,
+    ))
+}
+
+/// Executes the causal scaled-dot-product score stage for one attention head.
+/// `q` and `k` are row-major `[seq_len, head_dim]`; the result is
+/// `[seq_len, seq_len]` with future keys masked to zero.
+pub async fn flash_attention_scores(
+    engine: &crate::compute::WgpuEngine,
+    q: &[f32],
+    k: &[f32],
+    seq_len: usize,
+    head_dim: usize,
+) -> wgsl::Result<Vec<f32>> {
+    flash_attention_scores_tiled(engine, q, k, seq_len, head_dim, 16).await
+}
+
+/// Executes the score stage with an explicit square workgroup tile.  The portable
+/// probe and UI expose 16x16 and 32x32 variants so occupancy can be compared across
+/// Metal and Vulkan adapters without changing the numerical kernel body.
+pub async fn flash_attention_scores_tiled(
+    engine: &crate::compute::WgpuEngine,
+    q: &[f32],
+    k: &[f32],
+    seq_len: usize,
+    head_dim: usize,
+    tile: u32,
+) -> wgsl::Result<Vec<f32>> {
+    if seq_len == 0
+        || head_dim == 0
+        || seq_len.checked_mul(head_dim) != Some(q.len())
+        || q.len() != k.len()
+        || !matches!(tile, 16 | 32)
+    {
+        return Err(wgsl::CompileError::Execution(
+            "invalid attention score dimensions".into(),
+        ));
+    }
+    let seq = dimension(seq_len)?;
+    let head = dimension(head_dim)?;
+    let mut ir = super::kernel::FlashAttentionScoreKernel::build_ir(head);
+    ir.local_workgroup_size = [tile, tile, 1];
+    let kernel = wgsl::compile(&ir)?;
+    let result = kernel
+        .execute(
+            engine,
+            &[bytes(q), bytes(k), bytes(&[seq])],
+            &[seq_len.checked_mul(seq_len).ok_or_else(|| {
+                wgsl::CompileError::Execution("attention output size overflow".into())
+            })?],
+            [seq.div_ceil(tile), seq.div_ceil(tile), 1],
+        )
+        .await?;
+    Ok(output(result))
+}
+
+/// Executes causal attention with an online softmax accumulator. Unlike the
+/// score probe above, this path never materializes a `[seq_len, seq_len]`
+/// matrix and is suitable for autoregressive decode rows.
+pub async fn flash_attention(
+    engine: &crate::compute::WgpuEngine,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    seq_len: usize,
+    head_dim: usize,
+) -> wgsl::Result<Vec<f32>> {
+    let elements = seq_len.checked_mul(head_dim);
+    if seq_len == 0
+        || head_dim == 0
+        || head_dim > 256
+        || elements != Some(q.len())
+        || q.len() != k.len()
+        || q.len() != v.len()
+    {
+        return Err(wgsl::CompileError::Execution(
+            "invalid attention dimensions".into(),
+        ));
+    }
+    let dims = [
+        dimension(seq_len)?,
+        dimension(head_dim)?,
+        dimension(seq_len)?,
+        0,
+    ];
+    let kernel = wgsl::compile(&super::kernel::FlashAttentionKernel::build_ir(dimension(
+        head_dim,
+    )?))?;
+    let result = kernel
+        .execute(
+            engine,
+            &[bytes(q), bytes(k), bytes(v), bytes(&dims)],
+            &[q.len()],
+            [dims[0], 1, 1],
+        )
+        .await?;
+    Ok(output(result))
+}
+
+/// Executes one decode query against a longer cached K/V sequence. The
+/// `query_offset` is the absolute position of the query row in that cache.
+pub async fn flash_attention_decode(
+    engine: &crate::compute::WgpuEngine,
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    kv_len: usize,
+    head_dim: usize,
+    query_offset: usize,
+) -> wgsl::Result<Vec<f32>> {
+    let cache_elements = kv_len.checked_mul(head_dim);
+    if kv_len == 0
+        || head_dim == 0
+        || head_dim > 256
+        || q.len() != head_dim
+        || cache_elements != Some(k_cache.len())
+        || k_cache.len() != v_cache.len()
+        || query_offset >= kv_len
+    {
+        return Err(wgsl::CompileError::Execution(
+            "invalid attention decode dimensions".into(),
+        ));
+    }
+    let dims = [
+        1,
+        dimension(head_dim)?,
+        dimension(kv_len)?,
+        dimension(query_offset)?,
+    ];
+    let kernel = wgsl::compile(&super::kernel::FlashAttentionKernel::build_ir(dimension(
+        head_dim,
+    )?))?;
+    let result = kernel
+        .execute(
+            engine,
+            &[bytes(q), bytes(k_cache), bytes(v_cache), bytes(&dims)],
+            &[head_dim],
+            [1, 1, 1],
+        )
+        .await?;
+    Ok(output(result))
+}
+
+/// Executes the fused RMSNorm + rotary-position embedding kernel. Inputs are
+/// row-major activations `[seq_len, d_model]`, per-channel `gamma`, and packed
+/// cosine/sine tables `[seq_len, d_model / 2]`.
+pub async fn rmsnorm_rope(
+    engine: &crate::compute::WgpuEngine,
+    x: &[f32],
+    gamma: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    seq_len: usize,
+    d_model: usize,
+    eps: f32,
+) -> wgsl::Result<Vec<f32>> {
+    if seq_len == 0
+        || d_model == 0
+        || d_model > 256
+        || !d_model.is_multiple_of(2)
+        || seq_len.checked_mul(d_model) != Some(x.len())
+        || gamma.len() != d_model
+        || cos.len() != seq_len.saturating_mul(d_model / 2)
+        || sin.len() != cos.len()
+    {
+        return Err(wgsl::CompileError::Execution(
+            "invalid RMSNorm/RoPE dimensions".into(),
+        ));
+    }
+    let dims = [
+        dimension(seq_len)?,
+        dimension(d_model)?,
+        dimension(d_model / 2)?,
+    ];
+    let kernel = wgsl::compile(&super::kernel::RmsNormRopeKernel::build_ir(
+        dimension(d_model)?,
+        eps,
+    ))?;
+    let result = kernel
+        .execute(
+            engine,
+            &[bytes(x), bytes(gamma), bytes(cos), bytes(sin), bytes(&dims)],
+            &[x.len()],
+            [dims[0], 1, 1],
+        )
+        .await?;
+    Ok(output(result))
+}
+
+pub async fn sum(engine: &crate::compute::WgpuEngine, x: &[f32]) -> wgsl::Result<f32> {
+    if x.is_empty() {
+        return Err(wgsl::CompileError::Execution("empty reduction".into()));
+    }
+    let n = dimension(x.len())?;
+    let groups = n.div_ceil(64);
+    Ok(output(
+        wgsl::compile(&reduction_ir())?
+            .execute(
+                engine,
+                &[bytes(x), bytes(&[n])],
+                &[groups as usize],
+                [groups, 1, 1],
+            )
+            .await?,
+    )
+    .iter()
+    .sum())
+}

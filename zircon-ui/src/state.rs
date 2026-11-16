@@ -1,0 +1,963 @@
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use zigma_core::compute::MultiGpuExecutionPlan;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Training,
+    Checkpoints,
+    Inference,
+    Planner,
+    Security,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckpointInfo {
+    pub path: PathBuf,
+    pub step: usize,
+    pub loss: f32,
+    pub validation_loss: Option<f32>,
+    pub timestamp: String,
+    pub version: u32,
+    pub dataset_identity: Option<String>,
+    pub dataset_cursor: u64,
+    pub parameters: usize,
+    pub has_worker: bool,
+    pub worker_snapshot_hash: Option<String>,
+    pub execution_plan_hash: Option<String>,
+    pub optimizer_tensors: usize,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredRun {
+    pub manifest_path: PathBuf,
+    pub pid: u32,
+    pub run_id: String,
+    pub started_at_unix_ms: u64,
+    pub argv: Vec<String>,
+    pub checkpoint_dir: String,
+    pub plan_path: Option<String>,
+    pub telemetry_jsonl: PathBuf,
+    pub control_sock: String,
+    pub status: String,
+    pub max_steps: usize,
+    pub current_step: usize,
+    pub is_alive: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AttachedProcess {
+    pub pid: u32,
+    pub run_id: String,
+    pub is_external: bool,
+    pub cmdline: Vec<String>,
+    pub log_offset: u64,
+    pub telemetry_jsonl: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct TokenSampleTelemetry {
+    pub token_id: u32,
+    pub text: String,
+    pub probability: f32,
+    pub entropy: f32,
+    pub top_candidates: Vec<(String, f32)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArenaComparisonReport {
+    pub label_a: String,
+    pub label_b: String,
+    pub output_a: String,
+    pub output_b: String,
+    pub ttft_ms_a: f64,
+    pub ttft_ms_b: f64,
+    pub tpot_ms_a: f64,
+    pub tpot_ms_b: f64,
+    pub tok_per_sec_a: f64,
+    pub tok_per_sec_b: f64,
+    pub logit_max_abs_diff: f64,
+    pub exact_token_match_pct: f64,
+    pub tokens_a: Vec<TokenSampleTelemetry>,
+    pub tokens_b: Vec<TokenSampleTelemetry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedWorkspaceState {
+    pub worker_endpoint: String,
+    pub checkpoints_dir: String,
+    pub recent_checkpoint_dirs: Vec<String>,
+    pub model_size: String,
+    pub backend: String,
+    pub split_mode: String,
+    pub ema_alpha: f32,
+    pub plot_log_y: bool,
+    pub circuit_breaker_enabled: bool,
+    pub preflight_security_gate: bool,
+}
+
+impl Default for PersistedWorkspaceState {
+    fn default() -> Self {
+        Self {
+            worker_endpoint: "http://127.0.0.1:50052".into(),
+            checkpoints_dir: "./checkpoints".into(),
+            recent_checkpoint_dirs: Vec::new(),
+            model_size: "micro".into(),
+            backend: "cpu".into(),
+            split_mode: "layer".into(),
+            ema_alpha: 0.6,
+            plot_log_y: false,
+            circuit_breaker_enabled: true,
+            preflight_security_gate: false,
+        }
+    }
+}
+
+impl PersistedWorkspaceState {
+    fn state_path() -> PathBuf {
+        std::env::var_os("ZIGMA_UI_STATE_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".zigma/zircon_ui_state.json"))
+    }
+
+    pub fn load() -> Self {
+        let path = Self::state_path();
+        let Ok(bytes) = std::fs::read(path) else {
+            return Self::default();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let path = Self::state_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
+            let _ = std::fs::write(path, bytes);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TrainingForm {
+    pub model_size: String,
+    pub backend: String,
+    pub tokenizer: String,
+    pub distributed: bool,
+    pub split_mode: String,
+    pub execution_plan: String,
+    pub data: String,
+    pub checkpoint_dir: String,
+    pub worker: String,
+    pub steps: String,
+    pub interval: String,
+    pub keep: String,
+    pub seq_len: String,
+    pub batch_size: String,
+    pub micro_batches: String,
+    pub val_data: String,
+    pub eval_interval: String,
+    pub eval_steps: String,
+    pub d_model: String,
+    pub layers: String,
+    pub heads: String,
+    pub d_ff: String,
+    pub vocab_size: String,
+    pub seed: String,
+    pub resume: String,
+    pub warm_start: String,
+}
+
+impl Default for TrainingForm {
+    fn default() -> Self {
+        Self {
+            model_size: "micro".into(),
+            backend: "cpu".into(),
+            tokenizer: "byte".into(),
+            distributed: false,
+            split_mode: "layer".into(),
+            execution_plan: String::new(),
+            data: String::new(),
+            checkpoint_dir: "./checkpoints/zircon".into(),
+            worker: String::new(),
+            steps: "100".into(),
+            interval: "20".into(),
+            keep: "3".into(),
+            seq_len: "64".into(),
+            batch_size: "4".into(),
+            micro_batches: "1".into(),
+            val_data: String::new(),
+            eval_interval: "0".into(),
+            eval_steps: "10".into(),
+            d_model: "64".into(),
+            layers: "2".into(),
+            heads: "2".into(),
+            d_ff: "160".into(),
+            vocab_size: "128".into(),
+            seed: "42".into(),
+            resume: String::new(),
+            warm_start: String::new(),
+        }
+    }
+}
+
+impl TrainingForm {
+    /// Applies a named architecture preset (`micro`, `default`, `15m`, `15m-bpe`, `50m`).
+    pub fn apply_preset(&mut self, preset: &str) {
+        let values = match preset {
+            "micro" => (64, 2, 2, 160, 128, 64),
+            "default" => (256, 4, 4, 680, 256, 256),
+            "15m" => (384, 8, 6, 1024, 256, 128),
+            "15m-bpe" => (128, 6, 4, 340, 50257, 256),
+            "50m" => (512, 12, 8, 2048, 256, 512),
+            _ => {
+                self.model_size = preset.into();
+                return;
+            }
+        };
+        self.d_model = values.0.to_string();
+        self.layers = values.1.to_string();
+        self.heads = values.2.to_string();
+        self.d_ff = values.3.to_string();
+        self.vocab_size = values.4.to_string();
+        self.seq_len = values.5.to_string();
+        if preset == "15m-bpe" {
+            self.tokenizer = "bpe".into();
+        }
+        self.model_size = preset.into();
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UiState {
+    pub view: View,
+    pub hardware: String,
+    pub worker_status: String,
+    pub worker_snapshot_status: String,
+    pub worker_endpoint: String,
+    pub probe_in_flight: bool,
+    pub discovered_cli_runs: Vec<DiscoveredRun>,
+    pub attached_process: Option<AttachedProcess>,
+    pub attach_read_only: bool,
+    pub cli_paste_buffer: String,
+    pub cli_parse_status: Option<String>,
+    pub training: TrainingForm,
+    pub training_running: bool,
+    pub training_log: Vec<String>,
+    pub loss_points: Vec<[f64; 2]>,
+    pub validation_points: Vec<[f64; 2]>,
+    pub current_step: usize,
+    pub target_steps: usize,
+    pub rolling_tok_per_sec: VecDeque<f64>,
+    pub ema_alpha: f32,
+    pub plot_log_y: bool,
+    pub lttb_max_points: usize,
+    pub circuit_breaker_enabled: bool,
+    pub circuit_breaker_triggered: Option<String>,
+    pub preflight_security_gate: bool,
+    pub live_vram_bytes: u64,
+    pub tokens_per_second: f64,
+    pub step_time_ms: f64,
+    pub learning_rate: f64,
+    pub gradient_norm: f64,
+    pub boundary_kib: f64,
+    pub rpc_ms: f64,
+    pub checkpoints_dir: String,
+    pub recent_checkpoint_dirs: Vec<String>,
+    pub checkpoints: Vec<CheckpointInfo>,
+    pub selected_checkpoint: Option<usize>,
+    pub compare_checkpoint: Option<usize>,
+    pub auto_watch_checkpoints: bool,
+    pub dataset_fingerprint: String,
+    pub checkpoint_verification: String,
+    pub inference_running: bool,
+    pub inference_checkpoint: String,
+    pub inference_prompt: String,
+    pub inference_output: String,
+    pub inference_custom: bool,
+    pub inference_tokens: String,
+    pub inference_attention_tile: String,
+    pub inference_temperature: String,
+    pub inference_top_k: String,
+    pub inference_top_p: String,
+    pub inference_seed: String,
+    pub inference_kernel_report: String,
+    pub inference_token_heatmap: Vec<TokenSampleTelemetry>,
+    pub arena_mode: String,
+    pub arena_checkpoint_b: String,
+    pub arena_report: Option<ArenaComparisonReport>,
+    pub planner_model: String,
+    pub planner_split_mode: String,
+    pub planner_layers: String,
+    pub planner_hidden: String,
+    pub planner_ff: String,
+    pub planner_batch: String,
+    pub planner_seq: String,
+    pub planner_coordinator_vram: String,
+    pub planner_coordinator_free: String,
+    pub planner_worker_vram: String,
+    pub planner_worker_free: String,
+    pub planner_worker_adapter: String,
+    pub planner_link_bandwidth: String,
+    pub planner_link_latency: String,
+    pub planner_link_p2p: bool,
+    pub planner_lora_rank: String,
+    pub planner_lora_alpha: String,
+    pub planner_lora_targets: String,
+    pub planner_lora_mode: String,
+    pub planner_plan_path: String,
+    pub planner_output: String,
+    pub planner_plan: Option<MultiGpuExecutionPlan>,
+    pub planner_applied_status: Option<String>,
+    pub security_input: String,
+    pub security_audit_payload: String,
+    pub security_tenant: String,
+    pub security_epsilon: String,
+    pub security_audit_key: String,
+    pub security_audit_signature: String,
+    pub security_envelope_json: String,
+    pub security_envelope_key_id: String,
+    pub security_envelope_key_hex: String,
+    pub security_output: String,
+    pub last_error: Option<String>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            view: View::Training,
+            hardware: "Probe pending".into(),
+            worker_status: "Not checked".into(),
+            worker_snapshot_status: "No checkpoint snapshot observed".into(),
+            worker_endpoint: "http://127.0.0.1:50052".into(),
+            probe_in_flight: false,
+            discovered_cli_runs: Vec::new(),
+            attached_process: None,
+            attach_read_only: false,
+            cli_paste_buffer: String::new(),
+            cli_parse_status: None,
+            training: TrainingForm::default(),
+            training_running: false,
+            training_log: Vec::new(),
+            loss_points: Vec::new(),
+            validation_points: Vec::new(),
+            current_step: 0,
+            target_steps: 100,
+            rolling_tok_per_sec: VecDeque::with_capacity(50),
+            ema_alpha: 0.6,
+            plot_log_y: false,
+            lttb_max_points: 500,
+            circuit_breaker_enabled: true,
+            circuit_breaker_triggered: None,
+            preflight_security_gate: false,
+            live_vram_bytes: 0,
+            tokens_per_second: 0.0,
+            step_time_ms: 0.0,
+            learning_rate: 0.0,
+            gradient_norm: 0.0,
+            boundary_kib: 0.0,
+            rpc_ms: 0.0,
+            checkpoints_dir: "./checkpoints".into(),
+            recent_checkpoint_dirs: Vec::new(),
+            checkpoints: Vec::new(),
+            selected_checkpoint: None,
+            compare_checkpoint: None,
+            auto_watch_checkpoints: true,
+            dataset_fingerprint: String::new(),
+            checkpoint_verification: "No checkpoint selected".into(),
+            inference_running: false,
+            inference_checkpoint: String::new(),
+            inference_prompt: "In the beginning".into(),
+            inference_output: String::new(),
+            inference_custom: false,
+            inference_tokens: "50".into(),
+            inference_attention_tile: "16".into(),
+            inference_temperature: "0.8".into(),
+            inference_top_k: "40".into(),
+            inference_top_p: "0.95".into(),
+            inference_seed: "42".into(),
+            inference_kernel_report: "No kernel parity run yet".into(),
+            inference_token_heatmap: Vec::new(),
+            arena_mode: "tile_16_vs_32".into(),
+            arena_checkpoint_b: String::new(),
+            arena_report: None,
+            planner_model: "114m-custom".into(),
+            planner_split_mode: "layer".into(),
+            planner_layers: "12".into(),
+            planner_hidden: "768".into(),
+            planner_ff: "3072".into(),
+            planner_batch: "8".into(),
+            planner_seq: "768".into(),
+            planner_coordinator_vram: "8192".into(),
+            planner_coordinator_free: "7168".into(),
+            planner_worker_vram: "8192".into(),
+            planner_worker_free: "6144".into(),
+            planner_worker_adapter: "remote worker adapter".into(),
+            planner_link_bandwidth: "1.0".into(),
+            planner_link_latency: "1000".into(),
+            planner_link_p2p: false,
+            planner_lora_rank: "0".into(),
+            planner_lora_alpha: "16".into(),
+            planner_lora_targets: "q_proj,v_proj".into(),
+            planner_lora_mode: "runtime".into(),
+            planner_plan_path: "./zircon-execution-plan.json".into(),
+            planner_output: String::new(),
+            planner_plan: None,
+            planner_applied_status: None,
+            security_input: String::new(),
+            security_audit_payload: String::new(),
+            security_tenant: "zircon-ui".into(),
+            security_epsilon: "0.0".into(),
+            security_audit_key: String::new(),
+            security_audit_signature: String::new(),
+            security_envelope_json: String::new(),
+            security_envelope_key_id: String::new(),
+            security_envelope_key_hex: String::new(),
+            security_output: String::new(),
+            last_error: None,
+        }
+    }
+}
+
+impl UiState {
+    pub fn apply_persisted(&mut self, persisted: PersistedWorkspaceState) {
+        if !persisted.worker_endpoint.trim().is_empty() {
+            self.worker_endpoint = persisted.worker_endpoint;
+            self.training.worker = self.worker_endpoint.clone();
+        }
+        if !persisted.checkpoints_dir.trim().is_empty() {
+            self.checkpoints_dir = persisted.checkpoints_dir;
+        }
+        self.recent_checkpoint_dirs = persisted.recent_checkpoint_dirs;
+        if !persisted.model_size.trim().is_empty() {
+            self.training.apply_preset(&persisted.model_size);
+        }
+        if !persisted.backend.trim().is_empty() {
+            self.training.backend = persisted.backend;
+        }
+        if !persisted.split_mode.trim().is_empty() {
+            self.training.split_mode = persisted.split_mode;
+        }
+        self.ema_alpha = persisted.ema_alpha.clamp(0.0, 0.99);
+        self.plot_log_y = persisted.plot_log_y;
+        self.circuit_breaker_enabled = persisted.circuit_breaker_enabled;
+        self.preflight_security_gate = persisted.preflight_security_gate;
+    }
+
+    pub fn to_persisted(&self) -> PersistedWorkspaceState {
+        PersistedWorkspaceState {
+            worker_endpoint: self.worker_endpoint.clone(),
+            checkpoints_dir: self.checkpoints_dir.clone(),
+            recent_checkpoint_dirs: self.recent_checkpoint_dirs.clone(),
+            model_size: self.training.model_size.clone(),
+            backend: self.training.backend.clone(),
+            split_mode: self.training.split_mode.clone(),
+            ema_alpha: self.ema_alpha,
+            plot_log_y: self.plot_log_y,
+            circuit_breaker_enabled: self.circuit_breaker_enabled,
+            preflight_security_gate: self.preflight_security_gate,
+        }
+    }
+
+    pub fn record_recent_checkpoint_dir(&mut self, dir: &str) {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_checkpoint_dirs.retain(|item| item != trimmed);
+        self.recent_checkpoint_dirs.insert(0, trimmed.to_string());
+        self.recent_checkpoint_dirs.truncate(8);
+    }
+
+    pub fn record_tok_per_sec(&mut self, tok_per_sec: f64) {
+        if !tok_per_sec.is_finite() || tok_per_sec <= 0.0 {
+            return;
+        }
+        if self.rolling_tok_per_sec.len() >= 50 {
+            self.rolling_tok_per_sec.pop_front();
+        }
+        self.rolling_tok_per_sec.push_back(tok_per_sec);
+    }
+
+    pub fn rolling_avg_tok_per_sec(&self) -> f64 {
+        if self.rolling_tok_per_sec.is_empty() {
+            return self.tokens_per_second;
+        }
+        let sum: f64 = self.rolling_tok_per_sec.iter().sum();
+        sum / self.rolling_tok_per_sec.len() as f64
+    }
+
+    /// Parses a full CLI command string and populates `TrainingForm` and related fields.
+    pub fn hydrate_from_command_str(&mut self, command: &str) -> Result<usize, String> {
+        let words = parse_shell_words(command);
+        if words.is_empty() {
+            return Err("CLI command input is empty".into());
+        }
+        self.hydrate_from_argv(&words)
+    }
+
+    /// Hydrates `TrainingForm`, planner inputs, and worker/checkpoint fields from an argv vector.
+    pub fn hydrate_from_argv(&mut self, argv: &[String]) -> Result<usize, String> {
+        if argv.is_empty() {
+            return Err("argv slice is empty".into());
+        }
+
+        let mut model_size: Option<String> = None;
+        let mut overrides: Vec<(&'static str, String)> = Vec::new();
+        let mut applied_flags = 0usize;
+
+        let mut index = 0usize;
+        while index < argv.len() {
+            let token = argv[index].as_str();
+            if token == "--" || token == "train" || token == "cargo" || token == "run" {
+                index += 1;
+                continue;
+            }
+            if !token.starts_with("--") {
+                index += 1;
+                continue;
+            }
+
+            let (flag, inline_val) = match token.split_once('=') {
+                Some((key, val)) => (key, Some(val.to_string())),
+                None => (token, None),
+            };
+
+            let take_val = |idx: &mut usize| -> Result<String, String> {
+                if let Some(val) = inline_val.clone() {
+                    return Ok(val);
+                }
+                let next_idx = *idx + 1;
+                if next_idx >= argv.len() {
+                    return Err(format!("missing value for flag {flag}"));
+                }
+                *idx += 1;
+                Ok(argv[next_idx].clone())
+            };
+
+            match flag {
+                "--train" => {
+                    applied_flags += 1;
+                }
+                "--training-backend" | "--backend" => {
+                    let value = take_val(&mut index)?;
+                    self.training.backend = value;
+                    applied_flags += 1;
+                }
+                "--model-size" | "--preset" => {
+                    let value = take_val(&mut index)?;
+                    model_size = Some(value);
+                    applied_flags += 1;
+                }
+                "--tokenizer" => {
+                    let value = take_val(&mut index)?;
+                    self.training.tokenizer = value;
+                    applied_flags += 1;
+                }
+                "--split-mode" => {
+                    let value = take_val(&mut index)?;
+                    self.training.split_mode = value.clone();
+                    self.planner_split_mode = value;
+                    applied_flags += 1;
+                }
+                "--from-plan" => {
+                    let value = take_val(&mut index)?;
+                    self.training.execution_plan = value.clone();
+                    self.planner_plan_path = value;
+                    applied_flags += 1;
+                }
+                "--data" => {
+                    self.training.data = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--val-data" => {
+                    self.training.val_data = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--checkpoint-dir" => {
+                    let value = take_val(&mut index)?;
+                    self.training.checkpoint_dir = value.clone();
+                    self.checkpoints_dir = value.clone();
+                    self.record_recent_checkpoint_dir(&value);
+                    applied_flags += 1;
+                }
+                "--arch-worker" => {
+                    let value = take_val(&mut index)?;
+                    self.training.distributed = true;
+                    self.training.worker = value.clone();
+                    self.worker_endpoint = value;
+                    applied_flags += 1;
+                }
+                "--resume" => {
+                    self.training.resume = take_val(&mut index)?;
+                    self.training.warm_start.clear();
+                    applied_flags += 1;
+                }
+                "--warm-start" => {
+                    self.training.warm_start = take_val(&mut index)?;
+                    self.training.resume.clear();
+                    applied_flags += 1;
+                }
+                "--steps" => {
+                    let value = take_val(&mut index)?;
+                    if let Ok(parsed) = value.parse::<usize>() {
+                        self.target_steps = parsed;
+                    }
+                    self.training.steps = value;
+                    applied_flags += 1;
+                }
+                "--checkpoint-interval" => {
+                    self.training.interval = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--keep-checkpoints" => {
+                    self.training.keep = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--eval-interval" => {
+                    self.training.eval_interval = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--eval-steps" => {
+                    self.training.eval_steps = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--batch-size" => {
+                    let value = take_val(&mut index)?;
+                    self.training.batch_size = value.clone();
+                    self.planner_batch = value;
+                    applied_flags += 1;
+                }
+                "--micro-batches" => {
+                    self.training.micro_batches = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--seed" => {
+                    self.training.seed = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--seq-len" => {
+                    overrides.push(("seq_len", take_val(&mut index)?));
+                    applied_flags += 1;
+                }
+                "--vocab-size" => {
+                    overrides.push(("vocab_size", take_val(&mut index)?));
+                    applied_flags += 1;
+                }
+                "--d-model" => {
+                    overrides.push(("d_model", take_val(&mut index)?));
+                    applied_flags += 1;
+                }
+                "--num-layers" => {
+                    overrides.push(("layers", take_val(&mut index)?));
+                    applied_flags += 1;
+                }
+                "--num-heads" => {
+                    overrides.push(("heads", take_val(&mut index)?));
+                    applied_flags += 1;
+                }
+                "--d-ff" => {
+                    overrides.push(("d_ff", take_val(&mut index)?));
+                    applied_flags += 1;
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+
+        if applied_flags == 0 {
+            return Err("no recognized zigma-cli training flags found".into());
+        }
+
+        if let Some(preset) = model_size {
+            self.training.apply_preset(&preset);
+        }
+
+        for (key, value) in overrides {
+            match key {
+                "seq_len" => {
+                    self.training.seq_len = value.clone();
+                    self.planner_seq = value;
+                }
+                "vocab_size" => self.training.vocab_size = value,
+                "d_model" => {
+                    self.training.d_model = value.clone();
+                    self.planner_hidden = value;
+                }
+                "layers" => {
+                    self.training.layers = value.clone();
+                    self.planner_layers = value;
+                }
+                "heads" => self.training.heads = value,
+                "d_ff" => {
+                    self.training.d_ff = value.clone();
+                    self.planner_ff = value;
+                }
+                _ => {}
+            }
+        }
+
+        if self.training.worker.trim().is_empty() && self.training.distributed {
+            self.training.worker = self.worker_endpoint.clone();
+        }
+        Ok(applied_flags)
+    }
+
+    /// Evaluates whether the NaN / 3× loss-spike circuit breaker should halt training.
+    pub fn check_circuit_breaker(&mut self, step: usize, loss: f32) -> Option<String> {
+        if !self.circuit_breaker_enabled {
+            return None;
+        }
+        if !loss.is_finite() {
+            let msg = format!("Circuit breaker tripped at step {step}: non-finite loss ({loss})");
+            self.circuit_breaker_triggered = Some(msg.clone());
+            return Some(msg);
+        }
+        let sample_count = self.loss_points.len();
+        if sample_count >= 5 {
+            let window_start = sample_count.saturating_sub(20);
+            let window = &self.loss_points[window_start..sample_count];
+            let avg = window.iter().map(|pt| pt[1]).sum::<f64>() / window.len() as f64;
+            if avg.is_finite() && avg > 0.0 && f64::from(loss) > 3.0 * avg {
+                let msg = format!(
+                    "Circuit breaker tripped at step {step}: loss {loss:.4} exceeded 3x moving avg ({avg:.4})"
+                );
+                self.circuit_breaker_triggered = Some(msg.clone());
+                return Some(msg);
+            }
+        }
+        None
+    }
+}
+
+/// Splits a shell command string into argv tokens, handling quotes and line-continuation backslashes.
+pub fn parse_shell_words(input: &str) -> Vec<String> {
+    let normalized = input.replace("\\\n", " ").replace("\\\r\n", " ");
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut has_token = false;
+
+    for ch in normalized.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            has_token = true;
+            continue;
+        }
+        match ch {
+            '\\' if !in_single => {
+                escaped = true;
+                has_token = true;
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                has_token = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if has_token {
+                    words.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            other => {
+                current.push(other);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        words.push(current);
+    }
+    words
+}
+
+/// Computes an Exponential Moving Average over a `[step, value]` series (`alpha` in `[0.0, 0.99]`).
+pub fn compute_ema(points: &[[f64; 2]], alpha: f32) -> Vec<[f64; 2]> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let smoothing = f64::from(alpha.clamp(0.0, 0.99));
+    let weight = 1.0 - smoothing;
+    let mut out = Vec::with_capacity(points.len());
+    let mut ema = points[0][1];
+    out.push([points[0][0], ema]);
+    for &[x, y] in &points[1..] {
+        if y.is_finite() {
+            ema = smoothing * ema + weight * y;
+        }
+        out.push([x, ema]);
+    }
+    out
+}
+
+/// Downsamples a sorted `[x, y]` series to at most `threshold` points using Largest-Triangle-Three-Buckets.
+pub fn lttb_downsample(points: &[[f64; 2]], threshold: usize) -> Vec<[f64; 2]> {
+    if threshold == 0 {
+        return Vec::new();
+    }
+    if points.len() <= threshold || threshold < 3 {
+        return points.to_vec();
+    }
+
+    let mut sampled = Vec::with_capacity(threshold);
+    sampled.push(points[0]);
+
+    let every = (points.len() - 2) as f64 / (threshold - 2) as f64;
+    let mut a = 0usize;
+
+    for bucket in 0..(threshold - 2) {
+        let avg_range_start =
+            (((bucket + 1) as f64 * every).floor() as usize + 1).min(points.len());
+        let avg_range_end = (((bucket + 2) as f64 * every).floor() as usize + 1).min(points.len());
+        let (avg_x, avg_y) = if avg_range_start < avg_range_end {
+            let count = (avg_range_end - avg_range_start) as f64;
+            let (sx, sy) = points[avg_range_start..avg_range_end]
+                .iter()
+                .fold((0.0, 0.0), |acc, pt| (acc.0 + pt[0], acc.1 + pt[1]));
+            (sx / count, sy / count)
+        } else {
+            let last = points[points.len() - 1];
+            (last[0], last[1])
+        };
+
+        let range_offs = ((bucket as f64 * every).floor() as usize + 1).min(points.len() - 1);
+        let range_to = (((bucket + 1) as f64 * every).floor() as usize + 1).min(points.len());
+
+        let [ax, ay] = points[a];
+        let mut max_area = -1.0f64;
+        let mut next_a = range_offs;
+        for (idx, &[px, py]) in points[range_offs..range_to].iter().enumerate() {
+            let area = ((ax - avg_x) * (py - ay) - (ax - px) * (avg_y - ay)).abs() * 0.5;
+            if area > max_area {
+                max_area = area;
+                next_a = range_offs + idx;
+            }
+        }
+        sampled.push(points[next_a]);
+        a = next_a;
+    }
+
+    sampled.push(points[points.len() - 1]);
+    sampled
+}
+
+/// Computes a lightweight directory signature from checkpoint subpaths and mtimes.
+pub fn checkpoint_dir_signature(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut hash: u64 = 14_695_981_039_346_656_037;
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ckpt = path.join("checkpoint.json");
+        if let Ok(meta) = std::fs::metadata(&ckpt) {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|dur| dur.as_nanos() as u64)
+                .unwrap_or(0);
+            names.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                meta.len(),
+                mtime,
+            ));
+        }
+    }
+    names.sort_by(|left, right| left.0.cmp(&right.0));
+    for (name, len, mtime) in names {
+        for byte in name.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(1_099_511_628_211);
+        }
+        hash ^= len;
+        hash = hash.wrapping_mul(1_099_511_628_211);
+        hash ^= mtime;
+        hash = hash.wrapping_mul(1_099_511_628_211);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_ema, lttb_downsample, parse_shell_words, UiState};
+
+    #[test]
+    fn hydrates_training_state_from_cli_command_string() {
+        let mut state = UiState::default();
+        let cmd = r#"cargo run -p zigma-cli -- --train --training-backend wgpu --model-size 50m --seq-len 128 --batch-size 8 --steps 10000 --checkpoint-dir "/Users/yocan/Zigma/checkpoints/run 1" --arch-worker http://10.77.0.2:50052"#;
+        let parsed = state.hydrate_from_command_str(cmd).expect("parse cmd");
+        assert!(parsed >= 6);
+        assert_eq!(state.training.backend, "wgpu");
+        assert_eq!(state.training.model_size, "50m");
+        assert_eq!(state.training.seq_len, "128");
+        assert_eq!(state.training.batch_size, "8");
+        assert_eq!(state.training.steps, "10000");
+        assert_eq!(state.training.d_model, "512");
+        assert_eq!(state.training.layers, "12");
+        assert!(state.training.distributed);
+        assert_eq!(state.training.worker, "http://10.77.0.2:50052");
+        assert_eq!(
+            state.training.checkpoint_dir,
+            "/Users/yocan/Zigma/checkpoints/run 1"
+        );
+    }
+
+    #[test]
+    fn computes_ema_and_lttb_downsampling() {
+        let points: Vec<[f64; 2]> = (0..1000)
+            .map(|i| [i as f64, (i as f64 * 0.1).sin()])
+            .collect();
+        let ema = compute_ema(&points, 0.8);
+        assert_eq!(ema.len(), points.len());
+
+        let sampled = lttb_downsample(&points, 100);
+        assert_eq!(sampled.len(), 100);
+        assert_eq!(sampled[0], points[0]);
+        assert_eq!(sampled[99], points[999]);
+    }
+
+    #[test]
+    fn splits_shell_words_with_quotes_and_line_continuations() {
+        let words =
+            parse_shell_words("zigma-cli --train \\\n --prompt 'hello world' --data \"a b.txt\"");
+        assert_eq!(
+            words,
+            vec![
+                "zigma-cli",
+                "--train",
+                "--prompt",
+                "hello world",
+                "--data",
+                "a b.txt"
+            ]
+        );
+    }
+
+    #[test]
+    fn trips_circuit_breaker_on_nan_and_loss_spike() {
+        let mut state = UiState::default();
+        for step in 1..=6 {
+            assert!(state.check_circuit_breaker(step, 1.0).is_none());
+            state.loss_points.push([step as f64, 1.0]);
+        }
+        assert!(state.check_circuit_breaker(7, 2.5).is_none());
+        let spike = state.check_circuit_breaker(8, 3.5);
+        assert!(spike.is_some());
+        assert!(state.circuit_breaker_triggered.is_some());
+
+        let mut nan_state = UiState::default();
+        assert!(nan_state.check_circuit_breaker(1, f32::NAN).is_some());
+    }
+}

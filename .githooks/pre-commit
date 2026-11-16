@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Zigma Pre-Commit Hook: Automated Secret Scanning Gate
+# Level 1-2 ADLC Governance Policy
+# ==============================================================================
+
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+SCANNER="${REPO_ROOT}/scripts/security/scan-secrets.sh"
+
+if [ ! -f "$SCANNER" ]; then
+    echo "[ERROR] Security scanner not found at: ${SCANNER}"
+    exit 1
+fi
+
+# Execute secret scanning against staged changes
+bash "$SCANNER" --staged

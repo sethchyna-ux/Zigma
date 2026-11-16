@@ -1,0 +1,91 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "GoldenTrajectory",
+  "description": "Schema for Zigma ADLC Phase 4 Behavioral Golden Trajectories",
+  "type": "object",
+  "required": [
+    "trajectory_id",
+    "title",
+    "adlc_phase",
+    "task_intent",
+    "initial_context",
+    "expected_steps",
+    "final_assertions",
+    "evaluation_constraints"
+  ],
+  "properties": {
+    "trajectory_id": {
+      "type": "string",
+      "pattern": "^GT-[0-9]{3,}$"
+    },
+    "title": {
+      "type": "string"
+    },
+    "adlc_phase": {
+      "type": "string",
+      "enum": [
+        "Phase 1: Intent & Capability Matrix",
+        "Phase 2: Architecture & Scaffolding",
+        "Phase 3: Cognitive Inner Loop",
+        "Phase 4: Behavioral Validation",
+        "Phase 5: Production Deployment",
+        "Phase 6: Outer-Loop Governance"
+      ]
+    },
+    "task_intent": {
+      "type": "string"
+    },
+    "initial_context": {
+      "type": "object",
+      "required": ["system_prompt", "user_prompt"],
+      "properties": {
+        "system_prompt": { "type": "string" },
+        "user_prompt": { "type": "string" },
+        "retrieved_context": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "expected_steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["step_number", "phase", "description"],
+        "properties": {
+          "step_number": { "type": "integer", "minimum": 1 },
+          "phase": {
+            "type": "string",
+            "enum": ["Perception", "Reasoning", "Action", "Observation"]
+          },
+          "description": { "type": "string" },
+          "tool_call": {
+            "type": "object",
+            "required": ["tool_name"],
+            "properties": {
+              "tool_name": { "type": "string" },
+              "required_arguments": { "type": "object" },
+              "forbidden_arguments": { "type": "array", "items": { "type": "string" } }
+            }
+          },
+          "expected_outcome": { "type": "string" }
+        }
+      }
+    },
+    "final_assertions": {
+      "type": "object",
+      "required": ["required_artifacts", "forbidden_artifacts", "expected_state"],
+      "properties": {
+        "required_artifacts": { "type": "array", "items": { "type": "string" } },
+        "forbidden_artifacts": { "type": "array", "items": { "type": "string" } },
+        "expected_state": { "type": "string" }
+      }
+    },
+    "evaluation_constraints": {
+      "type": "object",
+      "required": ["max_iterations", "min_trajectory_similarity", "required_rubric_score"],
+      "properties": {
+        "max_iterations": { "type": "integer", "minimum": 1 },
+        "min_trajectory_similarity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "required_rubric_score": { "type": "number", "minimum": 1.0, "maximum": 5.0 }
+      }
+    }
+  }
+}

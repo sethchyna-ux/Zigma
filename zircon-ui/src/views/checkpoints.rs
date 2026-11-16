@@ -1,0 +1,456 @@
+use crate::bridge::{Bridge, BridgeCommand};
+use crate::state::{CheckpointInfo, UiState, View};
+use eframe::egui::{self, Color32, RichText, TextEdit};
+use std::path::PathBuf;
+
+pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+    ui.heading("Atomic checkpoint manager");
+    ui.add_space(4.0);
+
+    egui::Grid::new("checkpoints_top_bar_grid")
+        .num_columns(3)
+        .spacing([10.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Directory");
+            let dir_changed = ui
+                .add(
+                    TextEdit::singleline(&mut state.checkpoints_dir)
+                        .desired_width(340.0)
+                        .hint_text("./checkpoints"),
+                )
+                .changed();
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Choose…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Choose checkpoint directory")
+                        .pick_folder()
+                    {
+                        let text = path.display().to_string();
+                        state.checkpoints_dir = text.clone();
+                        state.record_recent_checkpoint_dir(&text);
+                        state.to_persisted().save();
+                        bridge.send(BridgeCommand::SetCheckpointWatchDir {
+                            dir: path,
+                            auto_watch: state.auto_watch_checkpoints,
+                        });
+                    }
+                }
+                if !state.recent_checkpoint_dirs.is_empty() {
+                    egui::ComboBox::from_id_salt("recent-checkpoint-dirs")
+                        .selected_text("Recent dirs")
+                        .show_ui(ui, |ui| {
+                            for recent in state.recent_checkpoint_dirs.clone() {
+                                if ui
+                                    .selectable_label(state.checkpoints_dir == recent, &recent)
+                                    .clicked()
+                                {
+                                    state.checkpoints_dir = recent.clone();
+                                    bridge.send(BridgeCommand::SetCheckpointWatchDir {
+                                        dir: PathBuf::from(&recent),
+                                        auto_watch: state.auto_watch_checkpoints,
+                                    });
+                                }
+                            }
+                        });
+                }
+                if ui.button("⟳ Scan").clicked() || dir_changed {
+                    let dir = PathBuf::from(state.checkpoints_dir.trim());
+                    state.record_recent_checkpoint_dir(&state.checkpoints_dir.clone());
+                    bridge.send(BridgeCommand::SetCheckpointWatchDir {
+                        dir: dir.clone(),
+                        auto_watch: state.auto_watch_checkpoints,
+                    });
+                    bridge.send(BridgeCommand::ScanCheckpoints(dir));
+                }
+                if ui
+                    .checkbox(&mut state.auto_watch_checkpoints, "Auto-watch directory")
+                    .changed()
+                {
+                    bridge.send(BridgeCommand::SetCheckpointWatchDir {
+                        dir: PathBuf::from(state.checkpoints_dir.trim()),
+                        auto_watch: state.auto_watch_checkpoints,
+                    });
+                }
+            });
+            ui.end_row();
+
+            ui.label("Dataset");
+            ui.add(
+                TextEdit::singleline(&mut state.training.data)
+                    .desired_width(340.0)
+                    .hint_text("path/to/dataset.txt for SHA-256 verification gate"),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Choose…").clicked() {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .set_title("Choose dataset file")
+                        .pick_file()
+                    {
+                        state.training.data = file.display().to_string();
+                    }
+                }
+                if ui.button("🔑 Fingerprint").clicked() && !state.training.data.trim().is_empty()
+                {
+                    bridge.send(BridgeCommand::Fingerprint(PathBuf::from(
+                        state.training.data.trim(),
+                    )));
+                }
+            });
+            ui.end_row();
+        });
+
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(format!(
+            "Dataset identity: {}",
+            if state.dataset_fingerprint.is_empty() {
+                "not calculated"
+            } else {
+                &state.dataset_fingerprint
+            }
+        ))
+        .small()
+        .color(Color32::from_rgb(160, 170, 185)),
+    );
+    ui.separator();
+
+    if state.checkpoints.is_empty() {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.add_space(28.0);
+                ui.label(
+                    RichText::new(format!(
+                        "No atomic checkpoints discovered in '{}'",
+                        state.checkpoints_dir
+                    ))
+                    .strong()
+                    .size(15.0),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Click '⟳ Scan' to inspect an existing folder or start a training job in Training Studio.\n\
+                         With 'Auto-watch directory' enabled, new ZGS2 checkpoints will appear here automatically.",
+                    )
+                    .weak(),
+                );
+                ui.add_space(28.0);
+            });
+        });
+        return;
+    }
+
+    let best_validation = state
+        .checkpoints
+        .iter()
+        .filter_map(|checkpoint| checkpoint.validation_loss)
+        .filter(|loss| loss.is_finite())
+        .min_by(f32::total_cmp);
+    let latest_idx = state.checkpoints.len().saturating_sub(1);
+
+    egui::ScrollArea::vertical()
+        .id_salt("checkpoints-table-scroll")
+        .max_height(270.0)
+        .show(ui, |ui| {
+            egui::Grid::new("checkpoints_table_grid")
+                .num_columns(7)
+                .striped(true)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    ui.strong("Checkpoint");
+                    ui.strong("Step");
+                    ui.strong("Loss / Val");
+                    ui.strong("Dataset SHA-256");
+                    ui.strong("Plan Hash");
+                    ui.strong("ZGS2 Shards");
+                    ui.strong("1-Click Actions");
+                    ui.end_row();
+
+                    for index in 0..state.checkpoints.len() {
+                        let checkpoint = state.checkpoints[index].clone();
+                        let selected = state.selected_checkpoint == Some(index);
+                        let is_diff_b = state.compare_checkpoint == Some(index);
+                        let is_latest = index == latest_idx;
+                        let best_marker = best_validation
+                            .zip(checkpoint.validation_loss)
+                            .is_some_and(|(best, loss)| loss == best);
+                        let dir_name = checkpoint
+                            .path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| checkpoint.path.display().to_string());
+
+                        if ui
+                            .selectable_label(
+                                selected,
+                                format!(
+                                    "{}{dir_name} ({:.1} MiB)",
+                                    if best_marker { "[BEST] " } else { "" },
+                                    checkpoint.bytes as f64 / 1024.0 / 1024.0
+                                ),
+                            )
+                            .clicked()
+                        {
+                            state.selected_checkpoint = Some(index);
+                            state.inference_checkpoint = checkpoint.path.display().to_string();
+                            state.checkpoint_verification = verify_dataset(state, &checkpoint);
+                        }
+
+                        ui.label(checkpoint.step.to_string());
+                        ui.label(format!(
+                            "{:.4} / {}",
+                            checkpoint.loss,
+                            checkpoint
+                                .validation_loss
+                                .map(|loss| format!("{loss:.4}"))
+                                .unwrap_or_else(|| "n/a".into())
+                        ));
+                        ui.label(
+                            RichText::new(short_hash(checkpoint.dataset_identity.as_deref()))
+                                .monospace()
+                                .small(),
+                        );
+                        ui.label(
+                            RichText::new(short_hash(checkpoint.execution_plan_hash.as_deref()))
+                                .monospace()
+                                .small(),
+                        );
+                        ui.label(if checkpoint.has_worker {
+                            short_hash(checkpoint.worker_snapshot_hash.as_deref())
+                        } else {
+                            "local".into()
+                        });
+
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(is_diff_b, "Diff B").clicked() {
+                                state.compare_checkpoint =
+                                    if is_diff_b { None } else { Some(index) };
+                            }
+                            if ui.small_button("⏯ Resume in Studio").clicked() {
+                                handoff_resume_in_studio(state, &checkpoint);
+                            }
+                            if ui.small_button("🧪 Open in Inference").clicked() {
+                                state.inference_checkpoint = checkpoint.path.display().to_string();
+                                state.view = View::Inference;
+                            }
+                            if ui.small_button("🔐 Audit").clicked() {
+                                state.inference_checkpoint = checkpoint.path.display().to_string();
+                                bridge.send(BridgeCommand::InspectCheckpoint(
+                                    checkpoint.path.clone(),
+                                ));
+                                state.view = View::Security;
+                            }
+                            if ui
+                                .add_enabled(!is_latest, egui::Button::new("🗑 Delete").small())
+                                .on_disabled_hover_text(
+                                    "Latest checkpoint is protected from deletion",
+                                )
+                                .clicked()
+                            {
+                                bridge.send(BridgeCommand::DeleteCheckpoint {
+                                    dir: PathBuf::from(state.checkpoints_dir.trim()),
+                                    checkpoint: checkpoint.path.clone(),
+                                });
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+        });
+
+    if let Some(index) = state
+        .selected_checkpoint
+        .and_then(|index| state.checkpoints.get(index))
+        .cloned()
+    {
+        ui.separator();
+        ui.heading(format!("Checkpoint step {}", index.step));
+        ui.label(format!("Path: {}", index.path.display()));
+        ui.label(format!(
+            "Format version: {} | timestamp: {}",
+            index.version, index.timestamp
+        ));
+        ui.label(format!(
+            "Parameters: {} | cursor: {} | optimizer tensors: {}",
+            index.parameters, index.dataset_cursor, index.optimizer_tensors
+        ));
+        ui.label(format!(
+            "Training loss: {:.5} | validation loss: {}",
+            index.loss,
+            index
+                .validation_loss
+                .map(|loss| format!("{loss:.5}"))
+                .unwrap_or_else(|| "not recorded".into())
+        ));
+        ui.label(format!(
+            "Distributed worker state: {} | ZGS2 manifest: {}",
+            if index.has_worker {
+                "present"
+            } else {
+                "not present"
+            },
+            index
+                .worker_snapshot_hash
+                .as_deref()
+                .unwrap_or("not recorded (legacy checkpoint)")
+        ));
+        ui.label(format!(
+            "Execution plan: {}",
+            index
+                .execution_plan_hash
+                .as_deref()
+                .unwrap_or("not recorded (unplanned run)")
+        ));
+        ui.label(&state.checkpoint_verification);
+
+        ui.horizontal_wrapped(|ui| {
+            let dataset_matches = state.checkpoint_verification == "Dataset identity verified";
+            let distributed_checkpoint = index.has_worker;
+            let distributed_form = state.training.distributed;
+            let topology_matches = distributed_checkpoint == distributed_form;
+            let exact_enabled = dataset_matches && topology_matches;
+            if ui
+                .add_enabled(exact_enabled, egui::Button::new("Use exact resume"))
+                .clicked()
+            {
+                state.training.resume = index.path.display().to_string();
+                state.training.warm_start.clear();
+            }
+            if ui.button("Use warm start").clicked() {
+                state.training.warm_start = index.path.display().to_string();
+                state.training.resume.clear();
+            }
+            if !topology_matches {
+                ui.colored_label(
+                    Color32::YELLOW,
+                    "Topology mismatch: exact resume disabled; use warm start",
+                );
+            } else if !dataset_matches {
+                ui.colored_label(
+                    Color32::YELLOW,
+                    "Fingerprint the matching dataset before exact resume",
+                );
+            }
+        });
+
+        if let Some(cmp_b) = state
+            .compare_checkpoint
+            .and_then(|idx| state.checkpoints.get(idx))
+            .cloned()
+        {
+            ui.separator();
+            ui.heading(format!(
+                "Side-by-side Checkpoint Diff: step {} (A) vs step {} (B)",
+                index.step, cmp_b.step
+            ));
+            let step_delta = cmp_b.step as isize - index.step as isize;
+            let loss_delta = cmp_b.loss - index.loss;
+            let val_delta = match (index.validation_loss, cmp_b.validation_loss) {
+                (Some(a), Some(b)) => format!("{:+.5}", b - a),
+                _ => "n/a".into(),
+            };
+            let cursor_delta = cmp_b.dataset_cursor as i128 - index.dataset_cursor as i128;
+            let plan_aligned = index.execution_plan_hash == cmp_b.execution_plan_hash;
+            let worker_aligned = index.has_worker == cmp_b.has_worker
+                && index.worker_snapshot_hash.is_some() == cmp_b.worker_snapshot_hash.is_some();
+
+            egui::Grid::new("checkpoint-diff-grid")
+                .striped(true)
+                .num_columns(4)
+                .show(ui, |ui| {
+                    ui.strong("Metric");
+                    ui.strong(format!("A (step {})", index.step));
+                    ui.strong(format!("B (step {})", cmp_b.step));
+                    ui.strong("Delta / Alignment");
+                    ui.end_row();
+
+                    ui.label("Step");
+                    ui.label(index.step.to_string());
+                    ui.label(cmp_b.step.to_string());
+                    ui.label(format!("{step_delta:+}"));
+                    ui.end_row();
+
+                    ui.label("Train loss");
+                    ui.label(format!("{:.5}", index.loss));
+                    ui.label(format!("{:.5}", cmp_b.loss));
+                    ui.label(format!("{loss_delta:+.5}"));
+                    ui.end_row();
+
+                    ui.label("Validation loss");
+                    ui.label(
+                        index
+                            .validation_loss
+                            .map(|v| format!("{v:.5}"))
+                            .unwrap_or_else(|| "n/a".into()),
+                    );
+                    ui.label(
+                        cmp_b
+                            .validation_loss
+                            .map(|v| format!("{v:.5}"))
+                            .unwrap_or_else(|| "n/a".into()),
+                    );
+                    ui.label(val_delta);
+                    ui.end_row();
+
+                    ui.label("Dataset cursor");
+                    ui.label(index.dataset_cursor.to_string());
+                    ui.label(cmp_b.dataset_cursor.to_string());
+                    ui.label(format!("{cursor_delta:+}"));
+                    ui.end_row();
+
+                    ui.label("Execution plan hash");
+                    ui.label(short_hash(index.execution_plan_hash.as_deref()));
+                    ui.label(short_hash(cmp_b.execution_plan_hash.as_deref()));
+                    ui.label(if plan_aligned { "MATCH" } else { "CHANGED" });
+                    ui.end_row();
+
+                    ui.label("ZGS2 worker shard");
+                    ui.label(if index.has_worker { "present" } else { "local" });
+                    ui.label(if cmp_b.has_worker { "present" } else { "local" });
+                    ui.label(if worker_aligned {
+                        "ALIGNED"
+                    } else {
+                        "MISMATCH"
+                    });
+                    ui.end_row();
+                });
+        }
+    }
+}
+
+fn short_hash(value: Option<&str>) -> String {
+    value
+        .map(|h| {
+            let trimmed = h.strip_prefix("sha256:").unwrap_or(h);
+            trimmed[..trimmed.len().min(12)].to_string()
+        })
+        .unwrap_or_else(|| "none".into())
+}
+
+fn handoff_resume_in_studio(state: &mut UiState, checkpoint: &CheckpointInfo) {
+    state.training.distributed = checkpoint.has_worker;
+    if checkpoint.has_worker && state.training.worker.trim().is_empty() {
+        state.training.worker = state.worker_endpoint.clone();
+    }
+    state.training.resume = checkpoint.path.display().to_string();
+    state.training.warm_start.clear();
+    state.view = View::Training;
+}
+
+fn verify_dataset(state: &UiState, checkpoint: &CheckpointInfo) -> String {
+    match (
+        &checkpoint.dataset_identity,
+        state.dataset_fingerprint.is_empty(),
+    ) {
+        (None, _) => "No dataset identity recorded in this checkpoint".into(),
+        (Some(expected), false) if expected == &state.dataset_fingerprint => {
+            "Dataset identity verified".into()
+        }
+        (Some(expected), false) => format!(
+            "Dataset mismatch: checkpoint {expected}, current {}",
+            state.dataset_fingerprint
+        ),
+        (Some(_), true) => "Fingerprint the selected dataset before resuming".into(),
+    }
+}

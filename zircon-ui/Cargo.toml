@@ -1,0 +1,18 @@
+[package]
+name = "zircon-ui"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+eframe = "0.29"
+egui_plot = "0.29"
+pollster = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+libc = "0.2"
+rfd = "0.15"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+zigma-core = { path = "../zigma-core" }

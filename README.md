@@ -1,0 +1,361 @@
+# Zigma
+
+Zigma is a Rust-native AI execution and training platform. It combines a
+decoder-only Transformer trainer, GPU inference, heterogeneous multi-GPU
+execution, a custom WGSL kernel toolchain, checkpointed long-running jobs, and
+security/governance guardrails in one Cargo workspace.
+
+The project is local-first: a Mac or Linux machine can run the coordinator, and
+additional GPUs can join as explicit worker nodes over gRPC. The same model and
+checkpoint formats work for CPU, WGPU/Metal, and WGPU/Vulkan execution.
+
+## What Zigma provides
+
+- **From-scratch Transformer training.** Burn autodiff implements embeddings,
+  rotary positional embeddings, causal attention, RMSNorm, SwiGLU, and a
+  language-model head.
+- **CPU and WGPU backends.** Use Burn Flex for CPU training or Burn WGPU
+  autodiff for Metal/Vulkan GPU training. Custom inference kernels are kept
+  separate from autodiff training.
+- **Heterogeneous distributed training.** A coordinator owns the first layer
+  stage and streams boundary activations to a worker that owns later layers,
+  returning loss and activation gradients over gRPC.
+- **Pausable, resumable checkpoints.** Versioned checkpoints include model
+  weights, optimizer moments, trainer state, dataset identity/cursor, and the
+  distributed worker state. Writes use temporary files, flush/fsync, and atomic
+  rename; old checkpoints are pruned only after publication.
+- **Multiple token/data paths.** Byte-level streaming is the default, with
+  character and GPT-2 BPE tokenizers plus binary token streams and file-backed
+  datasets.
+- **Inference and generation.** Generate text from a checkpoint with the
+  existing WGPU inference path or explicitly select the custom WGSL path.
+- **Custom WGSL compiler.** Zigma builder IR emits WGSL, validates it with
+  Naga, and executes through WGPU on Metal or Vulkan. The correctness probe
+  covers FMA, rectangular GEMM, partial reduction, causal score attention,
+  online-softmax causal attention, and fused RMSNorm + RoPE.
+- **Planning and memory placement.** The compute planner models layer or row
+  splitting, VRAM/host-RAM/disk offload, interconnect constraints, and LoRA
+  application modes.
+- **Security and governance.** Secret scanning, encrypted envelopes, audit
+  signatures, PII redaction, tenant isolation, differential privacy helpers,
+  deterministic evaluation, and CI policy gates are part of the workspace.
+
+## Workspace layout
+
+| Crate or directory | Responsibility |
+| --- | --- |
+| `zigma-core` | Models, training, datasets, inference, distributed RPC, compute planning, security, governance, and evaluation |
+| `zigma-cli` | Command-line entry point for planning, training, generation, probes, and checkpoint workflows |
+| `zigma-node` | gRPC worker process for distributed pipeline stages |
+| `zigma-cubecl-macros` | Compile-time helpers for the CubeCL/WGSL experimentation layer |
+| `zircon-ui` | UI crate for the Zigma execution surface |
+| `proto/` | Protobuf definitions used by distributed training services |
+| `docs/architecture/` | Design records for training, custom kernels, placement, security, and runtime behavior |
+| `docs/testing/` | Deterministic evaluation and test guidance |
+| `scripts/` | Security hooks, secret scanning, and distributed resume checks |
+
+## Requirements
+
+- Rust stable with Cargo
+- A WGPU-capable adapter for GPU execution
+- Linux NVIDIA workers should have a working NVIDIA driver, Vulkan ICD, and
+  `vulkaninfo --summary`
+- macOS GPU runs use Metal through WGPU
+- A direct Ethernet link is recommended for distributed training; verify the
+  worker address and TCP port before starting the coordinator
+
+Build the workspace:
+
+```sh
+cargo build --workspace
+```
+
+On macOS, double-click `Zircon.app` in Finder for a normal app launch. The
+bundle is checked into the repository and launches the matching checkout. If
+Finder treats the bundle as a document, use the terminal launcher once:
+
+```sh
+chmod +x Zircon.app/Contents/MacOS/Zircon Zircon.command scripts/launch-zircon.sh
+open Zircon.app
+```
+
+`Zircon.command` remains available as a terminal-backed fallback.
+
+The launcher builds `zircon-ui` on first use, sets `ZIGMA_CLI_BIN` to the
+matching local CLI binary, and starts the native window. On Linux or from a
+terminal, use `scripts/launch-zircon.sh` directly.
+
+## First commands
+
+Run the custom compute probe:
+
+```sh
+cargo run -p zigma-cli -- --cubecl-probe
+```
+
+Run a small deterministic CPU training smoke test:
+
+```sh
+cargo run -p zigma-cli -- \
+  --train --training-backend cpu --model-size micro \
+  --vocab-size 128 --seq-len 8 --steps 40 \
+  --checkpoint-interval 20 --checkpoint-dir ./checkpoints/micro-smoke
+```
+
+Run the same shape on WGPU:
+
+```sh
+cargo run -p zigma-cli -- \
+  --train --training-backend wgpu --model-size micro \
+  --vocab-size 128 --seq-len 8 --steps 40 \
+  --checkpoint-interval 20 --checkpoint-dir ./checkpoints/wgpu-smoke
+```
+
+## Training with real data
+
+Use a text corpus or binary token stream with `--data`. Byte-level training
+uses vocabulary size 256 unless overridden. Exact resume records the canonical
+dataset path and identity in the checkpoint; `--data` is auto-populated from
+that metadata when omitted, while an explicit path is still verified.
+
+For local training, enable deterministic held-out evaluation with a separate
+stream. The latest validation loss is stored in checkpoint metadata and its
+perplexity is printed at completion:
+
+```sh
+cargo run -p zigma-cli -- --train --data train.txt --val-data validation.txt \
+  --eval-interval 2000 --eval-steps 32
+```
+
+Distributed validation uses a no-grad worker RPC at the requested interval, so
+the held-out stream is evaluated without changing optimizer state; evaluation
+temporarily pauses the pipeline while its deterministic batches are measured.
+Checkpoint retention keeps the newest snapshots plus the best finite validation
+loss checkpoint, so a quality regression cannot prune the best observed model.
+
+Use `--micro-batches N` to accumulate N sequence gradients before each
+optimizer update. In distributed mode the coordinator launches boundary RPCs
+without committing, computes subsequent stage-1 forwards while those requests
+are in flight, then sends one explicit worker commit barrier. This overlaps
+transport and coordinator work while preserving one AdamW update per effective
+batch. It is useful when the configured sequence length fits in VRAM but a
+larger effective batch is desired without increasing activation memory for one
+forward/backward pass.
+
+```sh
+cargo run -p zigma-cli -- \
+  --train --training-backend wgpu --model-size 50m \
+  --data /path/to/train.txt --seq-len 1024 --batch-size 4 \
+  --steps 50000 --checkpoint-interval 2000 --keep-checkpoints 3 \
+  --checkpoint-dir ./checkpoints/50m
+```
+
+The main presets are `micro`, `default`, `15m`, `15m-bpe`, and `50m` (about
+50.6M parameters). For a custom architecture, combine `--d-model`,
+`--num-layers`, `--num-heads`, and `--d-ff`. The current larger-model shape is
+approximately 114M parameters:
+
+```sh
+--model-size 50m --d-model 768 --num-layers 12 \
+--num-heads 12 --d-ff 3072 --seq-len 768 --batch-size 8
+```
+
+Resume exact optimizer state:
+
+```sh
+cargo run -p zigma-cli -- \
+  --train --training-backend wgpu \
+  --resume ./checkpoints/50m/step_00050000 \
+  --data /path/to/train.txt --steps 120000 \
+  --checkpoint-interval 2000 --keep-checkpoints 3 \
+  --checkpoint-dir ./checkpoints/50m
+```
+
+Use `--warm-start` when you intentionally want checkpoint weights but a fresh
+optimizer. Exact resume preserves the saved topology and optimizer state;
+changing between local and distributed execution requires a warm start.
+
+To convert a completed distributed checkpoint into a standalone local
+checkpoint without dropping worker weights or AdamW moments:
+
+```sh
+cargo run -p zigma-cli -- \
+  --reshard-checkpoint ./checkpoints/50m/step_00050000 \
+  --reshard-output ./checkpoints/50m-local
+```
+
+## Distributed coordinator and worker
+
+Start a worker on the GPU host. Bind to all interfaces when the coordinator is
+on another machine:
+
+```sh
+cargo run -p zigma-node -- \
+  --worker --listen 0.0.0.0:50052 --node-id arch-worker-nvidia
+```
+
+Then point the coordinator at the worker:
+
+```sh
+cargo run -p zigma-cli -- \
+  --train --training-backend wgpu --model-size 50m \
+  --data /path/to/train.txt --seq-len 1024 --batch-size 4 \
+  --steps 50000 --checkpoint-interval 2000 --keep-checkpoints 3 \
+  --checkpoint-dir /shared/checkpoints \
+  --arch-worker http://WORKER_IP:50052
+```
+
+The coordinator owns the combined checkpoint directory. Worker snapshots are
+streamed back over `StreamCheckpointChunk` in bounded chunks, so the worker does
+not need a shared filesystem mount or access to the coordinator's path.
+State-changing RPCs are not retried; after a transport failure, restart from
+the last complete combined checkpoint.
+
+For a direct Ethernet link, use the link-local or static address assigned to
+that interface, not a Wi-Fi address. Verify connectivity first:
+
+```sh
+ping WORKER_IP
+nc -vz WORKER_IP 50052
+```
+
+The worker accepts compact ZGS2 optimizer snapshots up to 1 GiB over gRPC.
+This accommodates 100M-class models while avoiding JSON float expansion.
+
+## Generation and custom kernels
+
+Generate from a checkpoint with the default inference implementation:
+
+```sh
+cargo run -p zigma-cli -- \
+  --generate --model-size 50m \
+  --checkpoint ./checkpoints/50m/step_00050000 \
+  --prompt "Once upon a time" --max-new-tokens 64 \
+  --temperature 0.0 --top-k 0 --top-p 1.0
+```
+
+For bounded-memory CPU generation, first materialize a page store from a model
+and then point the CLI at it with `--paged-weights-dir`. This mode verifies each
+layer page before executing the full-context forward pass:
+
+```sh
+cargo run -p zigma-cli -- \
+  --generate --checkpoint ./checkpoints/50m/step_00050000 \
+  --paged-weights-dir ./paged-weights --tokenizer byte \
+  --prompt "Once upon a time" --max-new-tokens 16
+```
+
+Exercise the custom WGSL inference path and compare GEMMs against CPU:
+
+```sh
+cargo run -p zigma-cli -- \
+  --generate --kernel-backend custom --compare-kernels \
+  --attention-tile 16 \
+  --model-size 50m --checkpoint ./checkpoints/50m/step_00050000 \
+  --prompt "In a small town" --max-new-tokens 24
+```
+
+CPU KV-cache generation can emit each sampled token as it is produced. This is
+the mode used by the Zircon inference playground for live output:
+
+```sh
+cargo run -p zigma-cli -- \
+  --generate --stream-generation \
+  --checkpoint ./checkpoints/50m/step_00050000 \
+  --prompt "In a small town" --max-new-tokens 24
+```
+
+The row/tensor-parallel inference path can be exercised without a worker using
+the same shard proportions the planner records. Values are normalized before
+the per-projection all-reduce:
+
+```sh
+cargo run -p zigma-cli -- \
+  --generate --split-mode row --tensor-split 1,1 \
+  --checkpoint ./checkpoints/50m/step_00050000 \
+  --tokenizer byte --prompt "In a small town" --max-new-tokens 16
+```
+
+Custom inference kernels do not participate in Burn autodiff training. The
+default inference path remains the numerical and compatibility reference. The
+`--cubecl-probe` command also executes online causal attention and fused
+RMSNorm/RoPE kernels against deterministic CPU references.
+
+## Planning, placement, and offload
+
+Zigma can dry-run memory placement before execution:
+
+```sh
+cargo run -p zigma-cli -- --dry-run-plan --plan-input docs/examples/planning-input.json
+
+# Save a reusable execution artifact
+cargo run -p zigma-cli -- --dry-run-plan \
+  --plan-input docs/examples/planning-input.json \
+  --plan-output ./plans/dual-gpu.json
+
+# Load and validate it before a distributed run
+cargo run -p zigma-cli -- --train --from-plan ./plans/dual-gpu.json \
+  --arch-worker http://WORKER_IP:50052
+```
+
+The planner supports proportional layer placement, row/tensor splitting,
+host-RAM and disk offload, interconnect checks, and LoRA adapters. Planning
+output is serialized as an executable artifact when `--plan-output` is used.
+`--from-plan` validates the recorded VRAM fit and split mode before step zero,
+and requires a worker endpoint for multi-device plans.
+
+## Testing and quality gates
+
+```sh
+cargo test -p zigma-core --lib
+cargo test -p zigma-core --test correct_training
+cargo test -p zigma-core --test training_failures
+cargo test -p zigma-core --test custom_wgsl
+cargo test -p zigma-core --test behavioral_validation_test
+```
+
+Run the distributed resume check after building both binaries:
+
+```sh
+cargo build -p zigma-cli -p zigma-node
+scripts/testing/distributed-resume.sh
+```
+
+For Linux GPU diagnostics:
+
+```sh
+nvidia-smi
+vulkaninfo --summary
+WGPU_BACKEND=vulkan cargo run -p zigma-cli -- --cubecl-probe
+```
+
+Before committing, install the repository hooks and scan for secrets:
+
+```sh
+scripts/security/install-hooks.sh
+scripts/security/scan-secrets.sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+## Important limitations
+
+- The custom compiler currently targets WGSL/WGPU, not native CUDA PTX.
+- Custom GEMM is a correctness baseline; tiling and performance claims require
+  separate benchmarks.
+- Distributed execution is checkpoint-recoverable, not a transactional
+  two-phase commit protocol.
+- Training quality depends on corpus curation, tokenizer choice, validation
+  data, and run length; falling training loss alone is not a quality metric.
+- Image and arbitrary binary assets are not automatically usable by the current
+  byte-level text model; prepare compatible text or token data explicitly.
+
+## Further reading
+
+- [Training and heterogeneous cluster architecture](docs/architecture/from-scratch-pausable-model-training-and-heterogeneous-cluster.md)
+- [Custom WGSL compiler and rollout](docs/architecture/custom-wgsl-compiler.md)
+- [Multi-GPU split mechanics](docs/architecture/multi-gpu-split-mode-mechanics.md)
+- [Automatic parameter placement](docs/architecture/auto-fit-parameter-placement-strategy.md)
+- [Security policy](docs/security/DAY_ZERO_SECURITY_POLICY.md)
+- [Testing and deterministic evaluation](docs/testing/GOLDEN_TRAJECTORIES_AND_EVALUATION.md)
+- [Contributor and development instructions](CONTRIBUTING.md)

@@ -1,0 +1,39 @@
+# Build and cache targets
+/target/
+dist/
+node_modules/
+/checkpoints/
+/data/
+/.zigma/
+/zig-master/
+/zigma-25-deliverables
+/zircon_ui_*.txt
+*.m4a
+*.mp4
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Day-Zero Security: Secret & credential files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+id_rsa
+id_ecdsa
+id_ed25519
+*.secret
+
+# AgentsRoom runtime files
+.mcp.json
+.agentsroom/handoff-transcript-*.txt
+.agentsroom/handoff-summary-*.md
+.agentsroom/fork-context-*.txt
+.agentsroom/transfer-context-*.txt
+.agentsroom/handoff-context-*.txt
+.agents/mcp_config.json
+.agents/hooks.json

@@ -1,0 +1,530 @@
+//! Restricted Zigma IR -> WGSL compiler. Naga is the final type/control-flow
+//! validator. The legacy handwritten PTX/SPIR-V emitters are not executable.
+use super::ir::*;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum CompileError {
+    #[error("kernel {kernel}: {message}")]
+    Invalid { kernel: String, message: String },
+    #[error("custom WGPU execution: {0}")]
+    Execution(String),
+}
+pub type Result<T> = std::result::Result<T, CompileError>;
+#[derive(Debug, Clone)]
+pub struct CompiledWgsl {
+    source: String,
+    hash: String,
+    workgroup_size: [u32; 3],
+    inputs: usize,
+    outputs: usize,
+    shared_bytes: usize,
+}
+
+struct Emitter<'a> {
+    ir: &'a KernelIR,
+    source: String,
+    locals: BTreeMap<usize, ElemType>,
+    defined: HashSet<usize>,
+    bindings: BTreeMap<usize, &'a KernelArg>,
+}
+impl Emitter<'_> {
+    fn error(&self, message: impl Into<String>) -> CompileError {
+        CompileError::Invalid {
+            kernel: self.ir.name.clone(),
+            message: message.into(),
+        }
+    }
+    fn ty(&self, t: ElemType) -> Result<&'static str> {
+        match t {
+            ElemType::F32 => Ok("f32"),
+            ElemType::U32 => Ok("u32"),
+            ElemType::Bool => Ok("bool"),
+            _ => Err(self.error(format!("unsupported scalar type {t}"))),
+        }
+    }
+    fn dest(&mut self, v: &Variable) -> Result<String> {
+        if v.vector_width != VectorWidth::Scalar
+            || !matches!(v.kind, VariableKind::LocalRegister { .. })
+        {
+            return Err(self.error("destination must be a scalar local"));
+        }
+        self.ty(v.elem_type)?;
+        if let Some(old) = self.locals.insert(v.id.0, v.elem_type) {
+            if old != v.elem_type {
+                return Err(self.error("variable changes type"));
+            }
+        }
+        self.defined.insert(v.id.0);
+        Ok(format!("v{}", v.id.0))
+    }
+    fn value(&self, v: &Variable) -> Result<String> {
+        if v.vector_width != VectorWidth::Scalar {
+            return Err(self.error("vectorization is not supported yet"));
+        }
+        self.ty(v.elem_type)?;
+        match &v.kind {
+            VariableKind::Constant(LiteralValue::F32(x))
+                if x.is_finite() && v.elem_type == ElemType::F32 =>
+            {
+                Ok(format!("{x:?}f"))
+            }
+            VariableKind::Constant(LiteralValue::U32(x)) if v.elem_type == ElemType::U32 => {
+                Ok(format!("{x}u"))
+            }
+            VariableKind::Constant(LiteralValue::Bool(x)) if v.elem_type == ElemType::Bool => {
+                Ok(x.to_string())
+            }
+            VariableKind::LocalRegister { .. }
+                if self.defined.contains(&v.id.0)
+                    && self.locals.get(&v.id.0) == Some(&v.elem_type) =>
+            {
+                Ok(format!("v{}", v.id.0))
+            }
+            VariableKind::Builtin(b) if v.elem_type == ElemType::U32 => match b {
+                BuiltinVariable::GlobalInvocationId(a) => Ok(format!("gid.{a}")),
+                BuiltinVariable::LocalInvocationId(a) => Ok(format!("lid.{a}")),
+                BuiltinVariable::WorkgroupId(a) => Ok(format!("wid.{a}")),
+                BuiltinVariable::NumWorkgroups(a) => Ok(format!("nwg.{a}")),
+                _ => Err(self.error("subgroup operations are not supported")),
+            },
+            _ => Err(self.error(format!("undefined or invalid value {}", v.id.0))),
+        }
+    }
+    fn buffer(&self, id: VariableId, write: bool) -> Result<&KernelArg> {
+        let b = self
+            .bindings
+            .get(&id.0)
+            .ok_or_else(|| self.error("unknown buffer"))?;
+        if write && !b.is_output {
+            return Err(self.error("write to read-only input"));
+        }
+        Ok(b)
+    }
+    fn shared(&self, id: VariableId) -> Result<ElemType> {
+        self.ir
+            .shared_allocations
+            .iter()
+            .find(|(i, _, _)| *i == id)
+            .map(|(_, _, t)| *t)
+            .ok_or_else(|| self.error("unknown shared allocation"))
+    }
+    fn scope(&mut self, scope: &Scope, depth: usize) -> Result<()> {
+        if depth > 64 {
+            return Err(self.error("scope nesting exceeds 64"));
+        }
+        for (index, inst) in scope.instructions.iter().enumerate() {
+            self.instruction(inst, depth)
+                .map_err(|e| self.error(format!("operation {index} at depth {depth}: {e}")))?;
+        }
+        Ok(())
+    }
+    fn instruction(&mut self, inst: &Instruction, depth: usize) -> Result<()> {
+        match inst {
+            Instruction::Assign { dest, src } => {
+                let x = self.value(src)?;
+                let d = self.dest(dest)?;
+                writeln!(self.source, "{d} = {x};").unwrap();
+            }
+            Instruction::LoadGlobal {
+                dest,
+                tensor_id,
+                offset,
+            } => {
+                let b = self.buffer(*tensor_id, false)?;
+                if dest.elem_type != b.elem_type || offset.elem_type != ElemType::U32 {
+                    return Err(self.error("invalid load types"));
+                }
+                let x = self.value(offset)?;
+                let d = self.dest(dest)?;
+                writeln!(self.source, "{d} = b{}[{x}];", tensor_id.0).unwrap();
+            }
+            Instruction::StoreGlobal {
+                tensor_id,
+                offset,
+                value,
+            } => {
+                let b = self.buffer(*tensor_id, true)?;
+                if value.elem_type != b.elem_type || offset.elem_type != ElemType::U32 {
+                    return Err(self.error("invalid store types"));
+                }
+                let x = self.value(offset)?;
+                let v = self.value(value)?;
+                writeln!(self.source, "b{}[{x}] = {v};", tensor_id.0).unwrap();
+            }
+            Instruction::LoadShared {
+                dest,
+                shared_id,
+                offset,
+            } => {
+                if dest.elem_type != self.shared(*shared_id)? || offset.elem_type != ElemType::U32 {
+                    return Err(self.error("invalid shared load"));
+                }
+                let x = self.value(offset)?;
+                let d = self.dest(dest)?;
+                writeln!(self.source, "{d} = s{}[{x}];", shared_id.0).unwrap();
+            }
+            Instruction::StoreShared {
+                shared_id,
+                offset,
+                value,
+            } => {
+                if value.elem_type != self.shared(*shared_id)? || offset.elem_type != ElemType::U32
+                {
+                    return Err(self.error("invalid shared store"));
+                }
+                let x = self.value(offset)?;
+                let v = self.value(value)?;
+                writeln!(self.source, "s{}[{x}] = {v};", shared_id.0).unwrap();
+            }
+            Instruction::BinaryOp { op, dest, lhs, rhs } => {
+                if lhs.elem_type != rhs.elem_type {
+                    return Err(self.error("mixed operand types"));
+                }
+                let a = self.value(lhs)?;
+                let b = self.value(rhs)?;
+                let d = self.dest(dest)?;
+                writeln!(self.source, "{d} = ({a} {op} {b});").unwrap();
+            }
+            Instruction::UnaryOp { op, dest, src } => {
+                let x = self.value(src)?;
+                let d = self.dest(dest)?;
+                let expression = match op {
+                    UnaryOperator::Neg => format!("(-{x})"),
+                    UnaryOperator::Rsqrt => format!("inverseSqrt({x})"),
+                    _ => format!("{op}({x})"),
+                };
+                writeln!(self.source, "{d} = {expression};").unwrap();
+            }
+            Instruction::Fma { dest, a, b, c } => {
+                let a = self.value(a)?;
+                let b = self.value(b)?;
+                let c = self.value(c)?;
+                let d = self.dest(dest)?;
+                writeln!(self.source, "{d} = fma({a},{b},{c});").unwrap();
+            }
+            Instruction::Branch {
+                condition,
+                then_scope,
+                else_scope,
+            } => {
+                let c = self.value(condition)?;
+                let before = self.defined.clone();
+                writeln!(self.source, "if ({c}) {{").unwrap();
+                self.scope(then_scope, depth + 1)?;
+                self.defined = before.clone();
+                if let Some(s) = else_scope {
+                    self.source.push_str("} else {\n");
+                    self.scope(s, depth + 1)?;
+                }
+                self.source.push_str("}\n");
+                self.defined = before;
+            }
+            Instruction::Loop {
+                iter_var,
+                start,
+                end,
+                step,
+                body,
+            } => {
+                if *step != 1 || iter_var.elem_type != ElemType::U32 {
+                    return Err(self.error("only unit-stride U32 loops are supported"));
+                }
+                let a = self.value(start)?;
+                let b = self.value(end)?;
+                let before = self.defined.clone();
+                let i = self.dest(iter_var)?;
+                writeln!(self.source, "for ({i} = {a}; {i} < {b}; {i} += {step}u) {{").unwrap();
+                self.scope(body, depth + 1)?;
+                self.source.push_str("}\n");
+                self.defined = before;
+            }
+            Instruction::Barrier(BarrierKind::WorkgroupSync) if depth == 0 => {
+                self.source.push_str("workgroupBarrier();\n")
+            }
+            Instruction::Return if depth == 0 => self.source.push_str("return;\n"),
+            _ => return Err(self.error("unsupported operation")),
+        }
+        Ok(())
+    }
+}
+
+pub fn compile(ir: &KernelIR) -> Result<CompiledWgsl> {
+    let mut e = Emitter {
+        ir,
+        source: String::new(),
+        locals: BTreeMap::new(),
+        defined: HashSet::new(),
+        bindings: BTreeMap::new(),
+    };
+    if ir.local_workgroup_size.contains(&0) {
+        return Err(e.error("zero workgroup dimension"));
+    }
+    let mut header = String::new();
+    let mut seen = HashSet::new();
+    for (i, b) in ir.inputs.iter().chain(&ir.outputs).enumerate() {
+        if b.binding != i as u32
+            || !seen.insert(b.id.0)
+            || b.vector_width != VectorWidth::Scalar
+            || b.elem_type == ElemType::Bool
+            || b.is_output != (i >= ir.inputs.len())
+        {
+            return Err(e.error("invalid binding layout"));
+        }
+        let ty = e.ty(b.elem_type)?;
+        writeln!(
+            header,
+            "@group(0) @binding({i}) var<storage, {}> b{}: array<{ty}>;",
+            if b.is_output { "read_write" } else { "read" },
+            b.id.0
+        )
+        .unwrap();
+        e.bindings.insert(b.id.0, b);
+    }
+    let mut shared_bytes = 0;
+    for (id, n, t) in &ir.shared_allocations {
+        if *n == 0 || !seen.insert(id.0) {
+            return Err(e.error("invalid shared allocation"));
+        }
+        let ty = e.ty(*t)?;
+        shared_bytes = usize::checked_add(
+            shared_bytes,
+            n.checked_mul(t.size_bytes())
+                .ok_or_else(|| e.error("shared size overflow"))?,
+        )
+        .ok_or_else(|| e.error("shared size overflow"))?;
+        writeln!(header, "var<workgroup> s{}: array<{ty},{n}>;", id.0).unwrap();
+    }
+    e.scope(&ir.body, 0)?;
+    let [x, y, z] = ir.local_workgroup_size;
+    writeln!(header,"@compute @workgroup_size({x},{y},{z}) fn main(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(local_invocation_id) lid:vec3<u32>, @builtin(workgroup_id) wid:vec3<u32>, @builtin(num_workgroups) nwg:vec3<u32>) {{").unwrap();
+    for (id, t) in &e.locals {
+        if seen.contains(id) {
+            return Err(e.error("local aliases a buffer"));
+        }
+        writeln!(header, "var v{id}: {};", e.ty(*t)?).unwrap();
+    }
+    header.push_str(&e.source);
+    header.push_str("}\n");
+    let module = naga::front::wgsl::parse_str(&header)
+        .map_err(|err| e.error(err.emit_to_string(&header)))?;
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .map_err(|err| e.error(err.to_string()))?;
+    let hash = format!("{:x}", Sha256::digest(format!("zigma-wgsl-v1:{header}")));
+    Ok(CompiledWgsl {
+        source: header,
+        hash,
+        workgroup_size: ir.local_workgroup_size,
+        inputs: ir.inputs.len(),
+        outputs: ir.outputs.len(),
+        shared_bytes,
+    })
+}
+
+/// Returned only after synchronization and successful output readback.
+#[derive(Debug)]
+pub struct Execution {
+    pub outputs: Vec<Vec<u8>>,
+    pub kernel_hash: String,
+    pub elapsed: std::time::Duration,
+}
+impl CompiledWgsl {
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+    pub fn workgroup_size(&self) -> [u32; 3] {
+        self.workgroup_size
+    }
+    pub fn input_count(&self) -> usize {
+        self.inputs
+    }
+    pub fn output_count(&self) -> usize {
+        self.outputs
+    }
+    pub fn shared_bytes(&self) -> usize {
+        self.shared_bytes
+    }
+    pub async fn execute(
+        &self,
+        engine: &crate::compute::WgpuEngine,
+        inputs: &[Vec<u8>],
+        output_elements: &[usize],
+        grid: [u32; 3],
+    ) -> Result<Execution> {
+        use wgpu::util::DeviceExt;
+        let fail = |s: &str| CompileError::Execution(s.into());
+        let limits = engine.device.limits();
+        if inputs.len() != self.inputs
+            || output_elements.len() != self.outputs
+            || grid.contains(&0)
+            || grid
+                .iter()
+                .any(|&n| n > limits.max_compute_workgroups_per_dimension)
+            || self.workgroup_size[0] > limits.max_compute_workgroup_size_x
+            || self.workgroup_size[1] > limits.max_compute_workgroup_size_y
+            || self.workgroup_size[2] > limits.max_compute_workgroup_size_z
+            || self
+                .workgroup_size
+                .iter()
+                .map(|&v| v as u64)
+                .product::<u64>()
+                > limits.max_compute_invocations_per_workgroup as u64
+            || self.shared_bytes > limits.max_compute_workgroup_storage_size as usize
+            || self.inputs + self.outputs > limits.max_storage_buffers_per_shader_stage as usize
+        {
+            return Err(fail(
+                "invalid binding count, grid, or device resource limits",
+            ));
+        }
+        let output_sizes: Vec<_> = output_elements
+            .iter()
+            .map(|&n| n.checked_mul(4).ok_or_else(|| fail("buffer size overflow")))
+            .collect::<Result<_>>()?;
+        if inputs
+            .iter()
+            .map(Vec::len)
+            .chain(output_sizes.iter().copied())
+            .any(|n| n == 0 || n % 4 != 0 || n as u64 > limits.max_storage_buffer_binding_size)
+        {
+            return Err(fail("invalid buffer size"));
+        }
+        let started = std::time::Instant::now();
+        let cache_key = format!(
+            "{}:{}:{}",
+            self.hash, engine.adapter_info.name, engine.adapter_info.backend
+        );
+        let cached = engine
+            .custom_pipelines
+            .lock()
+            .map_err(|_| fail("pipeline cache poisoned"))?
+            .get(&cache_key)
+            .cloned();
+        let pipeline = if let Some(p) = cached {
+            p
+        } else {
+            let errors = engine
+                .device
+                .push_error_scope(wgpu::ErrorFilter::Validation);
+            let shader = engine
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("Zigma generated WGSL"),
+                    source: wgpu::ShaderSource::Wgsl(self.source.clone().into()),
+                });
+            let pipeline = std::sync::Arc::new(engine.device.create_compute_pipeline(
+                &wgpu::ComputePipelineDescriptor {
+                    label: Some("Zigma custom kernel"),
+                    layout: None,
+                    module: &shader,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                },
+            ));
+            if let Some(err) = errors.pop().await {
+                return Err(CompileError::Execution(err.to_string()));
+            }
+            engine
+                .custom_pipelines
+                .lock()
+                .map_err(|_| fail("pipeline cache poisoned"))?
+                .insert(cache_key, pipeline.clone());
+            pipeline
+        };
+        let mut buffers: Vec<_> = inputs
+            .iter()
+            .map(|data| {
+                engine
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("custom input"),
+                        contents: data,
+                        usage: wgpu::BufferUsages::STORAGE,
+                    })
+            })
+            .collect();
+        for &n in &output_sizes {
+            buffers.push(engine.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("custom output"),
+                size: n as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+        }
+        let entries: Vec<_> = buffers
+            .iter()
+            .enumerate()
+            .map(|(i, b)| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: b.as_entire_binding(),
+            })
+            .collect();
+        let group = engine.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("custom bindings"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let mut encoder = engine.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("custom dispatch"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(grid[0], grid[1], grid[2]);
+        }
+        let stages: Vec<_> = output_sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                let staging = engine.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("custom readback"),
+                    size: n as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_buffer_to_buffer(&buffers[self.inputs + i], 0, &staging, 0, n as u64);
+                staging
+            })
+            .collect();
+        engine.queue.submit(Some(encoder.finish()));
+        let mut outputs = Vec::new();
+        for staging in stages {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            engine
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| CompileError::Execution(e.to_string()))?;
+            rx.await
+                .map_err(|e| CompileError::Execution(e.to_string()))?
+                .map_err(|e| CompileError::Execution(e.to_string()))?;
+            {
+                let data = staging
+                    .slice(..)
+                    .get_mapped_range()
+                    .map_err(|e| CompileError::Execution(format!("{e:?}")))?;
+                outputs.push(data.to_vec());
+            }
+            staging.unmap();
+        }
+        Ok(Execution {
+            outputs,
+            kernel_hash: self.hash.clone(),
+            elapsed: started.elapsed(),
+        })
+    }
+}

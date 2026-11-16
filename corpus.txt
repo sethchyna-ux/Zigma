@@ -1,0 +1,8 @@
+In the beginning, Zigma was engineered as an autonomous native execution engine and distributed machine learning system.
+Systems software requires mechanical sympathy: memory layout, cache locality, direct hardware control, and zero-cost abstractions.
+The cluster bridges Apple Silicon Metal on macOS with NVIDIA CUDA Tensor Cores on Arch Linux using high-throughput HTTP/2 gRPC pipelines.
+Transformer architecture leverages Pre-RMSNorm normalization, Rotary Position Embeddings (RoPE), SwiGLU feed-forward networks, and Causal Attention.
+Model weights, optimizer moments, and dataset byte cursors are preserved into immutable snapshot checkpoints.
+When training is paused, the training state is committed safely to disk and can be resumed with bitwise reproducibility.
+Heterogeneous compute clusters allow distributed pipeline parallelism across operating system boundaries without proprietary lock-in.
+
