@@ -344,14 +344,28 @@ impl eframe::App for ZirconApp {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("Zircon / Zigma");
                 ui.separator();
-                status_dot(ui, adapter_ok, adapter_err);
+                let adapter_color = if adapter_ok {
+                    egui::Color32::from_rgb(46, 204, 113)
+                } else if adapter_err {
+                    egui::Color32::from_rgb(230, 145, 56)
+                } else {
+                    egui::Color32::from_rgb(130, 135, 145)
+                };
+                status_dot(ui, adapter_color, false);
                 ui.label(format!("Adapter: {}", self.state.hardware));
                 if ui.button("Refresh hardware").clicked() {
                     self.state.probe_in_flight = true;
                     self.bridge.send(BridgeCommand::ProbeHardware);
                 }
                 ui.separator();
-                status_dot(ui, worker_ok, worker_err);
+                let worker_color = if worker_ok {
+                    egui::Color32::from_rgb(46, 204, 113)
+                } else if worker_err {
+                    egui::Color32::from_rgb(230, 145, 56)
+                } else {
+                    egui::Color32::from_rgb(130, 135, 145)
+                };
+                status_dot(ui, worker_color, self.state.training_running);
                 ui.label(format!("Worker: {}", self.state.worker_status));
                 ui.label(format!("Snapshot: {}", self.state.worker_snapshot_status));
                 if ui
@@ -377,11 +391,12 @@ impl eframe::App for ZirconApp {
                     .iter()
                     .filter(|run| run.is_alive)
                     .count();
-                status_dot(
-                    ui,
-                    alive_count > 0 || self.state.attached_process.is_some(),
-                    false,
-                );
+                let session_color = if alive_count > 0 || self.state.attached_process.is_some() {
+                    egui::Color32::from_rgb(46, 204, 113)
+                } else {
+                    egui::Color32::from_rgb(130, 135, 145)
+                };
+                status_dot(ui, session_color, alive_count > 0);
                 let badge_color = if alive_count > 0 {
                     egui::Color32::from_rgb(80, 200, 120)
                 } else {
@@ -566,15 +581,14 @@ impl eframe::App for ZirconApp {
     }
 }
 
-fn status_dot(ui: &mut egui::Ui, is_active: bool, is_error: bool) {
-    let color = if is_active {
-        egui::Color32::from_rgb(60, 210, 110)
-    } else if is_error {
-        egui::Color32::from_rgb(235, 160, 50)
-    } else {
-        egui::Color32::from_rgb(130, 135, 145)
-    };
-    ui.label(egui::RichText::new("●").color(color));
+pub fn status_dot(ui: &mut egui::Ui, color: egui::Color32, pulse_ring: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 14.0), egui::Sense::hover());
+    let center = rect.center();
+    if pulse_ring {
+        let ring_color = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 55);
+        ui.painter().circle_filled(center, 6.0, ring_color);
+    }
+    ui.painter().circle_filled(center, 3.8, color);
 }
 
 fn parse_loss(line: &str) -> Option<(usize, f32)> {

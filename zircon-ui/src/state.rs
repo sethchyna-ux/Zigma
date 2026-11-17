@@ -101,6 +101,8 @@ pub struct PersistedWorkspaceState {
     pub tensor_split: String,
     pub ema_alpha: f32,
     pub plot_log_y: bool,
+    #[serde(default)]
+    pub lock_x_to_max_steps: bool,
     pub circuit_breaker_enabled: bool,
     pub preflight_security_gate: bool,
 }
@@ -126,6 +128,7 @@ impl Default for PersistedWorkspaceState {
             tensor_split: "1,1".into(),
             ema_alpha: 0.6,
             plot_log_y: false,
+            lock_x_to_max_steps: false,
             circuit_breaker_enabled: true,
             preflight_security_gate: false,
         }
@@ -278,6 +281,7 @@ pub struct UiState {
     pub rolling_tok_per_sec: VecDeque<f64>,
     pub ema_alpha: f32,
     pub plot_log_y: bool,
+    pub lock_x_to_max_steps: bool,
     pub lttb_max_points: usize,
     pub circuit_breaker_enabled: bool,
     pub circuit_breaker_triggered: Option<String>,
@@ -376,6 +380,7 @@ impl Default for UiState {
             rolling_tok_per_sec: VecDeque::with_capacity(50),
             ema_alpha: 0.6,
             plot_log_y: false,
+            lock_x_to_max_steps: false,
             lttb_max_points: 500,
             circuit_breaker_enabled: true,
             circuit_breaker_triggered: None,
@@ -479,6 +484,7 @@ impl UiState {
         }
         self.ema_alpha = persisted.ema_alpha.clamp(0.0, 0.99);
         self.plot_log_y = persisted.plot_log_y;
+        self.lock_x_to_max_steps = persisted.lock_x_to_max_steps;
         self.circuit_breaker_enabled = persisted.circuit_breaker_enabled;
         self.preflight_security_gate = persisted.preflight_security_gate;
     }
@@ -495,6 +501,7 @@ impl UiState {
             tensor_split: self.training.tensor_split.clone(),
             ema_alpha: self.ema_alpha,
             plot_log_y: self.plot_log_y,
+            lock_x_to_max_steps: self.lock_x_to_max_steps,
             circuit_breaker_enabled: self.circuit_breaker_enabled,
             preflight_security_gate: self.preflight_security_gate,
         }
@@ -521,11 +528,28 @@ impl UiState {
     }
 
     pub fn rolling_avg_tok_per_sec(&self) -> f64 {
-        if self.rolling_tok_per_sec.is_empty() {
-            return self.tokens_per_second;
+        // Drop the very first warmup step of the session (shader compile / initial RPC handshake)
+        // when multiple samples are available, and compute over a 20-step rolling window.
+        let steady_samples: Vec<f64> = self
+            .rolling_tok_per_sec
+            .iter()
+            .skip(if self.rolling_tok_per_sec.len() > 1 {
+                1
+            } else {
+                0
+            })
+            .rev()
+            .take(20)
+            .copied()
+            .filter(|&tps| tps > 0.0 && tps.is_finite())
+            .collect();
+
+        if !steady_samples.is_empty() {
+            let sum: f64 = steady_samples.iter().sum();
+            sum / steady_samples.len() as f64
+        } else {
+            self.tokens_per_second
         }
-        let sum: f64 = self.rolling_tok_per_sec.iter().sum();
-        sum / self.rolling_tok_per_sec.len() as f64
     }
 
     /// Parses a full CLI command string and populates `TrainingForm` and related fields.
@@ -1007,7 +1031,8 @@ mod tests {
     #[test]
     fn hydrates_split_mode_and_stage_split_layer() {
         let mut state = UiState::default();
-        let cmd = r#"zigma-cli --train --split-mode layer --stage-split-layer 4 --tensor-split 3,1"#;
+        let cmd =
+            r#"zigma-cli --train --split-mode layer --stage-split-layer 4 --tensor-split 3,1"#;
         let parsed = state.hydrate_from_command_str(cmd).expect("parse split");
         assert!(parsed >= 3);
         assert_eq!(state.training.split_mode, "layer");
@@ -1073,5 +1098,18 @@ mod tests {
 
         let mut nan_state = UiState::default();
         assert!(nan_state.check_circuit_breaker(1, f32::NAN).is_some());
+    }
+
+    #[test]
+    fn rolling_avg_skips_initial_warmup_step_outlier() {
+        let mut state = UiState::default();
+        state.record_tok_per_sec(44.0); // Warmup step outlier (shader compile + handshake)
+        assert_eq!(state.rolling_avg_tok_per_sec(), 44.0); // Single sample fallback
+
+        state.record_tok_per_sec(600.0);
+        state.record_tok_per_sec(610.0);
+        state.record_tok_per_sec(590.0);
+        // Should drop the 44.0 and average 600, 610, 590 = 600.0
+        assert_eq!(state.rolling_avg_tok_per_sec(), 600.0);
     }
 }

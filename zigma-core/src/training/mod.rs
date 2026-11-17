@@ -12,9 +12,10 @@ pub mod trainer;
 pub use checkpoint::{CheckpointManager, TrainingCheckpoint};
 pub use dataset::{BinaryTokenStream, FileTokenStream, SyntheticTokenDataset, TokenStream};
 pub use distributed::{
-    DistributedCoordinatorClient, DistributedError, DistributedStageWorker,
-    DistributedTrainingServiceServer, DistributedTrainingSpec, DistributedTrainingWorkerService,
-    NodeHardwareProfile, TrainingNodeRole,
+    pack_f32_to_bf16_bytes, unpack_bf16_bytes_to_f32, DistributedCoordinatorClient,
+    DistributedError, DistributedStageWorker, DistributedTrainingServiceServer,
+    DistributedTrainingSpec, DistributedTrainingWorkerService, NodeHardwareProfile,
+    TrainingNodeRole,
 };
 pub use generator::{GenerationConfig, TextGenerator};
 pub use kv_cache::{LayerKvCache, ModelKvCache};

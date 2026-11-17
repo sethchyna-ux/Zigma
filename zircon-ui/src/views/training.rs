@@ -462,14 +462,17 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         let can_launch = !state.training_running && state.attached_process.is_none();
         if ui
             .add_enabled(can_launch, egui::Button::new("▶ Start new run"))
+            .on_hover_text("Starts a fresh run from step 0 (ignores and clears Exact resume path)")
             .clicked()
         {
+            state.training.resume.clear();
+            state.training.warm_start.clear();
             start_training(state, bridge, false, false);
         }
         if ui
             .add_enabled(
                 can_launch && !state.training.resume.trim().is_empty(),
-                egui::Button::new("⏯ Exact resume"),
+                egui::Button::new("↻ Exact resume"),
             )
             .clicked()
         {
@@ -478,7 +481,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         if ui
             .add_enabled(
                 can_launch && !state.training.warm_start.trim().is_empty(),
-                egui::Button::new("🔥 Warm start"),
+                egui::Button::new("⚡ Warm start"),
             )
             .clicked()
         {
@@ -596,6 +599,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             state.ema_alpha = (state.ema_alpha + 0.05).min(0.99);
         }
         ui.checkbox(&mut state.plot_log_y, "Log10 Y-axis");
+        ui.checkbox(&mut state.lock_x_to_max_steps, "Full step horizon");
         ui.label(
             RichText::new(format!(
                 "Points: {} raw (LTTB cap {})",
@@ -625,14 +629,34 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         state.lttb_max_points,
     ));
 
+    let min_observed_step = state
+        .loss_points
+        .first()
+        .map(|p| p[0])
+        .unwrap_or(0.0);
+    let max_observed_step = state
+        .loss_points
+        .last()
+        .map(|p| p[0])
+        .unwrap_or(100.0);
+
+    let x_max = if state.lock_x_to_max_steps {
+        total_steps.max(100) as f64
+    } else {
+        (max_observed_step * 1.15).max(min_observed_step + 100.0)
+    };
+
     let plot_height = (ui.available_height() - 28.0).max(180.0);
     Plot::new("training_loss_plot")
         .height(plot_height)
         .legend(Legend::default().position(Corner::RightTop))
-        .include_x(0.0)
-        .include_x(total_steps.max(10) as f64)
+        .include_x(min_observed_step)
+        .include_x(x_max)
         .include_y(0.0)
         .include_y(if state.plot_log_y { 1.0 } else { 4.0 })
+        .set_margin_fraction(egui::vec2(0.01, 0.08))
+        .allow_zoom(true)
+        .allow_drag(true)
         .x_axis_label("Step")
         .y_axis_label(if state.plot_log_y {
             "log10(Loss)"
@@ -702,10 +726,15 @@ fn format_eta(seconds: f64) -> String {
         return "--:--:--".into();
     }
     let total = seconds.round() as u64;
-    let hrs = total / 3600;
+    let days = total / 86_400;
+    let hrs = (total % 86_400) / 3600;
     let mins = (total % 3600) / 60;
     let secs = total % 60;
-    format!("{hrs:02}:{mins:02}:{secs:02}")
+    if days > 0 {
+        format!("{days}d {hrs:02}h {mins:02}m")
+    } else {
+        format!("{hrs:02}:{mins:02}:{secs:02}")
+    }
 }
 
 fn config_from_form(form: &crate::state::TrainingForm) -> Result<TransformerConfig, String> {
@@ -796,4 +825,18 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
         launch: Box::new(launch),
         preflight_gate: state.preflight_security_gate,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_eta;
+
+    #[test]
+    fn formats_eta_sub_day_and_multi_day() {
+        assert_eq!(format_eta(45.0), "00:00:45");
+        assert_eq!(format_eta(3665.0), "01:01:05");
+        assert_eq!(format_eta(90000.0), "1d 01h 00m"); // 25 hours
+        assert_eq!(format_eta(86400.0 * 12.0 + 3600.0 * 2.0 + 60.0 * 14.0), "12d 02h 14m");
+        assert_eq!(format_eta(-1.0), "--:--:--");
+    }
 }

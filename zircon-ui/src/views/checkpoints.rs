@@ -227,7 +227,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 state.compare_checkpoint =
                                     if is_diff_b { None } else { Some(index) };
                             }
-                            if ui.small_button("⏯ Resume in Studio").clicked() {
+                            if ui.small_button("↻ Resume in Studio").clicked() {
                                 handoff_resume_in_studio(state, &checkpoint);
                             }
                             if ui.small_button("🧪 Open in Inference").clicked() {
