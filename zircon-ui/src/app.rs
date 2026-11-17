@@ -8,6 +8,7 @@ pub struct ZirconApp {
     pub state: UiState,
     pub bridge: Bridge,
     pub selected_discovered_run_idx: usize,
+    pub logo_texture: Option<egui::TextureHandle>,
 }
 
 impl ZirconApp {
@@ -28,6 +29,7 @@ impl ZirconApp {
             state,
             bridge,
             selected_discovered_run_idx: 0,
+            logo_texture: None,
         }
     }
 
@@ -61,7 +63,15 @@ impl ZirconApp {
         for event in self.bridge.drain() {
             match event {
                 UiEvent::Hardware(value) => self.state.hardware = value,
-                UiEvent::Worker(value) => self.state.worker_status = value,
+                UiEvent::Worker(value) => {
+                    self.state.worker_status = value;
+                    if self.state.training.worker.trim().is_empty()
+                        && !self.state.worker_endpoint.trim().is_empty()
+                    {
+                        self.state.training.worker = self.state.worker_endpoint.clone();
+                        self.state.training.distributed = true;
+                    }
+                }
                 UiEvent::ProbeFinished => self.state.probe_in_flight = false,
                 UiEvent::ExternalRunsUpdated(runs) => {
                     self.state.discovered_cli_runs = runs;
@@ -303,6 +313,19 @@ impl eframe::App for ZirconApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_events();
 
+        if self.logo_texture.is_none() {
+            if let Ok(img) = image::load_from_memory(include_bytes!("../assets/zigma_logo.png")) {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                    [w as usize, h as usize],
+                    &rgba.into_raw(),
+                );
+                self.logo_texture =
+                    Some(ctx.load_texture("zigma_logo", color_image, egui::TextureOptions::LINEAR));
+            }
+        }
+
         let is_active = self.state.training_running
             || self.state.attached_process.is_some()
             || self.state.inference_running
@@ -450,6 +473,12 @@ impl eframe::App for ZirconApp {
         egui::SidePanel::left("navigation")
             .resizable(false)
             .show(ctx, |ui| {
+                if let Some(ref logo) = self.logo_texture {
+                    ui.add_space(4.0);
+                    ui.add(egui::Image::new(logo).max_width(155.0));
+                    ui.add_space(6.0);
+                    ui.separator();
+                }
                 ui.heading("Surfaces");
                 ui.selectable_value(&mut self.state.view, View::Training, "Training studio");
                 ui.selectable_value(&mut self.state.view, View::Checkpoints, "Checkpoints");

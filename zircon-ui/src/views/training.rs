@@ -202,12 +202,23 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             ui.end_row();
 
             ui.label("Worker endpoint");
-            ui.add_enabled(
-                state.training.distributed,
-                TextEdit::singleline(&mut state.training.worker)
-                    .desired_width(345.0)
-                    .hint_text("http://10.77.0.2:50052"),
-            );
+            ui.horizontal(|ui| {
+                let response = ui.add(
+                    TextEdit::singleline(&mut state.training.worker)
+                        .desired_width(260.0)
+                        .hint_text("http://10.77.0.2:50052"),
+                );
+                if response.changed() && !state.training.worker.trim().is_empty() {
+                    state.training.distributed = true;
+                }
+                if !state.worker_endpoint.trim().is_empty()
+                    && state.training.worker.trim() != state.worker_endpoint.trim()
+                    && ui.button("Use probed").clicked()
+                {
+                    state.training.worker = state.worker_endpoint.trim().to_string();
+                    state.training.distributed = true;
+                }
+            });
 
             ui.label("Tokenizer JSON");
             path_with_browse(

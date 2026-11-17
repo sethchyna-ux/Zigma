@@ -11441,7 +11441,9 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui_plot",
+ "image",
  "libc",
+ "memchr",
  "pollster",
  "rfd",
  "serde",

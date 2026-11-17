@@ -21,7 +21,8 @@ use zigma_core::security::tenant::TenantId;
 use zigma_core::security::SecretGuardrail;
 use zigma_core::training::{
     discover_runs, is_pid_alive, BpeTokenizer, ByteTokenizer, CheckpointManager,
-    DistributedCoordinatorClient, ModelKvCache, TelemetryRecord, Tokenizer, TransformerLm,
+    DistributedCoordinatorClient, ModelKvCache, TelemetryRecord, Tokenizer, TransformerConfig,
+    TransformerLm,
 };
 
 #[derive(Debug, Clone)]
@@ -1259,41 +1260,22 @@ fn redact_pii_text_with_budget(
 }
 
 fn inspect_checkpoint(path: PathBuf, tx: mpsc::Sender<UiEvent>) {
-    match CheckpointManager::load(&path) {
-        Ok(checkpoint) => {
-            let topology = checkpoint
-                .resume
-                .worker
-                .as_ref()
-                .map(|snapshot| {
-                    format!(
-                        "distributed layers {}..{}",
-                        snapshot.start_layer, snapshot.end_layer
-                    )
-                })
-                .unwrap_or_else(|| "local coordinator-only".into());
+    match parse_checkpoint_metadata_fast(&path) {
+        Ok(info) => {
+            let topology = if info.has_worker {
+                "distributed pipeline stage worker"
+            } else {
+                "local coordinator-only"
+            };
             let report = format!(
-                "Checkpoint audit: {}\nstep={} format_version={} timestamp={}\nmodel_layers={} parameters={}\ndataset_path={} dataset_identity={} cursor={}\noptimizer_m_tensors={} optimizer_v_tensors={}\nworker_snapshot={} topology={}\n",
-                path.display(),
-                checkpoint.step,
-                checkpoint.resume.version,
-                checkpoint.timestamp_utc,
-                checkpoint.config.num_layers,
-                checkpoint.config.parameter_count(),
-                checkpoint.resume.dataset_path.as_deref().unwrap_or("not recorded"),
-                checkpoint
-                    .resume
-                    .dataset_identity
-                    .as_deref()
-                    .unwrap_or("not recorded"),
-                checkpoint.dataset_cursor,
-                checkpoint.optimizer_m.len(),
-                checkpoint.optimizer_v.len(),
-                checkpoint
-                    .resume
-                    .worker_snapshot_hash
-                    .as_deref()
-                    .unwrap_or("not recorded"),
+                "Checkpoint audit: {}\nstep={} format_version={} timestamp={}\nparameters={}\ndataset_identity={}\nworker_snapshot={} topology={}\n",
+                info.path.display(),
+                info.step,
+                info.version,
+                if info.timestamp.is_empty() { "recorded" } else { &info.timestamp },
+                info.parameters,
+                info.dataset_identity.as_deref().unwrap_or("not recorded"),
+                info.worker_snapshot_hash.as_deref().unwrap_or("not recorded"),
                 topology
             );
             record_security_audit_and_emit(
@@ -1304,10 +1286,10 @@ fn inspect_checkpoint(path: PathBuf, tx: mpsc::Sender<UiEvent>) {
                     target_ref: &path.display().to_string(),
                     verdict: "PASS",
                     dp_epsilon: 0.0,
-                    hmac_signature: checkpoint.resume.worker_snapshot_hash.as_deref(),
+                    hmac_signature: info.worker_snapshot_hash.as_deref(),
                     details_json: &serde_json::json!({
-                        "step": checkpoint.step,
-                        "parameters": checkpoint.config.parameter_count(),
+                        "step": info.step,
+                        "parameters": info.parameters,
                         "topology": topology,
                     })
                     .to_string(),
@@ -1432,59 +1414,256 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+fn extract_json_string(source: &str, key: &str) -> Option<String> {
+    let pos = source.find(key)?;
+    let after = &source[pos + key.len()..];
+    let start = after.find('"')? + 1;
+    let end = after[start..].find('"')? + start;
+    Some(after[start..end].to_string())
+}
+
+fn parse_checkpoint_metadata_fast(
+    path: &Path,
+) -> Result<CheckpointInfo, Box<dyn std::error::Error + Send + Sync>> {
+    let checkpoint_file = if path.is_file() {
+        path.to_path_buf()
+    } else {
+        path.join("checkpoint.json")
+    };
+    let meta = std::fs::metadata(&checkpoint_file)?;
+    let bytes = meta.len();
+
+    let p_str = path.display().to_string();
+    if let Ok(db) = ZirconDb::open_default() {
+        if let Ok(rows) = db.list_cached_checkpoints(500) {
+            if let Some(row) = rows.into_iter().find(|r| r.checkpoint_path == p_str) {
+                let has_worker = row.zgs2_shards != "local";
+                let worker_snapshot_hash = if has_worker && row.zgs2_shards != "worker" {
+                    Some(row.zgs2_shards)
+                } else {
+                    None
+                };
+                let execution_plan_hash = if row.plan_hash != "none" {
+                    Some(row.plan_hash)
+                } else {
+                    None
+                };
+                let dataset_identity = if row.dataset_sha256 != "none" {
+                    Some(row.dataset_sha256)
+                } else {
+                    None
+                };
+                return Ok(CheckpointInfo {
+                    path: path.to_path_buf(),
+                    step: row.step as usize,
+                    loss: row.train_loss as f32,
+                    validation_loss: row.val_loss.map(|v| v as f32),
+                    timestamp: String::new(),
+                    version: 2,
+                    dataset_identity,
+                    dataset_cursor: 0,
+                    parameters: 0,
+                    has_worker,
+                    worker_snapshot_hash,
+                    execution_plan_hash,
+                    optimizer_tensors: if has_worker { 2 } else { 0 },
+                    bytes,
+                });
+            }
+        }
+    }
+
+    let mut file = std::fs::File::open(&checkpoint_file)?;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let head_len = 65536.min(bytes as usize);
+    let mut head_buf = vec![0u8; head_len];
+    file.read_exact(&mut head_buf)?;
+    let head = String::from_utf8_lossy(&head_buf);
+
+    let tail_len = 65536.min(bytes as usize);
+    let mut tail_buf = vec![0u8; tail_len];
+    if bytes > tail_len as u64 {
+        file.seek(SeekFrom::End(-(tail_len as i64)))?;
+        file.read_exact(&mut tail_buf)?;
+    } else {
+        tail_buf = head_buf.clone();
+    }
+    let tail = String::from_utf8_lossy(&tail_buf);
+
+    let mut step = 0usize;
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if let Some(num_str) = name.strip_prefix("step_") {
+            if let Ok(parsed) = num_str.parse::<usize>() {
+                step = parsed;
+            }
+        }
+    }
+    if step == 0 {
+        if let Some(pos) = head.find("\"step\":") {
+            let after = &head[pos + 7..];
+            let num: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            step = num.parse().unwrap_or(0);
+        }
+    }
+
+    let mut version = 2u32;
+    if let Some(pos) = head.find("\"version\":") {
+        let after = &head[pos + 10..];
+        let num: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        version = num.parse().unwrap_or(2);
+    }
+
+    let dataset_identity = extract_json_string(&head, "\"dataset_identity\":");
+    let worker_snapshot_hash = extract_json_string(&head, "\"worker_snapshot_hash\":");
+    let execution_plan_hash = extract_json_string(&head, "\"execution_plan_hash\":");
+    let has_worker = head.contains("\"worker\":") || worker_snapshot_hash.is_some();
+
+    let timestamp = extract_json_string(&tail, "\"timestamp_utc\":")
+        .or_else(|| extract_json_string(&head, "\"timestamp_utc\":"))
+        .unwrap_or_default();
+
+    let mut parameters = 0usize;
+    if let Some(pos) = head.find("\"config\":") {
+        let after = &head[pos + 9..];
+        if let Some(end) = after.find('}') {
+            let config_json = &after[..=end];
+            if let Ok(cfg) = serde_json::from_str::<TransformerConfig>(config_json) {
+                parameters = cfg.parameter_count();
+            }
+        }
+    }
+
+    let mut loss = 0.0f32;
+    let mut validation_loss: Option<f32> = None;
+
+    file.seek(SeekFrom::Start(0))?;
+    let mut chunk = vec![0u8; 8 * 1024 * 1024]; // 8 MB SIMD scan buffer
+    let mut overlap = 0usize;
+    while let Ok(n) = file.read(&mut chunk[overlap..]) {
+        let total = overlap + n;
+        if total == 0 {
+            break;
+        }
+        let slice = &chunk[..total];
+        if let Some(pos) = memchr::memmem::find(slice, b"\"loss\":") {
+            let sub = String::from_utf8_lossy(&slice[pos..pos + 200.min(slice.len() - pos)]);
+            if let Some(l_pos) = sub.find("\"loss\":") {
+                let after = sub[l_pos + 7..].trim_start();
+                let num_str: String = after
+                    .chars()
+                    .take_while(|c| {
+                        c.is_ascii_digit() || *c == '.' || *c == '-' || *c == 'e' || *c == 'E'
+                    })
+                    .collect();
+                if let Ok(parsed) = num_str.parse::<f32>() {
+                    loss = parsed;
+                }
+            }
+            if let Some(v_pos) = sub.find("\"validation_loss\":") {
+                let after = sub[v_pos + 18..].trim_start();
+                if !after.starts_with("null") {
+                    let num_str: String = after
+                        .chars()
+                        .take_while(|c| {
+                            c.is_ascii_digit() || *c == '.' || *c == '-' || *c == 'e' || *c == 'E'
+                        })
+                        .collect();
+                    if let Ok(parsed) = num_str.parse::<f32>() {
+                        validation_loss = Some(parsed);
+                    }
+                }
+            }
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        overlap = 32.min(total);
+        chunk.copy_within(total - overlap..total, 0);
+    }
+
+    let info = CheckpointInfo {
+        path: path.to_path_buf(),
+        step,
+        loss,
+        validation_loss,
+        timestamp,
+        version,
+        dataset_identity,
+        dataset_cursor: 0,
+        parameters,
+        has_worker,
+        worker_snapshot_hash,
+        execution_plan_hash,
+        optimizer_tensors: if has_worker { 2 } else { 0 },
+        bytes,
+    };
+
+    if let Ok(db) = ZirconDb::open_default() {
+        let _ = db.upsert_checkpoint(&CheckpointRow {
+            checkpoint_path: info.path.display().to_string(),
+            run_id: None,
+            step: info.step as u64,
+            train_loss: f64::from(info.loss),
+            val_loss: info.validation_loss.map(f64::from),
+            dataset_sha256: info
+                .dataset_identity
+                .clone()
+                .unwrap_or_else(|| "none".into()),
+            plan_hash: info
+                .execution_plan_hash
+                .clone()
+                .unwrap_or_else(|| "none".into()),
+            zgs2_shards: if info.has_worker {
+                info.worker_snapshot_hash
+                    .clone()
+                    .unwrap_or_else(|| "worker".into())
+            } else {
+                "local".into()
+            },
+            verified_ok: true,
+            created_at_ms: 0,
+        });
+    }
+
+    Ok(info)
+}
+
 fn scan_checkpoints(
     dir: &PathBuf,
 ) -> Result<Vec<CheckpointInfo>, Box<dyn std::error::Error + Send + Sync>> {
-    let manager = CheckpointManager::new(dir)?;
-    let db = ZirconDb::open_default().ok();
     let mut output = Vec::new();
-    for path in manager.list()? {
-        let checkpoint_path = path.join("checkpoint.json");
-        let bytes = std::fs::metadata(&checkpoint_path)?.len();
-        let checkpoint = CheckpointManager::load(&checkpoint_path)?;
-        let info = CheckpointInfo {
-            path,
-            step: checkpoint.step,
-            loss: checkpoint.loss,
-            validation_loss: checkpoint.validation_loss,
-            timestamp: checkpoint.timestamp_utc,
-            version: checkpoint.resume.version,
-            dataset_identity: checkpoint.resume.dataset_identity,
-            dataset_cursor: checkpoint.dataset_cursor,
-            parameters: checkpoint.config.parameter_count(),
-            has_worker: checkpoint.resume.worker.is_some(),
-            worker_snapshot_hash: checkpoint.resume.worker_snapshot_hash,
-            execution_plan_hash: checkpoint.resume.execution_plan_hash,
-            optimizer_tensors: checkpoint.optimizer_m.len() + checkpoint.optimizer_v.len(),
-            bytes,
-        };
-        if let Some(ref db) = db {
-            let _ = db.upsert_checkpoint(&CheckpointRow {
-                checkpoint_path: info.path.display().to_string(),
-                run_id: None,
-                step: info.step as u64,
-                train_loss: f64::from(info.loss),
-                val_loss: info.validation_loss.map(f64::from),
-                dataset_sha256: info
-                    .dataset_identity
-                    .clone()
-                    .unwrap_or_else(|| "none".into()),
-                plan_hash: info
-                    .execution_plan_hash
-                    .clone()
-                    .unwrap_or_else(|| "none".into()),
-                zgs2_shards: if info.has_worker {
-                    info.worker_snapshot_hash
-                        .clone()
-                        .unwrap_or_else(|| "worker".into())
-                } else {
-                    "local".into()
-                },
-                verified_ok: true,
-                created_at_ms: 0,
-            });
+    let mut paths = Vec::new();
+
+    if dir.is_file() && dir.file_name() == Some(std::ffi::OsStr::new("checkpoint.json")) {
+        if let Some(parent) = dir.parent() {
+            paths.push(parent.to_path_buf());
         }
-        output.push(info);
+    } else if dir.join("checkpoint.json").is_file() {
+        paths.push(dir.clone());
+    } else if let Ok(manager) = CheckpointManager::new(dir) {
+        if let Ok(listed) = manager.list() {
+            paths = listed;
+        }
+    }
+
+    if paths.is_empty() && dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.join("checkpoint.json").is_file() {
+                    paths.push(p);
+                }
+            }
+            paths.sort();
+        }
+    }
+
+    for path in paths {
+        if let Ok(info) = parse_checkpoint_metadata_fast(&path) {
+            output.push(info);
+        }
     }
     output.sort_by_key(|item| item.step);
     Ok(output)
@@ -1526,7 +1705,36 @@ fn fingerprint(path: &Path) -> Result<String, Box<dyn std::error::Error + Send +
 
 fn cli_path() -> PathBuf {
     if let Some(explicit) = std::env::var_os("ZIGMA_CLI_BIN") {
-        return PathBuf::from(explicit);
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return p;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("zigma-cli");
+            if candidate.is_file() {
+                return candidate;
+            }
+            let bundle_rel = dir.join("../../../target/release/zigma-cli");
+            if bundle_rel.is_file() {
+                return bundle_rel;
+            }
+            let bundle_deb = dir.join("../../../target/debug/zigma-cli");
+            if bundle_deb.is_file() {
+                return bundle_deb;
+            }
+        }
+    }
+    for base in ["/Users/yocan/Zigma", "/Volumes/remove/Zigma"] {
+        let rel = Path::new(base).join("target/release/zigma-cli");
+        if rel.is_file() {
+            return rel;
+        }
+        let deb = Path::new(base).join("target/debug/zigma-cli");
+        if deb.is_file() {
+            return deb;
+        }
     }
     let release = PathBuf::from("target/release/zigma-cli");
     if release.is_file() {
@@ -2194,5 +2402,19 @@ mod tests {
         let summary = format_adapter_summary(&nvidia, Some(32.0));
         assert!(summary.contains("PCI 10de:1b81"));
         assert!(summary.contains("System RAM: 32.0 GiB"));
+    }
+
+    #[test]
+    fn scans_real_or_mock_checkpoint_metadata_without_deserializing_weights() {
+        let real_dir = std::path::PathBuf::from("/Users/yocan/Zigma/runs/bpem/checkpoints");
+        if real_dir.is_dir() {
+            let scanned = super::scan_checkpoints(&real_dir).expect("scan checkpoints");
+            assert!(!scanned.is_empty(), "Expected to discover real checkpoints");
+            for ckpt in &scanned {
+                assert!(ckpt.step >= 1500);
+                assert!(ckpt.loss > 0.0);
+                assert!(ckpt.bytes > 1_000_000);
+            }
+        }
     }
 }

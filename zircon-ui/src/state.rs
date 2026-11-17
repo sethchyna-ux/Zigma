@@ -864,28 +864,50 @@ pub fn lttb_downsample(points: &[[f64; 2]], threshold: usize) -> Vec<[f64; 2]> {
 
 /// Computes a lightweight directory signature from checkpoint subpaths and mtimes.
 pub fn checkpoint_dir_signature(dir: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut hash: u64 = 14_695_981_039_346_656_037;
     let mut names = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let ckpt = path.join("checkpoint.json");
-        if let Ok(meta) = std::fs::metadata(&ckpt) {
+    let mut hash: u64 = 14_695_981_039_346_656_037;
+
+    // Direct checkpoint file or step folder
+    let direct_ckpt = if dir.is_file() {
+        Some(dir.to_path_buf())
+    } else if dir.join("checkpoint.json").is_file() {
+        Some(dir.join("checkpoint.json"))
+    } else {
+        None
+    };
+
+    if let Some(direct) = direct_ckpt {
+        if let Ok(meta) = std::fs::metadata(&direct) {
             let mtime = meta
                 .modified()
                 .ok()
                 .and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|dur| dur.as_nanos() as u64)
                 .unwrap_or(0);
-            names.push((
-                entry.file_name().to_string_lossy().into_owned(),
-                meta.len(),
-                mtime,
-            ));
+            names.push((direct.display().to_string(), meta.len(), mtime));
         }
     }
+
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let ckpt = path.join("checkpoint.json");
+            if let Ok(meta) = std::fs::metadata(&ckpt) {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|dur| dur.as_nanos() as u64)
+                    .unwrap_or(0);
+                names.push((
+                    entry.file_name().to_string_lossy().into_owned(),
+                    meta.len(),
+                    mtime,
+                ));
+            }
+        }
+    }
+
     names.sort_by(|left, right| left.0.cmp(&right.0));
     for (name, len, mtime) in names {
         for byte in name.as_bytes() {
