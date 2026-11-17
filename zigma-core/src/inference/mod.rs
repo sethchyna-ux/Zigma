@@ -1,4 +1,5 @@
 pub mod model_loader;
+pub mod sd_pipeline;
 
 use crate::compute::WgpuEngine;
 use candle::{Device, Tensor};

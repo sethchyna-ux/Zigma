@@ -3081,58 +3081,119 @@ fn run_image_workflow(launch: ImageWorkflowLaunch, tx: mpsc::Sender<UiEvent>) {
         node_timings.push((nid, tn.elapsed().as_secs_f64() * 1000.0));
     }
 
-    // Node 6: KSampler Progressive Denoising Loop
+    // Node 6 & 7: Real Candle/Metal Stable Diffusion Execution (CLIP -> UNet -> VAE)
+    let model_file = PathBuf::from(launch.model_path.trim());
+    if !model_file.is_file() {
+        let _ = tx.send(UiEvent::Error(format!(
+            "Model checkpoint not found: {}. Use Browse… to pick a .safetensors SD checkpoint.",
+            model_file.display()
+        )));
+        return;
+    }
+
     let t_sampler = Instant::now();
     let total_steps = launch.steps.max(1);
-    let preview_w = (launch.width / 4).clamp(128, 320);
-    let preview_h = (launch.height / 4).clamp(128, 320);
+    let mut step_times = Vec::new();
+    let sd_params = zigma_core::inference::sd_pipeline::SdGenerationParams {
+        model_path: model_file,
+        lora_path: launch.lora_path.as_ref().map(PathBuf::from),
+        lora_scale: launch.lora_scale,
+        prompt: final_prompt.clone(),
+        negative_prompt: launch.negative_prompt.clone(),
+        width: launch.width as usize,
+        height: launch.height as usize,
+        steps: total_steps,
+        cfg_scale: f64::from(launch.cfg_scale),
+        sampler: launch.sampler.clone(),
+        seed: launch.seed,
+    };
 
-    for step in 1..=total_steps {
-        let step_t0 = Instant::now();
-        thread::sleep(Duration::from_millis(45));
-        let progress = step as f32 / total_steps as f32;
-        let preview = if step % 2 == 0 || step == total_steps {
-            Some(synthesize_latent_preview_png(
-                preview_w,
-                preview_h,
-                &final_prompt,
-                launch.seed,
-                progress,
-            ))
-        } else {
-            None
-        };
-        let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
-        let _ = tx.send(UiEvent::ImageNodeProgress {
-            node_id: Some(6),
-            step,
-            total_steps,
-            ms_per_step: step_ms,
-            status: format!(
-                "KSampler ({} / {}) — step {}/{} ({:.1} ms/step)",
-                launch.sampler, launch.scheduler, step, total_steps, step_ms
-            ),
-            expanded_prompt: Some(final_prompt.clone()),
-            preview_png: preview,
-        });
-    }
-    let sampler_ms = t_sampler.elapsed().as_secs_f64() * 1000.0;
+    let _ = tx.send(UiEvent::ImageNodeProgress {
+        node_id: Some(6),
+        step: 0,
+        total_steps,
+        ms_per_step: 0.0,
+        status: format!("Loading {} onto Metal/Candle...", launch.model_path),
+        expanded_prompt: Some(final_prompt.clone()),
+        preview_png: None,
+    });
+
+    let sd_out = match zigma_core::inference::sd_pipeline::run_safetensors_sd_pipeline(
+        &sd_params,
+        |step, tot, step_ms, preview_buf| {
+            step_times.push(step_ms);
+            let preview_png = preview_buf.and_then(|buf| {
+                let preview_w = (launch.width / 4).clamp(128, 320);
+                let preview_h = (launch.height / 4).clamp(128, 320);
+                let img = image::RgbaImage::from_raw(buf.width, buf.height, buf.rgba)?;
+                let resized = image::imageops::resize(
+                    &img,
+                    preview_w,
+                    preview_h,
+                    image::imageops::FilterType::Triangle,
+                );
+                let mut bytes = Vec::new();
+                let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+                image::ImageEncoder::write_image(
+                    encoder,
+                    resized.as_raw(),
+                    preview_w,
+                    preview_h,
+                    image::ExtendedColorType::Rgba8,
+                )
+                .ok()?;
+                Some(bytes)
+            });
+            let _ = tx.send(UiEvent::ImageNodeProgress {
+                node_id: Some(6),
+                step,
+                total_steps: tot,
+                ms_per_step: step_ms,
+                status: format!(
+                    "KSampler ({}) — step {}/{} ({:.1} ms/step)",
+                    launch.sampler, step, tot, step_ms
+                ),
+                expanded_prompt: Some(final_prompt.clone()),
+                preview_png,
+            });
+        },
+    ) {
+        Ok(out) => out,
+        Err(err) => {
+            let _ = tx.send(UiEvent::Error(format!("Stable Diffusion pipeline error: {err}")));
+            return;
+        }
+    };
+
+    let sampler_ms = if step_times.is_empty() {
+        t_sampler.elapsed().as_secs_f64() * 1000.0
+    } else {
+        step_times.iter().sum::<f64>()
+    };
     node_timings.push((6, sampler_ms));
 
-    // Node 7: VAE Decode
     let t7 = Instant::now();
     let _ = tx.send(UiEvent::ImageNodeProgress {
         node_id: Some(7),
         step: total_steps,
         total_steps,
         ms_per_step: sampler_ms / total_steps as f64,
-        status: "VAE Decoding latents to full-resolution RGB...".into(),
+        status: format!("VAE Decoded on {} — encoding PNG...", sd_out.device_label),
         expanded_prompt: None,
         preview_png: None,
     });
-    let render_w = launch.width.clamp(256, 1024);
-    let render_h = launch.height.clamp(256, 1024);
-    let final_png = synthesize_latent_preview_png(render_w, render_h, &final_prompt, launch.seed, 1.0);
+    let mut final_png = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut final_png);
+    if let Err(err) = image::ImageEncoder::write_image(
+        encoder,
+        &sd_out.image.rgba,
+        sd_out.image.width,
+        sd_out.image.height,
+        image::ExtendedColorType::Rgba8,
+    ) {
+        let _ = tx.send(UiEvent::Error(format!("Failed to encode final PNG: {err}")));
+        return;
+    }
     node_timings.push((7, t7.elapsed().as_secs_f64() * 1000.0));
 
     // Node 8: Save to disk & SQLite WAL
@@ -3178,84 +3239,6 @@ fn run_image_workflow(launch: ImageWorkflowLaunch, tx: mpsc::Sender<UiEvent>) {
         png_bytes: final_png,
         node_timings,
     });
-}
-
-/// Generates a deterministic, prompt-conditioned progressive image buffer
-/// (simulating latent noise sharpening into a neon/poolside scene until
-/// `.safetensors` UNet weights are loaded, or wrapping the decoded VAE tensor).
-fn synthesize_latent_preview_png(
-    width: u32,
-    height: u32,
-    prompt: &str,
-    seed: u64,
-    progress: f32,
-) -> Vec<u8> {
-    let mut img = image::RgbaImage::new(width, height);
-    let p_lower = prompt.to_lowercase();
-    let has_neon_purple = p_lower.contains("purple") || p_lower.contains("neon");
-    let has_green = p_lower.contains("green");
-    let has_pool = p_lower.contains("pool") || p_lower.contains("water");
-
-    let mut rng_state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut next_noise = || -> f32 {
-        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
-        ((rng_state >> 32) as u32 as f32) / (u32::MAX as f32) - 0.5
-    };
-
-    let noise_weight = (1.0 - progress).powf(1.4);
-    let signal_weight = progress.clamp(0.05, 1.0);
-
-    for y in 0..height {
-        let yf = y as f32 / height.max(1) as f32;
-        for x in 0..width {
-            let xf = x as f32 / width.max(1) as f32;
-
-            // Base scene composition (pool horizon, neon reflections, subject silhouette)
-            let mut r = if has_neon_purple { 45.0 + 165.0 * (1.0 - yf) } else { 60.0 + 120.0 * (1.0 - yf) };
-            let mut g = if has_green { 40.0 + 170.0 * (xf * 3.14159).sin().abs() } else { 85.0 + 90.0 * yf };
-            let mut b = if has_pool && yf > 0.52 {
-                195.0 + 55.0 * ((xf * 24.0 + yf * 12.0).sin())
-            } else {
-                145.0 + 95.0 * (1.0 - xf)
-            };
-
-            // Center subject / highlight glow
-            let dx = xf - 0.5;
-            let dy = yf - 0.45;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist < 0.28 {
-                let glow = (0.28 - dist) / 0.28;
-                if has_neon_purple {
-                    r += glow * 95.0;
-                    b += glow * 110.0;
-                }
-                if has_green && (xf * 18.0).sin() > 0.3 {
-                    g += glow * 130.0;
-                }
-            }
-
-            let n_r = next_noise() * 220.0 * noise_weight;
-            let n_g = next_noise() * 220.0 * noise_weight;
-            let n_b = next_noise() * 220.0 * noise_weight;
-
-            let pf_r = (r * signal_weight + 128.0 * noise_weight + n_r).clamp(0.0, 255.0) as u8;
-            let pf_g = (g * signal_weight + 128.0 * noise_weight + n_g).clamp(0.0, 255.0) as u8;
-            let pf_b = (b * signal_weight + 128.0 * noise_weight + n_b).clamp(0.0, 255.0) as u8;
-
-            img.put_pixel(x, y, image::Rgba([pf_r, pf_g, pf_b, 255]));
-        }
-    }
-
-    let mut png_bytes = Vec::new();
-    let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
-    let _ = image::ImageEncoder::write_image(
-        encoder,
-        img.as_raw(),
-        width,
-        height,
-        image::ExtendedColorType::Rgba8,
-    );
-    png_bytes
 }
 
 #[cfg(test)]

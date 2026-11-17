@@ -332,6 +332,11 @@ impl ZirconApp {
                     self.state.image_studio.history = rows;
                 }
                 UiEvent::Error(value) => {
+                    if self.state.image_studio.is_generating {
+                        self.state.image_studio.is_generating = false;
+                        self.state.image_studio.active_execution_node = None;
+                        self.state.image_studio.status_line = format!("Error: {value}");
+                    }
                     self.state.last_error = Some(value.clone());
                     self.push_training_log(value);
                 }
