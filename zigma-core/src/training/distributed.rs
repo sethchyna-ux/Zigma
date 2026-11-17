@@ -837,6 +837,10 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             if req.session_id != worker.session_id || req.step != worker.step as u64 {
                 return Err(Status::failed_precondition("session/step mismatch"));
             }
+            if req.learning_rate > 0.0 {
+                worker.learning_rate = req.learning_rate;
+                worker.optimizer_config.learning_rate = req.learning_rate;
+            }
             let loss = worker
                 .commit_pending_gradients()
                 .map_err(|error| Status::failed_precondition(error.to_string()))?;
@@ -1301,11 +1305,21 @@ impl DistributedCoordinatorClient {
         session_id: &str,
         step: u64,
     ) -> Result<CommitPipelineGradientsResponse, DistributedError> {
+        self.commit_pipeline_gradients_with_lr(session_id, step, 0.0).await
+    }
+
+    pub async fn commit_pipeline_gradients_with_lr(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        learning_rate: f64,
+    ) -> Result<CommitPipelineGradientsResponse, DistributedError> {
         Ok(self
             .client
             .commit_pipeline_gradients(CommitPipelineGradientsRequest {
                 session_id: session_id.to_string(),
                 step,
+                learning_rate,
             })
             .await?
             .into_inner())

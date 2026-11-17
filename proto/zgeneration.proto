@@ -122,6 +122,8 @@ message EvaluatePipelineResponse {
 message CommitPipelineGradientsRequest {
   string session_id = 1;
   uint64 step = 2;
+  // Scheduled learning rate for this update. Zero keeps the session's peak rate.
+  double learning_rate = 3;
 }
 
 message CommitPipelineGradientsResponse {
