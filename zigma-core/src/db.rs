@@ -66,6 +66,29 @@ pub struct InferenceBenchmarkRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ImageGenerationRow {
+    pub job_id: String,
+    pub prompt: String,
+    pub expanded_prompt: String,
+    pub negative_prompt: String,
+    pub model_path: String,
+    pub lora_path: Option<String>,
+    pub lora_scale: f64,
+    pub width: u32,
+    pub height: u32,
+    pub steps: u32,
+    pub cfg_scale: f64,
+    pub seed: u64,
+    pub sampler: String,
+    pub backend: String,
+    pub total_ms: f64,
+    pub ms_per_step: f64,
+    pub output_png_path: String,
+    pub workflow_json: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SecurityAuditRow {
     pub id: i64,
     pub tenant: String,
@@ -407,6 +430,80 @@ impl ZirconDb {
                 tok_per_sec: row.get(6)?,
                 max_abs_diff: row.get(7)?,
                 created_at_ms: row.get(8)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    // =========================================================================
+    // 6. IMAGE GENERATION & NODE GRAPH STUDIO LEDGER
+    // =========================================================================
+
+    pub fn insert_image_generation(&self, row: &ImageGenerationRow) -> SqlResult<()> {
+        let now = if row.created_at_ms > 0 { row.created_at_ms } else { now_ms() };
+        self.conn.execute(
+            "INSERT OR REPLACE INTO image_generations (
+                job_id, prompt, expanded_prompt, negative_prompt, model_path,
+                lora_path, lora_scale, width, height, steps, cfg_scale, seed,
+                sampler, backend, total_ms, ms_per_step, output_png_path,
+                workflow_json, created_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            params![
+                row.job_id,
+                row.prompt,
+                row.expanded_prompt,
+                row.negative_prompt,
+                row.model_path,
+                row.lora_path,
+                row.lora_scale,
+                row.width,
+                row.height,
+                row.steps,
+                row.cfg_scale,
+                to_sql_i64(row.seed),
+                row.sampler,
+                row.backend,
+                row.total_ms,
+                row.ms_per_step,
+                row.output_png_path,
+                row.workflow_json,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn recent_image_generations(&self, limit: usize) -> SqlResult<Vec<ImageGenerationRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT job_id, prompt, expanded_prompt, negative_prompt, model_path,
+                    lora_path, lora_scale, width, height, steps, cfg_scale, seed,
+                    sampler, backend, total_ms, ms_per_step, output_png_path,
+                    workflow_json, created_at_ms
+             FROM image_generations
+             ORDER BY created_at_ms DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(ImageGenerationRow {
+                job_id: row.get(0)?,
+                prompt: row.get(1)?,
+                expanded_prompt: row.get(2)?,
+                negative_prompt: row.get(3)?,
+                model_path: row.get(4)?,
+                lora_path: row.get(5)?,
+                lora_scale: row.get(6)?,
+                width: row.get(7)?,
+                height: row.get(8)?,
+                steps: row.get(9)?,
+                cfg_scale: row.get(10)?,
+                seed: from_sql_u64(row.get::<_, i64>(11)?),
+                sampler: row.get(12)?,
+                backend: row.get(13)?,
+                total_ms: row.get(14)?,
+                ms_per_step: row.get(15)?,
+                output_png_path: row.get(16)?,
+                workflow_json: row.get(17)?,
+                created_at_ms: row.get(18)?,
             })
         })?;
         rows.collect()

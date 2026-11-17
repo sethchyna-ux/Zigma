@@ -84,3 +84,27 @@ CREATE TABLE IF NOT EXISTS security_audits (
     created_at_ms   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_security_created ON security_audits(created_at_ms DESC);
+
+-- 6. Image Generation & Node Graph Studio Ledger
+CREATE TABLE IF NOT EXISTS image_generations (
+    job_id          TEXT PRIMARY KEY,
+    prompt          TEXT NOT NULL,
+    expanded_prompt TEXT NOT NULL DEFAULT '',
+    negative_prompt TEXT NOT NULL DEFAULT '',
+    model_path      TEXT NOT NULL,
+    lora_path       TEXT,
+    lora_scale      REAL NOT NULL DEFAULT 1.0,
+    width           INTEGER NOT NULL,
+    height          INTEGER NOT NULL,
+    steps           INTEGER NOT NULL,
+    cfg_scale       REAL NOT NULL,
+    seed            INTEGER NOT NULL,
+    sampler         TEXT NOT NULL,
+    backend         TEXT NOT NULL,
+    total_ms        REAL NOT NULL,
+    ms_per_step     REAL NOT NULL,
+    output_png_path TEXT NOT NULL,
+    workflow_json   TEXT NOT NULL DEFAULT '{}',
+    created_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_img_gen_created ON image_generations(created_at_ms DESC);

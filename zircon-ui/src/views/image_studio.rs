@@ -1,0 +1,653 @@
+use super::drag_num;
+use crate::bridge::{Bridge, BridgeCommand, ImageWorkflowLaunch};
+use crate::state::{
+    default_comfy_graph_edges, default_comfy_graph_nodes, GraphEdge, PortType, StudioNodeKind,
+    UiState,
+};
+use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, TextEdit, Vec2};
+use std::path::PathBuf;
+
+pub fn draw(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    bridge: &Bridge,
+    preview_texture: Option<&egui::TextureHandle>,
+) {
+    // Top Studio Toolbar (ComfyUI Queue Prompt Bar + Hardware Target)
+    ui.horizontal_wrapped(|ui| {
+        ui.heading("Zigma Node-Graph Image Studio");
+        ui.separator();
+
+        let can_queue = !state.image_studio.is_generating;
+        let queue_btn = egui::Button::new(
+            RichText::new(if state.image_studio.is_generating {
+                "⏳ Executing Graph..."
+            } else {
+                "▶ Queue Prompt (Execute Graph)"
+            })
+            .strong()
+            .color(Color32::BLACK),
+        )
+        .fill(if can_queue {
+            Color32::from_rgb(90, 220, 140)
+        } else {
+            Color32::from_rgb(130, 140, 150)
+        });
+
+        if ui.add_enabled(can_queue, queue_btn).clicked() {
+            queue_active_graph(state, bridge);
+        }
+
+        if ui.button("🎲 Random Seed").clicked() {
+            let next_seed = (zigma_core::db::now_ms() as u64) ^ 0x5DEECE66D;
+            state.image_studio.seed = (next_seed % 9_999_999_999).to_string();
+        }
+
+        if ui.button("↺ Reset Graph Layout").clicked() {
+            state.image_studio.nodes = default_comfy_graph_nodes();
+            state.image_studio.edges = default_comfy_graph_edges();
+            state.image_studio.canvas_pan = [0.0, 0.0];
+        }
+
+        ui.separator();
+        ui.label("Target:");
+        egui::ComboBox::from_id_salt("img-studio-target")
+            .selected_text(match state.image_studio.execution_target.as_str() {
+                "local-m4" => "Apple M4 (Unified Metal)",
+                "worker-gtx1070" => "Remote Worker (GTX 1070)",
+                _ => "Auto-Fit Split (M4 + GTX 1070)",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut state.image_studio.execution_target,
+                    "split-auto-fit".into(),
+                    "Auto-Fit Split (M4 + GTX 1070)",
+                );
+                ui.selectable_value(
+                    &mut state.image_studio.execution_target,
+                    "local-m4".into(),
+                    "Apple M4 (Unified Metal)",
+                );
+                ui.selectable_value(
+                    &mut state.image_studio.execution_target,
+                    "worker-gtx1070".into(),
+                    "Remote Worker (GTX 1070)",
+                );
+            });
+
+        ui.checkbox(&mut state.image_studio.use_llm_expander, "Zigma LLM Prompt Expander");
+    });
+
+    // Live Progress & Status Bar
+    let progress = if state.image_studio.total_steps > 0 {
+        (state.image_studio.current_step as f32 / state.image_studio.total_steps as f32)
+            .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    ui.add(
+        egui::ProgressBar::new(progress)
+            .text(&state.image_studio.status_line)
+            .animate(state.image_studio.is_generating),
+    );
+    ui.add_space(4.0);
+
+    // Split Workstation: Left 62% Interactive Comfy Node Canvas + Inspector, Right 38% Live Viewport & Gallery
+    let avail = ui.available_size();
+    ui.horizontal(|ui| {
+        // =====================================================================
+        // LEFT PANE: Interactive Node Graph Canvas + Selected Node Inspector
+        // =====================================================================
+        ui.vertical(|ui| {
+            ui.set_width((avail.x * 0.61).max(480.0));
+            let canvas_height = (avail.y * 0.60).clamp(280.0, 520.0);
+
+            draw_comfy_node_canvas(ui, state, canvas_height);
+
+            ui.add_space(6.0);
+            draw_node_inspector_and_prompt_dock(ui, state);
+        });
+
+        ui.separator();
+
+        // =====================================================================
+        // RIGHT PANE: Live Progressive Latent Viewport & SQLite History Strip
+        // =====================================================================
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            draw_live_viewport_and_gallery(ui, state, bridge, preview_texture);
+        });
+    });
+}
+
+fn port_color(pt: PortType) -> Color32 {
+    match pt {
+        PortType::Model => Color32::from_rgb(180, 140, 255),        // Purple (MODEL)
+        PortType::Clip => Color32::from_rgb(255, 215, 90),          // Yellow (CLIP)
+        PortType::Vae => Color32::from_rgb(255, 110, 110),          // Coral Red (VAE)
+        PortType::Conditioning => Color32::from_rgb(255, 165, 70),  // Orange (CONDITIONING)
+        PortType::Latent => Color32::from_rgb(255, 120, 210),       // Pink (LATENT)
+        PortType::Image => Color32::from_rgb(90, 195, 255),         // Cyan (IMAGE)
+        PortType::PromptText => Color32::from_rgb(120, 235, 155),   // Mint (STRING)
+    }
+}
+
+fn node_header_color(kind: StudioNodeKind) -> Color32 {
+    match kind {
+        StudioNodeKind::CheckpointLoader | StudioNodeKind::LoraPatcher => Color32::from_rgb(65, 45, 95),
+        StudioNodeKind::ZigmaLlmExpander => Color32::from_rgb(35, 85, 75),
+        StudioNodeKind::ClipTextEncodePos => Color32::from_rgb(45, 75, 45),
+        StudioNodeKind::ClipTextEncodeNeg => Color32::from_rgb(85, 42, 42),
+        StudioNodeKind::EmptyLatentImage => Color32::from_rgb(75, 45, 75),
+        StudioNodeKind::KSampler => Color32::from_rgb(40, 65, 105),
+        StudioNodeKind::VaeDecode | StudioNodeKind::SavePreviewImage => Color32::from_rgb(45, 75, 90),
+    }
+}
+
+fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
+    let (rect, canvas_resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), height),
+        Sense::click_and_drag(),
+    );
+    let painter = ui.painter_at(rect);
+
+    // 1. Dark Blueprint Background + Dot Grid
+    painter.rect_filled(rect, 6.0, Color32::from_rgb(18, 20, 25));
+    painter.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, Color32::from_rgb(48, 54, 66)));
+
+    if canvas_resp.dragged_by(egui::PointerButton::Middle)
+        || (canvas_resp.dragged_by(egui::PointerButton::Primary)
+            && state.image_studio.dragging_link_from.is_none()
+            && ui.input(|i| i.modifiers.command || i.modifiers.shift))
+    {
+        let delta = canvas_resp.drag_delta();
+        state.image_studio.canvas_pan[0] += delta.x;
+        state.image_studio.canvas_pan[1] += delta.y;
+    }
+
+    let grid_step = 24.0;
+    let pan = Vec2::new(state.image_studio.canvas_pan[0], state.image_studio.canvas_pan[1]);
+    let start_x = rect.left() + (pan.x.rem_euclid(grid_step));
+    let start_y = rect.top() + (pan.y.rem_euclid(grid_step));
+
+    let mut gx = start_x;
+    while gx < rect.right() {
+        let mut gy = start_y;
+        while gy < rect.bottom() {
+            painter.circle_filled(Pos2::new(gx, gy), 1.0, Color32::from_rgb(42, 46, 56));
+            gy += grid_step;
+        }
+        gx += grid_step;
+    }
+
+    // Helper to compute world-to-screen port coordinates
+    let output_port_pos = |nodes: &[crate::state::StudioNode], node_id: usize, port_idx: usize| -> Option<Pos2> {
+        let n = nodes.iter().find(|n| n.id == node_id)?;
+        let x = rect.left() + pan.x + n.pos[0] + n.size[0];
+        let y = rect.top() + pan.y + n.pos[1] + 44.0 + (port_idx as f32 * 20.0);
+        Some(Pos2::new(x, y))
+    };
+
+    let input_port_pos = |nodes: &[crate::state::StudioNode], node_id: usize, port_idx: usize| -> Option<Pos2> {
+        let n = nodes.iter().find(|n| n.id == node_id)?;
+        let x = rect.left() + pan.x + n.pos[0];
+        let y = rect.top() + pan.y + n.pos[1] + 44.0 + (port_idx as f32 * 20.0);
+        Some(Pos2::new(x, y))
+    };
+
+    // 2. Draw Cubic Bezier Wires Between Connected Nodes
+    for edge in &state.image_studio.edges {
+        if let (Some(p1), Some(p2)) = (
+            output_port_pos(&state.image_studio.nodes, edge.from_node, edge.from_output),
+            input_port_pos(&state.image_studio.nodes, edge.to_node, edge.to_input),
+        ) {
+            let color = port_color(edge.port_type);
+            draw_cubic_wire(&painter, p1, p2, color, 2.4);
+        }
+    }
+
+    // 3. Draw Interactive Nodes
+    let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+    let mut clicked_node = None;
+
+    for idx in 0..state.image_studio.nodes.len() {
+        let node = state.image_studio.nodes[idx].clone();
+        let min = Pos2::new(
+            rect.left() + pan.x + node.pos[0],
+            rect.top() + pan.y + node.pos[1],
+        );
+        let node_rect = Rect::from_min_size(min, Vec2::new(node.size[0], node.size[1]));
+
+        let node_resp = ui.interact(
+            node_rect,
+            egui::Id::new(("comfy_node", node.id)),
+            Sense::click_and_drag(),
+        );
+
+        if node_resp.clicked() || node_resp.drag_started() {
+            clicked_node = Some(node.id);
+        }
+        if node_resp.dragged_by(egui::PointerButton::Primary)
+            && state.image_studio.dragging_link_from.is_none()
+        {
+            let d = node_resp.drag_delta();
+            state.image_studio.nodes[idx].pos[0] += d.x;
+            state.image_studio.nodes[idx].pos[1] += d.y;
+        }
+
+        let is_selected = state.image_studio.selected_node == Some(node.id);
+        let is_executing = state.image_studio.active_execution_node == Some(node.id);
+
+        // Node body + header
+        painter.rect_filled(node_rect, 6.0, Color32::from_rgb(30, 33, 41));
+        let header_rect = Rect::from_min_size(node_rect.min, Vec2::new(node.size[0], 24.0));
+        painter.rect_filled(header_rect, 6.0, node_header_color(node.kind));
+
+        let border_stroke = if is_executing {
+            Stroke::new(2.5_f32, Color32::from_rgb(90, 240, 150))
+        } else if is_selected {
+            Stroke::new(1.8_f32, Color32::from_rgb(110, 185, 255))
+        } else {
+            Stroke::new(1.0_f32, Color32::from_rgb(62, 68, 82))
+        };
+        painter.rect_stroke(node_rect, 6.0, border_stroke);
+
+        // Title & timing badge
+        painter.text(
+            Pos2::new(header_rect.left() + 8.0, header_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &node.title,
+            egui::FontId::proportional(12.0),
+            Color32::WHITE,
+        );
+
+        if let Some(ms) = node.last_ms {
+            painter.text(
+                Pos2::new(header_rect.right() - 6.0, header_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                format!("{ms:.0}ms"),
+                egui::FontId::monospace(10.0),
+                Color32::from_rgb(140, 235, 165),
+            );
+        }
+
+        // Input ports (left edge)
+        for (in_idx, port) in node.inputs.iter().enumerate() {
+            let p_pos = Pos2::new(node_rect.left(), node_rect.top() + 44.0 + in_idx as f32 * 20.0);
+            let p_color = port_color(port.port_type);
+            painter.circle_filled(p_pos, 5.0, p_color);
+            painter.circle_stroke(p_pos, 5.0, Stroke::new(1.0_f32, Color32::BLACK));
+            painter.text(
+                Pos2::new(p_pos.x + 9.0, p_pos.y),
+                egui::Align2::LEFT_CENTER,
+                &port.name,
+                egui::FontId::monospace(10.5),
+                Color32::from_rgb(200, 205, 215),
+            );
+
+            // Drop new link onto compatible input port
+            if let Some(ptr) = pointer_pos {
+                if ptr.distance(p_pos) < 10.0 && ui.input(|i| i.pointer.any_released()) {
+                    if let Some((from_node, from_out, out_type)) = state.image_studio.dragging_link_from {
+                        if out_type == port.port_type && from_node != node.id {
+                            state.image_studio.edges.retain(|e| !(e.to_node == node.id && e.to_input == in_idx));
+                            state.image_studio.edges.push(GraphEdge {
+                                from_node,
+                                from_output: from_out,
+                                to_node: node.id,
+                                to_input: in_idx,
+                                port_type: out_type,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Output ports (right edge)
+        for (out_idx, port) in node.outputs.iter().enumerate() {
+            let p_pos = Pos2::new(node_rect.right(), node_rect.top() + 44.0 + out_idx as f32 * 20.0);
+            let p_color = port_color(port.port_type);
+            painter.circle_filled(p_pos, 5.0, p_color);
+            painter.circle_stroke(p_pos, 5.0, Stroke::new(1.0_f32, Color32::BLACK));
+            painter.text(
+                Pos2::new(p_pos.x - 9.0, p_pos.y),
+                egui::Align2::RIGHT_CENTER,
+                &port.name,
+                egui::FontId::monospace(10.5),
+                p_color,
+            );
+
+            let port_rect = Rect::from_center_size(p_pos, Vec2::splat(14.0));
+            let port_resp = ui.interact(
+                port_rect,
+                egui::Id::new(("comfy_out_port", node.id, out_idx)),
+                Sense::drag(),
+            );
+            if port_resp.drag_started() {
+                state.image_studio.dragging_link_from = Some((node.id, out_idx, port.port_type));
+            }
+        }
+
+        // Bottom hardware placement / parameter summary pill
+        let footer_text = match node.kind {
+            StudioNodeKind::KSampler => format!(
+                "{} steps | CFG {} | {}",
+                state.image_studio.steps, state.image_studio.cfg_scale, state.image_studio.sampler
+            ),
+            StudioNodeKind::EmptyLatentImage => format!(
+                "{}x{} latent",
+                state.image_studio.width, state.image_studio.height
+            ),
+            _ => node.placement_badge.clone(),
+        };
+        painter.text(
+            Pos2::new(node_rect.left() + 8.0, node_rect.bottom() - 10.0),
+            egui::Align2::LEFT_CENTER,
+            footer_text,
+            egui::FontId::monospace(10.0),
+            Color32::from_rgb(135, 165, 200),
+        );
+    }
+
+    if let Some(cid) = clicked_node {
+        state.image_studio.selected_node = Some(cid);
+    }
+
+    // 4. Draw In-Flight Dragged Wire
+    if let Some((from_node, from_out, pt)) = state.image_studio.dragging_link_from {
+        if let (Some(p1), Some(p2)) = (
+            output_port_pos(&state.image_studio.nodes, from_node, from_out),
+            pointer_pos,
+        ) {
+            draw_cubic_wire(&painter, p1, p2, port_color(pt), 2.5);
+        }
+        if ui.input(|i| i.pointer.any_released()) {
+            state.image_studio.dragging_link_from = None;
+        }
+    }
+
+    // Canvas overlay legend
+    painter.text(
+        Pos2::new(rect.left() + 10.0, rect.bottom() - 10.0),
+        egui::Align2::LEFT_BOTTOM,
+        "Drag nodes to arrange • Drag output ports to re-wire • Shift+Drag canvas to pan • Click any node to inspect",
+        egui::FontId::proportional(11.0),
+        Color32::from_rgb(130, 140, 155),
+    );
+}
+
+fn draw_cubic_wire(painter: &egui::Painter, p1: Pos2, p2: Pos2, color: Color32, width: f32) {
+    let dx = (p2.x - p1.x).abs().max(45.0) * 0.5;
+    let c1 = Pos2::new(p1.x + dx, p1.y);
+    let c2 = Pos2::new(p2.x - dx, p2.y);
+
+    let segments = 24;
+    let mut pts = Vec::with_capacity(segments + 1);
+    for i in 0..=segments {
+        let t = i as f32 / segments as f32;
+        let inv = 1.0 - t;
+        let x = inv.powi(3) * p1.x
+            + 3.0 * inv.powi(2) * t * c1.x
+            + 3.0 * inv * t.powi(2) * c2.x
+            + t.powi(3) * p2.x;
+        let y = inv.powi(3) * p1.y
+            + 3.0 * inv.powi(2) * t * c1.y
+            + 3.0 * inv * t.powi(2) * c2.y
+            + t.powi(3) * p2.y;
+        pts.push(Pos2::new(x, y));
+    }
+    painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
+}
+
+fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut UiState) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let selected_title = state
+                .image_studio
+                .selected_node
+                .and_then(|id| state.image_studio.nodes.iter().find(|n| n.id == id))
+                .map(|n| n.title.as_str())
+                .unwrap_or("Workflow Inspector");
+            ui.label(RichText::new(format!("🔧 Node Inspector: {selected_title}")).strong());
+            ui.separator();
+            ui.label("Preset:");
+            for (preset, w, h, steps) in [
+                ("SDXL 1024x1024", "1024", "1024", "24"),
+                ("Portrait 768x1024", "768", "1024", "24"),
+                ("Cinema 1024x576", "1024", "576", "24"),
+                ("Fast 512x512", "512", "512", "16"),
+            ] {
+                if ui.small_button(preset).clicked() {
+                    state.image_studio.width = w.into();
+                    state.image_studio.height = h.into();
+                    state.image_studio.steps = steps.into();
+                }
+            }
+            if !state.inference_prompt.trim().is_empty()
+                && ui.small_button("📋 Pull Prompt from WGSL Lab").clicked()
+            {
+                state.image_studio.prompt = state.inference_prompt.clone();
+            }
+        });
+
+        ui.add_space(4.0);
+        egui::Grid::new("comfy_inspector_grid")
+            .num_columns(6)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Model (.safetensors)");
+                ui.add(TextEdit::singleline(&mut state.image_studio.model_path).desired_width(210.0));
+                if ui.button("Browse…").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors"]).pick_file() {
+                        state.image_studio.model_path = p.display().to_string();
+                    }
+                }
+                ui.label("LoRA Adapter");
+                ui.add(
+                    TextEdit::singleline(&mut state.image_studio.lora_path)
+                        .desired_width(170.0)
+                        .hint_text("optional style_lora.safetensors"),
+                );
+                drag_num(ui, &mut state.image_studio.lora_scale, 0.0..=2.0, 0.05, Some(2), Some("w:"));
+                ui.end_row();
+
+                ui.label("Dimensions");
+                ui.horizontal(|ui| {
+                    drag_num(ui, &mut state.image_studio.width, 256..=2048, 64.0, None, Some("W:"));
+                    drag_num(ui, &mut state.image_studio.height, 256..=2048, 64.0, None, Some("H:"));
+                });
+                ui.label("Steps / CFG");
+                ui.horizontal(|ui| {
+                    drag_num(ui, &mut state.image_studio.steps, 1..=100, 1.0, None, Some("S:"));
+                    drag_num(ui, &mut state.image_studio.cfg_scale, 1.0..=20.0, 0.5, Some(1), Some("CFG:"));
+                });
+                ui.label("Sampler / Seed");
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("comfy-sampler")
+                        .selected_text(&state.image_studio.sampler)
+                        .show_ui(ui, |ui| {
+                            for s in ["euler_ancestral", "dpmpp_2m_sde", "flow_match_euler", "ddim"] {
+                                ui.selectable_value(&mut state.image_studio.sampler, s.into(), s);
+                            }
+                        });
+                    drag_num(ui, &mut state.image_studio.seed, 0..=u64::MAX, 1.0, None, None);
+                });
+                ui.end_row();
+            });
+
+        ui.add_space(4.0);
+        ui.columns(2, |cols| {
+            cols[0].label(RichText::new("Positive Conditioning Prompt").strong().color(Color32::from_rgb(130, 230, 155)));
+            cols[0].add(
+                TextEdit::multiline(&mut state.image_studio.prompt)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(2),
+            );
+            cols[1].label(RichText::new("Negative Conditioning Prompt").strong().color(Color32::from_rgb(245, 130, 120)));
+            cols[1].add(
+                TextEdit::multiline(&mut state.image_studio.negative_prompt)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(2),
+            );
+        });
+
+        if !state.image_studio.expanded_prompt.is_empty() {
+            ui.small(
+                RichText::new(format!(
+                    "✨ Zigma LLM Expanded Conditioning: {}",
+                    state.image_studio.expanded_prompt
+                ))
+                .color(Color32::from_rgb(120, 220, 180)),
+            );
+        }
+    });
+}
+
+fn draw_live_viewport_and_gallery(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    bridge: &Bridge,
+    preview_texture: Option<&egui::TextureHandle>,
+) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("🖼 Live Latent Denoising Viewport").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(ref out_path) = state.image_studio.latest_output_path {
+                    if ui.small_button("📋 Copy Path").clicked() {
+                        ui.ctx().copy_text(out_path.clone());
+                    }
+                }
+            });
+        });
+        ui.separator();
+
+        let vp_height = (ui.available_height() - 165.0).max(240.0);
+        egui::Frame::canvas(ui.style())
+            .fill(Color32::from_rgb(14, 16, 20))
+            .show(ui, |ui| {
+                ui.set_min_size(Vec2::new(ui.available_width(), vp_height));
+                ui.centered_and_justified(|ui| {
+                    if let Some(tex) = preview_texture {
+                        let max_sz = Vec2::new(ui.available_width() - 12.0, vp_height - 12.0);
+                        ui.add(egui::Image::new(tex).max_size(max_sz).rounding(6.0));
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Click '▶ Queue Prompt (Execute Graph)' to stream progressive latent previews\n\
+                                 and render high-resolution outputs through the node pipeline.",
+                            )
+                            .weak(),
+                        );
+                    }
+                });
+            });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("SQLite WAL Generation History (.zigma/zircon.db)").strong().small());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("⟳ Refresh").clicked() {
+                    bridge.send(BridgeCommand::LoadImageHistory);
+                }
+            });
+        });
+
+        egui::ScrollArea::vertical()
+            .id_salt("img-studio-history-scroll")
+            .max_height(115.0)
+            .show(ui, |ui| {
+                if state.image_studio.history.is_empty() {
+                    ui.small("No saved runs yet — execute the graph to populate the gallery.");
+                } else {
+                    for row in state.image_studio.history.clone() {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("↺ Restore").clicked() {
+                                state.image_studio.prompt = row.prompt.clone();
+                                state.image_studio.expanded_prompt = row.expanded_prompt.clone();
+                                state.image_studio.negative_prompt = row.negative_prompt.clone();
+                                state.image_studio.width = row.width.to_string();
+                                state.image_studio.height = row.height.to_string();
+                                state.image_studio.steps = row.steps.to_string();
+                                state.image_studio.cfg_scale = format!("{:.1}", row.cfg_scale);
+                                state.image_studio.seed = row.seed.to_string();
+                                if let Ok(bytes) = std::fs::read(&row.output_png_path) {
+                                    state.image_studio.latest_png_bytes = Some(bytes);
+                                    state.image_studio.latest_output_path = Some(row.output_png_path.clone());
+                                }
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "[{}x{} | {} steps | {:.1} ms/step | seed {}]",
+                                    row.width, row.height, row.steps, row.ms_per_step, row.seed
+                                ))
+                                .monospace()
+                                .small()
+                                .color(Color32::from_rgb(135, 195, 250)),
+                            );
+                            let short_p = if row.prompt.len() > 42 {
+                                format!("{}…", &row.prompt[..42])
+                            } else {
+                                row.prompt.clone()
+                            };
+                            ui.small(short_p).on_hover_text(&row.output_png_path);
+                        });
+                    }
+                }
+            });
+    });
+}
+
+fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
+    let steps = state.image_studio.steps.parse::<usize>().unwrap_or(24).clamp(1, 150);
+    let width = state.image_studio.width.parse::<u32>().unwrap_or(1024).clamp(256, 2048);
+    let height = state.image_studio.height.parse::<u32>().unwrap_or(1024).clamp(256, 2048);
+    let cfg_scale = state.image_studio.cfg_scale.parse::<f32>().unwrap_or(6.5);
+    let seed = state.image_studio.seed.parse::<u64>().unwrap_or(42);
+    let lora_scale = state.image_studio.lora_scale.parse::<f32>().unwrap_or(0.85);
+
+    for n in &mut state.image_studio.nodes {
+        n.last_ms = None;
+    }
+
+    state.image_studio.is_generating = true;
+    state.image_studio.current_step = 0;
+    state.image_studio.total_steps = steps;
+    state.image_studio.status_line = "Dispatching node graph to background worker...".into();
+
+    let workflow_json = serde_json::json!({
+        "nodes": state.image_studio.nodes.len(),
+        "edges": state.image_studio.edges.len(),
+        "target": state.image_studio.execution_target,
+    })
+    .to_string();
+
+    let llm_ckpt = if !state.inference_checkpoint.trim().is_empty() {
+        Some(PathBuf::from(state.inference_checkpoint.trim()))
+    } else if !state.image_studio.llm_checkpoint.trim().is_empty() {
+        Some(PathBuf::from(state.image_studio.llm_checkpoint.trim()))
+    } else {
+        None
+    };
+
+    bridge.send(BridgeCommand::QueueImageWorkflow(Box::new(ImageWorkflowLaunch {
+        prompt: state.image_studio.prompt.clone(),
+        negative_prompt: state.image_studio.negative_prompt.clone(),
+        model_path: state.image_studio.model_path.clone(),
+        lora_path: (!state.image_studio.lora_path.trim().is_empty())
+            .then(|| state.image_studio.lora_path.trim().to_string()),
+        lora_scale,
+        use_llm_expander: state.image_studio.use_llm_expander,
+        llm_checkpoint: llm_ckpt,
+        width,
+        height,
+        steps,
+        cfg_scale,
+        sampler: state.image_studio.sampler.clone(),
+        scheduler: state.image_studio.scheduler.clone(),
+        seed,
+        backend: state.image_studio.execution_target.clone(),
+        workflow_json,
+    })));
+}

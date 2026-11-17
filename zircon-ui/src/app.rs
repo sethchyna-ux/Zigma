@@ -9,6 +9,7 @@ pub struct ZirconApp {
     pub bridge: Bridge,
     pub selected_discovered_run_idx: usize,
     pub logo_texture: Option<egui::TextureHandle>,
+    pub studio_preview_texture: Option<egui::TextureHandle>,
 }
 
 impl ZirconApp {
@@ -21,6 +22,7 @@ impl ZirconApp {
         bridge.send(BridgeCommand::ProbeNode(state.worker_endpoint.clone()));
         bridge.send(BridgeCommand::ScanExternalRuns);
         bridge.send(BridgeCommand::LoadSecurityAudits);
+        bridge.send(BridgeCommand::LoadImageHistory);
         bridge.send(BridgeCommand::ScanDatasets(PathBuf::from(
             state.datasets_dir.trim(),
         )));
@@ -33,6 +35,7 @@ impl ZirconApp {
             bridge,
             selected_discovered_run_idx: 0,
             logo_texture: None,
+            studio_preview_texture: None,
         }
     }
 
@@ -266,6 +269,53 @@ impl ZirconApp {
                 }
                 UiEvent::Security(value) => self.state.security_output = value,
                 UiEvent::SecurityAudits(rows) => self.state.security_audit_history = rows,
+                UiEvent::ImageNodeProgress {
+                    node_id,
+                    step,
+                    total_steps,
+                    ms_per_step,
+                    status,
+                    expanded_prompt,
+                    preview_png,
+                } => {
+                    self.state.image_studio.active_execution_node = node_id;
+                    self.state.image_studio.current_step = step;
+                    self.state.image_studio.total_steps = total_steps;
+                    self.state.image_studio.ms_per_step = ms_per_step;
+                    self.state.image_studio.status_line = status;
+                    if let Some(exp) = expanded_prompt {
+                        self.state.image_studio.expanded_prompt = exp;
+                    }
+                    if let Some(png) = preview_png {
+                        self.state.image_studio.latest_png_bytes = Some(png);
+                        self.studio_preview_texture = None;
+                    }
+                }
+                UiEvent::ImageWorkflowFinished {
+                    row,
+                    png_bytes,
+                    node_timings,
+                } => {
+                    self.state.image_studio.is_generating = false;
+                    self.state.image_studio.active_execution_node = None;
+                    self.state.image_studio.current_step = self.state.image_studio.total_steps;
+                    self.state.image_studio.status_line = format!(
+                        "Completed in {:.0} ms ({:.1} ms/step) -> {}",
+                        row.total_ms, row.ms_per_step, row.output_png_path
+                    );
+                    for (nid, ms) in node_timings {
+                        if let Some(node) = self.state.image_studio.nodes.iter_mut().find(|n| n.id == nid) {
+                            node.last_ms = Some(ms);
+                        }
+                    }
+                    self.state.image_studio.latest_output_path = Some(row.output_png_path.clone());
+                    self.state.image_studio.latest_png_bytes = Some(png_bytes);
+                    self.studio_preview_texture = None;
+                    self.state.image_studio.history.insert(0, row);
+                }
+                UiEvent::ImageHistoryLoaded(rows) => {
+                    self.state.image_studio.history = rows;
+                }
                 UiEvent::Error(value) => {
                     self.state.last_error = Some(value.clone());
                     self.push_training_log(value);
@@ -388,9 +438,28 @@ impl eframe::App for ZirconApp {
             }
         }
 
+        if self.studio_preview_texture.is_none() {
+            if let Some(ref png_bytes) = self.state.image_studio.latest_png_bytes {
+                if let Ok(img) = image::load_from_memory(png_bytes) {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                        [w as usize, h as usize],
+                        &rgba.into_raw(),
+                    );
+                    self.studio_preview_texture = Some(ctx.load_texture(
+                        "studio_preview",
+                        color_image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        }
+
         let is_active = self.state.training_running
             || self.state.attached_process.is_some()
             || self.state.inference_running
+            || self.state.image_studio.is_generating
             || self.state.probe_in_flight
             || self.state.terminal_is_running;
         let repaint_ms = if is_active { 100 } else { 1000 };
@@ -562,6 +631,7 @@ impl eframe::App for ZirconApp {
                 ui.selectable_value(&mut self.state.view, View::Checkpoints, "Checkpoints");
                 ui.selectable_value(&mut self.state.view, View::Datasets, "Datasets & Corpus");
                 ui.selectable_value(&mut self.state.view, View::Inference, "Inference / WGSL");
+                ui.selectable_value(&mut self.state.view, View::ImageStudio, "Image studio (Nodes)");
                 ui.selectable_value(&mut self.state.view, View::Planner, "Compute planner");
                 ui.selectable_value(&mut self.state.view, View::Security, "Security center");
                 let term_label = if self.state.terminal_is_running {
@@ -683,6 +753,12 @@ impl eframe::App for ZirconApp {
             View::Checkpoints => views::checkpoints::draw(ui, &mut self.state, &self.bridge),
             View::Datasets => views::datasets::draw(ui, &mut self.state, &self.bridge),
             View::Inference => views::inference::draw(ui, &mut self.state, &self.bridge),
+            View::ImageStudio => views::image_studio::draw(
+                ui,
+                &mut self.state,
+                &self.bridge,
+                self.studio_preview_texture.as_ref(),
+            ),
             View::Planner => views::planner::draw(ui, &mut self.state, &self.bridge),
             View::Security => views::security::draw(ui, &mut self.state, &self.bridge),
             View::Terminal => views::terminal::draw(ui, &mut self.state, &self.bridge),

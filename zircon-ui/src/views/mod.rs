@@ -1,5 +1,6 @@
 pub mod checkpoints;
 pub mod datasets;
+pub mod image_studio;
 pub mod inference;
 pub mod planner;
 pub mod security;

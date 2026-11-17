@@ -9,6 +9,7 @@ pub enum View {
     Checkpoints,
     Datasets,
     Inference,
+    ImageStudio,
     Planner,
     Security,
     Terminal,
@@ -408,6 +409,7 @@ pub struct UiState {
     pub terminal_auto_scroll: bool,
     pub terminal_scroll_to_bottom: bool,
     pub bottom_drawer_tab: BottomDrawerTab,
+    pub image_studio: ImageStudioState,
     pub last_error: Option<String>,
 }
 
@@ -554,6 +556,7 @@ impl Default for UiState {
             terminal_auto_scroll: true,
             terminal_scroll_to_bottom: false,
             bottom_drawer_tab: BottomDrawerTab::Terminal,
+            image_studio: ImageStudioState::default(),
             last_error: None,
         }
     }
@@ -1108,6 +1111,295 @@ pub fn parse_tensor_split(input: &str) -> Option<Vec<f64>> {
     } else {
         None
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PortType {
+    Model,
+    Clip,
+    Vae,
+    Conditioning,
+    Latent,
+    Image,
+    PromptText,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StudioNodeKind {
+    CheckpointLoader,
+    LoraPatcher,
+    ZigmaLlmExpander,
+    ClipTextEncodePos,
+    ClipTextEncodeNeg,
+    EmptyLatentImage,
+    KSampler,
+    VaeDecode,
+    SavePreviewImage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphPort {
+    pub name: String,
+    pub port_type: PortType,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioNode {
+    pub id: usize,
+    pub title: String,
+    pub kind: StudioNodeKind,
+    pub pos: [f32; 2],
+    pub size: [f32; 2],
+    pub placement_badge: String,
+    pub inputs: Vec<GraphPort>,
+    pub outputs: Vec<GraphPort>,
+    pub last_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphEdge {
+    pub from_node: usize,
+    pub from_output: usize,
+    pub to_node: usize,
+    pub to_input: usize,
+    pub port_type: PortType,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageStudioState {
+    pub nodes: Vec<StudioNode>,
+    pub edges: Vec<GraphEdge>,
+    pub selected_node: Option<usize>,
+    pub dragging_link_from: Option<(usize, usize, PortType)>,
+    pub canvas_pan: [f32; 2],
+    pub active_execution_node: Option<usize>,
+    pub pipeline_preset: String,
+    pub model_path: String,
+    pub lora_path: String,
+    pub lora_scale: String,
+    pub lora_mode: String,
+    pub use_llm_expander: bool,
+    pub llm_checkpoint: String,
+    pub prompt: String,
+    pub expanded_prompt: String,
+    pub negative_prompt: String,
+    pub width: String,
+    pub height: String,
+    pub steps: String,
+    pub cfg_scale: String,
+    pub sampler: String,
+    pub scheduler: String,
+    pub denoise: String,
+    pub seed: String,
+    pub execution_target: String,
+    pub auto_fit_enabled: bool,
+    pub is_generating: bool,
+    pub current_step: usize,
+    pub total_steps: usize,
+    pub ms_per_step: f64,
+    pub status_line: String,
+    pub latest_png_bytes: Option<Vec<u8>>,
+    pub latest_output_path: Option<String>,
+    pub history: Vec<zigma_core::db::ImageGenerationRow>,
+}
+
+impl Default for ImageStudioState {
+    fn default() -> Self {
+        Self {
+            nodes: default_comfy_graph_nodes(),
+            edges: default_comfy_graph_edges(),
+            selected_node: Some(6),
+            dragging_link_from: None,
+            canvas_pan: [0.0, 0.0],
+            active_execution_node: None,
+            pipeline_preset: "SDXL-1024".into(),
+            model_path: "models/sdxl_base_1.0.safetensors".into(),
+            lora_path: String::new(),
+            lora_scale: "0.85".into(),
+            lora_mode: "runtime".into(),
+            use_llm_expander: true,
+            llm_checkpoint: "/Volumes/remove/step_00012000/checkpoint.json".into(),
+            prompt: "neon purple hair with green highlights laying by pool in bikini, cinematic lighting, 8k".into(),
+            expanded_prompt: String::new(),
+            negative_prompt: "blurry, low quality, deformed, watermark, oversaturated, artifacts".into(),
+            width: "1024".into(),
+            height: "1024".into(),
+            steps: "24".into(),
+            cfg_scale: "6.5".into(),
+            sampler: "euler_ancestral".into(),
+            scheduler: "karras".into(),
+            denoise: "1.00".into(),
+            seed: "42".into(),
+            execution_target: "split-auto-fit".into(),
+            auto_fit_enabled: true,
+            is_generating: false,
+            current_step: 0,
+            total_steps: 24,
+            ms_per_step: 0.0,
+            status_line: "Graph ready — 9 nodes linked (Auto-Fit: M4 Metal + GTX 1070)".into(),
+            latest_png_bytes: None,
+            latest_output_path: None,
+            history: Vec::new(),
+        }
+    }
+}
+
+pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
+    vec![
+        StudioNode {
+            id: 0,
+            title: "Load Safetensors Checkpoint".into(),
+            kind: StudioNodeKind::CheckpointLoader,
+            pos: [24.0, 40.0],
+            size: [195.0, 118.0],
+            placement_badge: "VRAM Tier 1 (Auto-Fit)".into(),
+            inputs: vec![],
+            outputs: vec![
+                GraphPort { name: "MODEL".into(), port_type: PortType::Model },
+                GraphPort { name: "CLIP".into(), port_type: PortType::Clip },
+                GraphPort { name: "VAE".into(), port_type: PortType::Vae },
+            ],
+            last_ms: None,
+        },
+        StudioNode {
+            id: 1,
+            title: "LoRA Adapter Patcher".into(),
+            kind: StudioNodeKind::LoraPatcher,
+            pos: [255.0, 28.0],
+            size: [190.0, 110.0],
+            placement_badge: "Dynamic / Static".into(),
+            inputs: vec![
+                GraphPort { name: "model".into(), port_type: PortType::Model },
+                GraphPort { name: "clip".into(), port_type: PortType::Clip },
+            ],
+            outputs: vec![
+                GraphPort { name: "MODEL".into(), port_type: PortType::Model },
+                GraphPort { name: "CLIP".into(), port_type: PortType::Clip },
+            ],
+            last_ms: None,
+        },
+        StudioNode {
+            id: 2,
+            title: "Zigma LLM Prompt Expander".into(),
+            kind: StudioNodeKind::ZigmaLlmExpander,
+            pos: [24.0, 190.0],
+            size: [195.0, 108.0],
+            placement_badge: "Apple M4 (16x16 WGSL)".into(),
+            inputs: vec![],
+            outputs: vec![
+                GraphPort { name: "STRING".into(), port_type: PortType::PromptText },
+            ],
+            last_ms: None,
+        },
+        StudioNode {
+            id: 3,
+            title: "CLIP Text Encode (+)".into(),
+            kind: StudioNodeKind::ClipTextEncodePos,
+            pos: [255.0, 165.0],
+            size: [190.0, 105.0],
+            placement_badge: "Apple M4 Metal".into(),
+            inputs: vec![
+                GraphPort { name: "clip".into(), port_type: PortType::Clip },
+                GraphPort { name: "text".into(), port_type: PortType::PromptText },
+            ],
+            outputs: vec![
+                GraphPort { name: "CONDITIONING".into(), port_type: PortType::Conditioning },
+            ],
+            last_ms: None,
+        },
+        StudioNode {
+            id: 4,
+            title: "CLIP Text Encode (-)".into(),
+            kind: StudioNodeKind::ClipTextEncodeNeg,
+            pos: [255.0, 292.0],
+            size: [190.0, 96.0],
+            placement_badge: "Apple M4 Metal".into(),
+            inputs: vec![
+                GraphPort { name: "clip".into(), port_type: PortType::Clip },
+            ],
+            outputs: vec![
+                GraphPort { name: "CONDITIONING".into(), port_type: PortType::Conditioning },
+            ],
+            last_ms: None,
+        },
+        StudioNode {
+            id: 5,
+            title: "Empty Latent Image".into(),
+            kind: StudioNodeKind::EmptyLatentImage,
+            pos: [255.0, 408.0],
+            size: [190.0, 92.0],
+            placement_badge: "1024x1024 [4,128,128]".into(),
+            inputs: vec![],
+            outputs: vec![
+                GraphPort { name: "LATENT".into(), port_type: PortType::Latent },
+            ],
+            last_ms: None,
+        },
+        StudioNode {
+            id: 6,
+            title: "KSampler (CubeCL / WGPU)".into(),
+            kind: StudioNodeKind::KSampler,
+            pos: [485.0, 130.0],
+            size: [210.0, 175.0],
+            placement_badge: "GTX 1070 + M4 Split".into(),
+            inputs: vec![
+                GraphPort { name: "model".into(), port_type: PortType::Model },
+                GraphPort { name: "positive".into(), port_type: PortType::Conditioning },
+                GraphPort { name: "negative".into(), port_type: PortType::Conditioning },
+                GraphPort { name: "latent_image".into(), port_type: PortType::Latent },
+            ],
+            outputs: vec![
+                GraphPort { name: "LATENT".into(), port_type: PortType::Latent },
+            ],
+            last_ms: None,
+        },
+        StudioNode {
+            id: 7,
+            title: "VAE Decode (Tiled FP32)".into(),
+            kind: StudioNodeKind::VaeDecode,
+            pos: [730.0, 150.0],
+            size: [185.0, 105.0],
+            placement_badge: "Apple M4 Unified RAM".into(),
+            inputs: vec![
+                GraphPort { name: "samples".into(), port_type: PortType::Latent },
+                GraphPort { name: "vae".into(), port_type: PortType::Vae },
+            ],
+            outputs: vec![
+                GraphPort { name: "IMAGE".into(), port_type: PortType::Image },
+            ],
+            last_ms: None,
+        },
+        StudioNode {
+            id: 8,
+            title: "Preview & SQLite Save".into(),
+            kind: StudioNodeKind::SavePreviewImage,
+            pos: [730.0, 290.0],
+            size: [185.0, 96.0],
+            placement_badge: ".zigma/outputs/*.png".into(),
+            inputs: vec![
+                GraphPort { name: "images".into(), port_type: PortType::Image },
+            ],
+            outputs: vec![],
+            last_ms: None,
+        },
+    ]
+}
+
+pub fn default_comfy_graph_edges() -> Vec<GraphEdge> {
+    vec![
+        GraphEdge { from_node: 0, from_output: 0, to_node: 1, to_input: 0, port_type: PortType::Model },
+        GraphEdge { from_node: 0, from_output: 1, to_node: 1, to_input: 1, port_type: PortType::Clip },
+        GraphEdge { from_node: 1, from_output: 0, to_node: 6, to_input: 0, port_type: PortType::Model },
+        GraphEdge { from_node: 1, from_output: 1, to_node: 3, to_input: 0, port_type: PortType::Clip },
+        GraphEdge { from_node: 1, from_output: 1, to_node: 4, to_input: 0, port_type: PortType::Clip },
+        GraphEdge { from_node: 2, from_output: 0, to_node: 3, to_input: 1, port_type: PortType::PromptText },
+        GraphEdge { from_node: 3, from_output: 0, to_node: 6, to_input: 1, port_type: PortType::Conditioning },
+        GraphEdge { from_node: 4, from_output: 0, to_node: 6, to_input: 2, port_type: PortType::Conditioning },
+        GraphEdge { from_node: 5, from_output: 0, to_node: 6, to_input: 3, port_type: PortType::Latent },
+        GraphEdge { from_node: 6, from_output: 0, to_node: 7, to_input: 0, port_type: PortType::Latent },
+        GraphEdge { from_node: 0, from_output: 2, to_node: 7, to_input: 1, port_type: PortType::Vae },
+        GraphEdge { from_node: 7, from_output: 0, to_node: 8, to_input: 0, port_type: PortType::Image },
+    ]
 }
 
 #[cfg(test)]
