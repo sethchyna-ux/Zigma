@@ -131,6 +131,83 @@ pub fn gemm_ir_tiled(tile_m: u32, tile_n: u32) -> KernelIR {
     b.build()
 }
 
+/// Dedicated M=1 GEMV decode kernel (`C[1, N] = A[1, K] * B[K, N]`).
+/// All 64 threads in workgroup `wid.x = col` collaborate along the inner
+/// dimension `K` and reduce in shared memory so 0 threads sit idle when M=1.
+pub fn gemv_ir() -> KernelIR {
+    let mut b = KernelBuilder::new("gemv_decode_64");
+    b.set_local_size(64, 1, 1);
+
+    let x = b.input_tensor("a", ElemType::F32, VectorWidth::Scalar);
+    let w = b.input_tensor("b", ElemType::F32, VectorWidth::Scalar);
+    let dims = b.input_tensor("dims", ElemType::U32, VectorWidth::Scalar);
+    let out = b.output_tensor("c", ElemType::F32, VectorWidth::Scalar);
+
+    let shared = b.shared_memory("partial", ElemType::F32, 64);
+
+    let col = b.builtin(BuiltinVariable::WorkgroupId(Axis::X));
+    let lid = b.builtin(BuiltinVariable::LocalInvocationId(Axis::X));
+
+    let k_dim = dim(&mut b, &dims, 1);
+    let n_dim = dim(&mut b, &dims, 2);
+
+    let zero_u = b.constant_u32(0);
+    let stride_u = b.constant_u32(64);
+    let c63_u = b.constant_u32(63);
+    let zero_f = b.constant_f32(0.0);
+
+    let acc = b.local_variable(ElemType::F32, VectorWidth::Scalar);
+    b.assign(&acc, &zero_f);
+
+    let k_padded = b.add(&k_dim, &c63_u);
+    let num_chunks = b.div(&k_padded, &stride_u);
+    let step = b.local_variable(ElemType::U32, VectorWidth::Scalar);
+
+    b.loop_range(&step, &zero_u, &num_chunks, 1, |b| {
+        let base_k = b.mul(&step, &stride_u);
+        let k_idx = b.add(&base_k, &lid);
+        let valid_k = b.binary_op(BinaryOperator::LessThan, &k_idx, &k_dim);
+        let valid_col = b.binary_op(BinaryOperator::LessThan, &col, &n_dim);
+        conditional(b, &valid_k, |b| {
+            conditional(b, &valid_col, |b| {
+                let xv = b.load_global(&x, &k_idx);
+                let w_row = b.mul(&k_idx, &n_dim);
+                let w_idx = b.add(&w_row, &col);
+                let wv = b.load_global(&w, &w_idx);
+                let sum = b.fma(&xv, &wv, &acc);
+                b.assign(&acc, &sum);
+            });
+        });
+    });
+
+    b.store_shared(&shared, &lid, &acc);
+    b.sync_workgroup();
+
+    for width in [32, 16, 8, 4, 2, 1] {
+        let w_u = b.constant_u32(width);
+        let active = b.binary_op(BinaryOperator::LessThan, &lid, &w_u);
+        conditional(&mut b, &active, |b| {
+            let other = b.add(&lid, &w_u);
+            let lhs = b.load_shared(&shared, &lid);
+            let rhs = b.load_shared(&shared, &other);
+            let sum = b.add(&lhs, &rhs);
+            b.store_shared(&shared, &lid, &sum);
+        });
+        b.sync_workgroup();
+    }
+
+    let is_lane0 = b.binary_op(BinaryOperator::Equal, &lid, &zero_u);
+    let valid_col = b.binary_op(BinaryOperator::LessThan, &col, &n_dim);
+    conditional(&mut b, &is_lane0, |b| {
+        conditional(b, &valid_col, |b| {
+            let total = b.load_shared(&shared, &zero_u);
+            b.store_global(&out, &col, &total);
+        });
+    });
+
+    b.build()
+}
+
 /// Generates a true workgroup-tiled WGSL GEMM compute shader (`C[M, N] = A[M, K] * B[K, N]`)
 /// with identical bindings (`b0`, `b1`, `b2`, `b3`) to the CubeCL harness.
 ///
@@ -295,14 +372,33 @@ pub async fn gemm_tiled(
         ));
     }
     let dims = [dimension(m)?, dimension(k)?, dimension(n)?];
+    let a_bytes: &[u8] = bytemuck::cast_slice(a);
+    let b_bytes: &[u8] = bytemuck::cast_slice(b);
+    let dims_bytes: &[u8] = bytemuck::cast_slice(&dims);
+
+    // Fast path for single-token autoregressive decode (M = 1)
+    if m == 1 && k >= 64 {
+        let kernel = wgsl::compile(&gemv_ir())?;
+        return Ok(output(
+            kernel
+                .execute_slices(
+                    engine,
+                    &[a_bytes, b_bytes, dims_bytes],
+                    &[n],
+                    [dims[2], 1, 1],
+                )
+                .await?,
+        ));
+    }
+
     let tile_m = tile_m.max(1);
     let tile_n = tile_n.max(1);
     let kernel = wgsl::compile(&gemm_ir_tiled(tile_m, tile_n))?;
     Ok(output(
         kernel
-            .execute(
+            .execute_slices(
                 engine,
-                &[bytes(a), bytes(b), bytes(&dims)],
+                &[a_bytes, b_bytes, dims_bytes],
                 &[m.checked_mul(n)
                     .ok_or_else(|| wgsl::CompileError::Execution("output size overflow".into()))?],
                 [dims[2].div_ceil(tile_n), dims[0].div_ceil(tile_m), 1],

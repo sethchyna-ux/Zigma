@@ -164,27 +164,45 @@ impl WgpuEngine {
     }
 
     pub(crate) fn get_or_upload_weight_buffer(&self, b: &[f32]) -> Arc<wgpu::Buffer> {
-        let key = (b.as_ptr() as usize, b.len());
-        if let Ok(guard) = self.weight_buffers.lock() {
-            if let Some(buf) = guard.get(&key) {
-                return Arc::clone(buf);
+        self.get_or_upload_storage_bytes(bytemuck::cast_slice(b), true)
+    }
+
+    pub(crate) fn get_or_upload_storage_bytes(
+        &self,
+        data: &[u8],
+        cacheable: bool,
+    ) -> Arc<wgpu::Buffer> {
+        if cacheable && data.len() >= 4096 {
+            let key = (data.as_ptr() as usize, data.len());
+            if let Ok(guard) = self.weight_buffers.lock() {
+                if let Some(buf) = guard.get(&key) {
+                    return Arc::clone(buf);
+                }
             }
+            let buf = Arc::new(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Cached Matrix B Weight Buffer"),
+                        contents: data,
+                        usage: wgpu::BufferUsages::STORAGE,
+                    }),
+            );
+            if let Ok(mut guard) = self.weight_buffers.lock() {
+                if guard.len() >= 256 {
+                    guard.clear();
+                }
+                guard.insert(key, Arc::clone(&buf));
+            }
+            return buf;
         }
-        let buf = Arc::new(
+        Arc::new(
             self.device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("Cached Matrix B Weight Buffer"),
-                    contents: bytemuck::cast_slice(b),
+                    label: Some("Custom WGSL Input Buffer"),
+                    contents: data,
                     usage: wgpu::BufferUsages::STORAGE,
                 }),
-        );
-        if let Ok(mut guard) = self.weight_buffers.lock() {
-            if guard.len() >= 256 {
-                guard.clear();
-            }
-            guard.insert(key, Arc::clone(&buf));
-        }
-        buf
+        )
     }
 
     /// Executes GEMM matrix multiplication: C = A * B on the GPU.

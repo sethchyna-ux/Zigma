@@ -373,7 +373,18 @@ impl CompiledWgsl {
         output_elements: &[usize],
         grid: [u32; 3],
     ) -> Result<Execution> {
-        use wgpu::util::DeviceExt;
+        let slices: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+        self.execute_slices(engine, &slices, output_elements, grid)
+            .await
+    }
+
+    pub async fn execute_slices(
+        &self,
+        engine: &crate::compute::WgpuEngine,
+        inputs: &[&[u8]],
+        output_elements: &[usize],
+        grid: [u32; 3],
+    ) -> Result<Execution> {
         let fail = |s: &str| CompileError::Execution(s.into());
         let limits = engine.device.limits();
         if inputs.len() != self.inputs
@@ -404,7 +415,7 @@ impl CompiledWgsl {
             .collect::<Result<_>>()?;
         if inputs
             .iter()
-            .map(Vec::len)
+            .map(|s| s.len())
             .chain(output_sizes.iter().copied())
             .any(|n| n == 0 || n % 4 != 0 || n as u64 > limits.max_storage_buffer_binding_size)
         {
@@ -453,25 +464,23 @@ impl CompiledWgsl {
                 .insert(cache_key, pipeline.clone());
             pipeline
         };
-        let mut buffers: Vec<_> = inputs
+        let mut buffers: Vec<std::sync::Arc<wgpu::Buffer>> = inputs
             .iter()
-            .map(|data| {
-                engine
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("custom input"),
-                        contents: data,
-                        usage: wgpu::BufferUsages::STORAGE,
-                    })
+            .enumerate()
+            .map(|(idx, data)| {
+                // Cache stationary weight matrices (binding 1 in GEMM/GEMV)
+                engine.get_or_upload_storage_bytes(data, idx == 1)
             })
             .collect();
         for &n in &output_sizes {
-            buffers.push(engine.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("custom output"),
-                size: n as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }));
+            buffers.push(std::sync::Arc::new(engine.device.create_buffer(
+                &wgpu::BufferDescriptor {
+                    label: Some("custom output"),
+                    size: n as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                },
+            )));
         }
         let entries: Vec<_> = buffers
             .iter()
