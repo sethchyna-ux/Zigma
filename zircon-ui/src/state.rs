@@ -1236,6 +1236,15 @@ pub struct ImageStudioState {
 
 impl Default for ImageStudioState {
     fn default() -> Self {
+        let default_model = [
+            "/Volumes/remove/CyberRealistic_FINAL_FP16.safetensors",
+            "/Users/yocan/Zigma/checkpoints/CyberRealistic_FINAL_FP16.safetensors",
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .unwrap_or("models/sdxl_base_1.0.safetensors")
+        .to_string();
+
         Self {
             nodes: default_comfy_graph_nodes(),
             edges: default_comfy_graph_edges(),
@@ -1246,20 +1255,20 @@ impl Default for ImageStudioState {
             needs_auto_fit: true,
             diffusion_engine_mode: "safetensors-candle".into(),
             active_execution_node: None,
-            pipeline_preset: "SDXL-1024".into(),
-            model_path: "models/sdxl_base_1.0.safetensors".into(),
+            pipeline_preset: "SD 1.5 512x512".into(),
+            model_path: default_model,
             lora_path: String::new(),
             lora_scale: "0.85".into(),
             lora_mode: "runtime".into(),
-            use_llm_expander: true,
+            use_llm_expander: false,
             llm_checkpoint: "/Volumes/remove/step_00012000/checkpoint.json".into(),
             prompt: "neon purple hair with green highlights laying by pool in bikini, cinematic lighting, 8k".into(),
             expanded_prompt: String::new(),
             negative_prompt: "blurry, low quality, deformed, watermark, oversaturated, artifacts".into(),
-            width: "1024".into(),
-            height: "1024".into(),
-            steps: "24".into(),
-            cfg_scale: "6.5".into(),
+            width: "512".into(),
+            height: "512".into(),
+            steps: "20".into(),
+            cfg_scale: "7.0".into(),
             sampler: "euler_ancestral".into(),
             scheduler: "karras".into(),
             denoise: "1.00".into(),
@@ -1268,9 +1277,9 @@ impl Default for ImageStudioState {
             auto_fit_enabled: true,
             is_generating: false,
             current_step: 0,
-            total_steps: 24,
+            total_steps: 20,
             ms_per_step: 0.0,
-            status_line: "Graph ready — 9 nodes linked (Auto-Fit: M4 Metal + GTX 1070)".into(),
+            status_line: "Graph ready — 9 nodes linked (Apple M4 Metal)".into(),
             latest_png_bytes: None,
             latest_output_path: None,
             history: Vec::new(),

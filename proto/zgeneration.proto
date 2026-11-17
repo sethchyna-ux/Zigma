@@ -21,6 +21,9 @@ service DistributedTrainingService {
   rpc SaveCheckpoint (WorkerSaveCheckpointRequest) returns (WorkerSaveCheckpointResponse);
   rpc StreamCheckpointChunk (StreamCheckpointRequest) returns (stream CheckpointChunk);
   rpc TerminateSession (TerminateSessionRequest) returns (TerminateSessionResponse);
+  rpc InitDiffusionWorker (InitDiffusionWorkerRequest) returns (InitDiffusionWorkerResponse);
+  rpc StepDiffusionUnet (StepDiffusionUnetRequest) returns (StepDiffusionUnetResponse);
+  rpc TerminateDiffusionWorker (TerminateDiffusionWorkerRequest) returns (TerminateDiffusionWorkerResponse);
 }
 
 message ProbeWorkerRequest {
@@ -184,5 +187,42 @@ message TerminateSessionRequest {
 
 message TerminateSessionResponse {
   bool success = 1;
+}
+
+message InitDiffusionWorkerRequest {
+  string session_id = 1;
+  string model_path = 2;
+  string lora_path = 3;
+  float lora_scale = 4;
+  bytes neg_emb_f32 = 5;
+}
+
+message InitDiffusionWorkerResponse {
+  bool ready = 1;
+  string device_label = 2;
+  string message = 3;
+}
+
+message StepDiffusionUnetRequest {
+  string session_id = 1;
+  double timestep = 2;
+  uint32 batch = 3;
+  uint32 channels = 4;
+  uint32 height = 5;
+  uint32 width = 6;
+  bytes latent_f32 = 7;
+}
+
+message StepDiffusionUnetResponse {
+  bytes noise_pred_f32 = 1;
+  double step_ms = 2;
+}
+
+message TerminateDiffusionWorkerRequest {
+  string session_id = 1;
+}
+
+message TerminateDiffusionWorkerResponse {
+  bool ok = 1;
 }
 

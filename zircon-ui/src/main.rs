@@ -3,7 +3,29 @@ mod bridge;
 mod state;
 mod views;
 
+fn ensure_writable_workspace_cwd() {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+    let is_root_or_ro = cwd == std::path::Path::new("/")
+        || std::fs::create_dir_all(cwd.join(".zigma")).is_err();
+    if !is_root_or_ro {
+        return;
+    }
+    let mut candidates = vec![std::path::PathBuf::from("/Volumes/remove/Zigma")];
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = std::path::PathBuf::from(home);
+        candidates.push(h.join("Zigma"));
+        candidates.push(h);
+    }
+    for dir in candidates {
+        if dir.is_dir() && std::fs::create_dir_all(dir.join(".zigma")).is_ok() {
+            let _ = std::env::set_current_dir(&dir);
+            return;
+        }
+    }
+}
+
 fn main() -> Result<(), eframe::Error> {
+    ensure_writable_workspace_cwd();
     let icon_data = image::load_from_memory(include_bytes!("../assets/zigma_icon.png"))
         .ok()
         .map(|img| {

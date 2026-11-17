@@ -38,6 +38,24 @@ pub fn draw(
             queue_active_graph(state, bridge);
         }
 
+        let cancel_btn = egui::Button::new(
+            RichText::new("⏹ Cancel")
+                .strong()
+                .color(Color32::WHITE),
+        )
+        .fill(if state.image_studio.is_generating {
+            Color32::from_rgb(195, 65, 65)
+        } else {
+            Color32::from_rgb(75, 55, 55)
+        });
+        if ui
+            .add_enabled(state.image_studio.is_generating, cancel_btn)
+            .clicked()
+        {
+            bridge.send(BridgeCommand::CancelImageWorkflow);
+            state.image_studio.status_line = "Cancelling generation after current step...".into();
+        }
+
         if ui.button("🎲 Random Seed").clicked() {
             let next_seed = (zigma_core::db::now_ms() as u64) ^ 0x5DEECE66D;
             state.image_studio.seed = (next_seed % 9_999_999_999).to_string();
@@ -130,6 +148,22 @@ pub fn draw(
             .text(&state.image_studio.status_line)
             .animate(state.image_studio.is_generating),
     );
+    if let Some(err) = state.last_error.clone() {
+        egui::Frame::group(ui.style())
+            .fill(Color32::from_rgb(75, 25, 25))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("⚠ {err}"))
+                            .color(Color32::from_rgb(255, 175, 175))
+                            .strong(),
+                    );
+                    if ui.small_button("Dismiss").clicked() {
+                        state.last_error = None;
+                    }
+                });
+            });
+    }
     ui.add_space(4.0);
 
     let avail = ui.available_size();
@@ -554,10 +588,10 @@ fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut UiState) {
             ui.separator();
             ui.label("Preset:");
             for (preset, w, h, steps) in [
+                ("SD 1.5 512x512", "512", "512", "20"),
+                ("Portrait 512x768", "512", "768", "20"),
                 ("SDXL 1024x1024", "1024", "1024", "24"),
-                ("Portrait 768x1024", "768", "1024", "24"),
-                ("Cinema 1024x576", "1024", "576", "24"),
-                ("Fast 512x512", "512", "512", "16"),
+                ("Cinema 768x448", "768", "448", "20"),
             ] {
                 let selected = state.image_studio.pipeline_preset == preset;
                 if ui.selectable_label(selected, preset).clicked() {
@@ -886,6 +920,14 @@ fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
         None
     };
 
+    let worker_endpoint = if state.image_studio.execution_target == "local-m4"
+        || state.worker_endpoint.trim().is_empty()
+    {
+        None
+    } else {
+        Some(state.worker_endpoint.trim().to_string())
+    };
+
     bridge.send(BridgeCommand::QueueImageWorkflow(Box::new(
         ImageWorkflowLaunch {
             prompt: state.image_studio.prompt.clone(),
@@ -904,6 +946,7 @@ fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
             scheduler: state.image_studio.scheduler.clone(),
             seed,
             backend: state.image_studio.execution_target.clone(),
+            worker_endpoint,
             workflow_json,
         },
     )));

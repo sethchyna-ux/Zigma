@@ -4,11 +4,13 @@ use crate::zgeneration::distributed_training_service_server::DistributedTraining
 pub use crate::zgeneration::distributed_training_service_server::DistributedTrainingServiceServer;
 use crate::zgeneration::{
     CheckpointChunk, CommitPipelineGradientsRequest, CommitPipelineGradientsResponse,
-    EvaluatePipelineRequest, EvaluatePipelineResponse, InitSessionRequest, InitSessionResponse,
-    PipelineStepRequest, PipelineStepResponse, ProbeWorkerRequest, ProbeWorkerResponse,
-    StreamCheckpointRequest, TensorParallelMatmulRequest, TensorParallelMatmulResponse,
-    TerminateSessionRequest, TerminateSessionResponse, WorkerSaveCheckpointRequest,
-    WorkerSaveCheckpointResponse,
+    EvaluatePipelineRequest, EvaluatePipelineResponse, InitDiffusionWorkerRequest,
+    InitDiffusionWorkerResponse, InitSessionRequest, InitSessionResponse, PipelineStepRequest,
+    PipelineStepResponse, ProbeWorkerRequest, ProbeWorkerResponse, StepDiffusionUnetRequest,
+    StepDiffusionUnetResponse, StreamCheckpointRequest, TensorParallelMatmulRequest,
+    TensorParallelMatmulResponse, TerminateDiffusionWorkerRequest,
+    TerminateDiffusionWorkerResponse, TerminateSessionRequest, TerminateSessionResponse,
+    WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
 };
 use futures::Stream;
 use serde::{Deserialize, Serialize};
@@ -499,12 +501,116 @@ impl DistributedStageWorker {
     }
 }
 
+pub enum DiffusionBackend {
+    Candle {
+        unet: candle_transformers::models::stable_diffusion::unet_2d::UNet2DConditionModel,
+        neg_emb: candle::Tensor,
+        device: candle::Device,
+        dtype: candle::DType,
+    },
+    CudaPythonHelper {
+        child: std::process::Child,
+        stdin: std::process::ChildStdin,
+        stdout: std::process::ChildStdout,
+    },
+}
+
+pub struct DiffusionWorkerSession {
+    pub session_id: String,
+    pub backend: DiffusionBackend,
+    pub device_label: String,
+}
+
+impl Drop for DiffusionWorkerSession {
+    fn drop(&mut self) {
+        if let DiffusionBackend::CudaPythonHelper { child, stdin, .. } = &mut self.backend {
+            let _ = write_worker_frame(stdin, b"QUIT");
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn write_worker_frame<W: std::io::Write>(w: &mut W, payload: &[u8]) -> std::io::Result<()> {
+    let len = payload.len() as u32;
+    w.write_all(&len.to_le_bytes())?;
+    w.write_all(payload)?;
+    w.flush()
+}
+
+fn read_worker_frame<R: std::io::Read>(r: &mut R) -> std::io::Result<Vec<u8>> {
+    let mut header = [0u8; 4];
+    r.read_exact(&mut header)?;
+    let len = u32::from_le_bytes(header) as usize;
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn try_spawn_cuda_unet_helper(
+    model_path: &std::path::Path,
+    neg_emb_f32: &[u8],
+) -> Option<(DiffusionBackend, String)> {
+    let script = [
+        std::path::PathBuf::from("scripts/cuda_unet_worker.py"),
+        std::path::PathBuf::from("/home/chyna/Zigma/scripts/cuda_unet_worker.py"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())?;
+
+    let python = [
+        std::path::PathBuf::from("/home/chyna/anaconda3/envs/pytorch_3.11/bin/python"),
+        std::path::PathBuf::from("python3"),
+    ]
+    .into_iter()
+    .find(|p| p.as_os_str() == "python3" || p.is_file())?;
+
+    let mut child = std::process::Command::new(python)
+        .arg("-u")
+        .arg(script)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .ok()?;
+
+    let mut stdin = child.stdin.take()?;
+    let mut stdout = child.stdout.take()?;
+
+    if write_worker_frame(&mut stdin, b"INIT").is_err()
+        || write_worker_frame(&mut stdin, model_path.to_string_lossy().as_bytes()).is_err()
+        || write_worker_frame(&mut stdin, neg_emb_f32).is_err()
+    {
+        let _ = child.kill();
+        return None;
+    }
+
+    let reply = read_worker_frame(&mut stdout).ok()?;
+    let reply_str = String::from_utf8_lossy(&reply);
+    let dev_name = reply_str.strip_prefix("OK:")?;
+    if dev_name == "CPU" {
+        let _ = write_worker_frame(&mut stdin, b"QUIT");
+        let _ = child.kill();
+        return None;
+    }
+
+    Some((
+        DiffusionBackend::CudaPythonHelper {
+            child,
+            stdin,
+            stdout,
+        },
+        format!("{dev_name} (CUDA FP16)"),
+    ))
+}
+
 /// Tonic gRPC service for distributed training compute workers.
 #[derive(Clone)]
 pub struct DistributedTrainingWorkerService {
     pub node_id: String,
     pub worker: Arc<tokio::sync::Mutex<Option<DistributedStageWorker>>>,
     pub gpu: Option<Arc<crate::compute::WgpuEngine>>,
+    pub diffusion_worker: Arc<tokio::sync::Mutex<Option<DiffusionWorkerSession>>>,
 }
 
 impl DistributedTrainingWorkerService {
@@ -513,6 +619,7 @@ impl DistributedTrainingWorkerService {
             node_id: node_id.into(),
             worker: Arc::new(tokio::sync::Mutex::new(None)),
             gpu: None,
+            diffusion_worker: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -1021,6 +1128,200 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         })
         .await
     }
+
+    async fn init_diffusion_worker(
+        &self,
+        request: Request<InitDiffusionWorkerRequest>,
+    ) -> Result<Response<InitDiffusionWorkerResponse>, Status> {
+        let service = self.clone();
+        blocking_worker_rpc(async move {
+            let req = request.into_inner();
+            let resolved_model = resolve_worker_safetensors_path(&req.model_path).ok_or_else(|| {
+                Status::not_found(format!(
+                    "Safetensors checkpoint '{}' not found on worker",
+                    req.model_path
+                ))
+            })?;
+            let resolved_lora = if req.lora_path.trim().is_empty() {
+                None
+            } else {
+                resolve_worker_safetensors_path(&req.lora_path)
+            };
+
+            let (backend, device_label) = if resolved_lora.is_none() {
+                if let Some((cuda_backend, cuda_label)) =
+                    try_spawn_cuda_unet_helper(&resolved_model, &req.neg_emb_f32)
+                {
+                    (cuda_backend, cuda_label)
+                } else {
+                    let (device, dtype, label) = crate::inference::sd_pipeline::select_worker_device();
+                    let unet = crate::inference::sd_pipeline::load_unet_from_safetensors(
+                        &resolved_model,
+                        resolved_lora.as_deref(),
+                        req.lora_scale,
+                        &device,
+                        dtype,
+                    )
+                    .map_err(Status::internal)?;
+                    let neg_emb = crate::inference::sd_pipeline::f32_le_bytes_to_tensor(
+                        &req.neg_emb_f32,
+                        &[1, 77, 768],
+                        &device,
+                        dtype,
+                    )
+                    .map_err(Status::invalid_argument)?;
+                    (
+                        DiffusionBackend::Candle {
+                            unet,
+                            neg_emb,
+                            device,
+                            dtype,
+                        },
+                        label.to_string(),
+                    )
+                }
+            } else {
+                let (device, dtype, label) = crate::inference::sd_pipeline::select_worker_device();
+                let unet = crate::inference::sd_pipeline::load_unet_from_safetensors(
+                    &resolved_model,
+                    resolved_lora.as_deref(),
+                    req.lora_scale,
+                    &device,
+                    dtype,
+                )
+                .map_err(Status::internal)?;
+                let neg_emb = crate::inference::sd_pipeline::f32_le_bytes_to_tensor(
+                    &req.neg_emb_f32,
+                    &[1, 77, 768],
+                    &device,
+                    dtype,
+                )
+                .map_err(Status::invalid_argument)?;
+                (
+                    DiffusionBackend::Candle {
+                        unet,
+                        neg_emb,
+                        device,
+                        dtype,
+                    },
+                    label.to_string(),
+                )
+            };
+
+            let mut lock = service.diffusion_worker.lock().await;
+            *lock = Some(DiffusionWorkerSession {
+                session_id: req.session_id,
+                backend,
+                device_label: device_label.clone(),
+            });
+
+            Ok(Response::new(InitDiffusionWorkerResponse {
+                ready: true,
+                device_label: device_label.clone(),
+                message: format!("UNet loaded on {device_label}"),
+            }))
+        })
+        .await
+    }
+
+    async fn step_diffusion_unet(
+        &self,
+        request: Request<StepDiffusionUnetRequest>,
+    ) -> Result<Response<StepDiffusionUnetResponse>, Status> {
+        let service = self.clone();
+        blocking_worker_rpc(async move {
+            let t0 = std::time::Instant::now();
+            let req = request.into_inner();
+            let mut lock = service.diffusion_worker.lock().await;
+            let session = lock
+                .as_mut()
+                .ok_or_else(|| Status::failed_precondition("No active diffusion worker session"))?;
+            if req.session_id != session.session_id {
+                return Err(Status::failed_precondition("diffusion session mismatch"));
+            }
+
+            let noise_pred_f32 = match &mut session.backend {
+                DiffusionBackend::CudaPythonHelper { stdin, stdout, .. } => {
+                    let mut meta = Vec::with_capacity(24);
+                    meta.extend_from_slice(&req.timestep.to_le_bytes());
+                    meta.extend_from_slice(&req.batch.to_le_bytes());
+                    meta.extend_from_slice(&req.channels.to_le_bytes());
+                    meta.extend_from_slice(&req.height.to_le_bytes());
+                    meta.extend_from_slice(&req.width.to_le_bytes());
+                    write_worker_frame(stdin, b"STEP")
+                        .and_then(|_| write_worker_frame(stdin, &meta))
+                        .and_then(|_| write_worker_frame(stdin, &req.latent_f32))
+                        .map_err(|e| Status::internal(format!("CUDA helper write error: {e}")))?;
+                    read_worker_frame(stdout)
+                        .map_err(|e| Status::internal(format!("CUDA helper read error: {e}")))?
+                }
+                DiffusionBackend::Candle {
+                    unet,
+                    neg_emb,
+                    device,
+                    dtype,
+                } => {
+                    let latent = crate::inference::sd_pipeline::f32_le_bytes_to_tensor(
+                        &req.latent_f32,
+                        &[
+                            req.batch as usize,
+                            req.channels as usize,
+                            req.height as usize,
+                            req.width as usize,
+                        ],
+                        device,
+                        *dtype,
+                    )
+                    .map_err(Status::invalid_argument)?;
+
+                    let pred = unet
+                        .forward(&latent, req.timestep, neg_emb)
+                        .map_err(|e| Status::internal(format!("Worker UNet forward failed: {e}")))?;
+                    crate::inference::sd_pipeline::tensor_to_f32_le_bytes(&pred)
+                        .map_err(Status::internal)?
+                }
+            };
+
+            Ok(Response::new(StepDiffusionUnetResponse {
+                noise_pred_f32,
+                step_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            }))
+        })
+        .await
+    }
+
+    async fn terminate_diffusion_worker(
+        &self,
+        request: Request<TerminateDiffusionWorkerRequest>,
+    ) -> Result<Response<TerminateDiffusionWorkerResponse>, Status> {
+        let service = self.clone();
+        blocking_worker_rpc(async move {
+            let mut lock = service.diffusion_worker.lock().await;
+            if lock
+                .as_ref()
+                .is_some_and(|s| s.session_id == request.into_inner().session_id)
+            {
+                *lock = None;
+            }
+            Ok(Response::new(TerminateDiffusionWorkerResponse { ok: true }))
+        })
+        .await
+    }
+}
+
+fn resolve_worker_safetensors_path(raw: &str) -> Option<std::path::PathBuf> {
+    let p = std::path::PathBuf::from(raw.trim());
+    if p.is_file() {
+        return Some(p);
+    }
+    let file_name = p.file_name()?;
+    for dir in [".", "models", "checkpoints", "data", "../models", "../checkpoints"] {
+        let candidate = std::path::Path::new(dir).join(file_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Client used by the Mac coordinator to manage remote worker execution over gRPC.
@@ -1410,6 +1711,68 @@ impl DistributedCoordinatorClient {
         };
         let resp = self.client.terminate_session(req).await?.into_inner();
         Ok(resp.success)
+    }
+
+    pub async fn init_diffusion_worker(
+        &mut self,
+        session_id: &str,
+        model_path: &str,
+        lora_path: &str,
+        lora_scale: f32,
+        neg_emb_f32: Vec<u8>,
+    ) -> Result<InitDiffusionWorkerResponse, DistributedError> {
+        let resp = self
+            .client
+            .init_diffusion_worker(InitDiffusionWorkerRequest {
+                session_id: session_id.to_string(),
+                model_path: model_path.to_string(),
+                lora_path: lora_path.to_string(),
+                lora_scale,
+                neg_emb_f32,
+            })
+            .await?
+            .into_inner();
+        Ok(resp)
+    }
+
+    pub async fn step_diffusion_unet(
+        &mut self,
+        session_id: &str,
+        timestep: f64,
+        batch: u32,
+        channels: u32,
+        height: u32,
+        width: u32,
+        latent_f32: Vec<u8>,
+    ) -> Result<StepDiffusionUnetResponse, DistributedError> {
+        let resp = self
+            .client
+            .step_diffusion_unet(StepDiffusionUnetRequest {
+                session_id: session_id.to_string(),
+                timestep,
+                batch,
+                channels,
+                height,
+                width,
+                latent_f32,
+            })
+            .await?
+            .into_inner();
+        Ok(resp)
+    }
+
+    pub async fn terminate_diffusion_worker(
+        &mut self,
+        session_id: &str,
+    ) -> Result<bool, DistributedError> {
+        let resp = self
+            .client
+            .terminate_diffusion_worker(TerminateDiffusionWorkerRequest {
+                session_id: session_id.to_string(),
+            })
+            .await?
+            .into_inner();
+        Ok(resp.ok)
     }
 }
 

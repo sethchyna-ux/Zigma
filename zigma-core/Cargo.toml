@@ -5,6 +5,10 @@ edition = "2021"
 license = "Apache-2.0"
 publish = false
 
+[features]
+default = []
+cuda = ["candle/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 wgpu = "30"

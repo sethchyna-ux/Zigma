@@ -27,6 +27,8 @@ pub struct SdGenerationParams {
     pub cfg_scale: f64,
     pub sampler: String,
     pub seed: u64,
+    pub cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub worker_endpoint: Option<String>,
 }
 
 pub struct SdImageBuffer {
@@ -49,6 +51,111 @@ fn select_candle_device() -> (Device, DType, &'static str) {
         }
     }
     (Device::Cpu, DType::F32, "CPU (Candle FP32)")
+}
+
+pub fn select_worker_device() -> (Device, DType, &'static str) {
+    #[cfg(feature = "cuda")]
+    {
+        if let Ok(dev) = Device::new_cuda(0) {
+            return (dev, DType::F16, "NVIDIA CUDA (FP16)");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(dev) = Device::new_metal(0) {
+            return (dev, DType::F16, "Apple Metal (FP16)");
+        }
+    }
+    (Device::Cpu, DType::F32, "Worker CPU (FP32)")
+}
+
+pub fn sd15_unet_config() -> candle_transformers::models::stable_diffusion::unet_2d::UNet2DConditionModelConfig {
+    use candle_transformers::models::stable_diffusion::unet_2d::{BlockConfig, UNet2DConditionModelConfig};
+    UNet2DConditionModelConfig {
+        blocks: vec![
+            BlockConfig { out_channels: 320, use_cross_attn: Some(1), attention_head_dim: 8 },
+            BlockConfig { out_channels: 640, use_cross_attn: Some(1), attention_head_dim: 8 },
+            BlockConfig { out_channels: 1280, use_cross_attn: Some(1), attention_head_dim: 8 },
+            BlockConfig { out_channels: 1280, use_cross_attn: None, attention_head_dim: 8 },
+        ],
+        center_input_sample: false,
+        cross_attention_dim: 768,
+        downsample_padding: 1,
+        flip_sin_to_cos: true,
+        freq_shift: 0.,
+        layers_per_block: 2,
+        mid_block_scale_factor: 1.,
+        norm_eps: 1e-5,
+        norm_num_groups: 32,
+        sliced_attention_size: None,
+        use_linear_projection: false,
+    }
+}
+
+pub fn load_unet_from_safetensors(
+    model_path: &Path,
+    lora_path: Option<&Path>,
+    lora_scale: f32,
+    device: &Device,
+    dtype: DType,
+) -> Result<UNet2DConditionModel, String> {
+    let raw_tensors = candle::safetensors::load(model_path, device)
+        .map_err(|e| format!("Failed to load safetensors {}: {e}", model_path.display()))?;
+    let mut unet_map = HashMap::new();
+    for (name, tensor) in raw_tensors {
+        if name.starts_with("model.diffusion_model.") {
+            let t = if tensor.dtype() != dtype {
+                tensor.to_dtype(dtype).map_err(|e| e.to_string())?
+            } else {
+                tensor
+            };
+            unet_map.insert(remap_unet_key(&name), t);
+        }
+    }
+    if unet_map.is_empty() {
+        return Err(format!("No model.diffusion_model.* tensors in {}", model_path.display()));
+    }
+    if let Some(lora) = lora_path {
+        if lora.is_file() {
+            let mut empty_clip = HashMap::new();
+            let _ = apply_lora_to_maps(lora, lora_scale, &mut empty_clip, &mut unet_map, device, dtype)?;
+        }
+    }
+    let vs_unet = VarBuilder::from_tensors(unet_map, dtype, device);
+    UNet2DConditionModel::new(vs_unet, 4, 4, false, sd15_unet_config())
+        .map_err(|e| format!("Failed to build UNet2D: {e}"))
+}
+
+pub fn tensor_to_f32_le_bytes(t: &Tensor) -> Result<Vec<u8>, String> {
+    let data = t
+        .to_dtype(DType::F32)
+        .and_then(|x| x.to_device(&Device::Cpu))
+        .and_then(|x| x.flatten_all())
+        .and_then(|x| x.to_vec1::<f32>())
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity(data.len() * 4);
+    for v in data {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+pub fn f32_le_bytes_to_tensor(
+    bytes: &[u8],
+    shape: &[usize],
+    device: &Device,
+    dtype: DType,
+) -> Result<Tensor, String> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err("Invalid f32 byte buffer length".into());
+    }
+    let mut floats = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.chunks_exact(4) {
+        floats.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Tensor::from_vec(floats, shape, device)
+        .and_then(|t| t.to_dtype(dtype))
+        .map_err(|e| e.to_string())
 }
 
 fn load_clip_tokenizer() -> Result<tokenizers::Tokenizer, String> {
@@ -493,28 +600,44 @@ where
     drop(clip_model);
 
     // 2. Build UNet & Scheduler
-    let unet_cfg = candle_transformers::models::stable_diffusion::unet_2d::UNet2DConditionModelConfig {
-        blocks: vec![
-            candle_transformers::models::stable_diffusion::unet_2d::BlockConfig { out_channels: 320, use_cross_attn: Some(1), attention_head_dim: 8 },
-            candle_transformers::models::stable_diffusion::unet_2d::BlockConfig { out_channels: 640, use_cross_attn: Some(1), attention_head_dim: 8 },
-            candle_transformers::models::stable_diffusion::unet_2d::BlockConfig { out_channels: 1280, use_cross_attn: Some(1), attention_head_dim: 8 },
-            candle_transformers::models::stable_diffusion::unet_2d::BlockConfig { out_channels: 1280, use_cross_attn: None, attention_head_dim: 8 },
-        ],
-        center_input_sample: false,
-        cross_attention_dim: 768,
-        downsample_padding: 1,
-        flip_sin_to_cos: true,
-        freq_shift: 0.,
-        layers_per_block: 2,
-        mid_block_scale_factor: 1.,
-        norm_eps: 1e-5,
-        norm_num_groups: 32,
-        sliced_attention_size: None,
-        use_linear_projection: false,
-    };
     let vs_unet = VarBuilder::from_tensors(unet_map, dtype, &device);
-    let unet = UNet2DConditionModel::new(vs_unet, 4, 4, false, unet_cfg)
+    let unet = UNet2DConditionModel::new(vs_unet, 4, 4, false, sd15_unet_config())
         .map_err(|e| format!("Failed to build UNet2D: {e}"))?;
+
+    // Optional Remote Worker CFG Split (Unconditional branch on remote GTX 1070, Conditional on M4 Metal)
+    let mut final_device_label = device_label.to_string();
+    let rt = params
+        .worker_endpoint
+        .as_ref()
+        .and_then(|_| tokio::runtime::Builder::new_current_thread().enable_all().build().ok());
+    let mut remote_session: Option<(crate::training::distributed::DistributedCoordinatorClient, String)> = None;
+    if let (Some(ep), Some(runtime)) = (&params.worker_endpoint, &rt) {
+        if let Ok(neg_bytes) = tensor_to_f32_le_bytes(&neg_emb) {
+            let sid = format!("diff_{}", params.seed);
+            let model_str = params.model_path.to_string_lossy().to_string();
+            let lora_str = params
+                .lora_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let res: Result<_, String> = runtime.block_on(async {
+                let mut client = crate::training::distributed::DistributedCoordinatorClient::connect(ep.clone())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let resp = client
+                    .init_diffusion_worker(&sid, &model_str, &lora_str, params.lora_scale, neg_bytes)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok((client, sid, resp))
+            });
+            if let Ok((client, sid, resp)) = res {
+                if resp.ready {
+                    final_device_label = format!("{device_label} + {}", resp.device_label);
+                    remote_session = Some((client, sid));
+                }
+            }
+        }
+    }
 
     let mut scheduler: Box<dyn Scheduler> = match params.sampler.as_str() {
         "euler_ancestral" => EulerAncestralDiscreteSchedulerConfig::default()
@@ -550,20 +673,81 @@ where
     // 4. Denoising Loop
     let total_steps = timesteps.len().max(1);
     for (idx, &t) in timesteps.iter().enumerate() {
+        if params
+            .cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err("Generation cancelled by user.".into());
+        }
         let step_t0 = std::time::Instant::now();
-        let latent_model_input = Tensor::cat(&[&latents, &latents], 0)
-            .map_err(|e| e.to_string())?;
-        let latent_model_input = scheduler
-            .scale_model_input(latent_model_input, t)
-            .map_err(|e| e.to_string())?;
+        let (noise_uncond, noise_text) = if let (Some((ref mut client, ref sid)), Some(runtime)) =
+            (&mut remote_session, &rt)
+        {
+            let scaled_single = scheduler
+                .scale_model_input(latents.clone(), t)
+                .map_err(|e| e.to_string())?;
+            let lat_bytes = tensor_to_f32_le_bytes(&scaled_single)?;
 
-        let noise_pred = unet
-            .forward(&latent_model_input, t as f64, &text_embeddings)
-            .map_err(|e| format!("UNet forward error at step {idx}: {e}"))?;
-        let chunks = noise_pred.chunk(2, 0).map_err(|e| e.to_string())?;
-        let (noise_uncond, noise_text) = (&chunks[0], &chunks[1]);
-        let diff = (noise_text - noise_uncond).map_err(|e| e.to_string())?;
-        let guided = (noise_uncond + (diff * params.cfg_scale).map_err(|e| e.to_string())?)
+            let (remote_res, local_res) = std::thread::scope(|s| {
+                let r_handle = s.spawn(|| {
+                    runtime.block_on(client.step_diffusion_unet(
+                        sid,
+                        t as f64,
+                        1,
+                        4,
+                        lh as u32,
+                        lw as u32,
+                        lat_bytes,
+                    ))
+                });
+                let l_res = unet.forward(&scaled_single, t as f64, &pos_emb);
+                let r_res = r_handle
+                    .join()
+                    .unwrap_or_else(|_| Err(crate::training::distributed::DistributedError::Worker("remote thread panicked".into())));
+                (r_res, l_res)
+            });
+
+            match (remote_res, local_res) {
+                (Ok(resp), Ok(text_pred)) => {
+                    let uncond_pred = f32_le_bytes_to_tensor(
+                        &resp.noise_pred_f32,
+                        &[1, 4, lh, lw],
+                        &device,
+                        dtype,
+                    )?;
+                    (uncond_pred, text_pred)
+                }
+                _ => {
+                    // Fallback to local batched CFG if worker dropped mid-run
+                    remote_session = None;
+                    let latent_model_input = Tensor::cat(&[&latents, &latents], 0)
+                        .map_err(|e| e.to_string())?;
+                    let latent_model_input = scheduler
+                        .scale_model_input(latent_model_input, t)
+                        .map_err(|e| e.to_string())?;
+                    let noise_pred = unet
+                        .forward(&latent_model_input, t as f64, &text_embeddings)
+                        .map_err(|e| format!("UNet forward error at step {idx}: {e}"))?;
+                    let chunks = noise_pred.chunk(2, 0).map_err(|e| e.to_string())?;
+                    (chunks[0].clone(), chunks[1].clone())
+                }
+            }
+        } else {
+            let latent_model_input = Tensor::cat(&[&latents, &latents], 0)
+                .map_err(|e| e.to_string())?;
+            let latent_model_input = scheduler
+                .scale_model_input(latent_model_input, t)
+                .map_err(|e| e.to_string())?;
+            let noise_pred = unet
+                .forward(&latent_model_input, t as f64, &text_embeddings)
+                .map_err(|e| format!("UNet forward error at step {idx}: {e}"))?;
+            let chunks = noise_pred.chunk(2, 0).map_err(|e| e.to_string())?;
+            (chunks[0].clone(), chunks[1].clone())
+        };
+
+        let diff = (&noise_text - &noise_uncond).map_err(|e| e.to_string())?;
+        let guided = (&noise_uncond + (diff * params.cfg_scale).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
 
         latents = scheduler
@@ -579,6 +763,9 @@ where
         on_step(idx + 1, total_steps, step_ms, preview);
     }
     drop(unet);
+    if let (Some((mut client, sid)), Some(runtime)) = (remote_session, &rt) {
+        let _ = runtime.block_on(client.terminate_diffusion_worker(&sid));
+    }
 
     // 5. VAE Decode
     let vae_cfg = candle_transformers::models::stable_diffusion::vae::AutoEncoderKLConfig {
@@ -600,7 +787,7 @@ where
 
     Ok(SdGenerationOutput {
         image,
-        device_label: device_label.to_string(),
+        device_label: final_device_label,
         architecture: "SD1.5 (Candle)".to_string(),
     })
 }
@@ -627,6 +814,8 @@ mod tests {
             cfg_scale: 7.0,
             sampler: "euler_ancestral".into(),
             seed: 42,
+            cancel_flag: None,
+            worker_endpoint: None,
         };
         let out = run_safetensors_sd_pipeline(&params, |step, total, ms, _| {
             println!("step {step}/{total} ({ms:.1} ms)");
