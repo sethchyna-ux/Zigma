@@ -137,6 +137,11 @@ impl BpeTokenizer {
         let bpe = tiktoken_rs::r50k_base()?;
         Ok(Self { bpe })
     }
+
+    /// Loads a BPE tokenizer from a `tokenizer.json` file.
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<HfTokenizer, std::io::Error> {
+        HfTokenizer::from_file(path)
+    }
 }
 
 impl Tokenizer for BpeTokenizer {
@@ -154,6 +159,98 @@ impl Tokenizer for BpeTokenizer {
     fn vocab_size(&self) -> usize {
         50257
     }
+}
+
+/// HuggingFace BPE/subword tokenizer loaded from a `tokenizer.json` file.
+pub struct HfTokenizer {
+    inner: tokenizers::Tokenizer,
+}
+
+impl HfTokenizer {
+    /// Loads a tokenizer from a HuggingFace `tokenizer.json` file.
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, std::io::Error> {
+        let inner = tokenizers::Tokenizer::from_file(path.as_ref())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        Ok(Self { inner })
+    }
+}
+
+impl Tokenizer for HfTokenizer {
+    fn encode(&self, text: &str) -> Vec<u32> {
+        self.inner
+            .encode(text, false)
+            .map(|enc| enc.get_ids().to_vec())
+            .unwrap_or_default()
+    }
+
+    fn decode(&self, tokens: &[u32]) -> String {
+        self.inner
+            .decode(tokens, true)
+            .unwrap_or_default()
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.inner.get_vocab_size(true)
+    }
+}
+
+/// Automatically detects and loads the best matching tokenizer:
+/// 1. If explicit `explicit_path` exists and is a file:
+///    - First attempts `HfTokenizer::from_file`.
+///    - If that fails, attempts `CharTokenizer::from_file`.
+/// 2. If `checkpoint_path` is provided, checks for `tokenizer.json` in:
+///    - `checkpoint_dir/tokenizer.json`
+///    - `checkpoint_dir/../tokenizer.json`
+///    - `checkpoint_dir/../../tokenizer.json`
+/// 3. If `vocab_size == 50257`: loads standard GPT-2 BPE (`BpeTokenizer::new_gpt2()`).
+/// 4. Otherwise falls back to `ByteTokenizer`.
+pub fn load_auto_tokenizer(
+    explicit_path: Option<&Path>,
+    checkpoint_path: Option<&Path>,
+    vocab_size: usize,
+) -> Box<dyn Tokenizer> {
+    if let Some(path) = explicit_path {
+        if path.is_file() {
+            if let Ok(tok) = HfTokenizer::from_file(path) {
+                return Box::new(tok);
+            }
+            if let Ok(tok) = CharTokenizer::from_file(path) {
+                return Box::new(tok);
+            }
+        }
+    }
+    if let Some(ckpt) = checkpoint_path {
+        if let Some(dir) = ckpt.parent() {
+            let cand1 = dir.join("tokenizer.json");
+            if cand1.is_file() {
+                if let Ok(tok) = HfTokenizer::from_file(&cand1) {
+                    return Box::new(tok);
+                }
+            }
+            if let Some(p2) = dir.parent() {
+                let cand2 = p2.join("tokenizer.json");
+                if cand2.is_file() {
+                    if let Ok(tok) = HfTokenizer::from_file(&cand2) {
+                        return Box::new(tok);
+                    }
+                }
+                if let Some(p3) = p2.parent() {
+                    let cand3 = p3.join("tokenizer.json");
+                    if cand3.is_file() {
+                        if let Ok(tok) = HfTokenizer::from_file(&cand3) {
+                            return Box::new(tok);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if vocab_size == 50257 {
+        if let Ok(bpe) = BpeTokenizer::new_gpt2() {
+            return Box::new(bpe);
+        }
+    }
+    Box::new(ByteTokenizer)
 }
 
 #[cfg(test)]
@@ -197,5 +294,30 @@ mod tests {
 
         let decoded = tok.decode(&tokens);
         assert_eq!(decoded, prompt);
+    }
+
+    #[test]
+    fn test_load_auto_tokenizer_fallback_order() {
+        // Without path or 50257 vocab size, falls back to ByteTokenizer
+        let tok = load_auto_tokenizer(None, None, 128);
+        assert_eq!(tok.vocab_size(), 256);
+        let encoded = tok.encode("hello");
+        assert_eq!(encoded, vec![104, 101, 108, 108, 111]);
+
+        // With 50257 vocab size, loads standard GPT-2 BPE
+        let tok_gpt2 = load_auto_tokenizer(None, None, 50257);
+        assert_eq!(tok_gpt2.vocab_size(), 50257);
+
+        // If tokenizer.json exists at data/bpe8k-heldout/tokenizer.json, test loading it
+        let custom_path = Path::new("/Users/yocan/Zigma/data/bpe8k-heldout/tokenizer.json");
+        if custom_path.is_file() {
+            let tok_custom = load_auto_tokenizer(Some(custom_path), None, 8192);
+            assert!(tok_custom.vocab_size() > 256);
+            let encoded = tok_custom.encode("18 female neon green hair");
+            // Should be BPE subwords, not 25 individual characters:
+            assert!(encoded.len() < 25);
+            let decoded = tok_custom.decode(&encoded);
+            assert_eq!(decoded.trim(), "18 female neon green hair");
+        }
     }
 }

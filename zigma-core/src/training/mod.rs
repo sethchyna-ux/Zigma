@@ -24,5 +24,7 @@ pub use run_registry::{
     discover_runs, is_pid_alive, unix_timestamp_ms, ActiveRunManifest, RunRegistryWriter,
     TelemetryRecord,
 };
-pub use tokenizer::{BpeTokenizer, ByteTokenizer, CharTokenizer, Tokenizer};
+pub use tokenizer::{
+    load_auto_tokenizer, BpeTokenizer, ByteTokenizer, CharTokenizer, HfTokenizer, Tokenizer,
+};
 pub use trainer::{TrainExitStatus, Trainer, TrainerConfig, TrainingTelemetry};

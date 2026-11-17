@@ -232,6 +232,7 @@ impl fmt::Display for LoraDiagnosticWarning {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoraApplicationPlan {
     pub requested_mode: LoraApplyMode,
+    #[serde(default)]
     pub split_mode: SplitMode,
     pub adapter_name: String,
     pub scaling_factor: f32,

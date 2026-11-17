@@ -20,7 +20,7 @@ use zigma_core::security::privacy::{MaskingStrategy, PrivacyFilter};
 use zigma_core::security::tenant::TenantId;
 use zigma_core::security::SecretGuardrail;
 use zigma_core::training::{
-    discover_runs, is_pid_alive, BpeTokenizer, ByteTokenizer, CheckpointManager,
+    discover_runs, is_pid_alive, CheckpointManager,
     DistributedCoordinatorClient, ModelKvCache, TelemetryRecord, Tokenizer, TransformerConfig,
     TransformerLm,
 };
@@ -60,6 +60,7 @@ pub struct TrainingLaunch {
 #[derive(Debug, Clone)]
 pub struct GenerationLaunch {
     pub checkpoint: PathBuf,
+    pub tokenizer_path: Option<PathBuf>,
     pub prompt: String,
     pub tokens: usize,
     pub custom: bool,
@@ -75,6 +76,7 @@ pub struct ArenaLaunch {
     pub mode: String,
     pub checkpoint_a: PathBuf,
     pub checkpoint_b: Option<PathBuf>,
+    pub tokenizer_path: Option<PathBuf>,
     pub prompt: String,
     pub tokens: usize,
     pub temperature: f32,
@@ -511,23 +513,43 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         BridgeCommand::InspectCheckpoint(path) => inspect_checkpoint(path, tx),
         BridgeCommand::LoadPlan(path) => match std::fs::read(&path) {
             Ok(bytes) => {
-                match serde_json::from_slice::<zigma_core::compute::MultiGpuExecutionPlan>(&bytes) {
-                    Ok(plan) => {
-                        let _ = tx.send(UiEvent::Planner {
-                            report: format!(
-                                "Loaded executable plan from {}\n\n{}",
-                                path.display(),
-                                plan
-                            ),
-                            plan: Box::new(Some(plan)),
-                        });
+                if let Ok(plan) = serde_json::from_slice::<zigma_core::compute::MultiGpuExecutionPlan>(&bytes) {
+                    let _ = tx.send(UiEvent::Planner {
+                        report: format!(
+                            "Loaded executable plan from {}\n\n{}",
+                            path.display(),
+                            plan
+                        ),
+                        plan: Box::new(Some(plan)),
+                    });
+                } else if let Ok(input) = serde_json::from_slice::<zigma_core::compute::PlanningInput>(&bytes) {
+                    match input.to_execution_plan() {
+                        Ok(plan) => {
+                            let _ = tx.send(UiEvent::Planner {
+                                report: format!(
+                                    "Generated executable plan from planning specification {}\n\n{}",
+                                    path.display(),
+                                    plan
+                                ),
+                                plan: Box::new(Some(plan)),
+                            });
+                        }
+                        Err(plan_err) => {
+                            let _ = tx.send(UiEvent::Error(format!(
+                                "compute plan from {}: {plan_err}",
+                                path.display()
+                            )));
+                        }
                     }
-                    Err(error) => {
-                        let _ = tx.send(UiEvent::Error(format!(
-                            "load planner JSON {}: {error}",
-                            path.display()
-                        )));
-                    }
+                } else {
+                    let serde_err = serde_json::from_slice::<zigma_core::compute::MultiGpuExecutionPlan>(&bytes)
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "unknown syntax error".into());
+                    let _ = tx.send(UiEvent::Error(format!(
+                        "load planner JSON {}: {serde_err}",
+                        path.display()
+                    )));
                 }
             }
             Err(error) => {
@@ -2021,32 +2043,18 @@ fn execute_model_generation<F: FnMut(&str)>(
     model: &TransformerLm,
     params: &SamplingParams<'_>,
     gpu: Option<&WgpuEngine>,
+    tokenizer: &dyn Tokenizer,
     mut on_chunk: F,
 ) -> Result<SequenceRunOutcome, String> {
-    let bpe = if model.config.vocab_size == 50257 {
-        Some(BpeTokenizer::new_gpt2().map_err(|err| err.to_string())?)
-    } else {
-        None
-    };
-    let byte_tok = ByteTokenizer;
-
     let encode_prompt = |text: &str| -> Vec<u32> {
-        let mut ids = if let Some(ref bpe_tok) = bpe {
-            bpe_tok.encode(text)
-        } else {
-            byte_tok.encode(text)
-        };
+        let mut ids = tokenizer.encode(text);
         if ids.is_empty() {
             ids.push(0);
         }
         ids
     };
     let decode_one = |id: u32| -> String {
-        if let Some(ref bpe_tok) = bpe {
-            bpe_tok.decode(&[id])
-        } else {
-            byte_tok.decode(&[id])
-        }
+        tokenizer.decode(&[id])
     };
 
     let prompt_tokens = encode_prompt(params.prompt);
@@ -2117,15 +2125,9 @@ fn execute_model_generation<F: FnMut(&str)>(
         0.0
     };
     let tok_per_sec = generated_ids.len() as f64 / total_elapsed_secs;
-    let text = if let Some(ref bpe_tok) = bpe {
-        let mut full = prompt_tokens.clone();
-        full.extend_from_slice(&generated_ids);
-        bpe_tok.decode(&full)
-    } else {
-        let mut full = prompt_tokens.clone();
-        full.extend_from_slice(&generated_ids);
-        byte_tok.decode(&full)
-    };
+    let mut full = prompt_tokens.clone();
+    full.extend_from_slice(&generated_ids);
+    let text = tokenizer.decode(&full);
 
     Ok(SequenceRunOutcome {
         text,
@@ -2182,9 +2184,20 @@ fn run_generation(launch: GenerationLaunch, tx: mpsc::Sender<UiEvent>) {
             top_p: launch.top_p,
             seed: launch.seed,
         };
-        let outcome = execute_model_generation(&model, &params, gpu_opt.as_ref(), |chunk| {
-            let _ = tx.send(UiEvent::Generation(chunk.to_string()));
-        })?;
+        let tokenizer = zigma_core::training::load_auto_tokenizer(
+            launch.tokenizer_path.as_deref(),
+            Some(&launch.checkpoint),
+            model.config.vocab_size,
+        );
+        let outcome = execute_model_generation(
+            &model,
+            &params,
+            gpu_opt.as_ref(),
+            tokenizer.as_ref(),
+            |chunk| {
+                let _ = tx.send(UiEvent::Generation(chunk.to_string()));
+            },
+        )?;
 
         let _ = tx.send(UiEvent::Generation(format!(
             "\n\n[TTFT {:.1} ms | TPOT {:.2} ms/tok | {:.1} tok/s]\n",
@@ -2237,6 +2250,12 @@ fn run_arena_comparison(launch: ArenaLaunch, tx: mpsc::Sender<UiEvent>) {
             seed: launch.seed,
         };
 
+        let tok_a = zigma_core::training::load_auto_tokenizer(
+            launch.tokenizer_path.as_deref(),
+            Some(&launch.checkpoint_a),
+            model_a.config.vocab_size,
+        );
+
         let (label_a, label_b, outcome_a, outcome_b) = if launch.mode == "checkpoint_a_vs_b" {
             let path_b = launch
                 .checkpoint_b
@@ -2245,9 +2264,26 @@ fn run_arena_comparison(launch: ArenaLaunch, tx: mpsc::Sender<UiEvent>) {
             let ckpt_b = CheckpointManager::load(path_b).map_err(|e| e.to_string())?;
             let mut model_b = TransformerLm::new(ckpt_b.config);
             model_b.load_weights(&ckpt_b.weights);
+            let tok_b = zigma_core::training::load_auto_tokenizer(
+                launch.tokenizer_path.as_deref(),
+                Some(path_b),
+                model_b.config.vocab_size,
+            );
             let gpu_opt = pollster::block_on(WgpuEngine::new()).ok();
-            let out_a = execute_model_generation(&model_a, &params, gpu_opt.as_ref(), |_| {})?;
-            let out_b = execute_model_generation(&model_b, &params, gpu_opt.as_ref(), |_| {})?;
+            let out_a = execute_model_generation(
+                &model_a,
+                &params,
+                gpu_opt.as_ref(),
+                tok_a.as_ref(),
+                |_| {},
+            )?;
+            let out_b = execute_model_generation(
+                &model_b,
+                &params,
+                gpu_opt.as_ref(),
+                tok_b.as_ref(),
+                |_| {},
+            )?;
             (
                 format!("Ckpt A (step {})", ckpt_a.step),
                 format!("Ckpt B (step {})", ckpt_b.step),
@@ -2295,8 +2331,20 @@ fn run_arena_comparison(launch: ArenaLaunch, tx: mpsc::Sender<UiEvent>) {
                     t32.elapsed().as_secs_f64() * 1000.0
                 );
             }
-            let out_a = execute_model_generation(&model_a, &params, gpu_standard.as_ref(), |_| {})?;
-            let out_b = execute_model_generation(&model_a, &params, gpu_custom.as_ref(), |_| {})?;
+            let out_a = execute_model_generation(
+                &model_a,
+                &params,
+                gpu_standard.as_ref(),
+                tok_a.as_ref(),
+                |_| {},
+            )?;
+            let out_b = execute_model_generation(
+                &model_a,
+                &params,
+                gpu_custom.as_ref(),
+                tok_a.as_ref(),
+                |_| {},
+            )?;
             (
                 format!("Standard KV{tile_note_a}"),
                 format!("Custom WGSL{tile_note_b}"),

@@ -4,7 +4,7 @@ use crate::compute::auto_fit::{
 use crate::compute::buffer_accounting::{
     GpuDevice, MemoryAccountingEngine, ModelSpec, MultiGpuMemoryPlan,
 };
-use crate::compute::interconnect::{InterconnectTopology, TopologyWarning};
+use crate::compute::interconnect::{InterconnectLink, InterconnectTopology, TopologyWarning};
 use crate::compute::lora::{LoraAdapter, LoraApplicationPlan, TensorMetadata};
 use crate::compute::split_mode::{LoraApplyMode, SplitMode};
 use serde::{Deserialize, Serialize};
@@ -43,16 +43,79 @@ pub enum ExecutionOp {
 /// Unified multi-GPU execution plan encompassing memory, topology, and execution sequencing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MultiGpuExecutionPlan {
+    #[serde(default)]
     pub split_mode: SplitMode,
+    #[serde(default)]
     pub model_name: String,
     pub memory_plan: MultiGpuMemoryPlan,
     /// Interconnect assumptions used to generate topology diagnostics and stages.
     #[serde(default)]
     pub topology: InterconnectTopology,
+    #[serde(default)]
     pub topology_warnings: Vec<TopologyWarning>,
+    #[serde(default)]
     pub lora_plan: Option<LoraApplicationPlan>,
+    #[serde(default)]
     pub auto_fit_plan: Option<AutoFitPlan>,
+    #[serde(default)]
     pub execution_stages: Vec<ExecutionOp>,
+}
+
+/// Memory budget entry for an individual GPU adapter in planning specifications.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdapterBudget {
+    pub adapter_index: usize,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+/// Declarative specification describing hardware budgets, model topology, and interconnects
+/// used to generate a `MultiGpuExecutionPlan`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanningInput {
+    pub adapters: Vec<AdapterBudget>,
+    pub model: ModelSpec,
+    #[serde(default)]
+    pub links: Vec<InterconnectLink>,
+    #[serde(default)]
+    pub split_mode: Option<SplitMode>,
+    #[serde(default)]
+    pub lora: Option<LoraAdapter>,
+}
+
+impl PlanningInput {
+    /// Generates a concrete `MultiGpuExecutionPlan` from this declarative specification.
+    pub fn to_execution_plan(&self) -> Result<MultiGpuExecutionPlan, ExecutionPlannerError> {
+        if self.adapters.is_empty() {
+            return Err(ExecutionPlannerError::ZeroDevices);
+        }
+        let mut devices = Vec::with_capacity(self.adapters.len());
+        for (i, b) in self.adapters.iter().enumerate() {
+            let name = format!("GPU-{} (Adapter {})", i, b.adapter_index);
+            devices.push(GpuDevice::new(
+                b.adapter_index,
+                name,
+                b.total_bytes,
+                b.free_bytes,
+            ));
+        }
+        let mut topology = InterconnectTopology::default();
+        for link in &self.links {
+            topology.insert_link(link.clone());
+        }
+        let split_mode = self.split_mode.unwrap_or(SplitMode::Layer);
+        MultiGpuPlanner::plan(
+            split_mode,
+            &devices,
+            &topology,
+            &self.model,
+            4,
+            64,
+            None,
+            self.lora.as_ref(),
+            None,
+        )
+    }
 }
 
 impl fmt::Display for MultiGpuExecutionPlan {
@@ -451,5 +514,56 @@ impl MultiGpuPlanner {
         base_plan.auto_fit_plan = Some(auto_fit);
 
         Ok(base_plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_planning_input_to_execution_plan_roundtrip() {
+        let json = r#"{
+          "adapters": [{"adapter_index": 0, "total_bytes": 8589934592, "free_bytes": 4294967296}],
+          "model": {
+            "model_name": "Explicit micro-model metadata",
+            "num_layers": 2,
+            "hidden_dim": 64,
+            "intermediate_dim": 160,
+            "num_attention_heads": 2,
+            "num_kv_heads": 2,
+            "bytes_per_param": 4.0,
+            "non_layer_weights_bytes": 65792,
+            "bytes_per_layer": 188928,
+            "single_layer_scratch_bytes": 20480
+          },
+          "links": []
+        }"#;
+
+        let input: PlanningInput = serde_json::from_str(json).expect("deserialize PlanningInput");
+        assert_eq!(input.adapters.len(), 1);
+        let plan = input.to_execution_plan().expect("convert to execution plan");
+        assert_eq!(plan.split_mode, SplitMode::Layer);
+        assert_eq!(plan.memory_plan.devices.len(), 1);
+    }
+
+    #[test]
+    fn test_multi_gpu_execution_plan_deserializes_without_split_mode() {
+        let json = r#"{
+          "model_name": "TestModel",
+          "memory_plan": {
+            "devices": [],
+            "total_weights_bytes": 0,
+            "total_allocated_bytes": 0,
+            "fits_in_vram": true,
+            "conservative_accounting_applied": false
+          },
+          "execution_stages": []
+        }"#;
+
+        let plan: MultiGpuExecutionPlan =
+            serde_json::from_str(json).expect("deserializes default split_mode");
+        assert_eq!(plan.split_mode, SplitMode::Layer);
+        assert_eq!(plan.memory_plan.split_mode, SplitMode::Layer);
     }
 }

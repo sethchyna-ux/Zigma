@@ -29,7 +29,10 @@ pub use lora::{
     TensorMetadata,
 };
 pub use paged_tensor::{PagedTensorError, PagedTensorStore};
-pub use planner::{ExecutionOp, ExecutionPlannerError, MultiGpuExecutionPlan, MultiGpuPlanner};
+pub use planner::{
+    AdapterBudget, ExecutionOp, ExecutionPlannerError, MultiGpuExecutionPlan, MultiGpuPlanner,
+    PlanningInput,
+};
 pub use runtime_offload::{RuntimeOffloadError, RuntimeOffloadStore};
 pub use split_mode::{LoraApplyMode, SplitMode};
 pub use tensor_parallel::{

@@ -8,12 +8,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     ui.heading("Inference playground & WGSL kernel lab");
     ui.add_space(4.0);
 
-    // --- ROW 1: Checkpoint Picker & Backend Toggle ---
+    // --- ROW 1: Checkpoint Picker, Tokenizer JSON & Backend Toggle ---
     ui.horizontal_wrapped(|ui| {
         ui.label("Checkpoint A");
         ui.add(
             TextEdit::singleline(&mut state.inference_checkpoint)
-                .desired_width(360.0)
+                .desired_width(280.0)
                 .hint_text("checkpoints/step_00100/checkpoint.json"),
         );
         if ui.button("Choose…").clicked() {
@@ -21,14 +21,60 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 .set_title("Choose inference checkpoint")
                 .pick_file()
             {
-                state.inference_checkpoint = path.display().to_string();
+                let path_str = path.display().to_string();
+                state.inference_checkpoint = path_str;
+                // Auto-detect tokenizer.json in checkpoint directory or parents
+                if state.inference_tokenizer_path.trim().is_empty() {
+                    if let Some(dir) = path.parent() {
+                        let c1 = dir.join("tokenizer.json");
+                        let c2 = dir.parent().map(|p| p.join("tokenizer.json"));
+                        let c3 = dir
+                            .parent()
+                            .and_then(|p| p.parent())
+                            .map(|p| p.join("tokenizer.json"));
+                        if c1.is_file() {
+                            state.inference_tokenizer_path = c1.display().to_string();
+                        } else if let Some(c) = c2.filter(|p| p.is_file()) {
+                            state.inference_tokenizer_path = c.display().to_string();
+                        } else if let Some(c) = c3.filter(|p| p.is_file()) {
+                            state.inference_tokenizer_path = c.display().to_string();
+                        }
+                    }
+                }
             }
         }
+
+        ui.add_space(8.0);
+        ui.label("Tokenizer JSON");
+        ui.add(
+            TextEdit::singleline(&mut state.inference_tokenizer_path)
+                .desired_width(200.0)
+                .hint_text("optional tokenizer.json / auto"),
+        );
+        if ui.button("Browse…").clicked() {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Choose tokenizer.json")
+                .pick_file()
+            {
+                state.inference_tokenizer_path = path.display().to_string();
+            }
+        }
+
         ui.separator();
-        ui.checkbox(
+        let cb = ui.checkbox(
             &mut state.inference_custom,
             "Custom WGSL + CPU GEMM comparison",
         );
+        cb.on_hover_text(
+            "Runs both GPU WGSL kernels and single-threaded CPU reference GEMM to compare numerical accuracy.\n\
+            WARNING: High CPU verification overhead (~500+ ms/tok). Keep UNCHECKED for native GPU speed.",
+        );
+        if state.inference_custom {
+            ui.colored_label(
+                egui::Color32::from_rgb(240, 160, 60),
+                "⚠ CPU verification (slow)",
+            );
+        }
     });
 
     ui.add_space(4.0);
@@ -128,6 +174,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 state.inference_running = true;
                 bridge.send(BridgeCommand::Generate(GenerationLaunch {
                     checkpoint: PathBuf::from(state.inference_checkpoint.trim()),
+                    tokenizer_path: if !state.inference_tokenizer_path.trim().is_empty() {
+                        Some(PathBuf::from(state.inference_tokenizer_path.trim()))
+                    } else if !state.training.tokenizer_path.trim().is_empty() {
+                        Some(PathBuf::from(state.training.tokenizer_path.trim()))
+                    } else {
+                        None
+                    },
                     prompt: state.inference_prompt.clone(),
                     tokens,
                     custom: state.inference_custom,
@@ -223,6 +276,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         checkpoint_a: PathBuf::from(state.inference_checkpoint.trim()),
                         checkpoint_b: (!state.arena_checkpoint_b.trim().is_empty())
                             .then(|| PathBuf::from(state.arena_checkpoint_b.trim())),
+                        tokenizer_path: if !state.inference_tokenizer_path.trim().is_empty() {
+                            Some(PathBuf::from(state.inference_tokenizer_path.trim()))
+                        } else if !state.training.tokenizer_path.trim().is_empty() {
+                            Some(PathBuf::from(state.training.tokenizer_path.trim()))
+                        } else {
+                            None
+                        },
                         prompt: state.inference_prompt.clone(),
                         tokens,
                         temperature,
@@ -351,15 +411,20 @@ fn render_token_heatmap(ui: &mut egui::Ui, tokens: &[TokenSampleTelemetry]) {
     ui.horizontal_wrapped(|ui| {
         for tok in tokens {
             let bg = confidence_color(tok.probability);
-            let display_text = tok.text.replace('\n', "\\n");
-            let label = RichText::new(if display_text.is_empty() {
+            let display_text = tok
+                .text
+                .replace(['\n', '\r'], "↵")
+                .replace('\t', "⇥")
+                .replace(' ', "␣");
+            let display_text = if display_text.is_empty() {
                 format!("<{}>", tok.token_id)
             } else {
                 display_text
-            })
-            .monospace()
-            .background_color(bg)
-            .color(egui::Color32::BLACK);
+            };
+            let label = RichText::new(display_text)
+                .monospace()
+                .background_color(bg)
+                .color(egui::Color32::BLACK);
             let resp = ui.label(label);
             resp.on_hover_ui(|ui| {
                 ui.strong(format!("Token #{} ({:?})", tok.token_id, tok.text));

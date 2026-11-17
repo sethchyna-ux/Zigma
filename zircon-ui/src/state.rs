@@ -303,6 +303,7 @@ pub struct UiState {
     pub checkpoint_verification: String,
     pub inference_running: bool,
     pub inference_checkpoint: String,
+    pub inference_tokenizer_path: String,
     pub inference_prompt: String,
     pub inference_output: String,
     pub inference_custom: bool,
@@ -402,6 +403,7 @@ impl Default for UiState {
             checkpoint_verification: "No checkpoint selected".into(),
             inference_running: false,
             inference_checkpoint: String::new(),
+            inference_tokenizer_path: String::new(),
             inference_prompt: "In the beginning".into(),
             inference_output: String::new(),
             inference_custom: false,
@@ -620,7 +622,9 @@ impl UiState {
                     applied_flags += 1;
                 }
                 "--tokenizer-path" => {
-                    self.training.tokenizer_path = take_val(&mut index)?;
+                    let value = take_val(&mut index)?;
+                    self.training.tokenizer_path = value.clone();
+                    self.inference_tokenizer_path = value;
                     applied_flags += 1;
                 }
                 "--split-mode" => {
@@ -1015,6 +1019,7 @@ mod tests {
         assert_eq!(state.training.backend, "wgpu");
         assert_eq!(state.training.model_size, "50m");
         assert_eq!(state.training.tokenizer_path, "./tok.json");
+        assert_eq!(state.inference_tokenizer_path, "./tok.json");
         assert_eq!(state.training.seq_len, "128");
         assert_eq!(state.training.batch_size, "8");
         assert_eq!(state.training.steps, "10000");

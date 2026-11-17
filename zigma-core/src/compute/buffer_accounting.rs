@@ -150,11 +150,17 @@ pub struct DeviceMemoryAllocation {
 /// Comprehensive multi-device memory accounting report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MultiGpuMemoryPlan {
+    #[serde(default)]
     pub split_mode: SplitMode,
+    #[serde(default)]
     pub devices: Vec<DeviceMemoryAllocation>,
+    #[serde(default)]
     pub total_weights_bytes: u64,
+    #[serde(default)]
     pub total_allocated_bytes: u64,
+    #[serde(default)]
     pub fits_in_vram: bool,
+    #[serde(default)]
     pub conservative_accounting_applied: bool,
 }
 
