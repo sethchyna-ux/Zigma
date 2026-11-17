@@ -6,7 +6,7 @@ pub mod training;
 
 use eframe::egui;
 
-/// Renders a compact `DragValue` backed by a string-stored numeric field.
+/// Renders a compact numeric control with step decrement (-) and increment (+) buttons and an editable `DragValue`.
 pub fn drag_num<T>(
     ui: &mut egui::Ui,
     value_str: &mut String,
@@ -17,19 +17,55 @@ pub fn drag_num<T>(
 ) where
     T: egui::emath::Numeric + std::str::FromStr + std::fmt::Display,
 {
+    let min_val = range.start().to_f64();
+    let max_val = range.end().to_f64();
     let mut num = value_str.trim().parse::<T>().unwrap_or(*range.start());
-    let mut drag = egui::DragValue::new(&mut num).range(range).speed(speed);
-    if let Some(d) = decimals {
-        drag = drag.fixed_decimals(d);
-    }
-    if let Some(p) = prefix {
-        drag = drag.prefix(p);
-    }
-    if ui.add(drag).changed() {
-        *value_str = if let Some(d) = decimals {
-            format!("{:.*}", d, num.to_f64())
-        } else {
-            num.to_string()
-        };
-    }
+    let step = if speed > 0.0 { speed } else { 1.0 };
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+
+        let minus_enabled = num.to_f64() > min_val;
+        if ui
+            .add_enabled(minus_enabled, egui::Button::new("−").small())
+            .clicked()
+        {
+            let next = (num.to_f64() - step).max(min_val).min(max_val);
+            num = T::from_f64(next);
+            *value_str = if let Some(d) = decimals {
+                format!("{:.*}", d, next)
+            } else {
+                num.to_string()
+            };
+        }
+
+        let mut drag = egui::DragValue::new(&mut num).range(range).speed(speed);
+        if let Some(d) = decimals {
+            drag = drag.fixed_decimals(d);
+        }
+        if let Some(p) = prefix {
+            drag = drag.prefix(p);
+        }
+        if ui.add(drag).changed() {
+            *value_str = if let Some(d) = decimals {
+                format!("{:.*}", d, num.to_f64())
+            } else {
+                num.to_string()
+            };
+        }
+
+        let plus_enabled = num.to_f64() < max_val;
+        if ui
+            .add_enabled(plus_enabled, egui::Button::new("+").small())
+            .clicked()
+        {
+            let next = (num.to_f64() + step).max(min_val).min(max_val);
+            num = T::from_f64(next);
+            *value_str = if let Some(d) = decimals {
+                format!("{:.*}", d, next)
+            } else {
+                num.to_string()
+            };
+        }
+    });
 }

@@ -505,7 +505,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     // --- SECTION 4: Plot Controls & Always-On Loss Plot Canvas ---
     ui.horizontal_wrapped(|ui| {
         ui.label("EMA smoothing (alpha)");
+        if ui
+            .add_enabled(state.ema_alpha > 0.0, egui::Button::new("−").small())
+            .clicked()
+        {
+            state.ema_alpha = (state.ema_alpha - 0.05).max(0.0);
+        }
         ui.add(egui::Slider::new(&mut state.ema_alpha, 0.0..=0.99).fixed_decimals(2));
+        if ui
+            .add_enabled(state.ema_alpha < 0.99, egui::Button::new("+").small())
+            .clicked()
+        {
+            state.ema_alpha = (state.ema_alpha + 0.05).min(0.99);
+        }
         ui.checkbox(&mut state.plot_log_y, "Log10 Y-axis");
         ui.label(
             RichText::new(format!(
