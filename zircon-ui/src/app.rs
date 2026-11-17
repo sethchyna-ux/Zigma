@@ -230,12 +230,14 @@ impl ZirconApp {
                     self.push_training_log(format!("Training process finished: {value}"));
                 }
                 UiEvent::TerminalOutput { text, is_stderr } => {
-                    self.state.terminal_lines.push_back(crate::state::TerminalLine {
-                        text,
-                        is_stderr,
-                        is_command: false,
-                        timestamp: String::new(),
-                    });
+                    self.state
+                        .terminal_lines
+                        .push_back(crate::state::TerminalLine {
+                            text,
+                            is_stderr,
+                            is_command: false,
+                            timestamp: String::new(),
+                        });
                     if self.state.terminal_lines.len() > 10_000 {
                         self.state.terminal_lines.pop_front();
                     }
@@ -250,12 +252,14 @@ impl ZirconApp {
                         Some(code) => format!("[Process exited with error code {code}]"),
                         None => "[Process terminated]".to_string(),
                     };
-                    self.state.terminal_lines.push_back(crate::state::TerminalLine {
-                        text: msg,
-                        is_stderr: exit_code.unwrap_or(0) != 0,
-                        is_command: false,
-                        timestamp: String::new(),
-                    });
+                    self.state
+                        .terminal_lines
+                        .push_back(crate::state::TerminalLine {
+                            text: msg,
+                            is_stderr: exit_code.unwrap_or(0) != 0,
+                            is_command: false,
+                            timestamp: String::new(),
+                        });
                     if self.state.terminal_auto_scroll {
                         self.state.terminal_scroll_to_bottom = true;
                     }
@@ -309,7 +313,13 @@ impl ZirconApp {
                         row.total_ms, row.ms_per_step, row.output_png_path
                     );
                     for (nid, ms) in node_timings {
-                        if let Some(node) = self.state.image_studio.nodes.iter_mut().find(|n| n.id == nid) {
+                        if let Some(node) = self
+                            .state
+                            .image_studio
+                            .nodes
+                            .iter_mut()
+                            .find(|n| n.id == nid)
+                        {
                             node.last_ms = Some(ms);
                         }
                     }
@@ -661,7 +671,11 @@ impl eframe::App for ZirconApp {
                 ui.selectable_value(&mut self.state.view, View::Checkpoints, "Checkpoints");
                 ui.selectable_value(&mut self.state.view, View::Datasets, "Datasets & Corpus");
                 ui.selectable_value(&mut self.state.view, View::Inference, "Inference / WGSL");
-                ui.selectable_value(&mut self.state.view, View::ImageStudio, "Image studio (Nodes)");
+                ui.selectable_value(
+                    &mut self.state.view,
+                    View::ImageStudio,
+                    "Image studio (Nodes)",
+                );
                 ui.selectable_value(&mut self.state.view, View::Planner, "Compute planner");
                 ui.selectable_value(&mut self.state.view, View::Security, "Security center");
                 let term_label = if self.state.terminal_is_running {
@@ -896,7 +910,10 @@ fn command_line(state: &UiState) -> String {
     }
     if t.distributed {
         if t.split_mode == "layer" && !t.stage_split_layer.trim().is_empty() {
-            command.push_str(&format!(" --stage-split-layer {}", t.stage_split_layer.trim()));
+            command.push_str(&format!(
+                " --stage-split-layer {}",
+                t.stage_split_layer.trim()
+            ));
         } else if t.split_mode == "row" && !t.tensor_split.trim().is_empty() {
             command.push_str(&format!(" --tensor-split {}", t.tensor_split.trim()));
         }

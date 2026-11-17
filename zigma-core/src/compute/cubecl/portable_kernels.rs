@@ -219,7 +219,7 @@ pub fn build_tiled_gemm_wgsl(tile_size: u32) -> (String, u32) {
     let shared_bytes = tile_elems * 4 * 2; // tileA + tileB in f32
 
     let wgsl = format!(
-r#"@group(0) @binding(0) var<storage, read> b0: array<f32>;
+        r#"@group(0) @binding(0) var<storage, read> b0: array<f32>;
 @group(0) @binding(1) var<storage, read> b1: array<f32>;
 @group(0) @binding(2) var<storage, read> b2: array<u32>;
 @group(0) @binding(3) var<storage, read_write> b3: array<f32>;

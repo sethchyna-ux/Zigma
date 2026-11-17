@@ -18,8 +18,12 @@ pub struct SafetensorsDiffusionReport {
 pub fn inspect_safetensors_diffusion<P: AsRef<Path>>(
     path: P,
 ) -> Result<SafetensorsDiffusionReport, String> {
-    let tensors = model_loader::load_safetensors(&path)
-        .map_err(|e| format!("Failed to load safetensors {}: {e}", path.as_ref().display()))?;
+    let tensors = model_loader::load_safetensors(&path).map_err(|e| {
+        format!(
+            "Failed to load safetensors {}: {e}",
+            path.as_ref().display()
+        )
+    })?;
     let tensor_count = tensors.len();
     let mut total_parameters = 0usize;
     let mut has_double_blocks = false;
@@ -133,7 +137,13 @@ impl ZigmaMicroDit {
         gpu: &WgpuEngine,
     ) -> Result<Vec<f32>, String> {
         let mut h = gpu
-            .matmul(patches, &self.w_in, num_patches, self.patch_dim, self.hidden_dim)
+            .matmul(
+                patches,
+                &self.w_in,
+                num_patches,
+                self.patch_dim,
+                self.hidden_dim,
+            )
             .await
             .map_err(|e| e.to_string())?;
 
@@ -150,8 +160,14 @@ impl ZigmaMicroDit {
             }
         }
 
-        gpu.matmul(&h, &self.w_out, num_patches, self.hidden_dim, self.patch_dim)
-            .await
-            .map_err(|e| e.to_string())
+        gpu.matmul(
+            &h,
+            &self.w_out,
+            num_patches,
+            self.hidden_dim,
+            self.patch_dim,
+        )
+        .await
+        .map_err(|e| e.to_string())
     }
 }

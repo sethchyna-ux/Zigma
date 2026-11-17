@@ -1201,6 +1201,7 @@ pub struct ImageStudioState {
     pub dragging_link_from: Option<(usize, usize, PortType)>,
     pub canvas_pan: [f32; 2],
     pub canvas_zoom: f32,
+    pub needs_auto_fit: bool,
     pub diffusion_engine_mode: String,
     pub active_execution_node: Option<usize>,
     pub pipeline_preset: String,
@@ -1241,7 +1242,8 @@ impl Default for ImageStudioState {
             selected_node: Some(6),
             dragging_link_from: None,
             canvas_pan: [0.0, 0.0],
-            canvas_zoom: 0.92,
+            canvas_zoom: 1.0,
+            needs_auto_fit: true,
             diffusion_engine_mode: "safetensors-candle".into(),
             active_execution_node: None,
             pipeline_preset: "SDXL-1024".into(),
@@ -1287,9 +1289,18 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             placement_badge: "VRAM Tier 1 (Auto-Fit)".into(),
             inputs: vec![],
             outputs: vec![
-                GraphPort { name: "MODEL".into(), port_type: PortType::Model },
-                GraphPort { name: "CLIP".into(), port_type: PortType::Clip },
-                GraphPort { name: "VAE".into(), port_type: PortType::Vae },
+                GraphPort {
+                    name: "MODEL".into(),
+                    port_type: PortType::Model,
+                },
+                GraphPort {
+                    name: "CLIP".into(),
+                    port_type: PortType::Clip,
+                },
+                GraphPort {
+                    name: "VAE".into(),
+                    port_type: PortType::Vae,
+                },
             ],
             last_ms: None,
         },
@@ -1301,12 +1312,24 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             size: [215.0, 110.0],
             placement_badge: "Dynamic / Static".into(),
             inputs: vec![
-                GraphPort { name: "model".into(), port_type: PortType::Model },
-                GraphPort { name: "clip".into(), port_type: PortType::Clip },
+                GraphPort {
+                    name: "model".into(),
+                    port_type: PortType::Model,
+                },
+                GraphPort {
+                    name: "clip".into(),
+                    port_type: PortType::Clip,
+                },
             ],
             outputs: vec![
-                GraphPort { name: "MODEL".into(), port_type: PortType::Model },
-                GraphPort { name: "CLIP".into(), port_type: PortType::Clip },
+                GraphPort {
+                    name: "MODEL".into(),
+                    port_type: PortType::Model,
+                },
+                GraphPort {
+                    name: "CLIP".into(),
+                    port_type: PortType::Clip,
+                },
             ],
             last_ms: None,
         },
@@ -1318,9 +1341,10 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             size: [228.0, 108.0],
             placement_badge: "Apple M4 (16x16 WGSL)".into(),
             inputs: vec![],
-            outputs: vec![
-                GraphPort { name: "STRING".into(), port_type: PortType::PromptText },
-            ],
+            outputs: vec![GraphPort {
+                name: "STRING".into(),
+                port_type: PortType::PromptText,
+            }],
             last_ms: None,
         },
         StudioNode {
@@ -1331,12 +1355,19 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             size: [215.0, 105.0],
             placement_badge: "Apple M4 Metal".into(),
             inputs: vec![
-                GraphPort { name: "clip".into(), port_type: PortType::Clip },
-                GraphPort { name: "text".into(), port_type: PortType::PromptText },
+                GraphPort {
+                    name: "clip".into(),
+                    port_type: PortType::Clip,
+                },
+                GraphPort {
+                    name: "text".into(),
+                    port_type: PortType::PromptText,
+                },
             ],
-            outputs: vec![
-                GraphPort { name: "CONDITIONING".into(), port_type: PortType::Conditioning },
-            ],
+            outputs: vec![GraphPort {
+                name: "CONDITIONING".into(),
+                port_type: PortType::Conditioning,
+            }],
             last_ms: None,
         },
         StudioNode {
@@ -1346,12 +1377,14 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             pos: [285.0, 276.0],
             size: [215.0, 96.0],
             placement_badge: "Apple M4 Metal".into(),
-            inputs: vec![
-                GraphPort { name: "clip".into(), port_type: PortType::Clip },
-            ],
-            outputs: vec![
-                GraphPort { name: "CONDITIONING".into(), port_type: PortType::Conditioning },
-            ],
+            inputs: vec![GraphPort {
+                name: "clip".into(),
+                port_type: PortType::Clip,
+            }],
+            outputs: vec![GraphPort {
+                name: "CONDITIONING".into(),
+                port_type: PortType::Conditioning,
+            }],
             last_ms: None,
         },
         StudioNode {
@@ -1362,9 +1395,10 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             size: [215.0, 92.0],
             placement_badge: "1024x1024 [4,128,128]".into(),
             inputs: vec![],
-            outputs: vec![
-                GraphPort { name: "LATENT".into(), port_type: PortType::Latent },
-            ],
+            outputs: vec![GraphPort {
+                name: "LATENT".into(),
+                port_type: PortType::Latent,
+            }],
             last_ms: None,
         },
         StudioNode {
@@ -1375,14 +1409,27 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             size: [230.0, 175.0],
             placement_badge: "GTX 1070 + M4 Split".into(),
             inputs: vec![
-                GraphPort { name: "model".into(), port_type: PortType::Model },
-                GraphPort { name: "positive".into(), port_type: PortType::Conditioning },
-                GraphPort { name: "negative".into(), port_type: PortType::Conditioning },
-                GraphPort { name: "latent_image".into(), port_type: PortType::Latent },
+                GraphPort {
+                    name: "model".into(),
+                    port_type: PortType::Model,
+                },
+                GraphPort {
+                    name: "positive".into(),
+                    port_type: PortType::Conditioning,
+                },
+                GraphPort {
+                    name: "negative".into(),
+                    port_type: PortType::Conditioning,
+                },
+                GraphPort {
+                    name: "latent_image".into(),
+                    port_type: PortType::Latent,
+                },
             ],
-            outputs: vec![
-                GraphPort { name: "LATENT".into(), port_type: PortType::Latent },
-            ],
+            outputs: vec![GraphPort {
+                name: "LATENT".into(),
+                port_type: PortType::Latent,
+            }],
             last_ms: None,
         },
         StudioNode {
@@ -1393,12 +1440,19 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             size: [205.0, 105.0],
             placement_badge: "Apple M4 Unified RAM".into(),
             inputs: vec![
-                GraphPort { name: "samples".into(), port_type: PortType::Latent },
-                GraphPort { name: "vae".into(), port_type: PortType::Vae },
+                GraphPort {
+                    name: "samples".into(),
+                    port_type: PortType::Latent,
+                },
+                GraphPort {
+                    name: "vae".into(),
+                    port_type: PortType::Vae,
+                },
             ],
-            outputs: vec![
-                GraphPort { name: "IMAGE".into(), port_type: PortType::Image },
-            ],
+            outputs: vec![GraphPort {
+                name: "IMAGE".into(),
+                port_type: PortType::Image,
+            }],
             last_ms: None,
         },
         StudioNode {
@@ -1408,9 +1462,10 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             pos: [805.0, 275.0],
             size: [205.0, 96.0],
             placement_badge: ".zigma/outputs/*.png".into(),
-            inputs: vec![
-                GraphPort { name: "images".into(), port_type: PortType::Image },
-            ],
+            inputs: vec![GraphPort {
+                name: "images".into(),
+                port_type: PortType::Image,
+            }],
             outputs: vec![],
             last_ms: None,
         },
@@ -1419,18 +1474,90 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
 
 pub fn default_comfy_graph_edges() -> Vec<GraphEdge> {
     vec![
-        GraphEdge { from_node: 0, from_output: 0, to_node: 1, to_input: 0, port_type: PortType::Model },
-        GraphEdge { from_node: 0, from_output: 1, to_node: 1, to_input: 1, port_type: PortType::Clip },
-        GraphEdge { from_node: 1, from_output: 0, to_node: 6, to_input: 0, port_type: PortType::Model },
-        GraphEdge { from_node: 1, from_output: 1, to_node: 3, to_input: 0, port_type: PortType::Clip },
-        GraphEdge { from_node: 1, from_output: 1, to_node: 4, to_input: 0, port_type: PortType::Clip },
-        GraphEdge { from_node: 2, from_output: 0, to_node: 3, to_input: 1, port_type: PortType::PromptText },
-        GraphEdge { from_node: 3, from_output: 0, to_node: 6, to_input: 1, port_type: PortType::Conditioning },
-        GraphEdge { from_node: 4, from_output: 0, to_node: 6, to_input: 2, port_type: PortType::Conditioning },
-        GraphEdge { from_node: 5, from_output: 0, to_node: 6, to_input: 3, port_type: PortType::Latent },
-        GraphEdge { from_node: 6, from_output: 0, to_node: 7, to_input: 0, port_type: PortType::Latent },
-        GraphEdge { from_node: 0, from_output: 2, to_node: 7, to_input: 1, port_type: PortType::Vae },
-        GraphEdge { from_node: 7, from_output: 0, to_node: 8, to_input: 0, port_type: PortType::Image },
+        GraphEdge {
+            from_node: 0,
+            from_output: 0,
+            to_node: 1,
+            to_input: 0,
+            port_type: PortType::Model,
+        },
+        GraphEdge {
+            from_node: 0,
+            from_output: 1,
+            to_node: 1,
+            to_input: 1,
+            port_type: PortType::Clip,
+        },
+        GraphEdge {
+            from_node: 1,
+            from_output: 0,
+            to_node: 6,
+            to_input: 0,
+            port_type: PortType::Model,
+        },
+        GraphEdge {
+            from_node: 1,
+            from_output: 1,
+            to_node: 3,
+            to_input: 0,
+            port_type: PortType::Clip,
+        },
+        GraphEdge {
+            from_node: 1,
+            from_output: 1,
+            to_node: 4,
+            to_input: 0,
+            port_type: PortType::Clip,
+        },
+        GraphEdge {
+            from_node: 2,
+            from_output: 0,
+            to_node: 3,
+            to_input: 1,
+            port_type: PortType::PromptText,
+        },
+        GraphEdge {
+            from_node: 3,
+            from_output: 0,
+            to_node: 6,
+            to_input: 1,
+            port_type: PortType::Conditioning,
+        },
+        GraphEdge {
+            from_node: 4,
+            from_output: 0,
+            to_node: 6,
+            to_input: 2,
+            port_type: PortType::Conditioning,
+        },
+        GraphEdge {
+            from_node: 5,
+            from_output: 0,
+            to_node: 6,
+            to_input: 3,
+            port_type: PortType::Latent,
+        },
+        GraphEdge {
+            from_node: 6,
+            from_output: 0,
+            to_node: 7,
+            to_input: 0,
+            port_type: PortType::Latent,
+        },
+        GraphEdge {
+            from_node: 0,
+            from_output: 2,
+            to_node: 7,
+            to_input: 1,
+            port_type: PortType::Vae,
+        },
+        GraphEdge {
+            from_node: 7,
+            from_output: 0,
+            to_node: 8,
+            to_input: 0,
+            port_type: PortType::Image,
+        },
     ]
 }
 

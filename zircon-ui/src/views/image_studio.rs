@@ -44,24 +44,25 @@ pub fn draw(
         }
 
         if ui.button("🔍 Fit Graph").clicked() {
-            fit_graph_to_canvas(state, 960.0, 460.0);
+            state.image_studio.needs_auto_fit = true;
         }
 
         if ui.button("↺ Reset Layout").clicked() {
             state.image_studio.nodes = default_comfy_graph_nodes();
             state.image_studio.edges = default_comfy_graph_edges();
-            state.image_studio.canvas_pan = [12.0, 12.0];
-            state.image_studio.canvas_zoom = 0.88;
+            state.image_studio.needs_auto_fit = true;
         }
 
         ui.separator();
         ui.label("Zoom:");
         if ui.small_button("-").clicked() {
-            state.image_studio.canvas_zoom = (state.image_studio.canvas_zoom - 0.08).clamp(0.50, 1.60);
+            state.image_studio.canvas_zoom =
+                (state.image_studio.canvas_zoom - 0.08).clamp(0.50, 1.60);
         }
         ui.monospace(format!("{:.0}%", state.image_studio.canvas_zoom * 100.0));
         if ui.small_button("+").clicked() {
-            state.image_studio.canvas_zoom = (state.image_studio.canvas_zoom + 0.08).clamp(0.50, 1.60);
+            state.image_studio.canvas_zoom =
+                (state.image_studio.canvas_zoom + 0.08).clamp(0.50, 1.60);
         }
 
         ui.separator();
@@ -111,7 +112,10 @@ pub fn draw(
             });
 
         ui.checkbox(&mut state.image_studio.auto_fit_enabled, "Auto-Fit");
-        ui.checkbox(&mut state.image_studio.use_llm_expander, "Zigma LLM Expander");
+        ui.checkbox(
+            &mut state.image_studio.use_llm_expander,
+            "Zigma LLM Expander",
+        );
     });
 
     // Live Progress & Status Bar
@@ -129,13 +133,13 @@ pub fn draw(
     ui.add_space(4.0);
 
     let avail = ui.available_size();
+    let left_w = (avail.x * 0.61).max(480.0);
+    let canvas_height = (avail.y - 265.0).max(280.0);
+
     ui.horizontal(|ui| {
         // LEFT PANE: Interactive Zoomable Node Graph Canvas + Inspector
         ui.vertical(|ui| {
-            let left_w = (avail.x * 0.61).max(480.0);
             ui.set_width(left_w);
-            let canvas_height = (avail.y * 0.58).clamp(260.0, 500.0);
-
             draw_comfy_node_canvas(ui, state, canvas_height);
 
             ui.add_space(6.0);
@@ -147,7 +151,7 @@ pub fn draw(
         // RIGHT PANE: Live Viewport & SQLite History Strip
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
-            draw_live_viewport_and_gallery(ui, state, bridge, preview_texture);
+            draw_live_viewport_and_gallery(ui, state, bridge, preview_texture, avail.y);
         });
     });
 }
@@ -166,39 +170,46 @@ fn fit_graph_to_canvas(state: &mut UiState, canvas_w: f32, canvas_h: f32) {
         max_x = max_x.max(n.pos[0] + n.size[0]);
         max_y = max_y.max(n.pos[1] + n.size[1]);
     }
-    let graph_w = (max_x - min_x + 48.0).max(100.0);
-    let graph_h = (max_y - min_y + 48.0).max(100.0);
-    let zoom_x = canvas_w / graph_w;
-    let zoom_y = canvas_h / graph_h;
-    let zoom = zoom_x.min(zoom_y).clamp(0.55, 1.15);
+    let graph_w = (max_x - min_x).max(100.0);
+    let graph_h = (max_y - min_y).max(100.0);
+    let pad = 28.0;
+    let zoom_x = (canvas_w - pad * 2.0) / graph_w;
+    let zoom_y = (canvas_h - pad * 2.0) / graph_h;
+    let zoom = zoom_x.min(zoom_y).clamp(0.50, 1.50);
     state.image_studio.canvas_zoom = zoom;
+    let rendered_w = graph_w * zoom;
+    let rendered_h = graph_h * zoom;
     state.image_studio.canvas_pan = [
-        20.0 - min_x * zoom,
-        18.0 - min_y * zoom,
+        ((canvas_w - rendered_w) * 0.5) - min_x * zoom,
+        ((canvas_h - rendered_h) * 0.5) - min_y * zoom,
     ];
 }
 
 fn port_color(pt: PortType) -> Color32 {
     match pt {
-        PortType::Model => Color32::from_rgb(180, 140, 255),        // Purple (MODEL)
-        PortType::Clip => Color32::from_rgb(255, 215, 90),          // Yellow (CLIP)
-        PortType::Vae => Color32::from_rgb(255, 110, 110),          // Coral Red (VAE)
-        PortType::Conditioning => Color32::from_rgb(255, 165, 70),  // Orange (CONDITIONING)
-        PortType::Latent => Color32::from_rgb(255, 120, 210),       // Pink (LATENT)
-        PortType::Image => Color32::from_rgb(90, 195, 255),         // Cyan (IMAGE)
-        PortType::PromptText => Color32::from_rgb(120, 235, 155),   // Mint (STRING)
+        PortType::Model => Color32::from_rgb(180, 140, 255), // Purple (MODEL)
+        PortType::Clip => Color32::from_rgb(255, 215, 90),   // Yellow (CLIP)
+        PortType::Vae => Color32::from_rgb(255, 110, 110),   // Coral Red (VAE)
+        PortType::Conditioning => Color32::from_rgb(255, 165, 70), // Orange (CONDITIONING)
+        PortType::Latent => Color32::from_rgb(255, 120, 210), // Pink (LATENT)
+        PortType::Image => Color32::from_rgb(90, 195, 255),  // Cyan (IMAGE)
+        PortType::PromptText => Color32::from_rgb(120, 235, 155), // Mint (STRING)
     }
 }
 
 fn node_header_color(kind: StudioNodeKind) -> Color32 {
     match kind {
-        StudioNodeKind::CheckpointLoader | StudioNodeKind::LoraPatcher => Color32::from_rgb(65, 45, 95),
+        StudioNodeKind::CheckpointLoader | StudioNodeKind::LoraPatcher => {
+            Color32::from_rgb(65, 45, 95)
+        }
         StudioNodeKind::ZigmaLlmExpander => Color32::from_rgb(35, 85, 75),
         StudioNodeKind::ClipTextEncodePos => Color32::from_rgb(45, 75, 45),
         StudioNodeKind::ClipTextEncodeNeg => Color32::from_rgb(85, 42, 42),
         StudioNodeKind::EmptyLatentImage => Color32::from_rgb(75, 45, 75),
         StudioNodeKind::KSampler => Color32::from_rgb(40, 65, 105),
-        StudioNodeKind::VaeDecode | StudioNodeKind::SavePreviewImage => Color32::from_rgb(45, 75, 90),
+        StudioNodeKind::VaeDecode | StudioNodeKind::SavePreviewImage => {
+            Color32::from_rgb(45, 75, 90)
+        }
     }
 }
 
@@ -207,6 +218,10 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
         Vec2::new(ui.available_width(), height),
         Sense::click_and_drag(),
     );
+    if state.image_studio.needs_auto_fit && rect.width() > 500.0 && rect.height() > 240.0 {
+        fit_graph_to_canvas(state, rect.width(), rect.height());
+        state.image_studio.needs_auto_fit = false;
+    }
     let painter = ui.painter_at(rect);
 
     // Handle mouse-wheel / pinch zoom when hovering canvas
@@ -236,7 +251,11 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
 
     // 1. Dark Blueprint Background + Scaled Dot Grid
     painter.rect_filled(rect, 6.0, Color32::from_rgb(18, 20, 25));
-    painter.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, Color32::from_rgb(48, 54, 66)));
+    painter.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0_f32, Color32::from_rgb(48, 54, 66)),
+    );
 
     if canvas_resp.dragged_by(egui::PointerButton::Middle)
         || (canvas_resp.dragged_by(egui::PointerButton::Primary)
@@ -249,7 +268,10 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
     }
 
     let grid_step = (24.0 * zoom).max(12.0);
-    let pan = Vec2::new(state.image_studio.canvas_pan[0], state.image_studio.canvas_pan[1]);
+    let pan = Vec2::new(
+        state.image_studio.canvas_pan[0],
+        state.image_studio.canvas_pan[1],
+    );
     let start_x = rect.left() + pan.x.rem_euclid(grid_step);
     let start_y = rect.top() + pan.y.rem_euclid(grid_step);
 
@@ -257,25 +279,31 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
     while gx < rect.right() {
         let mut gy = start_y;
         while gy < rect.bottom() {
-            painter.circle_filled(Pos2::new(gx, gy), (1.1 * zoom).max(0.8), Color32::from_rgb(42, 46, 56));
+            painter.circle_filled(
+                Pos2::new(gx, gy),
+                (1.1 * zoom).max(0.8),
+                Color32::from_rgb(42, 46, 56),
+            );
             gy += grid_step;
         }
         gx += grid_step;
     }
 
-    let output_port_pos = |nodes: &[crate::state::StudioNode], node_id: usize, port_idx: usize| -> Option<Pos2> {
-        let n = nodes.iter().find(|n| n.id == node_id)?;
-        let x = rect.left() + pan.x + (n.pos[0] + n.size[0]) * zoom;
-        let y = rect.top() + pan.y + (n.pos[1] + 44.0 + (port_idx as f32 * 20.0)) * zoom;
-        Some(Pos2::new(x, y))
-    };
+    let output_port_pos =
+        |nodes: &[crate::state::StudioNode], node_id: usize, port_idx: usize| -> Option<Pos2> {
+            let n = nodes.iter().find(|n| n.id == node_id)?;
+            let x = rect.left() + pan.x + (n.pos[0] + n.size[0]) * zoom;
+            let y = rect.top() + pan.y + (n.pos[1] + 44.0 + (port_idx as f32 * 20.0)) * zoom;
+            Some(Pos2::new(x, y))
+        };
 
-    let input_port_pos = |nodes: &[crate::state::StudioNode], node_id: usize, port_idx: usize| -> Option<Pos2> {
-        let n = nodes.iter().find(|n| n.id == node_id)?;
-        let x = rect.left() + pan.x + n.pos[0] * zoom;
-        let y = rect.top() + pan.y + (n.pos[1] + 44.0 + (port_idx as f32 * 20.0)) * zoom;
-        Some(Pos2::new(x, y))
-    };
+    let input_port_pos =
+        |nodes: &[crate::state::StudioNode], node_id: usize, port_idx: usize| -> Option<Pos2> {
+            let n = nodes.iter().find(|n| n.id == node_id)?;
+            let x = rect.left() + pan.x + n.pos[0] * zoom;
+            let y = rect.top() + pan.y + (n.pos[1] + 44.0 + (port_idx as f32 * 20.0)) * zoom;
+            Some(Pos2::new(x, y))
+        };
 
     // 2. Draw Scaled Cubic Bezier Wires
     for edge in &state.image_studio.edges {
@@ -385,7 +413,9 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
 
             if let Some(ptr) = pointer_pos {
                 if ptr.distance(p_pos) < 12.0 * zoom && ui.input(|i| i.pointer.any_released()) {
-                    if let Some((from_node, from_out, out_type)) = state.image_studio.dragging_link_from {
+                    if let Some((from_node, from_out, out_type)) =
+                        state.image_studio.dragging_link_from
+                    {
                         if out_type == port.port_type && from_node != node.id {
                             state
                                 .image_studio
@@ -451,7 +481,10 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
             _ => node.placement_badge.clone(),
         };
         painter.text(
-            Pos2::new(node_rect.left() + 8.0 * zoom, node_rect.bottom() - 10.0 * zoom),
+            Pos2::new(
+                node_rect.left() + 8.0 * zoom,
+                node_rect.bottom() - 10.0 * zoom,
+            ),
             egui::Align2::LEFT_CENTER,
             footer_text,
             egui::FontId::monospace((9.5 * zoom).clamp(7.5, 11.5)),
@@ -543,68 +576,154 @@ fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut UiState) {
 
         ui.add_space(4.0);
         egui::Grid::new("comfy_inspector_grid")
-            .num_columns(6)
+            .num_columns(4)
             .spacing([10.0, 6.0])
             .show(ui, |ui| {
                 ui.label("Model (.safetensors)");
-                ui.add(TextEdit::singleline(&mut state.image_studio.model_path).desired_width(210.0));
-                if ui.button("Browse…").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors"]).pick_file() {
-                        state.image_studio.model_path = p.display().to_string();
-                    }
-                }
-                ui.label("LoRA Adapter");
-                ui.add(
-                    TextEdit::singleline(&mut state.image_studio.lora_path)
-                        .desired_width(170.0)
-                        .hint_text("optional style_lora.safetensors"),
-                );
                 ui.horizontal(|ui| {
-                    drag_num(ui, &mut state.image_studio.lora_scale, 0.0..=2.0, 0.05, Some(2), Some("w:"));
+                    ui.add(
+                        TextEdit::singleline(&mut state.image_studio.model_path)
+                            .desired_width(240.0),
+                    );
+                    if ui.button("Browse…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Safetensors", &["safetensors"])
+                            .pick_file()
+                        {
+                            state.image_studio.model_path = p.display().to_string();
+                        }
+                    }
+                });
+                ui.label("LoRA Adapter (.safetensors)");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut state.image_studio.lora_path)
+                            .desired_width(210.0)
+                            .hint_text("optional style_lora.safetensors"),
+                    );
+                    if ui.button("Browse…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Safetensors", &["safetensors"])
+                            .pick_file()
+                        {
+                            state.image_studio.lora_path = p.display().to_string();
+                        }
+                    }
+                    drag_num(
+                        ui,
+                        &mut state.image_studio.lora_scale,
+                        0.0..=2.0,
+                        0.05,
+                        Some(2),
+                        Some("w:"),
+                    );
                     egui::ComboBox::from_id_salt("comfy-lora-mode")
                         .width(68.0)
                         .selected_text(&state.image_studio.lora_mode)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut state.image_studio.lora_mode, "runtime".into(), "runtime");
-                            ui.selectable_value(&mut state.image_studio.lora_mode, "static".into(), "static");
+                            ui.selectable_value(
+                                &mut state.image_studio.lora_mode,
+                                "runtime".into(),
+                                "runtime",
+                            );
+                            ui.selectable_value(
+                                &mut state.image_studio.lora_mode,
+                                "static".into(),
+                                "static",
+                            );
                         });
                 });
                 ui.end_row();
 
                 ui.label("Dimensions");
                 ui.horizontal(|ui| {
-                    drag_num(ui, &mut state.image_studio.width, 256..=2048, 64.0, None, Some("W:"));
-                    drag_num(ui, &mut state.image_studio.height, 256..=2048, 64.0, None, Some("H:"));
+                    drag_num(
+                        ui,
+                        &mut state.image_studio.width,
+                        256..=2048,
+                        64.0,
+                        None,
+                        Some("W:"),
+                    );
+                    drag_num(
+                        ui,
+                        &mut state.image_studio.height,
+                        256..=2048,
+                        64.0,
+                        None,
+                        Some("H:"),
+                    );
                 });
                 ui.label("Steps / CFG / Denoise");
                 ui.horizontal(|ui| {
-                    drag_num(ui, &mut state.image_studio.steps, 1..=100, 1.0, None, Some("S:"));
-                    drag_num(ui, &mut state.image_studio.cfg_scale, 1.0..=20.0, 0.5, Some(1), Some("CFG:"));
-                    drag_num(ui, &mut state.image_studio.denoise, 0.0..=1.0, 0.05, Some(2), Some("D:"));
+                    drag_num(
+                        ui,
+                        &mut state.image_studio.steps,
+                        1..=100,
+                        1.0,
+                        None,
+                        Some("S:"),
+                    );
+                    drag_num(
+                        ui,
+                        &mut state.image_studio.cfg_scale,
+                        1.0..=20.0,
+                        0.5,
+                        Some(1),
+                        Some("CFG:"),
+                    );
+                    drag_num(
+                        ui,
+                        &mut state.image_studio.denoise,
+                        0.0..=1.0,
+                        0.05,
+                        Some(2),
+                        Some("D:"),
+                    );
                 });
                 ui.label("Sampler / Seed");
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("comfy-sampler")
                         .selected_text(&state.image_studio.sampler)
                         .show_ui(ui, |ui| {
-                            for s in ["euler_ancestral", "dpmpp_2m_sde", "flow_match_euler", "ddim"] {
+                            for s in [
+                                "euler_ancestral",
+                                "dpmpp_2m_sde",
+                                "flow_match_euler",
+                                "ddim",
+                            ] {
                                 ui.selectable_value(&mut state.image_studio.sampler, s.into(), s);
                             }
                         });
-                    drag_num(ui, &mut state.image_studio.seed, 0..=u64::MAX, 1.0, None, None);
+                    drag_num(
+                        ui,
+                        &mut state.image_studio.seed,
+                        0..=u64::MAX,
+                        1.0,
+                        None,
+                        None,
+                    );
                 });
                 ui.end_row();
             });
 
         ui.add_space(4.0);
         ui.columns(2, |cols| {
-            cols[0].label(RichText::new("Positive Conditioning Prompt").strong().color(Color32::from_rgb(130, 230, 155)));
+            cols[0].label(
+                RichText::new("Positive Conditioning Prompt")
+                    .strong()
+                    .color(Color32::from_rgb(130, 230, 155)),
+            );
             cols[0].add(
                 TextEdit::multiline(&mut state.image_studio.prompt)
                     .desired_width(f32::INFINITY)
                     .desired_rows(2),
             );
-            cols[1].label(RichText::new("Negative Conditioning Prompt").strong().color(Color32::from_rgb(245, 130, 120)));
+            cols[1].label(
+                RichText::new("Negative Conditioning Prompt")
+                    .strong()
+                    .color(Color32::from_rgb(245, 130, 120)),
+            );
             cols[1].add(
                 TextEdit::multiline(&mut state.image_studio.negative_prompt)
                     .desired_width(f32::INFINITY)
@@ -629,6 +748,7 @@ fn draw_live_viewport_and_gallery(
     state: &mut UiState,
     bridge: &Bridge,
     preview_texture: Option<&egui::TextureHandle>,
+    total_avail_h: f32,
 ) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -643,7 +763,7 @@ fn draw_live_viewport_and_gallery(
         });
         ui.separator();
 
-        let vp_height = (ui.available_height() - 165.0).max(240.0);
+        let vp_height = (total_avail_h - 190.0).max(260.0);
         egui::Frame::canvas(ui.style())
             .fill(Color32::from_rgb(14, 16, 20))
             .show(ui, |ui| {
@@ -720,9 +840,24 @@ fn draw_live_viewport_and_gallery(
 }
 
 fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
-    let steps = state.image_studio.steps.parse::<usize>().unwrap_or(24).clamp(1, 150);
-    let width = state.image_studio.width.parse::<u32>().unwrap_or(1024).clamp(256, 2048);
-    let height = state.image_studio.height.parse::<u32>().unwrap_or(1024).clamp(256, 2048);
+    let steps = state
+        .image_studio
+        .steps
+        .parse::<usize>()
+        .unwrap_or(24)
+        .clamp(1, 150);
+    let width = state
+        .image_studio
+        .width
+        .parse::<u32>()
+        .unwrap_or(1024)
+        .clamp(256, 2048);
+    let height = state
+        .image_studio
+        .height
+        .parse::<u32>()
+        .unwrap_or(1024)
+        .clamp(256, 2048);
     let cfg_scale = state.image_studio.cfg_scale.parse::<f32>().unwrap_or(6.5);
     let seed = state.image_studio.seed.parse::<u64>().unwrap_or(42);
     let lora_scale = state.image_studio.lora_scale.parse::<f32>().unwrap_or(0.85);
@@ -751,23 +886,25 @@ fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
         None
     };
 
-    bridge.send(BridgeCommand::QueueImageWorkflow(Box::new(ImageWorkflowLaunch {
-        prompt: state.image_studio.prompt.clone(),
-        negative_prompt: state.image_studio.negative_prompt.clone(),
-        model_path: state.image_studio.model_path.clone(),
-        lora_path: (!state.image_studio.lora_path.trim().is_empty())
-            .then(|| state.image_studio.lora_path.trim().to_string()),
-        lora_scale,
-        use_llm_expander: state.image_studio.use_llm_expander,
-        llm_checkpoint: llm_ckpt,
-        width,
-        height,
-        steps,
-        cfg_scale,
-        sampler: state.image_studio.sampler.clone(),
-        scheduler: state.image_studio.scheduler.clone(),
-        seed,
-        backend: state.image_studio.execution_target.clone(),
-        workflow_json,
-    })));
+    bridge.send(BridgeCommand::QueueImageWorkflow(Box::new(
+        ImageWorkflowLaunch {
+            prompt: state.image_studio.prompt.clone(),
+            negative_prompt: state.image_studio.negative_prompt.clone(),
+            model_path: state.image_studio.model_path.clone(),
+            lora_path: (!state.image_studio.lora_path.trim().is_empty())
+                .then(|| state.image_studio.lora_path.trim().to_string()),
+            lora_scale,
+            use_llm_expander: state.image_studio.use_llm_expander,
+            llm_checkpoint: llm_ckpt,
+            width,
+            height,
+            steps,
+            cfg_scale,
+            sampler: state.image_studio.sampler.clone(),
+            scheduler: state.image_studio.scheduler.clone(),
+            seed,
+            backend: state.image_studio.execution_target.clone(),
+            workflow_json,
+        },
+    )));
 }
