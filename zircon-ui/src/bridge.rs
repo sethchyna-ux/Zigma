@@ -159,6 +159,27 @@ pub enum BridgeCommand {
     RunCubeclProbe,
     RunKernelProbe,
     RunDeterministicSuite,
+    ScanDatasets(PathBuf),
+    TokenizeDataset {
+        input: PathBuf,
+        output: PathBuf,
+        tokenizer_path: Option<PathBuf>,
+        vocab_size: usize,
+    },
+    SplitDataset {
+        input: PathBuf,
+        train_output: PathBuf,
+        val_output: PathBuf,
+        val_fraction: f64,
+    },
+    ExtractJsonl {
+        input: PathBuf,
+        output: PathBuf,
+    },
+    ValidateDataset {
+        path: PathBuf,
+        vocab_size: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -175,6 +196,14 @@ pub enum UiEvent {
         points: Vec<MetricPoint>,
     },
     Checkpoints(Vec<CheckpointInfo>),
+    Datasets(Vec<zigma_core::training::dataset::DatasetMetadata>),
+    DatasetOperationProgress {
+        task: String,
+        current: usize,
+        total: usize,
+    },
+    DatasetOperationFinished(String),
+    DatasetOperationError(String),
     Fingerprint(String),
     TrainingLine(String),
     TrainingFinished(String),
@@ -562,6 +591,127 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         BridgeCommand::RunCubeclProbe => run_cubecl_probe(tx),
         BridgeCommand::RunKernelProbe => run_kernel_probe(tx),
         BridgeCommand::RunDeterministicSuite => run_deterministic_suite(tx),
+        BridgeCommand::ScanDatasets(dir) => {
+            let datasets = zigma_core::training::dataset::DatasetManager::scan_directory(&dir);
+            let _ = tx.send(UiEvent::Datasets(datasets));
+        }
+        BridgeCommand::TokenizeDataset {
+            input,
+            output,
+            tokenizer_path,
+            vocab_size,
+        } => {
+            let tx_prog = tx.clone();
+            let tokenizer = zigma_core::training::load_auto_tokenizer(
+                tokenizer_path.as_deref(),
+                None,
+                vocab_size,
+            );
+            match zigma_core::training::dataset::DatasetManager::tokenize_to_bin(
+                &input,
+                &output,
+                tokenizer.as_ref(),
+                move |curr, tot| {
+                    let _ = tx_prog.send(UiEvent::DatasetOperationProgress {
+                        task: "Tokenizing".into(),
+                        current: curr,
+                        total: tot,
+                    });
+                },
+            ) {
+                Ok(stats) => {
+                    let msg = format!(
+                        "Tokenized {} tokens in {:.2}s ({:.0} tok/s) -> {}",
+                        stats.total_tokens,
+                        stats.duration_ms as f64 / 1000.0,
+                        stats.tok_per_sec,
+                        output.display()
+                    );
+                    let _ = tx.send(UiEvent::DatasetOperationFinished(msg));
+                    if let Some(parent) = output.parent() {
+                        let datasets = zigma_core::training::dataset::DatasetManager::scan_directory(parent);
+                        let _ = tx.send(UiEvent::Datasets(datasets));
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(UiEvent::DatasetOperationError(format!("Tokenize failed: {err}")));
+                }
+            }
+        }
+        BridgeCommand::SplitDataset {
+            input,
+            train_output,
+            val_output,
+            val_fraction,
+        } => {
+            match zigma_core::training::dataset::DatasetManager::split_corpus(
+                &input,
+                &train_output,
+                &val_output,
+                1.0 - val_fraction,
+            ) {
+                Ok(stats) => {
+                    let msg = format!(
+                        "Split dataset: {} train records ({:.1} KB), {} val records ({:.1} KB)",
+                        stats.train_records,
+                        stats.train_bytes as f64 / 1024.0,
+                        stats.val_records,
+                        stats.val_bytes as f64 / 1024.0
+                    );
+                    let _ = tx.send(UiEvent::DatasetOperationFinished(msg));
+                    if let Some(parent) = train_output.parent() {
+                        let datasets = zigma_core::training::dataset::DatasetManager::scan_directory(parent);
+                        let _ = tx.send(UiEvent::Datasets(datasets));
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(UiEvent::DatasetOperationError(format!("Split failed: {err}")));
+                }
+            }
+        }
+        BridgeCommand::ExtractJsonl { input, output } => {
+            match zigma_core::training::dataset::DatasetManager::extract_jsonl_to_text(
+                &input,
+                &output,
+            ) {
+                Ok(stats) => {
+                    let msg = format!(
+                        "Extracted {} records ({:.1} KB clean text, {} skipped) -> {}",
+                        stats.records_extracted,
+                        stats.output_bytes as f64 / 1024.0,
+                        stats.lines_skipped,
+                        output.display()
+                    );
+                    let _ = tx.send(UiEvent::DatasetOperationFinished(msg));
+                    if let Some(parent) = output.parent() {
+                        let datasets = zigma_core::training::dataset::DatasetManager::scan_directory(parent);
+                        let _ = tx.send(UiEvent::Datasets(datasets));
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(UiEvent::DatasetOperationError(format!("Extract failed: {err}")));
+                }
+            }
+        }
+        BridgeCommand::ValidateDataset { path, vocab_size } => {
+            match zigma_core::training::dataset::DatasetManager::validate_binary(&path, vocab_size) {
+                Ok(stats) => {
+                    if stats.is_valid {
+                        let msg = format!(
+                            "Binary dataset verified: {} tokens, IDs [min={}, max={}], vocab bound {}",
+                            stats.total_tokens, stats.min_token, stats.max_token, stats.vocab_size
+                        );
+                        let _ = tx.send(UiEvent::DatasetOperationFinished(msg));
+                    } else {
+                        let err = stats.error.unwrap_or_else(|| "Unknown validation error".into());
+                        let _ = tx.send(UiEvent::DatasetOperationError(err));
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(UiEvent::DatasetOperationError(format!("Validation read error: {err}")));
+                }
+            }
+        }
     }
 }
 

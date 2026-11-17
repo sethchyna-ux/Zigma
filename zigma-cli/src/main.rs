@@ -132,6 +132,38 @@ struct Args {
     #[arg(long, value_name = "FILE")]
     data: Option<PathBuf>,
 
+    /// Scan and display all discovered training datasets in the specified directory (defaults to ./data)
+    #[arg(long, value_name = "DIR")]
+    scan_datasets: Option<Option<PathBuf>>,
+
+    /// Tokenize a text or JSONL dataset into a pre-tokenized u16 binary dataset (.bin)
+    #[arg(long, value_name = "FILE")]
+    tokenize_dataset: Option<PathBuf>,
+
+    /// Destination binary output path for --tokenize-dataset (defaults to <input>_train.bin)
+    #[arg(long, value_name = "FILE")]
+    tokenize_output: Option<PathBuf>,
+
+    /// Split a dataset into train and validation sets (e.g. --split-dataset data/corpus.txt --split-ratio 0.95)
+    #[arg(long, value_name = "FILE")]
+    split_dataset: Option<PathBuf>,
+
+    /// Train split fraction between 0.0 and 1.0 (default: 0.95)
+    #[arg(long, default_value_t = 0.95)]
+    split_ratio: f64,
+
+    /// Extract clean training text from a JSONL instruction/conversation dataset
+    #[arg(long, value_name = "FILE")]
+    extract_jsonl: Option<PathBuf>,
+
+    /// Output path for --extract-jsonl
+    #[arg(long, value_name = "FILE")]
+    extract_output: Option<PathBuf>,
+
+    /// Validate a pre-tokenized binary dataset (.bin)
+    #[arg(long, value_name = "FILE")]
+    validate_dataset: Option<PathBuf>,
+
     /// Held-out text corpus or binary token file for periodic validation.
     #[arg(long, value_name = "FILE")]
     val_data: Option<PathBuf>,
@@ -293,6 +325,162 @@ async fn main() -> anyhow::Result<()> {
         });
         let path = reshard_distributed_to_local(input, &output)?;
         println!("Resharded local checkpoint written to {}", path.display());
+        return Ok(());
+    }
+
+    if let Some(opt_dir) = args.scan_datasets {
+        let dir = opt_dir.unwrap_or_else(|| PathBuf::from("./data"));
+        println!("Scanning datasets in {}...", dir.display());
+        let datasets = zigma_core::training::dataset::DatasetManager::scan_directory(&dir);
+        if datasets.is_empty() {
+            println!("No datasets found in {}.", dir.display());
+        } else {
+            println!(
+                "{:<32} {:<20} {:>10} {:>14} {:<18}",
+                "FILE NAME", "FORMAT", "SIZE", "EST. TOKENS", "SHA-256"
+            );
+            println!("{}", "-".repeat(98));
+            for d in datasets {
+                let size_str = format_cli_size(d.size_bytes);
+                let hash_str = d
+                    .sha256
+                    .as_deref()
+                    .map(|h| format!("{}...", &h[..12]))
+                    .unwrap_or_else(|| "-".into());
+                println!(
+                    "{:<32} {:<20} {:>10} {:>14} {:<18}",
+                    d.file_name,
+                    d.format.badge_name(),
+                    size_str,
+                    d.token_count_estimate,
+                    hash_str
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(ref input) = args.tokenize_dataset {
+        let output = args.tokenize_output.clone().unwrap_or_else(|| {
+            let parent = input.parent().unwrap_or_else(|| std::path::Path::new("."));
+            let stem = input
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("dataset");
+            parent.join(format!("{stem}_train.bin"))
+        });
+        println!(
+            "Pre-tokenizing {} -> {}...",
+            input.display(),
+            output.display()
+        );
+        let vocab_size = args.vocab_size.unwrap_or(50257);
+        let tokenizer = zigma_core::training::load_auto_tokenizer(
+            args.vocab_file.as_deref(),
+            None,
+            vocab_size,
+        );
+        use std::io::Write;
+        let stats = zigma_core::training::dataset::DatasetManager::tokenize_to_bin(
+            input,
+            &output,
+            tokenizer.as_ref(),
+            |curr, tot| {
+                if tot > 0 {
+                    print!(
+                        "\rProgress: {:.1}% ({} MB)",
+                        (curr as f64 / tot as f64) * 100.0,
+                        curr / (1024 * 1024)
+                    );
+                    let _ = std::io::stdout().flush();
+                }
+            },
+        )?;
+        println!(
+            "\nDone! Wrote {} tokens ({} bytes) in {:.2}s ({:.0} tok/s).",
+            stats.total_tokens,
+            stats.output_bytes,
+            stats.duration_ms as f64 / 1000.0,
+            stats.tok_per_sec
+        );
+        return Ok(());
+    }
+
+    if let Some(ref input) = args.split_dataset {
+        let parent = input.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let stem = input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("corpus");
+        let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("txt");
+        let train_out = parent.join(format!("{stem}_train.{ext}"));
+        let val_out = parent.join(format!("{stem}_val.{ext}"));
+        println!(
+            "Splitting {} -> {} and {} (ratio {:.2})...",
+            input.display(),
+            train_out.display(),
+            val_out.display(),
+            args.split_ratio
+        );
+        let stats = zigma_core::training::dataset::DatasetManager::split_corpus(
+            input,
+            &train_out,
+            &val_out,
+            args.split_ratio,
+        )?;
+        println!(
+            "Done! Train: {} records ({} bytes) | Val: {} records ({} bytes)",
+            stats.train_records, stats.train_bytes, stats.val_records, stats.val_bytes
+        );
+        return Ok(());
+    }
+
+    if let Some(ref input) = args.extract_jsonl {
+        let output = args.extract_output.clone().unwrap_or_else(|| {
+            let parent = input.parent().unwrap_or_else(|| std::path::Path::new("."));
+            let stem = input
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("data");
+            parent.join(format!("{stem}_clean.txt"))
+        });
+        println!(
+            "Extracting text from JSONL {} -> {}...",
+            input.display(),
+            output.display()
+        );
+        let stats = zigma_core::training::dataset::DatasetManager::extract_jsonl_to_text(
+            input, &output,
+        )?;
+        println!(
+            "Done! Extracted {} records ({} bytes clean text, {} skipped).",
+            stats.records_extracted, stats.output_bytes, stats.lines_skipped
+        );
+        return Ok(());
+    }
+
+    if let Some(ref input) = args.validate_dataset {
+        let vocab_size = args.vocab_size.unwrap_or(50257);
+        println!(
+            "Validating binary dataset {} against vocab size {}...",
+            input.display(),
+            vocab_size
+        );
+        let stats = zigma_core::training::dataset::DatasetManager::validate_binary(
+            input, vocab_size,
+        )?;
+        if stats.is_valid {
+            println!(
+                "VALID! {} tokens, min_token_id={}, max_token_id={}, vocab_size={}",
+                stats.total_tokens, stats.min_token, stats.max_token, stats.vocab_size
+            );
+        } else {
+            eprintln!(
+                "INVALID! {}",
+                stats.error.as_deref().unwrap_or("Unknown error")
+            );
+            std::process::exit(1);
+        }
         return Ok(());
     }
     let loaded_plan = if let Some(path) = args.from_plan.as_ref() {
@@ -2251,6 +2439,22 @@ impl Drop for CliTelemetrySink {
                 let _ = db.update_run_status(&self.run_id, "stopped");
             }
         }
+    }
+}
+
+fn format_cli_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+
+    if bytes >= GB {
+        format!("{:.2} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} B")
     }
 }
 

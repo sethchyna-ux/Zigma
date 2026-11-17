@@ -7,6 +7,7 @@ use zigma_core::compute::MultiGpuExecutionPlan;
 pub enum View {
     Training,
     Checkpoints,
+    Datasets,
     Inference,
     Planner,
     Security,
@@ -91,6 +92,8 @@ pub struct ArenaComparisonReport {
 pub struct PersistedWorkspaceState {
     pub worker_endpoint: String,
     pub checkpoints_dir: String,
+    #[serde(default = "default_datasets_dir")]
+    pub datasets_dir: String,
     pub recent_checkpoint_dirs: Vec<String>,
     pub model_size: String,
     pub backend: String,
@@ -107,6 +110,10 @@ pub struct PersistedWorkspaceState {
     pub preflight_security_gate: bool,
 }
 
+fn default_datasets_dir() -> String {
+    "./data".into()
+}
+
 fn default_stage_split_layer() -> String {
     "1".into()
 }
@@ -120,6 +127,7 @@ impl Default for PersistedWorkspaceState {
         Self {
             worker_endpoint: "http://127.0.0.1:50052".into(),
             checkpoints_dir: "./checkpoints".into(),
+            datasets_dir: "./data".into(),
             recent_checkpoint_dirs: Vec::new(),
             model_size: "micro".into(),
             backend: "cpu".into(),
@@ -301,6 +309,21 @@ pub struct UiState {
     pub auto_watch_checkpoints: bool,
     pub dataset_fingerprint: String,
     pub checkpoint_verification: String,
+    pub datasets_dir: String,
+    pub datasets: Vec<zigma_core::training::dataset::DatasetMetadata>,
+    pub selected_dataset_idx: Option<usize>,
+    pub dataset_filter: String,
+    pub dataset_status_msg: Option<String>,
+    pub dataset_busy: bool,
+    pub dataset_progress: (usize, usize),
+    pub dataset_preview_text: String,
+    pub dataset_target_vocab_size: String,
+    pub dataset_tokenizer_path: String,
+    pub dataset_split_ratio: String,
+    pub dataset_bin_output_path: String,
+    pub dataset_split_train_path: String,
+    pub dataset_split_val_path: String,
+    pub dataset_jsonl_output_path: String,
     pub inference_running: bool,
     pub inference_checkpoint: String,
     pub inference_tokenizer_path: String,
@@ -401,6 +424,21 @@ impl Default for UiState {
             auto_watch_checkpoints: true,
             dataset_fingerprint: String::new(),
             checkpoint_verification: "No checkpoint selected".into(),
+            datasets_dir: "./data".into(),
+            datasets: Vec::new(),
+            selected_dataset_idx: None,
+            dataset_filter: String::new(),
+            dataset_status_msg: None,
+            dataset_busy: false,
+            dataset_progress: (0, 0),
+            dataset_preview_text: String::new(),
+            dataset_target_vocab_size: "50257".into(),
+            dataset_tokenizer_path: String::new(),
+            dataset_split_ratio: "0.95".into(),
+            dataset_bin_output_path: String::new(),
+            dataset_split_train_path: String::new(),
+            dataset_split_val_path: String::new(),
+            dataset_jsonl_output_path: String::new(),
             inference_running: false,
             inference_checkpoint: String::new(),
             inference_tokenizer_path: String::new(),
@@ -468,6 +506,9 @@ impl UiState {
         if !persisted.checkpoints_dir.trim().is_empty() {
             self.checkpoints_dir = persisted.checkpoints_dir;
         }
+        if !persisted.datasets_dir.trim().is_empty() {
+            self.datasets_dir = persisted.datasets_dir;
+        }
         self.recent_checkpoint_dirs = persisted.recent_checkpoint_dirs;
         if !persisted.model_size.trim().is_empty() {
             self.training.apply_preset(&persisted.model_size);
@@ -495,6 +536,7 @@ impl UiState {
         PersistedWorkspaceState {
             worker_endpoint: self.worker_endpoint.clone(),
             checkpoints_dir: self.checkpoints_dir.clone(),
+            datasets_dir: self.datasets_dir.clone(),
             recent_checkpoint_dirs: self.recent_checkpoint_dirs.clone(),
             model_size: self.training.model_size.clone(),
             backend: self.training.backend.clone(),

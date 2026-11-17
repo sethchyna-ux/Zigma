@@ -1,0 +1,718 @@
+================================================================================
+ZIGMA WGSL KERNEL & WGPU INFERENCE OPTIMIZATION PATCHES (V2 - WITH M=1 GEMV)
+================================================================================
+
+This plain text file contains all code changes across `zigma-core` and
+`zircon-ui`, including the new M=1 GEMV decode kernel and zero-copy weight
+buffer caching for `CompiledWgsl::execute`:
+
+1. zigma-core/src/compute/cubecl/wgsl.rs
+   - Allow uniform `workgroupBarrier()` inside `Loop` scopes while rejecting
+     barriers after divergent branch returns.
+   - Add `execute_slices(&self, engine, inputs: &[&[u8]], ...)` and cache
+     stationary weight buffers via `engine.get_or_upload_storage_bytes(...)`
+     so custom WGSL kernels do not re-allocate or clone 200 MB of weights on
+     every token.
+
+2. zigma-core/src/compute/cubecl/portable_kernels.rs
+   - Upgrade `gemm_ir_tiled()` and `gemm()` to actively load and compute from
+     workgroup shared memory (`s4` / `s5`) with 16x16 tiles and uniform barriers.
+   - Add `gemv_ir()` (`@workgroup_size(64, 1, 1)` parallel shared-memory tree
+     reduction) and dispatch it automatically inside `gemm_tiled` whenever
+     `m == 1 && k >= 64` so single-token autoregressive decode uses 100% of
+     workgroup threads instead of wasting 15/16ths of a 16x16 tile.
+   - Use zero-copy `bytemuck::cast_slice` with `execute_slices` instead of
+     cloning `Vec<u8>` via `bytes(a)` and `bytes(b)`.
+
+3. zigma-core/src/compute/wgpu_engine.rs
+   - Cache static weight buffers in `WgpuEngine` (`get_or_upload_weight_buffer`
+     and `get_or_upload_storage_bytes`) keyed by host slice pointer and byte
+     length so 50M-parameter weights are uploaded to Metal unified memory once.
+
+4. zigma-core/src/training/model.rs
+   - Eliminate per-head `k_head`/`v_head` heap cloning and 8x per-layer WGPU
+     dispatch + readback stalls during `forward_step_gpu` when `compare_kernels`
+     is false.
+
+5. zircon-ui/src/bridge.rs
+   - Decouple `engine.compare_kernels` from `engine.custom_kernels` during live
+     UI generation so enabling Custom WGSL runs at native GPU speed.
+
+================================================================================
+FILE 1: zigma-core/src/compute/cubecl/wgsl.rs
+================================================================================
+
+1A. Replace `struct Emitter<'a>` (around line 30):
+
+struct Emitter<'a> {
+    ir: &'a KernelIR,
+    source: String,
+    locals: BTreeMap<usize, ElemType>,
+    defined: HashSet<usize>,
+    bindings: BTreeMap<usize, &'a KernelArg>,
+    in_branch: usize,
+    has_divergent_return: bool,
+}
+
+1B. Inside `impl Emitter<'_> { fn instruction(&mut self, inst: &Instruction, depth: usize) -> Result<()> }`,
+replace the `Instruction::Branch`, `Instruction::Loop`, `Instruction::Barrier`,
+and `Instruction::Return` arms (around lines 173-210):
+
+            Instruction::Branch {
+                condition,
+                then_scope,
+                else_scope,
+            } => {
+                let c = self.value(condition)?;
+                let before = self.defined.clone();
+                writeln!(self.source, "if ({c}) {{").unwrap();
+                self.in_branch += 1;
+                self.scope(then_scope, depth + 1)?;
+                self.defined = before.clone();
+                if let Some(s) = else_scope {
+                    self.source.push_str("} else {\n");
+                    self.scope(s, depth + 1)?;
+                }
+                self.in_branch -= 1;
+                self.source.push_str("}\n");
+                self.defined = before;
+            }
+            Instruction::Loop {
+                iter_var,
+                start,
+                end,
+                step,
+                body,
+            } => {
+                if *step != 1 || iter_var.elem_type != ElemType::U32 {
+                    return Err(self.error("only unit-stride U32 loops are supported"));
+                }
+                let a = self.value(start)?;
+                let b = self.value(end)?;
+                let before = self.defined.clone();
+                let i = self.dest(iter_var)?;
+                writeln!(self.source, "for ({i} = {a}; {i} < {b}; {i} += {step}u) {{").unwrap();
+                self.scope(body, depth + 1)?;
+                self.source.push_str("}\n");
+                self.defined = before;
+            }
+            Instruction::Barrier(BarrierKind::WorkgroupSync)
+                if self.in_branch == 0 && !self.has_divergent_return =>
+            {
+                self.source.push_str("workgroupBarrier();\n")
+            }
+            Instruction::Return if depth == 0 => self.source.push_str("return;\n"),
+            Instruction::Return if self.in_branch > 0 => {
+                self.has_divergent_return = true;
+                self.source.push_str("return;\n")
+            }
+            _ => return Err(self.error("unsupported operation")),
+
+1C. In `pub fn compile(ir: &KernelIR) -> Result<CompiledWgsl>` (around line 216),
+initialize `in_branch` and `has_divergent_return`:
+
+pub fn compile(ir: &KernelIR) -> Result<CompiledWgsl> {
+    let mut e = Emitter {
+        ir,
+        source: String::new(),
+        locals: BTreeMap::new(),
+        defined: HashSet::new(),
+        bindings: BTreeMap::new(),
+        in_branch: 0,
+        has_divergent_return: false,
+    };
+
+1D. In `impl CompiledWgsl`, replace `pub async fn execute` (around lines 295-408)
+with `execute` delegating to zero-copy `execute_slices` and using cached weight
+buffers from `engine.get_or_upload_storage_bytes`:
+
+    pub async fn execute(
+        &self,
+        engine: &crate::compute::WgpuEngine,
+        inputs: &[Vec<u8>],
+        output_elements: &[usize],
+        grid: [u32; 3],
+    ) -> Result<Execution> {
+        let slices: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+        self.execute_slices(engine, &slices, output_elements, grid)
+            .await
+    }
+
+    pub async fn execute_slices(
+        &self,
+        engine: &crate::compute::WgpuEngine,
+        inputs: &[&[u8]],
+        output_elements: &[usize],
+        grid: [u32; 3],
+    ) -> Result<Execution> {
+        let fail = |s: &str| CompileError::Execution(s.into());
+        let limits = engine.device.limits();
+        if inputs.len() != self.inputs
+            || output_elements.len() != self.outputs
+            || grid.contains(&0)
+            || grid
+                .iter()
+                .any(|&n| n > limits.max_compute_workgroups_per_dimension)
+            || self.workgroup_size[0] > limits.max_compute_workgroup_size_x
+            || self.workgroup_size[1] > limits.max_compute_workgroup_size_y
+            || self.workgroup_size[2] > limits.max_compute_workgroup_size_z
+            || self
+                .workgroup_size
+                .iter()
+                .map(|&v| v as u64)
+                .product::<u64>()
+                > limits.max_compute_invocations_per_workgroup as u64
+            || self.shared_bytes > limits.max_compute_workgroup_storage_size as usize
+            || self.inputs + self.outputs > limits.max_storage_buffers_per_shader_stage as usize
+        {
+            return Err(fail(
+                "invalid binding count, grid, or device resource limits",
+            ));
+        }
+        let output_sizes: Vec<_> = output_elements
+            .iter()
+            .map(|&n| n.checked_mul(4).ok_or_else(|| fail("buffer size overflow")))
+            .collect::<Result<_>>()?;
+        if inputs
+            .iter()
+            .map(|s| s.len())
+            .chain(output_sizes.iter().copied())
+            .any(|n| n == 0 || n % 4 != 0 || n as u64 > limits.max_storage_buffer_binding_size)
+        {
+            return Err(fail("invalid buffer size"));
+        }
+        let started = std::time::Instant::now();
+        let cache_key = format!(
+            "{}:{}:{}",
+            self.hash, engine.adapter_info.name, engine.adapter_info.backend
+        );
+        let cached = engine
+            .custom_pipelines
+            .lock()
+            .map_err(|_| fail("pipeline cache poisoned"))?
+            .get(&cache_key)
+            .cloned();
+        let pipeline = if let Some(p) = cached {
+            p
+        } else {
+            let errors = engine
+                .device
+                .push_error_scope(wgpu::ErrorFilter::Validation);
+            let shader = engine
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("Zigma generated WGSL"),
+                    source: wgpu::ShaderSource::Wgsl(self.source.clone().into()),
+                });
+            let pipeline = std::sync::Arc::new(engine.device.create_compute_pipeline(
+                &wgpu::ComputePipelineDescriptor {
+                    label: Some("Zigma custom kernel"),
+                    layout: None,
+                    module: &shader,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                },
+            ));
+            if let Some(err) = errors.pop().await {
+                return Err(CompileError::Execution(err.to_string()));
+            }
+            engine
+                .custom_pipelines
+                .lock()
+                .map_err(|_| fail("pipeline cache poisoned"))?
+                .insert(cache_key, pipeline.clone());
+            pipeline
+        };
+        let mut buffers: Vec<std::sync::Arc<wgpu::Buffer>> = inputs
+            .iter()
+            .enumerate()
+            .map(|(idx, data)| {
+                // Cache stationary weight matrices (binding 1 in GEMM/GEMV)
+                engine.get_or_upload_storage_bytes(data, idx == 1)
+            })
+            .collect();
+        for &n in &output_sizes {
+            buffers.push(std::sync::Arc::new(engine.device.create_buffer(
+                &wgpu::BufferDescriptor {
+                    label: Some("custom output"),
+                    size: n as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                },
+            )));
+        }
+        let entries: Vec<_> = buffers
+            .iter()
+            .enumerate()
+            .map(|(i, b)| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: b.as_entire_binding(),
+            })
+            .collect();
+        let group = engine.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("custom bindings"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let mut encoder = engine.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("custom dispatch"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(grid[0], grid[1], grid[2]);
+        }
+        let stages: Vec<_> = output_sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                let staging = engine.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("custom readback"),
+                    size: n as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_buffer_to_buffer(&buffers[self.inputs + i], 0, &staging, 0, n as u64);
+                staging
+            })
+            .collect();
+        engine.queue.submit(Some(encoder.finish()));
+        let mut outputs = Vec::new();
+        for staging in stages {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            engine
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| CompileError::Execution(e.to_string()))?;
+            rx.await
+                .map_err(|e| CompileError::Execution(e.to_string()))?
+                .map_err(|e| CompileError::Execution(e.to_string()))?;
+            {
+                let data = staging
+                    .slice(..)
+                    .get_mapped_range()
+                    .map_err(|e| CompileError::Execution(format!("{e:?}")))?;
+                outputs.push(data.to_vec());
+            }
+            staging.unmap();
+        }
+        Ok(Execution {
+            outputs,
+            kernel_hash: self.hash.clone(),
+            elapsed: started.elapsed(),
+        })
+    }
+
+
+================================================================================
+FILE 2: zigma-core/src/compute/cubecl/portable_kernels.rs
+================================================================================
+
+2A. Replace `pub fn gemm_ir()` and `pub fn gemm_ir_tiled(tile_m: u32, tile_n: u32)`,
+and add `pub fn gemv_ir()` right below `gemm_ir_tiled`:
+
+pub fn gemm_ir() -> KernelIR {
+    gemm_ir_tiled(16, 16)
+}
+
+pub fn gemm_ir_tiled(tile_m: u32, tile_n: u32) -> KernelIR {
+    let mut b = KernelBuilder::new("gemm");
+    let tile = tile_m.max(tile_n).max(1);
+    b.set_local_size(tile, tile, 1);
+
+    let a = b.input_tensor("a", ElemType::F32, VectorWidth::Scalar);
+    let w = b.input_tensor("b", ElemType::F32, VectorWidth::Scalar);
+    let dims = b.input_tensor("dims", ElemType::U32, VectorWidth::Scalar);
+    let out = b.output_tensor("c", ElemType::F32, VectorWidth::Scalar);
+
+    // Allocate on-chip workgroup tile memory (shared bytes > 0)
+    let tile_elems = (tile * tile) as usize;
+    let tile_a = b.shared_memory("tile_a", ElemType::F32, tile_elems);
+    let tile_b = b.shared_memory("tile_b", ElemType::F32, tile_elems);
+
+    let m = dim(&mut b, &dims, 0);
+    let k_dim = dim(&mut b, &dims, 1);
+    let n = dim(&mut b, &dims, 2);
+
+    let col = b.builtin(BuiltinVariable::GlobalInvocationId(Axis::X));
+    let row = b.builtin(BuiltinVariable::GlobalInvocationId(Axis::Y));
+    let lid_x = b.builtin(BuiltinVariable::LocalInvocationId(Axis::X));
+    let lid_y = b.builtin(BuiltinVariable::LocalInvocationId(Axis::Y));
+
+    let tile_u = b.constant_u32(tile);
+    let tile_minus_1 = b.constant_u32(tile - 1);
+    let zero_u = b.constant_u32(0);
+    let zero_f = b.constant_f32(0.0);
+
+    let local_row_base = b.mul(&lid_y, &tile_u);
+    let local_idx = b.add(&local_row_base, &lid_x);
+
+    let acc = b.local_variable(ElemType::F32, VectorWidth::Scalar);
+    b.assign(&acc, &zero_f);
+
+    let k_padded = b.add(&k_dim, &tile_minus_1);
+    let num_tiles = b.div(&k_padded, &tile_u);
+
+    let t = b.local_variable(ElemType::U32, VectorWidth::Scalar);
+    b.loop_range(&t, &zero_u, &num_tiles, 1, |b| {
+        let t_offset = b.mul(&t, &tile_u);
+        let a_col = b.add(&t_offset, &lid_x);
+        let b_row = b.add(&t_offset, &lid_y);
+
+        // Zero-pad shared memory tiles before guarded global reads
+        b.store_shared(&tile_a, &local_idx, &zero_f);
+        b.store_shared(&tile_b, &local_idx, &zero_f);
+
+        let valid_row = b.binary_op(BinaryOperator::LessThan, &row, &m);
+        let valid_a_col = b.binary_op(BinaryOperator::LessThan, &a_col, &k_dim);
+        conditional(b, &valid_row, |b| {
+            conditional(b, &valid_a_col, |b| {
+                let a_row_offset = b.mul(&row, &k_dim);
+                let a_idx = b.add(&a_row_offset, &a_col);
+                let av = b.load_global(&a, &a_idx);
+                b.store_shared(&tile_a, &local_idx, &av);
+            });
+        });
+
+        let valid_b_row = b.binary_op(BinaryOperator::LessThan, &b_row, &k_dim);
+        let valid_col = b.binary_op(BinaryOperator::LessThan, &col, &n);
+        conditional(b, &valid_b_row, |b| {
+            conditional(b, &valid_col, |b| {
+                let b_row_offset = b.mul(&b_row, &n);
+                let b_idx = b.add(&b_row_offset, &col);
+                let bv = b.load_global(&w, &b_idx);
+                b.store_shared(&tile_b, &local_idx, &bv);
+            });
+        });
+
+        b.sync_workgroup();
+
+        let k_inner = b.local_variable(ElemType::U32, VectorWidth::Scalar);
+        b.loop_range(&k_inner, &zero_u, &tile_u, 1, |b| {
+            let s4_idx = b.add(&local_row_base, &k_inner);
+            let k_row = b.mul(&k_inner, &tile_u);
+            let s5_idx = b.add(&k_row, &lid_x);
+            let av = b.load_shared(&tile_a, &s4_idx);
+            let bv = b.load_shared(&tile_b, &s5_idx);
+            let sum = b.fma(&av, &bv, &acc);
+            b.assign(&acc, &sum);
+        });
+
+        b.sync_workgroup();
+    });
+
+    let valid_row = b.binary_op(BinaryOperator::LessThan, &row, &m);
+    let valid_col = b.binary_op(BinaryOperator::LessThan, &col, &n);
+    conditional(&mut b, &valid_row, |b| {
+        conditional(b, &valid_col, |b| {
+            let out_row = b.mul(&row, &n);
+            let ci = b.add(&out_row, &col);
+            b.store_global(&out, &ci, &acc);
+        });
+    });
+
+    b.build()
+}
+
+/// Dedicated M=1 GEMV decode kernel (`C[1, N] = A[1, K] * B[K, N]`).
+/// All 64 threads in workgroup `wid.x = col` collaborate along the inner
+/// dimension `K` and reduce in shared memory so 0 threads sit idle when M=1.
+pub fn gemv_ir() -> KernelIR {
+    let mut b = KernelBuilder::new("gemv_decode_64");
+    b.set_local_size(64, 1, 1);
+
+    let x = b.input_tensor("a", ElemType::F32, VectorWidth::Scalar);
+    let w = b.input_tensor("b", ElemType::F32, VectorWidth::Scalar);
+    let dims = b.input_tensor("dims", ElemType::U32, VectorWidth::Scalar);
+    let out = b.output_tensor("c", ElemType::F32, VectorWidth::Scalar);
+
+    let shared = b.shared_memory("partial", ElemType::F32, 64);
+
+    let col = b.builtin(BuiltinVariable::WorkgroupId(Axis::X));
+    let lid = b.builtin(BuiltinVariable::LocalInvocationId(Axis::X));
+
+    let k_dim = dim(&mut b, &dims, 1);
+    let n_dim = dim(&mut b, &dims, 2);
+
+    let zero_u = b.constant_u32(0);
+    let stride_u = b.constant_u32(64);
+    let c63_u = b.constant_u32(63);
+    let zero_f = b.constant_f32(0.0);
+
+    let acc = b.local_variable(ElemType::F32, VectorWidth::Scalar);
+    b.assign(&acc, &zero_f);
+
+    let k_padded = b.add(&k_dim, &c63_u);
+    let num_chunks = b.div(&k_padded, &stride_u);
+    let step = b.local_variable(ElemType::U32, VectorWidth::Scalar);
+
+    b.loop_range(&step, &zero_u, &num_chunks, 1, |b| {
+        let base_k = b.mul(&step, &stride_u);
+        let k_idx = b.add(&base_k, &lid);
+        let valid_k = b.binary_op(BinaryOperator::LessThan, &k_idx, &k_dim);
+        let valid_col = b.binary_op(BinaryOperator::LessThan, &col, &n_dim);
+        conditional(b, &valid_k, |b| {
+            conditional(b, &valid_col, |b| {
+                let xv = b.load_global(&x, &k_idx);
+                let w_row = b.mul(&k_idx, &n_dim);
+                let w_idx = b.add(&w_row, &col);
+                let wv = b.load_global(&w, &w_idx);
+                let sum = b.fma(&xv, &wv, &acc);
+                b.assign(&acc, &sum);
+            });
+        });
+    });
+
+    b.store_shared(&shared, &lid, &acc);
+    b.sync_workgroup();
+
+    for width in [32, 16, 8, 4, 2, 1] {
+        let w_u = b.constant_u32(width);
+        let active = b.binary_op(BinaryOperator::LessThan, &lid, &w_u);
+        conditional(&mut b, &active, |b| {
+            let other = b.add(&lid, &w_u);
+            let lhs = b.load_shared(&shared, &lid);
+            let rhs = b.load_shared(&shared, &other);
+            let sum = b.add(&lhs, &rhs);
+            b.store_shared(&shared, &lid, &sum);
+        });
+        b.sync_workgroup();
+    }
+
+    let is_lane0 = b.binary_op(BinaryOperator::Equal, &lid, &zero_u);
+    let valid_col = b.binary_op(BinaryOperator::LessThan, &col, &n_dim);
+    conditional(&mut b, &is_lane0, |b| {
+        conditional(b, &valid_col, |b| {
+            let total = b.load_shared(&shared, &zero_u);
+            b.store_global(&out, &col, &total);
+        });
+    });
+
+    b.build()
+}
+
+2B. Replace `pub async fn gemm` and `pub async fn gemm_tiled` (around lines 201-235
+of `portable_kernels.rs`) so `m == 1` dispatches `gemv_ir()` and both paths pass
+zero-copy `bytemuck::cast_slice` slices into `execute_slices`:
+
+pub async fn gemm(
+    engine: &crate::compute::WgpuEngine,
+    a: &[f32],
+    b: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) -> wgsl::Result<Vec<f32>> {
+    gemm_tiled(engine, a, b, m, k, n, 16, 16).await
+}
+
+pub async fn gemm_tiled(
+    engine: &crate::compute::WgpuEngine,
+    a: &[f32],
+    b: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    tile_m: u32,
+    tile_n: u32,
+) -> wgsl::Result<Vec<f32>> {
+    if m == 0
+        || k == 0
+        || n == 0
+        || m.checked_mul(k) != Some(a.len())
+        || k.checked_mul(n) != Some(b.len())
+    {
+        return Err(wgsl::CompileError::Execution(
+            "invalid GEMM dimensions".into(),
+        ));
+    }
+    let dims = [dimension(m)?, dimension(k)?, dimension(n)?];
+    let a_bytes: &[u8] = bytemuck::cast_slice(a);
+    let b_bytes: &[u8] = bytemuck::cast_slice(b);
+    let dims_bytes: &[u8] = bytemuck::cast_slice(&dims);
+
+    // Fast path for single-token autoregressive decode (M = 1)
+    if m == 1 && k >= 64 {
+        let kernel = wgsl::compile(&gemv_ir())?;
+        return Ok(output(
+            kernel
+                .execute_slices(
+                    engine,
+                    &[a_bytes, b_bytes, dims_bytes],
+                    &[n],
+                    [dims[2], 1, 1],
+                )
+                .await?,
+        ));
+    }
+
+    let tile_m = tile_m.max(1);
+    let tile_n = tile_n.max(1);
+    let kernel = wgsl::compile(&gemm_ir_tiled(tile_m, tile_n))?;
+    Ok(output(
+        kernel
+            .execute_slices(
+                engine,
+                &[a_bytes, b_bytes, dims_bytes],
+                &[m.checked_mul(n)
+                    .ok_or_else(|| wgsl::CompileError::Execution("output size overflow".into()))?],
+                [dims[2].div_ceil(tile_n), dims[0].div_ceil(tile_m), 1],
+            )
+            .await?,
+    ))
+}
+
+
+================================================================================
+FILE 3: zigma-core/src/compute/wgpu_engine.rs
+================================================================================
+
+3A. Update `pub struct WgpuEngine` (around line 29) to include `weight_buffers`:
+
+pub struct WgpuEngine {
+    pub instance: wgpu::Instance,
+    pub adapter: wgpu::Adapter,
+    pub device: Arc<wgpu::Device>,
+    pub queue: Arc<wgpu::Queue>,
+    pub adapter_info: GpuAdapterSummary,
+    pub(crate) custom_pipelines:
+        std::sync::Mutex<std::collections::HashMap<String, Arc<wgpu::ComputePipeline>>>,
+    pub(crate) weight_buffers:
+        std::sync::Mutex<std::collections::HashMap<(usize, usize), Arc<wgpu::Buffer>>>,
+    pub custom_kernels: bool,
+    pub compare_kernels: bool,
+    gemm_pipeline: wgpu::ComputePipeline,
+    rmsnorm_pipeline: wgpu::ComputePipeline,
+}
+
+3B. In `WgpuEngine::from_adapter` (around line 125), initialize `weight_buffers`:
+
+        Ok(Self {
+            custom_pipelines: Default::default(),
+            weight_buffers: Default::default(),
+            custom_kernels: false,
+            compare_kernels: false,
+            instance,
+            adapter,
+            device,
+            queue,
+            adapter_info: adapter_summary,
+            gemm_pipeline,
+            rmsnorm_pipeline,
+        })
+
+3C. Add `get_or_upload_weight_buffer` and `get_or_upload_storage_bytes` to
+`impl WgpuEngine` and call `get_or_upload_weight_buffer` inside `pub async fn matmul`:
+
+    pub(crate) fn get_or_upload_weight_buffer(&self, b: &[f32]) -> Arc<wgpu::Buffer> {
+        self.get_or_upload_storage_bytes(bytemuck::cast_slice(b), true)
+    }
+
+    pub(crate) fn get_or_upload_storage_bytes(
+        &self,
+        data: &[u8],
+        cacheable: bool,
+    ) -> Arc<wgpu::Buffer> {
+        if cacheable && data.len() >= 4096 {
+            let key = (data.as_ptr() as usize, data.len());
+            if let Ok(guard) = self.weight_buffers.lock() {
+                if let Some(buf) = guard.get(&key) {
+                    return Arc::clone(buf);
+                }
+            }
+            let buf = Arc::new(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Cached Matrix B Weight Buffer"),
+                        contents: data,
+                        usage: wgpu::BufferUsages::STORAGE,
+                    }),
+            );
+            if let Ok(mut guard) = self.weight_buffers.lock() {
+                if guard.len() >= 256 {
+                    guard.clear();
+                }
+                guard.insert(key, Arc::clone(&buf));
+            }
+            return buf;
+        }
+        Arc::new(
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Custom WGSL Input Buffer"),
+                    contents: data,
+                    usage: wgpu::BufferUsages::STORAGE,
+                }),
+        )
+    }
+
+In `WgpuEngine::matmul` (around line 183), replace:
+        let buf_b = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Matrix B Buffer"),
+                contents: bytemuck::cast_slice(b),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+with:
+        let buf_b = self.get_or_upload_weight_buffer(b);
+
+
+================================================================================
+FILE 4: zigma-core/src/training/model.rs
+================================================================================
+
+In `TransformerBlock::forward_step_gpu` (around line 665 of `src/training/model.rs`),
+change `if gpu.custom_kernels {` to `if gpu.custom_kernels && gpu.compare_kernels {`
+so that during normal generation (`compare_kernels == false`), single-token KV
+attention uses the already-mapped `cache.k_cache` and `cache.v_cache` slices
+without 8x per-layer GPU buffer allocations and readbacks, while parity tests
+(`gpu.compare_kernels == true` in `tests/custom_wgsl.rs`) still exercise
+`flash_attention_decode`:
+
+Replace (around line 665 in `zigma-core/src/training/model.rs`):
+            if gpu.custom_kernels {
+With:
+            if gpu.custom_kernels && gpu.compare_kernels {
+
+
+================================================================================
+FILE 5: zircon-ui/src/bridge.rs
+================================================================================
+
+In `run_generation` (around line 905 of `zircon-ui/src/bridge.rs`), set
+`engine.compare_kernels = false;` so enabling Custom WGSL in the UI runs at
+native GPU speed instead of running a single-threaded CPU reference GEMM on
+every layer:
+
+Replace:
+        let gpu_opt = match pollster::block_on(WgpuEngine::new()) {
+            Ok(mut engine) => {
+                engine.custom_kernels = launch.custom;
+                engine.compare_kernels = launch.custom;
+                Some(engine)
+            }
+With:
+        let gpu_opt = match pollster::block_on(WgpuEngine::new()) {
+            Ok(mut engine) => {
+                engine.custom_kernels = launch.custom;
+                engine.compare_kernels = false;
+                Some(engine)
+            }
+
+
+================================================================================
+VERIFICATION COMMANDS
+================================================================================
+
+1. Run the custom WGSL compiler & hardware parity suite:
+   cargo test -p zigma-core --test custom_wgsl
+
+2. Run the CLI WGSL parity probe and inspect the emitted 16x16 tiled shader:
+   cargo run --release -p zigma-cli -- --cubecl-probe --dump-wgsl

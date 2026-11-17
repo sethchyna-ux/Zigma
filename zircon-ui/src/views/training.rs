@@ -1,6 +1,6 @@
 use super::drag_num;
 use crate::bridge::{Bridge, BridgeCommand, TrainingLaunch};
-use crate::state::{compute_ema, lttb_downsample, UiState};
+use crate::state::{compute_ema, lttb_downsample, UiState, View};
 use eframe::egui::{self, Color32, RichText, TextEdit};
 use egui_plot::{Corner, Legend, Line, Plot, PlotPoints};
 use std::path::PathBuf;
@@ -216,6 +216,42 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     });
 
     ui.separator();
+
+    if !state.datasets.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Quick Dataset:")
+                    .color(Color32::from_rgb(100, 180, 240))
+                    .size(12.0),
+            );
+            egui::ComboBox::from_id_salt("quick-dataset-picker")
+                .selected_text(
+                    state
+                        .datasets
+                        .iter()
+                        .find(|d| d.path.display().to_string() == state.training.data)
+                        .map(|d| d.file_name.as_str())
+                        .unwrap_or("Select from scanned datasets…"),
+                )
+                .show_ui(ui, |ui| {
+                    for d in &state.datasets {
+                        let path_str = d.path.display().to_string();
+                        let is_active = state.training.data == path_str;
+                        let item_text = format!("{} ({})", d.file_name, d.format.badge_name());
+                        if ui.selectable_label(is_active, item_text).clicked() {
+                            state.training.data = path_str;
+                            if let Some(ref hash) = d.sha256 {
+                                state.dataset_fingerprint = hash.clone();
+                            }
+                        }
+                    }
+                });
+            if ui.small_button("Manage Datasets ↗").clicked() {
+                state.view = View::Datasets;
+            }
+        });
+        ui.add_space(4.0);
+    }
 
     // --- SECTION 1: Two-Column File Paths & Endpoints Grid (No Truncation) ---
     egui::Grid::new("training_paths_grid")

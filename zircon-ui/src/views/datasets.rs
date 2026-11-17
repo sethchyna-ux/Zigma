@@ -1,0 +1,608 @@
+use crate::bridge::{Bridge, BridgeCommand};
+use crate::state::{UiState, View};
+use eframe::egui::{self, Color32, RichText, TextEdit};
+use std::path::PathBuf;
+use zigma_core::training::dataset::{DatasetFormat, DatasetMetadata};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DatasetTab {
+    Overview,
+    Tokenize,
+    Split,
+    ExtractJsonl,
+    Validate,
+}
+
+pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+    ui.heading("Dataset & Corpus Manager");
+    ui.add_space(4.0);
+
+    // --- TOP BAR: Directory, Scan, and Filter ---
+    egui::Grid::new("datasets_top_bar_grid")
+        .num_columns(4)
+        .spacing([10.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Datasets dir");
+            let dir_changed = ui
+                .add(
+                    TextEdit::singleline(&mut state.datasets_dir)
+                        .desired_width(320.0)
+                        .hint_text("./data"),
+                )
+                .changed();
+
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("📂 Choose…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Choose dataset directory")
+                        .pick_folder()
+                    {
+                        state.datasets_dir = path.display().to_string();
+                        state.to_persisted().save();
+                        bridge.send(BridgeCommand::ScanDatasets(path));
+                    }
+                }
+                if ui.button("⟳ Scan").clicked() || dir_changed {
+                    let dir = PathBuf::from(state.datasets_dir.trim());
+                    state.to_persisted().save();
+                    bridge.send(BridgeCommand::ScanDatasets(dir));
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("Filter:");
+                ui.add(
+                    TextEdit::singleline(&mut state.dataset_filter)
+                        .desired_width(180.0)
+                        .hint_text("Search name or format…"),
+                );
+                if !state.dataset_filter.is_empty() && ui.button("✕").clicked() {
+                    state.dataset_filter.clear();
+                }
+            });
+            ui.end_row();
+        });
+
+    ui.add_space(4.0);
+
+    // --- SUMMARY STATS & STATUS PILLS ---
+    let total_datasets = state.datasets.len();
+    let total_bytes: u64 = state.datasets.iter().map(|d| d.size_bytes).sum();
+    let total_tokens: u64 = state.datasets.iter().map(|d| d.token_count_estimate).sum();
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("Discovered: {} files", total_datasets))
+                .strong()
+                .color(Color32::from_rgb(100, 180, 240)),
+        );
+        ui.separator();
+        ui.label(format!("Total storage: {}", format_size(total_bytes)));
+        ui.separator();
+        ui.label(format!("Est. tokens: {}", format_number(total_tokens)));
+
+        if state.dataset_busy {
+            ui.separator();
+            ui.spinner();
+            let (curr, tot) = state.dataset_progress;
+            if tot > 0 {
+                let frac = (curr as f32 / tot as f32).clamp(0.0, 1.0);
+                ui.add(egui::ProgressBar::new(frac).show_percentage());
+            }
+        }
+    });
+
+    if let Some(ref msg) = state.dataset_status_msg {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(format!("ℹ {msg}"))
+                .color(Color32::from_rgb(46, 204, 113))
+                .size(12.0),
+        );
+    }
+
+    ui.separator();
+
+    // --- MAIN SPLIT: TABLE (LEFT/TOP) & DETAIL INSPECTOR (RIGHT/BOTTOM) ---
+    egui::ScrollArea::vertical()
+        .id_salt("datasets_scroll_area")
+        .show(ui, |ui| {
+            // Filter datasets
+            let filter_lower = state.dataset_filter.trim().to_lowercase();
+            let filtered: Vec<(usize, &DatasetMetadata)> = state
+                .datasets
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| {
+                    if filter_lower.is_empty() {
+                        true
+                    } else {
+                        d.file_name.to_lowercase().contains(&filter_lower)
+                            || d.format.badge_name().to_lowercase().contains(&filter_lower)
+                    }
+                })
+                .collect();
+
+            // Table Header
+            egui::Grid::new("datasets_table_header")
+                .striped(true)
+                .spacing([12.0, 6.0])
+                .min_col_width(60.0)
+                .show(ui, |ui| {
+                    ui.strong("Status");
+                    ui.strong("File Name");
+                    ui.strong("Format");
+                    ui.strong("Size");
+                    ui.strong("Tokens / Lines");
+                    ui.strong("SHA-256 Digest");
+                    ui.strong("Quick Actions");
+                    ui.end_row();
+
+                    if filtered.is_empty() {
+                        ui.label("-");
+                        ui.label(if state.datasets.is_empty() {
+                            "No datasets found in directory. Click '⟳ Scan' or choose folder."
+                        } else {
+                            "No datasets match filter."
+                        });
+                        ui.label("");
+                        ui.label("");
+                        ui.label("");
+                        ui.label("");
+                        ui.label("");
+                        ui.end_row();
+                    } else {
+                        for (orig_idx, d) in filtered {
+                            let is_selected = state.selected_dataset_idx == Some(orig_idx);
+
+                            // Status dot
+                            let (status_color, status_text) = if d.is_valid {
+                                (Color32::from_rgb(46, 204, 113), "●")
+                            } else {
+                                (Color32::from_rgb(230, 80, 80), "▲")
+                            };
+                            ui.colored_label(status_color, status_text);
+
+                            // File name (clickable)
+                            let name_label = if is_selected {
+                                RichText::new(&d.file_name).strong().color(Color32::from_rgb(255, 215, 0))
+                            } else {
+                                RichText::new(&d.file_name)
+                            };
+                            if ui.link(name_label).clicked() {
+                                state.selected_dataset_idx = Some(orig_idx);
+                                state.dataset_preview_text = d.preview_snippet.clone();
+                                // Auto-fill operational targets
+                                let parent = d.path.parent().unwrap_or(&d.path);
+                                let stem = d.path.file_stem().and_then(|s| s.to_str()).unwrap_or("dataset");
+                                state.dataset_bin_output_path = parent.join(format!("{stem}_train.bin")).display().to_string();
+                                state.dataset_split_train_path = parent.join(format!("{stem}_train.txt")).display().to_string();
+                                state.dataset_split_val_path = parent.join(format!("{stem}_val.txt")).display().to_string();
+                                state.dataset_jsonl_output_path = parent.join(format!("{stem}_clean.txt")).display().to_string();
+                            }
+
+                            // Format badge
+                            let (badge_color, badge_text) = match d.format {
+                                DatasetFormat::PretokenizedBin => (Color32::from_rgb(80, 200, 240), d.format.badge_name()),
+                                DatasetFormat::RawText => (Color32::from_rgb(100, 220, 120), d.format.badge_name()),
+                                DatasetFormat::JsonLines => (Color32::from_rgb(240, 180, 80), d.format.badge_name()),
+                                DatasetFormat::JsonCorpus => (Color32::from_rgb(220, 140, 200), d.format.badge_name()),
+                                DatasetFormat::TokenizerSpec => (Color32::from_rgb(240, 130, 60), d.format.badge_name()),
+                                DatasetFormat::WeightsSafetensors => (Color32::from_rgb(180, 140, 240), d.format.badge_name()),
+                                DatasetFormat::Unknown(_) => (Color32::GRAY, d.format.badge_name()),
+                            };
+                            ui.colored_label(badge_color, badge_text);
+
+                            // Size
+                            ui.label(format_size(d.size_bytes));
+
+                            // Tokens / lines
+                            let detail = if let Some(lines) = d.line_count {
+                                format!("~{} tok ({} lines)", format_number(d.token_count_estimate), format_number(lines as u64))
+                            } else {
+                                format!("~{} tok", format_number(d.token_count_estimate))
+                            };
+                            ui.label(detail);
+
+                            // SHA-256
+                            if let Some(ref hash) = d.sha256 {
+                                let short = if hash.len() > 16 {
+                                    format!("{}…{}", &hash[..8], &hash[hash.len()-6..])
+                                } else {
+                                    hash.clone()
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.monospace(short);
+                                    if ui.small_button("📋").on_hover_text("Copy SHA-256 hash").clicked() {
+                                        ui.ctx().copy_text(hash.clone());
+                                    }
+                                });
+                            } else {
+                                ui.label("(not computed)");
+                            }
+
+                            // Quick Actions
+                            ui.horizontal(|ui| {
+                                let path_str = d.path.display().to_string();
+                                if ui.small_button("▶ Train").on_hover_text("Use as Training Data in Training Studio").clicked() {
+                                    state.training.data = path_str.clone();
+                                    if let Some(ref hash) = d.sha256 {
+                                        state.dataset_fingerprint = hash.clone();
+                                    }
+                                    state.dataset_status_msg = Some(format!("Set '{}' as Training Data.", d.file_name));
+                                }
+                                if ui.small_button("▶ Val").on_hover_text("Use as Validation Data in Training Studio").clicked() {
+                                    state.training.val_data = path_str.clone();
+                                    state.dataset_status_msg = Some(format!("Set '{}' as Validation Data.", d.file_name));
+                                }
+                                if ui.small_button("🔍").on_hover_text("Inspect & process").clicked() {
+                                    state.selected_dataset_idx = Some(orig_idx);
+                                    state.dataset_preview_text = d.preview_snippet.clone();
+                                    let parent = d.path.parent().unwrap_or(&d.path);
+                                    let stem = d.path.file_stem().and_then(|s| s.to_str()).unwrap_or("dataset");
+                                    state.dataset_bin_output_path = parent.join(format!("{stem}_train.bin")).display().to_string();
+                                    state.dataset_split_train_path = parent.join(format!("{stem}_train.txt")).display().to_string();
+                                    state.dataset_split_val_path = parent.join(format!("{stem}_val.txt")).display().to_string();
+                                    state.dataset_jsonl_output_path = parent.join(format!("{stem}_clean.txt")).display().to_string();
+                                }
+                            });
+
+                            ui.end_row();
+                        }
+                    }
+                });
+
+            ui.add_space(10.0);
+            ui.separator();
+
+            // --- BOTTOM SECTION: SELECTED DATASET OPERATIONS STUDIO ---
+            if let Some(idx) = state.selected_dataset_idx {
+                if let Some(dataset) = state.datasets.get(idx).cloned() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.heading(format!("Dataset Studio: {}", dataset.file_name));
+                        ui.add_space(12.0);
+                        if ui.button("Go to Training Studio ↗").clicked() {
+                            state.view = View::Training;
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    // Tabs inside Studio
+                    ui.horizontal_wrapped(|ui| {
+                        let mut current_tab = match ui.data(|d| d.get_temp::<usize>(egui::Id::new("dataset_active_subtab"))) {
+                            Some(1) => DatasetTab::Tokenize,
+                            Some(2) => DatasetTab::Split,
+                            Some(3) => DatasetTab::ExtractJsonl,
+                            Some(4) => DatasetTab::Validate,
+                            _ => DatasetTab::Overview,
+                        };
+
+                        if ui.selectable_label(current_tab == DatasetTab::Overview, "📄 Overview & Preview").clicked() {
+                            current_tab = DatasetTab::Overview;
+                        }
+                        if ui.selectable_label(current_tab == DatasetTab::Tokenize, "⚡ Tokenize to .bin").clicked() {
+                            current_tab = DatasetTab::Tokenize;
+                        }
+                        if ui.selectable_label(current_tab == DatasetTab::Split, "✂ Split Train/Val").clicked() {
+                            current_tab = DatasetTab::Split;
+                        }
+                        if ui.selectable_label(current_tab == DatasetTab::ExtractJsonl, "📜 JSONL Extractor").clicked() {
+                            current_tab = DatasetTab::ExtractJsonl;
+                        }
+                        if ui.selectable_label(current_tab == DatasetTab::Validate, "✓ Binary Validator").clicked() {
+                            current_tab = DatasetTab::Validate;
+                        }
+
+                        let tab_idx = match current_tab {
+                            DatasetTab::Overview => 0,
+                            DatasetTab::Tokenize => 1,
+                            DatasetTab::Split => 2,
+                            DatasetTab::ExtractJsonl => 3,
+                            DatasetTab::Validate => 4,
+                        };
+                        ui.data_mut(|d| d.insert_temp(egui::Id::new("dataset_active_subtab"), tab_idx));
+
+                        ui.separator();
+
+                        match current_tab {
+                            DatasetTab::Overview => {
+                                draw_overview_tab(ui, state, bridge, &dataset);
+                            }
+                            DatasetTab::Tokenize => {
+                                draw_tokenize_tab(ui, state, bridge, &dataset);
+                            }
+                            DatasetTab::Split => {
+                                draw_split_tab(ui, state, bridge, &dataset);
+                            }
+                            DatasetTab::ExtractJsonl => {
+                                draw_extract_tab(ui, state, bridge, &dataset);
+                            }
+                            DatasetTab::Validate => {
+                                draw_validate_tab(ui, state, bridge, &dataset);
+                            }
+                        }
+                    });
+                }
+            } else {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Select a dataset from the table above to inspect tokens, tokenize into binary .bin, or split train/val sets.").color(Color32::GRAY));
+            }
+        });
+}
+
+fn draw_overview_tab(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge, dataset: &DatasetMetadata) {
+    ui.add_space(6.0);
+    egui::Grid::new("dataset_overview_grid")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Path:");
+            ui.monospace(dataset.path.display().to_string());
+            ui.end_row();
+
+            ui.label("Size:");
+            ui.label(format!("{} bytes ({})", format_number(dataset.size_bytes), format_size(dataset.size_bytes)));
+            ui.end_row();
+
+            ui.label("Estimated Tokens:");
+            ui.label(format_number(dataset.token_count_estimate));
+            ui.end_row();
+
+            ui.label("SHA-256 Fingerprint:");
+            if let Some(ref hash) = dataset.sha256 {
+                ui.horizontal(|ui| {
+                    ui.monospace(hash);
+                    if ui.button("Use as Verification Fingerprint").clicked() {
+                        state.dataset_fingerprint = hash.clone();
+                        state.dataset_status_msg = Some("Updated state.dataset_fingerprint for exact resume gate.".into());
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label("Not computed yet");
+                    if ui.button("Compute SHA-256").clicked() {
+                        bridge.send(BridgeCommand::Fingerprint(dataset.path.clone()));
+                    }
+                });
+            }
+            ui.end_row();
+        });
+
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let path_str = dataset.path.display().to_string();
+        if ui.button("Set as Active Training Data").clicked() {
+            state.training.data = path_str.clone();
+            if let Some(ref hash) = dataset.sha256 {
+                state.dataset_fingerprint = hash.clone();
+            }
+            state.dataset_status_msg = Some(format!("Set '{}' as Active Training Data.", dataset.file_name));
+        }
+        if ui.button("Set as Active Validation Data").clicked() {
+            state.training.val_data = path_str;
+            state.dataset_status_msg = Some(format!("Set '{}' as Active Validation Data.", dataset.file_name));
+        }
+    });
+
+    ui.add_space(8.0);
+    ui.label(RichText::new("Dataset Snippet / Preview:").strong());
+    ui.add(
+        TextEdit::multiline(&mut state.dataset_preview_text)
+            .desired_rows(8)
+            .desired_width(ui.available_width())
+            .font(egui::TextStyle::Monospace),
+    );
+}
+
+fn draw_tokenize_tab(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge, dataset: &DatasetMetadata) {
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new("Pre-tokenize Corpus into High-Speed Binary (.bin u16)")
+            .strong()
+            .color(Color32::from_rgb(100, 200, 240)),
+    );
+    ui.label("Pre-tokenized little-endian u16 binary files stream directly to the GPU without CPU tokenizer stalls, boosting tok/s up to 10-50x.");
+
+    ui.add_space(4.0);
+    egui::Grid::new("dataset_tokenize_grid")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Input Corpus:");
+            ui.monospace(dataset.path.display().to_string());
+            ui.end_row();
+
+            ui.label("Output .bin Path:");
+            ui.horizontal(|ui| {
+                ui.add(TextEdit::singleline(&mut state.dataset_bin_output_path).desired_width(320.0));
+                if ui.button("Browse…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Save pre-tokenized binary dataset")
+                        .save_file()
+                    {
+                        state.dataset_bin_output_path = path.display().to_string();
+                    }
+                }
+            });
+            ui.end_row();
+
+            ui.label("Tokenizer Path (optional):");
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut state.dataset_tokenizer_path)
+                        .desired_width(320.0)
+                        .hint_text("Leave blank for auto GPT-2 BPE or Byte fallback"),
+                );
+                if ui.button("Choose…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Choose tokenizer.json or vocab.json")
+                        .pick_file()
+                    {
+                        state.dataset_tokenizer_path = path.display().to_string();
+                    }
+                }
+            });
+            ui.end_row();
+
+            ui.label("Target Vocab Size:");
+            ui.add(TextEdit::singleline(&mut state.dataset_target_vocab_size).desired_width(120.0));
+            ui.end_row();
+        });
+
+    ui.add_space(6.0);
+    let can_tokenize = !state.dataset_busy && !state.dataset_bin_output_path.trim().is_empty();
+    if ui.add_enabled(can_tokenize, egui::Button::new("⚡ Start Pre-Tokenization")).clicked() {
+        let input = dataset.path.clone();
+        let output = PathBuf::from(state.dataset_bin_output_path.trim());
+        let tokenizer_path = if state.dataset_tokenizer_path.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(state.dataset_tokenizer_path.trim()))
+        };
+        let vocab_size = state.dataset_target_vocab_size.trim().parse::<usize>().unwrap_or(50257);
+
+        state.dataset_busy = true;
+        state.dataset_progress = (0, 0);
+        state.dataset_status_msg = Some(format!("Tokenizing '{}' to '{}'...", dataset.file_name, output.display()));
+
+        bridge.send(BridgeCommand::TokenizeDataset {
+            input,
+            output,
+            tokenizer_path,
+            vocab_size,
+        });
+    }
+}
+
+fn draw_split_tab(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge, dataset: &DatasetMetadata) {
+    ui.add_space(6.0);
+    ui.label(RichText::new("Deterministic Train / Validation Corpus Splitter").strong());
+    ui.label("Splits the corpus into deterministic train and validation partitions based on line/record hashes.");
+
+    ui.add_space(4.0);
+    egui::Grid::new("dataset_split_grid")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Input File:");
+            ui.monospace(dataset.path.display().to_string());
+            ui.end_row();
+
+            ui.label("Train Split Output:");
+            ui.add(TextEdit::singleline(&mut state.dataset_split_train_path).desired_width(320.0));
+            ui.end_row();
+
+            ui.label("Validation Split Output:");
+            ui.add(TextEdit::singleline(&mut state.dataset_split_val_path).desired_width(320.0));
+            ui.end_row();
+
+            ui.label("Train Ratio:");
+            let mut ratio = state.dataset_split_ratio.trim().parse::<f32>().unwrap_or(0.95);
+            if ui.add(egui::Slider::new(&mut ratio, 0.50..=0.99).text("Train %")).changed() {
+                state.dataset_split_ratio = format!("{ratio:.2}");
+            }
+            ui.end_row();
+        });
+
+    ui.add_space(6.0);
+    let can_split = !state.dataset_busy
+        && !state.dataset_split_train_path.trim().is_empty()
+        && !state.dataset_split_val_path.trim().is_empty();
+
+    if ui.add_enabled(can_split, egui::Button::new("✂ Execute Split")).clicked() {
+        let input = dataset.path.clone();
+        let train_output = PathBuf::from(state.dataset_split_train_path.trim());
+        let val_output = PathBuf::from(state.dataset_split_val_path.trim());
+        let ratio = state.dataset_split_ratio.trim().parse::<f64>().unwrap_or(0.95);
+
+        state.dataset_busy = true;
+        state.dataset_status_msg = Some(format!("Splitting '{}' ({:.0}% train)...", dataset.file_name, ratio * 100.0));
+
+        bridge.send(BridgeCommand::SplitDataset {
+            input,
+            train_output,
+            val_output,
+            val_fraction: 1.0 - ratio,
+        });
+    }
+}
+
+fn draw_extract_tab(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge, dataset: &DatasetMetadata) {
+    ui.add_space(6.0);
+    ui.label(RichText::new("JSONL Instruction & Prompt Extractor").strong());
+    ui.label("Extracts text from JSON Lines (instruction/output, prompt/chosen, text) into clean normalized corpus text.");
+
+    ui.add_space(4.0);
+    egui::Grid::new("dataset_extract_grid")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("JSONL Source:");
+            ui.monospace(dataset.path.display().to_string());
+            ui.end_row();
+
+            ui.label("Clean Text Output:");
+            ui.add(TextEdit::singleline(&mut state.dataset_jsonl_output_path).desired_width(320.0));
+            ui.end_row();
+        });
+
+    ui.add_space(6.0);
+    let can_extract = !state.dataset_busy && !state.dataset_jsonl_output_path.trim().is_empty();
+    if ui.add_enabled(can_extract, egui::Button::new("📜 Extract to Clean Text")).clicked() {
+        let input = dataset.path.clone();
+        let output = PathBuf::from(state.dataset_jsonl_output_path.trim());
+
+        state.dataset_busy = true;
+        state.dataset_status_msg = Some(format!("Extracting clean text from '{}'...", dataset.file_name));
+
+        bridge.send(BridgeCommand::ExtractJsonl { input, output });
+    }
+}
+
+fn draw_validate_tab(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge, dataset: &DatasetMetadata) {
+    ui.add_space(6.0);
+    ui.label(RichText::new("Pre-Flight Binary Dataset Integrity Validator").strong());
+    ui.label("Verifies byte alignment (multiple of 2 for u16) and verifies that all token IDs are strictly within the model vocab range.");
+
+    ui.add_space(4.0);
+    let vocab_size = state.dataset_target_vocab_size.trim().parse::<usize>().unwrap_or(50257);
+    if ui.button("✓ Run Binary Verification").clicked() {
+        state.dataset_status_msg = Some(format!("Validating '{}' with vocab size {}...", dataset.file_name, vocab_size));
+        bridge.send(BridgeCommand::ValidateDataset {
+            path: dataset.path.clone(),
+            vocab_size,
+        });
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+
+    if bytes >= GB {
+        format!("{:.2} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_number(val: u64) -> String {
+    let s = val.to_string();
+    let mut out = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len();
+    for (i, &c) in chars.iter().enumerate() {
+        out.push(c);
+        let rem = len - 1 - i;
+        if rem > 0 && rem % 3 == 0 {
+            out.push(',');
+        }
+    }
+    out
+}

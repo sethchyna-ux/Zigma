@@ -21,6 +21,9 @@ impl ZirconApp {
         bridge.send(BridgeCommand::ProbeNode(state.worker_endpoint.clone()));
         bridge.send(BridgeCommand::ScanExternalRuns);
         bridge.send(BridgeCommand::LoadSecurityAudits);
+        bridge.send(BridgeCommand::ScanDatasets(PathBuf::from(
+            state.datasets_dir.trim(),
+        )));
         bridge.send(BridgeCommand::SetCheckpointWatchDir {
             dir: PathBuf::from(state.checkpoints_dir.trim()),
             auto_watch: state.auto_watch_checkpoints,
@@ -155,6 +158,31 @@ impl ZirconApp {
                     self.state.checkpoints = value;
                     self.state.selected_checkpoint = None;
                     self.state.compare_checkpoint = None;
+                }
+                UiEvent::Datasets(list) => {
+                    self.state.datasets = list;
+                    self.state.dataset_busy = false;
+                }
+                UiEvent::DatasetOperationProgress {
+                    task,
+                    current,
+                    total,
+                } => {
+                    self.state.dataset_busy = true;
+                    self.state.dataset_progress = (current, total);
+                    self.state.dataset_status_msg =
+                        Some(format!("{task} progress: {current}/{total} bytes"));
+                }
+                UiEvent::DatasetOperationFinished(msg) => {
+                    self.state.dataset_busy = false;
+                    self.state.dataset_progress = (0, 0);
+                    self.state.dataset_status_msg = Some(msg);
+                }
+                UiEvent::DatasetOperationError(err) => {
+                    self.state.dataset_busy = false;
+                    self.state.dataset_progress = (0, 0);
+                    self.state.dataset_status_msg = Some(format!("Error: {err}"));
+                    self.state.last_error = Some(err);
                 }
                 UiEvent::Fingerprint(value) => {
                     self.state.dataset_fingerprint = value;
@@ -497,6 +525,7 @@ impl eframe::App for ZirconApp {
                 ui.heading("Surfaces");
                 ui.selectable_value(&mut self.state.view, View::Training, "Training studio");
                 ui.selectable_value(&mut self.state.view, View::Checkpoints, "Checkpoints");
+                ui.selectable_value(&mut self.state.view, View::Datasets, "Datasets & Corpus");
                 ui.selectable_value(&mut self.state.view, View::Inference, "Inference / WGSL");
                 ui.selectable_value(&mut self.state.view, View::Planner, "Compute planner");
                 ui.selectable_value(&mut self.state.view, View::Security, "Security center");
@@ -574,6 +603,7 @@ impl eframe::App for ZirconApp {
         egui::CentralPanel::default().show(ctx, |ui| match self.state.view {
             View::Training => views::training::draw(ui, &mut self.state, &self.bridge),
             View::Checkpoints => views::checkpoints::draw(ui, &mut self.state, &self.bridge),
+            View::Datasets => views::datasets::draw(ui, &mut self.state, &self.bridge),
             View::Inference => views::inference::draw(ui, &mut self.state, &self.bridge),
             View::Planner => views::planner::draw(ui, &mut self.state, &self.bridge),
             View::Security => views::security::draw(ui, &mut self.state, &self.bridge),
