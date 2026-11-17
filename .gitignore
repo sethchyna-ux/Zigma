@@ -14,6 +14,7 @@ node_modules/
 # OS metadata
 .DS_Store
 Thumbs.db
+**/_CodeSignature/
 
 # Day-Zero Security: Secret & credential files
 .env
