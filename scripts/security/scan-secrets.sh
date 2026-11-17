@@ -85,6 +85,7 @@ scan_file_content() {
     # Ignore git internal, target dirs, node_modules, mock test fixtures, media files, evals
     if [[ "$file" =~ \.git/ ]] || [[ "$file" =~ target/ ]] || [[ "$file" =~ \.agentsroom/ ]] || \
        [[ "$file" =~ \.png$ ]] || [[ "$file" =~ \.m4a$ ]] || [[ "$file" =~ \.mp4$ ]] || \
+       [[ "$file" =~ \.icns$ ]] || [[ "$file" =~ Zircon\.app/ ]] || \
        [[ "$file" =~ Cargo\.lock$ ]] || [[ "$file" =~ tests/fixtures/ ]] || \
        [[ "$file" =~ evals/ ]] || \
        [[ "$file" =~ tests/security/test_secret_gate\.sh ]]; then
@@ -128,6 +129,7 @@ scan_staged() {
             # Skip ignored files in staged mode as well
             if [[ "$file" =~ \.git/ ]] || [[ "$file" =~ target/ ]] || [[ "$file" =~ \.agentsroom/ ]] || \
                [[ "$file" =~ \.png$ ]] || [[ "$file" =~ \.m4a$ ]] || [[ "$file" =~ \.mp4$ ]] || \
+               [[ "$file" =~ \.icns$ ]] || [[ "$file" =~ Zircon\.app/ ]] || \
                [[ "$file" =~ Cargo\.lock$ ]] || [[ "$file" =~ tests/fixtures/ ]] || \
                [[ "$file" =~ evals/ ]] || \
                [[ "$file" =~ tests/security/test_secret_gate\.sh ]]; then
