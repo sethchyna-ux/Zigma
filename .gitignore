@@ -8,6 +8,9 @@ node_modules/
 /zig-master/
 /zigma-25-deliverables
 /zircon_ui_*.txt
+/zircon_live_run_polish_rpc_optimization_patches.txt
+*.db
+Zircon.app/Contents/MacOS/zigma-cli
 *.m4a
 *.mp4
 

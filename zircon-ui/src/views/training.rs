@@ -89,98 +89,118 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     }
                 }
             });
-        if ui
+        let dist_changed = ui
             .checkbox(&mut state.training.distributed, "Distributed pipeline")
-            .changed()
+            .changed();
+        if dist_changed
             && state.training.distributed
             && state.training.worker.trim().is_empty()
             && !state.worker_endpoint.trim().is_empty()
         {
             state.training.worker = state.worker_endpoint.clone();
         }
+    });
 
-        ui.label("Split mode");
-        egui::ComboBox::from_id_salt("training-split-mode")
-            .selected_text(match state.training.split_mode.as_str() {
-                "row" => "Tensor / row",
-                _ => "Layer",
-            })
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_value(&mut state.training.split_mode, "layer".into(), "Layer")
-                    .clicked()
-                {
-                    state.training.distributed = true;
-                }
-                if ui
-                    .selectable_value(
-                        &mut state.training.split_mode,
-                        "row".into(),
-                        "Tensor / row",
-                    )
-                    .clicked()
-                {
-                    state.training.distributed = true;
+    // --- ROW 1B: Distributed Pipeline Partition & Split Controls ---
+    if state.training.distributed {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Distributed topology:")
+                        .strong()
+                        .color(Color32::from_rgb(100, 200, 255)),
+                );
+                ui.label("Split mode");
+                egui::ComboBox::from_id_salt("training-split-mode")
+                    .selected_text(match state.training.split_mode.as_str() {
+                        "row" => "Tensor / row",
+                        _ => "Layer pipeline",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.training.split_mode,
+                            "layer".into(),
+                            "Layer pipeline",
+                        );
+                        ui.selectable_value(
+                            &mut state.training.split_mode,
+                            "row".into(),
+                            "Tensor / row",
+                        );
+                    });
+
+                if state.training.split_mode == "layer" {
+                    let total_layers = state.training.layers.parse::<usize>().unwrap_or(2).max(1);
+                    let max_split = (total_layers.saturating_sub(1)).max(1);
+                    ui.label("Split layer");
+                    drag_num(
+                        ui,
+                        &mut state.training.stage_split_layer,
+                        1..=max_split,
+                        1.0,
+                        None,
+                        None,
+                    );
+                    let split_val = state
+                        .training
+                        .stage_split_layer
+                        .parse::<usize>()
+                        .unwrap_or(1)
+                        .clamp(1, max_split);
+                    let partition_tag = if total_layers <= 1 {
+                        "(need ≥2 layers for pipeline split)".to_string()
+                    } else if split_val == 1 && total_layers == 2 {
+                        "Stage 0 / Local: L0 (1 layer) ⇄ Stage 1 / Worker: L1 (1 layer)".to_string()
+                    } else {
+                        format!(
+                            "Stage 0 / Local: L0..L{} ({} layers) ⇄ Stage 1 / Worker: L{}..L{} ({} layers)",
+                            split_val.saturating_sub(1),
+                            split_val,
+                            split_val,
+                            total_layers.saturating_sub(1),
+                            total_layers.saturating_sub(split_val)
+                        )
+                    };
+                    ui.label(
+                        RichText::new(partition_tag)
+                            .color(Color32::from_rgb(130, 220, 255))
+                            .size(11.5),
+                    );
+
+                    let b: usize = state.training.batch_size.parse().unwrap_or(4);
+                    let s: usize = state.training.seq_len.parse().unwrap_or(64);
+                    let d: usize = state.training.d_model.parse().unwrap_or(64);
+                    let boundary_bytes = b * s * d * 4;
+                    let boundary_kib = boundary_bytes as f64 / 1024.0;
+                    ui.label(
+                        RichText::new(format!(
+                            "[boundary: [{}, {}, {}] = {:.1} KiB f32, {:.1} KiB bf16]",
+                            b, s, d, boundary_kib, boundary_kib / 2.0
+                        ))
+                        .color(Color32::from_rgb(170, 180, 200))
+                        .size(11.0),
+                    );
+                } else {
+                    ui.label("Tensor split");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.training.tensor_split)
+                            .desired_width(70.0)
+                            .hint_text("1,1"),
+                    );
+                    for preset in ["1,1", "2,1", "3,1"] {
+                        if ui.small_button(preset).clicked() {
+                            state.training.tensor_split = preset.to_string();
+                        }
+                    }
+                    ui.label(
+                        RichText::new("(e.g. 1,1 splits heads/d_ff evenly between local & worker)")
+                            .color(Color32::from_rgb(140, 140, 140))
+                            .size(11.0),
+                    );
                 }
             });
-
-        if state.training.split_mode == "layer" {
-            let total_layers = state.training.layers.parse::<usize>().unwrap_or(2).max(1);
-            let max_split = (total_layers.saturating_sub(1)).max(1);
-            ui.label("Split layer");
-            drag_num(
-                ui,
-                &mut state.training.stage_split_layer,
-                1..=max_split,
-                1.0,
-                None,
-                None,
-            );
-            let split_val = state
-                .training
-                .stage_split_layer
-                .parse::<usize>()
-                .unwrap_or(1)
-                .clamp(1, max_split);
-            let partition_tag = if total_layers <= 1 {
-                "(need ≥2 layers)".to_string()
-            } else if split_val >= total_layers {
-                format!("(invalid: split {} ≥ total {})", split_val, total_layers)
-            } else if split_val == 1 && total_layers == 2 {
-                "Mac L0 ⇄ Worker L1".to_string()
-            } else {
-                format!(
-                    "Mac L0..L{} ({}) ⇄ Worker L{}..L{} ({})",
-                    split_val.saturating_sub(1),
-                    split_val,
-                    split_val,
-                    total_layers.saturating_sub(1),
-                    total_layers.saturating_sub(split_val)
-                )
-            };
-            ui.label(
-                egui::RichText::new(partition_tag)
-                    .color(if state.training.distributed {
-                        Color32::from_rgb(100, 200, 255)
-                    } else {
-                        Color32::from_rgb(140, 140, 140)
-                    })
-                    .size(11.0),
-            );
-        } else {
-            ui.label("Tensor split");
-            ui.add(
-                egui::TextEdit::singleline(&mut state.training.tensor_split)
-                    .desired_width(70.0)
-                    .hint_text("1,1"),
-            );
-            ui.label(
-                egui::RichText::new("(e.g. 1,1 or 3,1)")
-                    .color(Color32::from_rgb(140, 140, 140))
-                    .size(11.0),
-            );
-        }
-    });
+        });
+    }
 
     // --- ROW 2: Safety & Circuit Breaker Toggles ---
     ui.horizontal_wrapped(|ui| {
@@ -771,6 +791,42 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
     };
     let parse = |value: &str| value.parse::<usize>().unwrap_or(0);
     let steps = parse(&state.training.steps);
+    let sanitize_ckpt = |val: &str| -> Option<PathBuf> {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let p = PathBuf::from(trimmed);
+        if p.is_file() {
+            return Some(p);
+        }
+        if p.is_dir() {
+            let json = p.join("checkpoint.json");
+            if json.is_file() {
+                return Some(json);
+            }
+            return Some(p);
+        }
+        if let Some(parent) = p.parent() {
+            if parent.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(parent) {
+                    let mut steps = Vec::new();
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_dir() && path.join("checkpoint.json").is_file() {
+                            steps.push(path);
+                        }
+                    }
+                    steps.sort();
+                    if let Some(latest) = steps.last() {
+                        return Some(latest.join("checkpoint.json"));
+                    }
+                }
+            }
+        }
+        Some(p)
+    };
+
     let launch = TrainingLaunch {
         model_size: state.training.model_size.clone(),
         backend: state.training.backend.clone(),
@@ -808,8 +864,8 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
         d_ff: config.d_ff,
         vocab_size: config.vocab_size,
         seed: state.training.seed.parse().unwrap_or(42),
-        resume: exact_resume.then(|| PathBuf::from(state.training.resume.trim())),
-        warm_start: warm_start.then(|| PathBuf::from(state.training.warm_start.trim())),
+        resume: exact_resume.then(|| sanitize_ckpt(&state.training.resume)).flatten(),
+        warm_start: warm_start.then(|| sanitize_ckpt(&state.training.warm_start)).flatten(),
     };
     state.record_recent_checkpoint_dir(&state.training.checkpoint_dir.clone());
     state.to_persisted().save();

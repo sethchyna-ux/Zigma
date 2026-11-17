@@ -756,4 +756,14 @@ mod tests {
         state.training.stage_split_layer = "3".into();
         assert!(command_line(&state).contains("--stage-split-layer 3"));
     }
+
+    #[test]
+    fn loads_embedded_zigma_assets() {
+        let logo_bytes = include_bytes!("../assets/zigma_logo.png");
+        let icon_bytes = include_bytes!("../assets/zigma_icon.png");
+        let logo_img = image::load_from_memory(logo_bytes).expect("decode logo");
+        assert_eq!(logo_img.width(), 1024);
+        let icon_img = image::load_from_memory(icon_bytes).expect("decode icon");
+        assert_eq!(icon_img.width(), 1024);
+    }
 }

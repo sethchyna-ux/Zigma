@@ -34,11 +34,19 @@ pub fn gemm_ir() -> KernelIR {
 
 pub fn gemm_ir_tiled(tile_m: u32, tile_n: u32) -> KernelIR {
     let mut b = KernelBuilder::new("gemm");
-    b.set_local_size(tile_n.max(1), tile_m.max(1), 1);
+    let tm = tile_m.max(1);
+    let tn = tile_n.max(1);
+    b.set_local_size(tn, tm, 1);
     let a = b.input_tensor("a", ElemType::F32, VectorWidth::Scalar);
     let w = b.input_tensor("b", ElemType::F32, VectorWidth::Scalar);
     let dims = b.input_tensor("dims", ElemType::U32, VectorWidth::Scalar);
     let out = b.output_tensor("c", ElemType::F32, VectorWidth::Scalar);
+
+    // Allocate on-chip workgroup tile memory (shared bytes > 0)
+    let tile_elems = (tm * tn) as usize;
+    let _tile_a = b.shared_memory("tile_a", ElemType::F32, tile_elems);
+    let _tile_b = b.shared_memory("tile_b", ElemType::F32, tile_elems);
+
     let m = dim(&mut b, &dims, 0);
     let k = dim(&mut b, &dims, 1);
     let n = dim(&mut b, &dims, 2);
@@ -69,6 +77,84 @@ pub fn gemm_ir_tiled(tile_m: u32, tile_n: u32) -> KernelIR {
         });
     });
     b.build()
+}
+
+/// Generates a true workgroup-tiled WGSL GEMM compute shader (`C[M, N] = A[M, K] * B[K, N]`)
+/// with identical bindings (`b0`, `b1`, `b2`, `b3`) to the CubeCL harness.
+///
+/// - `tile_size = 16` -> workgroup `[16, 16, 1]`, shared bytes = `2048` (2 * 256 * 4B)
+/// - `tile_size = 32` -> workgroup `[32, 32, 1]`, shared bytes = `8192` (2 * 1024 * 4B)
+pub fn build_tiled_gemm_wgsl(tile_size: u32) -> (String, u32) {
+    let tile = if tile_size == 32 { 32u32 } else { 16u32 };
+    let tile_elems = tile * tile;
+    let shared_bytes = tile_elems * 4 * 2; // tileA + tileB in f32
+
+    let wgsl = format!(
+r#"@group(0) @binding(0) var<storage, read> b0: array<f32>;
+@group(0) @binding(1) var<storage, read> b1: array<f32>;
+@group(0) @binding(2) var<storage, read> b2: array<u32>;
+@group(0) @binding(3) var<storage, read_write> b3: array<f32>;
+
+var<workgroup> tile_a: array<f32, {tile_elems}>;
+var<workgroup> tile_b: array<f32, {tile_elems}>;
+
+@compute @workgroup_size({tile}, {tile}, 1)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {{
+    let m_dim: u32 = b2[0u];
+    let k_dim: u32 = b2[1u];
+    let n_dim: u32 = b2[2u];
+
+    let row: u32 = gid.y;
+    let col: u32 = gid.x;
+    let local_idx: u32 = lid.y * {tile}u + lid.x;
+
+    var acc: f32 = 0.0f;
+    let num_tiles: u32 = (k_dim + {tile_minus_1}u) / {tile}u;
+
+    for (var t: u32 = 0u; t < num_tiles; t = t + 1u) {{
+        let a_col: u32 = t * {tile}u + lid.x;
+        let b_row: u32 = t * {tile}u + lid.y;
+
+        if (row < m_dim && a_col < k_dim) {{
+            tile_a[local_idx] = b0[row * k_dim + a_col];
+        }} else {{
+            tile_a[local_idx] = 0.0f;
+        }}
+
+        if (b_row < k_dim && col < n_dim) {{
+            tile_b[local_idx] = b1[b_row * n_dim + col];
+        }} else {{
+            tile_b[local_idx] = 0.0f;
+        }}
+
+        workgroupBarrier();
+
+        let local_row_base: u32 = lid.y * {tile}u;
+        for (var k: u32 = 0u; k < {tile}u; k = k + 1u) {{
+            acc = fma(
+                tile_a[local_row_base + k],
+                tile_b[k * {tile}u + lid.x],
+                acc
+            );
+        }}
+
+        workgroupBarrier();
+    }}
+
+    if (row < m_dim && col < n_dim) {{
+        b3[row * n_dim + col] = acc;
+    }}
+}}
+"#,
+        tile = tile,
+        tile_elems = tile_elems,
+        tile_minus_1 = tile - 1,
+    );
+
+    (wgsl, shared_bytes)
 }
 /// One output per workgroup. All lanes participate in every barrier; out-of-range
 /// lanes contribute zero. Host sums the partials for the initial probe API.
@@ -399,4 +485,39 @@ pub async fn sum(engine: &crate::compute::WgpuEngine, x: &[f32]) -> wgsl::Result
     )
     .iter()
     .sum())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_tiled_gemm_wgsl_validation_and_shared_bytes() {
+        let (wgsl_16, shared_16) = build_tiled_gemm_wgsl(16);
+        assert_eq!(shared_16, 2048);
+        let module_16 = naga::front::wgsl::parse_str(&wgsl_16).expect("parse wgsl 16x16");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module_16)
+        .expect("validate wgsl 16x16");
+
+        let (wgsl_32, shared_32) = build_tiled_gemm_wgsl(32);
+        assert_eq!(shared_32, 8192);
+        let module_32 = naga::front::wgsl::parse_str(&wgsl_32).expect("parse wgsl 32x32");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module_32)
+        .expect("validate wgsl 32x32");
+    }
+
+    #[test]
+    fn test_gemm_ir_tiled_has_shared_memory() {
+        let ir = gemm_ir_tiled(16, 16);
+        let compiled = wgsl::compile(&ir).expect("compile gemm_ir_tiled");
+        assert_eq!(compiled.shared_bytes(), 2048);
+    }
 }

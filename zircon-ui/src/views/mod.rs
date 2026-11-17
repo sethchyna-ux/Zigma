@@ -27,7 +27,10 @@ pub fn drag_num<T>(
 
         let minus_enabled = num.to_f64() > min_val;
         if ui
-            .add_enabled(minus_enabled, egui::Button::new("−").small())
+            .add_enabled(
+                minus_enabled,
+                egui::Button::new("-").min_size(egui::vec2(16.0, 16.0)),
+            )
             .clicked()
         {
             let next = (num.to_f64() - step).max(min_val).min(max_val);
@@ -56,7 +59,10 @@ pub fn drag_num<T>(
 
         let plus_enabled = num.to_f64() < max_val;
         if ui
-            .add_enabled(plus_enabled, egui::Button::new("+").small())
+            .add_enabled(
+                plus_enabled,
+                egui::Button::new("+").min_size(egui::vec2(16.0, 16.0)),
+            )
             .clicked()
         {
             let next = (num.to_f64() + step).max(min_val).min(max_val);

@@ -571,12 +571,29 @@ fn external_run_dirs() -> Vec<PathBuf> {
         dirs.push(PathBuf::from(env_dir));
     }
     dirs.push(PathBuf::from(".zigma/runs"));
+    dirs.push(PathBuf::from("runs"));
     if let Some(ws) = std::env::var_os("ZIGMA_WORKSPACE_DIR") {
-        dirs.push(PathBuf::from(ws).join(".zigma/runs"));
+        let ws_path = PathBuf::from(ws);
+        dirs.push(ws_path.join(".zigma/runs"));
+        dirs.push(ws_path.join("runs"));
     }
     if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join("Zigma/.zigma/runs"));
+        let home_path = PathBuf::from(home);
+        dirs.push(home_path.join("Zigma/.zigma/runs"));
+        dirs.push(home_path.join("Zigma/runs"));
     }
+    for base in ["/Users/yocan/Zigma", "/Volumes/remove/Zigma"] {
+        dirs.push(PathBuf::from(base).join(".zigma/runs"));
+        dirs.push(PathBuf::from(base).join("runs"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| {
+        if !d.is_dir() {
+            return false;
+        }
+        let canon = std::fs::canonicalize(d).unwrap_or_else(|_| d.clone());
+        seen.insert(canon)
+    });
     dirs
 }
 
@@ -1657,34 +1674,52 @@ fn parse_checkpoint_metadata_fast(
 }
 
 fn scan_checkpoints(
-    dir: &PathBuf,
+    dir: &Path,
 ) -> Result<Vec<CheckpointInfo>, Box<dyn std::error::Error + Send + Sync>> {
     let mut output = Vec::new();
     let mut paths = Vec::new();
 
-    if dir.is_file() && dir.file_name() == Some(std::ffi::OsStr::new("checkpoint.json")) {
+    let target_dir = if !dir.exists() {
         if let Some(parent) = dir.parent() {
-            paths.push(parent.to_path_buf());
+            if parent.is_dir() {
+                parent.to_path_buf()
+            } else {
+                dir.to_path_buf()
+            }
+        } else {
+            dir.to_path_buf()
         }
-    } else if dir.join("checkpoint.json").is_file() {
-        paths.push(dir.clone());
-    } else if let Ok(manager) = CheckpointManager::new(dir) {
+    } else {
+        dir.to_path_buf()
+    };
+
+    if target_dir.is_file() && target_dir.file_name() == Some(std::ffi::OsStr::new("checkpoint.json")) {
+        if let Some(parent) = target_dir.parent() {
+            paths.push(parent.to_path_buf());
+            if let Some(grandparent) = parent.parent() {
+                collect_checkpoint_dirs(grandparent, 0, &mut paths);
+            }
+        }
+    } else if target_dir.join("checkpoint.json").is_file() {
+        paths.push(target_dir.clone());
+        if let Some(parent) = target_dir.parent() {
+            collect_checkpoint_dirs(parent, 0, &mut paths);
+        }
+    } else if let Ok(manager) = CheckpointManager::new(&target_dir) {
         if let Ok(listed) = manager.list() {
             paths = listed;
         }
     }
 
-    if paths.is_empty() && dir.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() && p.join("checkpoint.json").is_file() {
-                    paths.push(p);
-                }
-            }
-            paths.sort();
-        }
+    if paths.is_empty() && target_dir.is_dir() {
+        collect_checkpoint_dirs(&target_dir, 0, &mut paths);
     }
+
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|p| {
+        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        seen.insert(canon)
+    });
 
     for path in paths {
         if let Ok(info) = parse_checkpoint_metadata_fast(&path) {
@@ -1693,6 +1728,24 @@ fn scan_checkpoints(
     }
     output.sort_by_key(|item| item.step);
     Ok(output)
+}
+
+fn collect_checkpoint_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 4 {
+        return;
+    }
+    if dir.join("checkpoint.json").is_file() {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                collect_checkpoint_dirs(&p, depth + 1, out);
+            }
+        }
+    }
 }
 
 fn delete_checkpoint(dir: &PathBuf, checkpoint: &PathBuf) -> Result<(), String> {
@@ -1729,6 +1782,28 @@ fn fingerprint(path: &Path) -> Result<String, Box<dyn std::error::Error + Send +
     Ok(format!("sha256:{:x}", hasher.finalize()))
 }
 
+fn workspace_root() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for rel in ["../../..", "../../../.."] {
+                let ws = dir.join(rel);
+                if ws.join("Cargo.toml").is_file() {
+                    if let Ok(canon) = std::fs::canonicalize(&ws) {
+                        return canon;
+                    }
+                }
+            }
+        }
+    }
+    for base in ["/Users/yocan/Zigma", "/Volumes/remove/Zigma"] {
+        let p = Path::new(base);
+        if p.join("Cargo.toml").is_file() {
+            return p.to_path_buf();
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
 fn cli_path() -> PathBuf {
     if let Some(explicit) = std::env::var_os("ZIGMA_CLI_BIN") {
         let p = PathBuf::from(explicit);
@@ -1742,13 +1817,16 @@ fn cli_path() -> PathBuf {
             if candidate.is_file() {
                 return candidate;
             }
-            let bundle_rel = dir.join("../../../target/release/zigma-cli");
-            if bundle_rel.is_file() {
-                return bundle_rel;
-            }
-            let bundle_deb = dir.join("../../../target/debug/zigma-cli");
-            if bundle_deb.is_file() {
-                return bundle_deb;
+            for rel in [
+                "../../../target/release/zigma-cli",
+                "../../../target/debug/zigma-cli",
+                "../../../../target/release/zigma-cli",
+                "../../../../target/debug/zigma-cli",
+            ] {
+                let bundle_rel = dir.join(rel);
+                if bundle_rel.is_file() {
+                    return bundle_rel;
+                }
             }
         }
     }
@@ -1760,6 +1838,20 @@ fn cli_path() -> PathBuf {
         let deb = Path::new(base).join("target/debug/zigma-cli");
         if deb.is_file() {
             return deb;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let cargo_bin = PathBuf::from(home).join(".cargo/bin/zigma-cli");
+        if cargo_bin.is_file() {
+            return cargo_bin;
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("zigma-cli");
+            if candidate.is_file() {
+                return candidate;
+            }
         }
     }
     let release = PathBuf::from("target/release/zigma-cli");
@@ -1774,7 +1866,10 @@ fn run_cli(
     tx: mpsc::Sender<UiEvent>,
     child_slot: Arc<Mutex<Option<Child>>>,
 ) {
-    let mut command = Command::new(cli_path());
+    let ws = workspace_root();
+    let cli = cli_path();
+    let mut command = Command::new(&cli);
+    command.current_dir(&ws);
     command
         .arg("--train")
         .arg("--training-backend")
@@ -1867,7 +1962,11 @@ fn run_cli(
             ));
         }
         Err(error) => {
-            let _ = tx.send(UiEvent::Error(format!("start training: {error}")));
+            let _ = tx.send(UiEvent::Error(format!(
+                "start training (cli: '{}', dir: '{}'): {error}",
+                cli.display(),
+                ws.display()
+            )));
             let _ = tx.send(UiEvent::TrainingFinished("failed to spawn".into()));
         }
     }
