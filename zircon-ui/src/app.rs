@@ -665,8 +665,15 @@ fn command_line(state: &UiState) -> String {
     if !t.val_data.trim().is_empty() {
         command.push_str(&format!(" --val-data {}", t.val_data));
     }
-    if t.distributed && !t.worker.trim().is_empty() {
-        command.push_str(&format!(" --arch-worker {}", t.worker));
+    if t.distributed {
+        if t.split_mode == "layer" && !t.stage_split_layer.trim().is_empty() {
+            command.push_str(&format!(" --stage-split-layer {}", t.stage_split_layer.trim()));
+        } else if t.split_mode == "row" && !t.tensor_split.trim().is_empty() {
+            command.push_str(&format!(" --tensor-split {}", t.tensor_split.trim()));
+        }
+        if !t.worker.trim().is_empty() {
+            command.push_str(&format!(" --arch-worker {}", t.worker.trim()));
+        }
     }
     if !t.resume.trim().is_empty() {
         command.push_str(&format!(" --resume {}", t.resume));
@@ -728,6 +735,11 @@ mod tests {
         assert!(command_line(&state).contains("--tokenizer-path ./tokenizer.json"));
         assert!(!command_line(&state).contains("--arch-worker"));
         state.training.distributed = true;
+        assert!(command_line(&state).contains("--tensor-split 1,1"));
         assert!(command_line(&state).contains("--arch-worker http://10.77.0.2:50052"));
+
+        state.training.split_mode = "layer".into();
+        state.training.stage_split_layer = "3".into();
+        assert!(command_line(&state).contains("--stage-split-layer 3"));
     }
 }

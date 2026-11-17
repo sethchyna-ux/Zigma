@@ -209,6 +209,42 @@ impl fmt::Display for MultiGpuExecutionPlan {
     }
 }
 
+impl MultiGpuExecutionPlan {
+    /// Extracts the coordinator/worker boundary layer index for pipeline parallelism, if defined.
+    pub fn planned_layer_split(&self) -> Option<usize> {
+        self.execution_stages.iter().find_map(|operation| {
+            if let ExecutionOp::SequentialLayerBlock {
+                device_id,
+                start_layer,
+                ..
+            } = operation
+            {
+                (*device_id != 0).then_some(*start_layer)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Extracts normalized proportional fractions for tensor-parallel row splitting across devices.
+    pub fn planned_tensor_split(&self) -> Option<Vec<f64>> {
+        if self.split_mode != SplitMode::Row {
+            return None;
+        }
+        let fractions = self
+            .memory_plan
+            .devices
+            .iter()
+            .map(|device| device.row_split_fraction)
+            .collect::<Option<Vec<_>>>()?;
+        (fractions.len() >= 2
+            && fractions
+                .iter()
+                .all(|fraction| fraction.is_finite() && *fraction > 0.0))
+        .then_some(fractions)
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ExecutionPlannerError {
     #[error("Memory accounting failed: {0}")]

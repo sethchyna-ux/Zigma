@@ -1918,35 +1918,11 @@ fn validate_plan_link_budget(
 }
 
 fn planned_layer_split(plan: &MultiGpuExecutionPlan) -> Option<usize> {
-    plan.execution_stages.iter().find_map(|operation| {
-        if let zigma_core::compute::ExecutionOp::SequentialLayerBlock {
-            device_id,
-            start_layer,
-            ..
-        } = operation
-        {
-            (*device_id != 0).then_some(*start_layer)
-        } else {
-            None
-        }
-    })
+    plan.planned_layer_split()
 }
 
 fn planned_tensor_split(plan: &MultiGpuExecutionPlan) -> Option<Vec<f64>> {
-    if plan.split_mode != SplitMode::Row {
-        return None;
-    }
-    let fractions = plan
-        .memory_plan
-        .devices
-        .iter()
-        .map(|device| device.row_split_fraction)
-        .collect::<Option<Vec<_>>>()?;
-    (fractions.len() >= 2
-        && fractions
-            .iter()
-            .all(|fraction| fraction.is_finite() && *fraction > 0.0))
-    .then_some(fractions)
+    plan.planned_tensor_split()
 }
 
 fn normalized_tensor_split(values: &[f64]) -> Option<Vec<f64>> {

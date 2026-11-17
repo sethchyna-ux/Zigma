@@ -89,20 +89,97 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     }
                 }
             });
-        ui.checkbox(&mut state.training.distributed, "Distributed pipeline");
+        if ui
+            .checkbox(&mut state.training.distributed, "Distributed pipeline")
+            .changed()
+            && state.training.distributed
+            && state.training.worker.trim().is_empty()
+            && !state.worker_endpoint.trim().is_empty()
+        {
+            state.training.worker = state.worker_endpoint.clone();
+        }
+
         ui.label("Split mode");
-        ui.add_enabled_ui(state.training.distributed, |ui| {
-            egui::ComboBox::from_id_salt("training-split-mode")
-                .selected_text(&state.training.split_mode)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut state.training.split_mode, "layer".into(), "Layer");
-                    ui.selectable_value(
+        egui::ComboBox::from_id_salt("training-split-mode")
+            .selected_text(match state.training.split_mode.as_str() {
+                "row" => "Tensor / row",
+                _ => "Layer",
+            })
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_value(&mut state.training.split_mode, "layer".into(), "Layer")
+                    .clicked()
+                {
+                    state.training.distributed = true;
+                }
+                if ui
+                    .selectable_value(
                         &mut state.training.split_mode,
                         "row".into(),
                         "Tensor / row",
-                    );
-                });
-        });
+                    )
+                    .clicked()
+                {
+                    state.training.distributed = true;
+                }
+            });
+
+        if state.training.split_mode == "layer" {
+            let total_layers = state.training.layers.parse::<usize>().unwrap_or(2).max(1);
+            let max_split = (total_layers.saturating_sub(1)).max(1);
+            ui.label("Split layer");
+            drag_num(
+                ui,
+                &mut state.training.stage_split_layer,
+                1..=max_split,
+                1.0,
+                None,
+                None,
+            );
+            let split_val = state
+                .training
+                .stage_split_layer
+                .parse::<usize>()
+                .unwrap_or(1)
+                .clamp(1, max_split);
+            let partition_tag = if total_layers <= 1 {
+                "(need ≥2 layers)".to_string()
+            } else if split_val >= total_layers {
+                format!("(invalid: split {} ≥ total {})", split_val, total_layers)
+            } else if split_val == 1 && total_layers == 2 {
+                "Mac L0 ⇄ Worker L1".to_string()
+            } else {
+                format!(
+                    "Mac L0..L{} ({}) ⇄ Worker L{}..L{} ({})",
+                    split_val.saturating_sub(1),
+                    split_val,
+                    split_val,
+                    total_layers.saturating_sub(1),
+                    total_layers.saturating_sub(split_val)
+                )
+            };
+            ui.label(
+                egui::RichText::new(partition_tag)
+                    .color(if state.training.distributed {
+                        Color32::from_rgb(100, 200, 255)
+                    } else {
+                        Color32::from_rgb(140, 140, 140)
+                    })
+                    .size(11.0),
+            );
+        } else {
+            ui.label("Tensor split");
+            ui.add(
+                egui::TextEdit::singleline(&mut state.training.tensor_split)
+                    .desired_width(70.0)
+                    .hint_text("1,1"),
+            );
+            ui.label(
+                egui::RichText::new("(e.g. 1,1 or 3,1)")
+                    .color(Color32::from_rgb(140, 140, 140))
+                    .size(11.0),
+            );
+        }
     });
 
     // --- ROW 2: Safety & Circuit Breaker Toggles ---
@@ -676,6 +753,13 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
         execution_plan: (!state.training.execution_plan.trim().is_empty())
             .then(|| PathBuf::from(state.training.execution_plan.trim())),
         split_mode: state.training.split_mode.clone(),
+        stage_split_layer: (state.training.split_mode == "layer"
+            && state.training.distributed)
+            .then(|| state.training.stage_split_layer.trim().parse::<usize>().unwrap_or(1)),
+        tensor_split: (state.training.split_mode == "row"
+            && state.training.distributed
+            && !state.training.tensor_split.trim().is_empty())
+            .then(|| state.training.tensor_split.trim().to_string()),
         checkpoint_dir: PathBuf::from(state.training.checkpoint_dir.trim()),
         worker: (state.training.distributed && !state.training.worker.trim().is_empty())
             .then(|| state.training.worker.trim().to_string()),

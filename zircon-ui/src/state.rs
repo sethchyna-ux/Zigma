@@ -95,10 +95,22 @@ pub struct PersistedWorkspaceState {
     pub model_size: String,
     pub backend: String,
     pub split_mode: String,
+    #[serde(default = "default_stage_split_layer")]
+    pub stage_split_layer: String,
+    #[serde(default = "default_tensor_split")]
+    pub tensor_split: String,
     pub ema_alpha: f32,
     pub plot_log_y: bool,
     pub circuit_breaker_enabled: bool,
     pub preflight_security_gate: bool,
+}
+
+fn default_stage_split_layer() -> String {
+    "1".into()
+}
+
+fn default_tensor_split() -> String {
+    "1,1".into()
 }
 
 impl Default for PersistedWorkspaceState {
@@ -110,6 +122,8 @@ impl Default for PersistedWorkspaceState {
             model_size: "micro".into(),
             backend: "cpu".into(),
             split_mode: "layer".into(),
+            stage_split_layer: "1".into(),
+            tensor_split: "1,1".into(),
             ema_alpha: 0.6,
             plot_log_y: false,
             circuit_breaker_enabled: true,
@@ -152,6 +166,8 @@ pub struct TrainingForm {
     pub tokenizer_path: String,
     pub distributed: bool,
     pub split_mode: String,
+    pub stage_split_layer: String,
+    pub tensor_split: String,
     pub execution_plan: String,
     pub data: String,
     pub checkpoint_dir: String,
@@ -184,6 +200,8 @@ impl Default for TrainingForm {
             tokenizer_path: String::new(),
             distributed: false,
             split_mode: "layer".into(),
+            stage_split_layer: "1".into(),
+            tensor_split: "1,1".into(),
             execution_plan: String::new(),
             data: String::new(),
             checkpoint_dir: "./checkpoints/zircon".into(),
@@ -229,6 +247,7 @@ impl TrainingForm {
         self.d_ff = values.3.to_string();
         self.vocab_size = values.4.to_string();
         self.seq_len = values.5.to_string();
+        self.stage_split_layer = (values.1 / 2).max(1).to_string();
         if preset == "15m-bpe" {
             self.tokenizer = "bpe".into();
         }
@@ -296,6 +315,8 @@ pub struct UiState {
     pub arena_report: Option<ArenaComparisonReport>,
     pub planner_model: String,
     pub planner_split_mode: String,
+    pub planner_split_layer: String,
+    pub planner_tensor_split: String,
     pub planner_layers: String,
     pub planner_hidden: String,
     pub planner_ff: String,
@@ -392,6 +413,8 @@ impl Default for UiState {
             arena_report: None,
             planner_model: "114m-custom".into(),
             planner_split_mode: "layer".into(),
+            planner_split_layer: "6".into(),
+            planner_tensor_split: "1,1".into(),
             planner_layers: "12".into(),
             planner_hidden: "768".into(),
             planner_ff: "3072".into(),
@@ -448,6 +471,12 @@ impl UiState {
         if !persisted.split_mode.trim().is_empty() {
             self.training.split_mode = persisted.split_mode;
         }
+        if !persisted.stage_split_layer.trim().is_empty() {
+            self.training.stage_split_layer = persisted.stage_split_layer;
+        }
+        if !persisted.tensor_split.trim().is_empty() {
+            self.training.tensor_split = persisted.tensor_split;
+        }
         self.ema_alpha = persisted.ema_alpha.clamp(0.0, 0.99);
         self.plot_log_y = persisted.plot_log_y;
         self.circuit_breaker_enabled = persisted.circuit_breaker_enabled;
@@ -462,6 +491,8 @@ impl UiState {
             model_size: self.training.model_size.clone(),
             backend: self.training.backend.clone(),
             split_mode: self.training.split_mode.clone(),
+            stage_split_layer: self.training.stage_split_layer.clone(),
+            tensor_split: self.training.tensor_split.clone(),
             ema_alpha: self.ema_alpha,
             plot_log_y: self.plot_log_y,
             circuit_breaker_enabled: self.circuit_breaker_enabled,
@@ -572,6 +603,18 @@ impl UiState {
                     let value = take_val(&mut index)?;
                     self.training.split_mode = value.clone();
                     self.planner_split_mode = value;
+                    applied_flags += 1;
+                }
+                "--stage-split-layer" | "--split-layer" => {
+                    let value = take_val(&mut index)?;
+                    self.training.stage_split_layer = value.clone();
+                    self.planner_split_layer = value;
+                    applied_flags += 1;
+                }
+                "--tensor-split" => {
+                    let value = take_val(&mut index)?;
+                    self.training.tensor_split = value.clone();
+                    self.planner_tensor_split = value;
                     applied_flags += 1;
                 }
                 "--from-plan" => {
@@ -922,9 +965,22 @@ pub fn checkpoint_dir_signature(dir: &Path) -> u64 {
     hash
 }
 
+/// Parses a comma-separated list of positive finite float fractions (e.g. "1,1" or "3,1" or "0.75,0.25").
+pub fn parse_tensor_split(input: &str) -> Option<Vec<f64>> {
+    let parts: Vec<f64> = input
+        .split(',')
+        .filter_map(|s| s.trim().parse::<f64>().ok())
+        .collect();
+    if parts.len() >= 2 && parts.iter().all(|&v| v.is_finite() && v > 0.0) {
+        Some(parts)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{compute_ema, lttb_downsample, parse_shell_words, UiState};
+    use super::{compute_ema, lttb_downsample, parse_shell_words, parse_tensor_split, UiState};
 
     #[test]
     fn hydrates_training_state_from_cli_command_string() {
@@ -946,6 +1002,30 @@ mod tests {
             state.training.checkpoint_dir,
             "/Users/yocan/Zigma/checkpoints/run 1"
         );
+    }
+
+    #[test]
+    fn hydrates_split_mode_and_stage_split_layer() {
+        let mut state = UiState::default();
+        let cmd = r#"zigma-cli --train --split-mode layer --stage-split-layer 4 --tensor-split 3,1"#;
+        let parsed = state.hydrate_from_command_str(cmd).expect("parse split");
+        assert!(parsed >= 3);
+        assert_eq!(state.training.split_mode, "layer");
+        assert_eq!(state.training.stage_split_layer, "4");
+        assert_eq!(state.training.tensor_split, "3,1");
+        assert_eq!(state.planner_split_mode, "layer");
+        assert_eq!(state.planner_split_layer, "4");
+        assert_eq!(state.planner_tensor_split, "3,1");
+    }
+
+    #[test]
+    fn parses_tensor_split_proportions() {
+        assert_eq!(parse_tensor_split("1,1"), Some(vec![1.0, 1.0]));
+        assert_eq!(parse_tensor_split("3, 1"), Some(vec![3.0, 1.0]));
+        assert_eq!(parse_tensor_split("0.75, 0.25"), Some(vec![0.75, 0.25]));
+        assert_eq!(parse_tensor_split("1"), None);
+        assert_eq!(parse_tensor_split("0, 1"), None);
+        assert_eq!(parse_tensor_split("-1, 2"), None);
     }
 
     #[test]

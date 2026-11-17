@@ -34,6 +34,8 @@ pub struct TrainingLaunch {
     pub data: Option<PathBuf>,
     pub execution_plan: Option<PathBuf>,
     pub split_mode: String,
+    pub stage_split_layer: Option<usize>,
+    pub tensor_split: Option<String>,
     pub checkpoint_dir: PathBuf,
     pub worker: Option<String>,
     pub steps: usize,
@@ -102,6 +104,7 @@ pub struct PlanLaunch {
     pub lora_alpha: f32,
     pub lora_targets: String,
     pub lora_mode: String,
+    pub tensor_split: Option<Vec<f64>>,
     pub output: Option<PathBuf>,
 }
 
@@ -944,6 +947,7 @@ fn run_planner(req: PlanLaunch, tx: mpsc::Sender<UiEvent>) {
         "runtime" => Some(LoraApplyMode::Runtime),
         _ => None,
     };
+    let tensor_split_slice = req.tensor_split.as_deref();
     match MultiGpuPlanner::plan(
         req.split_mode,
         &devices,
@@ -951,7 +955,7 @@ fn run_planner(req: PlanLaunch, tx: mpsc::Sender<UiEvent>) {
         &spec,
         req.batch,
         req.seq,
-        None,
+        tensor_split_slice,
         lora_adapter.as_ref(),
         requested_lora_mode,
     ) {
@@ -1758,7 +1762,14 @@ fn run_cli(
         .arg("--tokenizer")
         .arg(&launch.tokenizer)
         .arg("--split-mode")
-        .arg(&launch.split_mode)
+        .arg(&launch.split_mode);
+    if let Some(stage_split) = launch.stage_split_layer {
+        command.arg("--stage-split-layer").arg(stage_split.to_string());
+    }
+    if let Some(ref tensor_split) = launch.tensor_split {
+        command.arg("--tensor-split").arg(tensor_split);
+    }
+    command
         .arg("--seq-len")
         .arg(launch.seq_len.to_string())
         .arg("--batch-size")

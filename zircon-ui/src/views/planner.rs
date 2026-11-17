@@ -27,7 +27,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
                     ui.label("Split mode");
                     egui::ComboBox::from_id_salt("planner-split-mode")
-                        .selected_text(&state.planner_split_mode)
+                        .selected_text(match state.planner_split_mode.as_str() {
+                            "row" => "Tensor / row",
+                            _ => "Layer",
+                        })
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
                                 &mut state.planner_split_mode,
@@ -41,6 +44,57 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             );
                         });
                     ui.end_row();
+
+                    if state.planner_split_mode == "layer" {
+                        let planner_layers = state
+                            .planner_layers
+                            .parse::<usize>()
+                            .unwrap_or(2)
+                            .max(1);
+                        let max_split = (planner_layers.saturating_sub(1)).max(1);
+                        ui.label("Split layer");
+                        drag_num(
+                            ui,
+                            &mut state.planner_split_layer,
+                            1..=max_split,
+                            1.0,
+                            None,
+                            None,
+                        );
+                        let split_val = state
+                            .planner_split_layer
+                            .parse::<usize>()
+                            .unwrap_or(1)
+                            .clamp(1, max_split);
+                        ui.label("Partition");
+                        ui.label(
+                            RichText::new(format!(
+                                "Coord L0..L{} ({}) ⇄ Worker L{}..L{} ({})",
+                                split_val.saturating_sub(1),
+                                split_val,
+                                split_val,
+                                planner_layers.saturating_sub(1),
+                                planner_layers.saturating_sub(split_val)
+                            ))
+                            .weak()
+                            .size(11.0),
+                        );
+                        ui.end_row();
+                    } else {
+                        ui.label("Tensor split");
+                        ui.add(
+                            TextEdit::singleline(&mut state.planner_tensor_split)
+                                .desired_width(120.0)
+                                .hint_text("1,1"),
+                        );
+                        ui.label("Sharding ratio");
+                        ui.label(
+                            RichText::new("Proportions (e.g. 1,1 or 3,1)")
+                                .weak()
+                                .size(11.0),
+                        );
+                        ui.end_row();
+                    }
 
                     ui.label("Layers");
                     drag_num(ui, &mut state.planner_layers, 1..=256, 1.0, None, None);
@@ -289,6 +343,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         lora_alpha: state.planner_lora_alpha.parse().unwrap_or(16.0),
                         lora_targets: state.planner_lora_targets.clone(),
                         lora_mode: state.planner_lora_mode.clone(),
+                        tensor_split: if state.planner_split_mode == "row" {
+                            crate::state::parse_tensor_split(&state.planner_tensor_split)
+                        } else {
+                            None
+                        },
                         output: (!state.planner_plan_path.trim().is_empty())
                             .then(|| std::path::PathBuf::from(state.planner_plan_path.trim())),
                     })));
@@ -550,13 +609,35 @@ fn estimate_placement(state: &UiState) -> HeuristicEstimate {
         .parse::<f64>()
         .unwrap_or(1000.0);
 
-    let coord_layers = layers / 2;
-    let worker_layers = layers.saturating_sub(coord_layers);
     // Rough FP32 weight + optimizer state + activation footprint per layer in MiB.
     let params_per_layer = 4.0 * hidden * hidden + 3.0 * hidden * ff;
     let bytes_per_layer = params_per_layer * 4.0;
-    let coord_mib = ((coord_layers as f64 * bytes_per_layer) / (1024.0 * 1024.0)) as f32;
-    let worker_mib = ((worker_layers as f64 * bytes_per_layer) / (1024.0 * 1024.0)) as f32;
+
+    let (coord_layers, worker_layers, coord_mib, worker_mib) = if state.planner_split_mode == "row"
+    {
+        let fractions = crate::state::parse_tensor_split(&state.planner_tensor_split)
+            .unwrap_or_else(|| vec![0.5, 0.5]);
+        let total_frac: f64 = fractions.iter().sum();
+        let c_frac = fractions.first().copied().unwrap_or(0.5) / total_frac.max(0.001);
+        let w_frac = fractions.get(1).copied().unwrap_or(0.5) / total_frac.max(0.001);
+        let total_weight_mib = (layers as f64 * bytes_per_layer) / (1024.0 * 1024.0);
+        (
+            layers,
+            layers,
+            (total_weight_mib * c_frac) as f32,
+            (total_weight_mib * w_frac) as f32,
+        )
+    } else {
+        let req_split = state
+            .planner_split_layer
+            .parse::<usize>()
+            .unwrap_or(layers / 2);
+        let c_layers = req_split.clamp(1, (layers.saturating_sub(1)).max(1));
+        let w_layers = layers.saturating_sub(c_layers);
+        let c_mib = ((c_layers as f64 * bytes_per_layer) / (1024.0 * 1024.0)) as f32;
+        let w_mib = ((w_layers as f64 * bytes_per_layer) / (1024.0 * 1024.0)) as f32;
+        (c_layers, w_layers, c_mib, w_mib)
+    };
     let boundary_bytes = batch * seq * hidden * 4.0;
     let boundary_kib = boundary_bytes / 1024.0;
     let transfer_ms = (boundary_bytes / (bw * 1_000_000_000.0)) * 1000.0;
@@ -613,6 +694,16 @@ fn apply_plan_to_training_studio(state: &mut UiState) {
         SplitMode::Layer => "layer".into(),
         SplitMode::Row => "row".into(),
     };
+    if let Some(split_layer) = plan.planned_layer_split() {
+        state.training.stage_split_layer = split_layer.to_string();
+    }
+    if let Some(fractions) = plan.planned_tensor_split() {
+        state.training.tensor_split = fractions
+            .iter()
+            .map(|f| format!("{:.2}", f))
+            .collect::<Vec<_>>()
+            .join(",");
+    }
     state.training.model_size = "custom".into();
     state.training.layers = state.planner_layers.clone();
     state.training.d_model = state.planner_hidden.clone();
