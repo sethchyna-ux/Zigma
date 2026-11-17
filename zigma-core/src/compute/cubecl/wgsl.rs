@@ -30,6 +30,8 @@ struct Emitter<'a> {
     locals: BTreeMap<usize, ElemType>,
     defined: HashSet<usize>,
     bindings: BTreeMap<usize, &'a KernelArg>,
+    in_branch: usize,
+    has_divergent_return: bool,
 }
 impl Emitter<'_> {
     fn error(&self, message: impl Into<String>) -> CompileError {
@@ -214,12 +216,14 @@ impl Emitter<'_> {
                 let c = self.value(condition)?;
                 let before = self.defined.clone();
                 writeln!(self.source, "if ({c}) {{").unwrap();
+                self.in_branch += 1;
                 self.scope(then_scope, depth + 1)?;
                 self.defined = before.clone();
                 if let Some(s) = else_scope {
                     self.source.push_str("} else {\n");
                     self.scope(s, depth + 1)?;
                 }
+                self.in_branch -= 1;
                 self.source.push_str("}\n");
                 self.defined = before;
             }
@@ -242,10 +246,16 @@ impl Emitter<'_> {
                 self.source.push_str("}\n");
                 self.defined = before;
             }
-            Instruction::Barrier(BarrierKind::WorkgroupSync) if depth == 0 => {
+            Instruction::Barrier(BarrierKind::WorkgroupSync)
+                if self.in_branch == 0 && !self.has_divergent_return =>
+            {
                 self.source.push_str("workgroupBarrier();\n")
             }
             Instruction::Return if depth == 0 => self.source.push_str("return;\n"),
+            Instruction::Return if self.in_branch > 0 => {
+                self.has_divergent_return = true;
+                self.source.push_str("return;\n")
+            }
             _ => return Err(self.error("unsupported operation")),
         }
         Ok(())
@@ -259,6 +269,8 @@ pub fn compile(ir: &KernelIR) -> Result<CompiledWgsl> {
         locals: BTreeMap::new(),
         defined: HashSet::new(),
         bindings: BTreeMap::new(),
+        in_branch: 0,
+        has_divergent_return: false,
     };
     if ir.local_workgroup_size.contains(&0) {
         return Err(e.error("zero workgroup dimension"));

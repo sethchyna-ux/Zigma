@@ -2248,7 +2248,7 @@ fn run_generation(launch: GenerationLaunch, tx: mpsc::Sender<UiEvent>) {
         let gpu_opt = match pollster::block_on(WgpuEngine::new()) {
             Ok(mut engine) => {
                 engine.custom_kernels = launch.custom;
-                engine.compare_kernels = launch.custom;
+                engine.compare_kernels = false;
                 Some(engine)
             }
             Err(err) => {

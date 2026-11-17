@@ -29,53 +29,105 @@ pub fn fma_ir() -> KernelIR {
     b.build()
 }
 pub fn gemm_ir() -> KernelIR {
-    gemm_ir_tiled(8, 8)
+    gemm_ir_tiled(16, 16)
 }
 
 pub fn gemm_ir_tiled(tile_m: u32, tile_n: u32) -> KernelIR {
     let mut b = KernelBuilder::new("gemm");
-    let tm = tile_m.max(1);
-    let tn = tile_n.max(1);
-    b.set_local_size(tn, tm, 1);
+    let tile = tile_m.max(tile_n).max(1);
+    b.set_local_size(tile, tile, 1);
+
     let a = b.input_tensor("a", ElemType::F32, VectorWidth::Scalar);
     let w = b.input_tensor("b", ElemType::F32, VectorWidth::Scalar);
     let dims = b.input_tensor("dims", ElemType::U32, VectorWidth::Scalar);
     let out = b.output_tensor("c", ElemType::F32, VectorWidth::Scalar);
 
     // Allocate on-chip workgroup tile memory (shared bytes > 0)
-    let tile_elems = (tm * tn) as usize;
-    let _tile_a = b.shared_memory("tile_a", ElemType::F32, tile_elems);
-    let _tile_b = b.shared_memory("tile_b", ElemType::F32, tile_elems);
+    let tile_elems = (tile * tile) as usize;
+    let tile_a = b.shared_memory("tile_a", ElemType::F32, tile_elems);
+    let tile_b = b.shared_memory("tile_b", ElemType::F32, tile_elems);
 
     let m = dim(&mut b, &dims, 0);
-    let k = dim(&mut b, &dims, 1);
+    let k_dim = dim(&mut b, &dims, 1);
     let n = dim(&mut b, &dims, 2);
+
     let col = b.builtin(BuiltinVariable::GlobalInvocationId(Axis::X));
     let row = b.builtin(BuiltinVariable::GlobalInvocationId(Axis::Y));
-    let validrow = b.binary_op(BinaryOperator::LessThan, &row, &m);
-    conditional(&mut b, &validrow, |b| {
-        let validcol = b.binary_op(BinaryOperator::LessThan, &col, &n);
-        conditional(b, &validcol, |b| {
-            let zero = b.constant_f32(0.0);
-            let acc = b.local_variable(ElemType::F32, VectorWidth::Scalar);
-            b.assign(&acc, &zero);
-            let start = b.constant_u32(0);
-            let i = b.local_variable(ElemType::U32, VectorWidth::Scalar);
-            b.loop_range(&i, &start, &k, 1, |b| {
-                let r = b.mul(&row, &k);
-                let ai = b.add(&r, &i);
-                let r = b.mul(&i, &n);
-                let bi = b.add(&r, &col);
-                let av = b.load_global(&a, &ai);
-                let bv = b.load_global(&w, &bi);
-                let sum = b.fma(&av, &bv, &acc);
-                b.assign(&acc, &sum);
+    let lid_x = b.builtin(BuiltinVariable::LocalInvocationId(Axis::X));
+    let lid_y = b.builtin(BuiltinVariable::LocalInvocationId(Axis::Y));
+
+    let tile_u = b.constant_u32(tile);
+    let tile_minus_1 = b.constant_u32(tile - 1);
+    let zero_u = b.constant_u32(0);
+    let zero_f = b.constant_f32(0.0);
+
+    let local_row_base = b.mul(&lid_y, &tile_u);
+    let local_idx = b.add(&local_row_base, &lid_x);
+
+    let acc = b.local_variable(ElemType::F32, VectorWidth::Scalar);
+    b.assign(&acc, &zero_f);
+
+    let k_padded = b.add(&k_dim, &tile_minus_1);
+    let num_tiles = b.div(&k_padded, &tile_u);
+
+    let t = b.local_variable(ElemType::U32, VectorWidth::Scalar);
+    b.loop_range(&t, &zero_u, &num_tiles, 1, |b| {
+        let t_offset = b.mul(&t, &tile_u);
+        let a_col = b.add(&t_offset, &lid_x);
+        let b_row = b.add(&t_offset, &lid_y);
+
+        // Zero-pad shared memory tiles before guarded global reads
+        b.store_shared(&tile_a, &local_idx, &zero_f);
+        b.store_shared(&tile_b, &local_idx, &zero_f);
+
+        let valid_row = b.binary_op(BinaryOperator::LessThan, &row, &m);
+        let valid_a_col = b.binary_op(BinaryOperator::LessThan, &a_col, &k_dim);
+        conditional(b, &valid_row, |b| {
+            conditional(b, &valid_a_col, |b| {
+                let a_row_offset = b.mul(&row, &k_dim);
+                let a_idx = b.add(&a_row_offset, &a_col);
+                let av = b.load_global(&a, &a_idx);
+                b.store_shared(&tile_a, &local_idx, &av);
             });
-            let r = b.mul(&row, &n);
-            let ci = b.add(&r, &col);
+        });
+
+        let valid_b_row = b.binary_op(BinaryOperator::LessThan, &b_row, &k_dim);
+        let valid_col = b.binary_op(BinaryOperator::LessThan, &col, &n);
+        conditional(b, &valid_b_row, |b| {
+            conditional(b, &valid_col, |b| {
+                let b_row_offset = b.mul(&b_row, &n);
+                let b_idx = b.add(&b_row_offset, &col);
+                let bv = b.load_global(&w, &b_idx);
+                b.store_shared(&tile_b, &local_idx, &bv);
+            });
+        });
+
+        b.sync_workgroup();
+
+        let k_inner = b.local_variable(ElemType::U32, VectorWidth::Scalar);
+        b.loop_range(&k_inner, &zero_u, &tile_u, 1, |b| {
+            let s4_idx = b.add(&local_row_base, &k_inner);
+            let k_row = b.mul(&k_inner, &tile_u);
+            let s5_idx = b.add(&k_row, &lid_x);
+            let av = b.load_shared(&tile_a, &s4_idx);
+            let bv = b.load_shared(&tile_b, &s5_idx);
+            let sum = b.fma(&av, &bv, &acc);
+            b.assign(&acc, &sum);
+        });
+
+        b.sync_workgroup();
+    });
+
+    let valid_row = b.binary_op(BinaryOperator::LessThan, &row, &m);
+    let valid_col = b.binary_op(BinaryOperator::LessThan, &col, &n);
+    conditional(&mut b, &valid_row, |b| {
+        conditional(b, &valid_col, |b| {
+            let out_row = b.mul(&row, &n);
+            let ci = b.add(&out_row, &col);
             b.store_global(&out, &ci, &acc);
         });
     });
+
     b.build()
 }
 
@@ -219,7 +271,7 @@ pub async fn gemm(
     k: usize,
     n: usize,
 ) -> wgsl::Result<Vec<f32>> {
-    gemm_tiled(engine, a, b, m, k, n, 8, 8).await
+    gemm_tiled(engine, a, b, m, k, n, 16, 16).await
 }
 
 pub async fn gemm_tiled(

@@ -40,6 +40,8 @@ pub struct WgpuEngine {
     pub adapter_info: GpuAdapterSummary,
     pub(crate) custom_pipelines:
         std::sync::Mutex<std::collections::HashMap<String, Arc<wgpu::ComputePipeline>>>,
+    pub(crate) weight_buffers:
+        std::sync::Mutex<std::collections::HashMap<(usize, usize), Arc<wgpu::Buffer>>>,
     pub custom_kernels: bool,
     pub compare_kernels: bool,
     gemm_pipeline: wgpu::ComputePipeline,
@@ -148,6 +150,7 @@ impl WgpuEngine {
 
         Ok(Self {
             custom_pipelines: Default::default(),
+            weight_buffers: Default::default(),
             custom_kernels: false,
             compare_kernels: false,
             instance,
@@ -158,6 +161,30 @@ impl WgpuEngine {
             gemm_pipeline,
             rmsnorm_pipeline,
         })
+    }
+
+    pub(crate) fn get_or_upload_weight_buffer(&self, b: &[f32]) -> Arc<wgpu::Buffer> {
+        let key = (b.as_ptr() as usize, b.len());
+        if let Ok(guard) = self.weight_buffers.lock() {
+            if let Some(buf) = guard.get(&key) {
+                return Arc::clone(buf);
+            }
+        }
+        let buf = Arc::new(
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Cached Matrix B Weight Buffer"),
+                    contents: bytemuck::cast_slice(b),
+                    usage: wgpu::BufferUsages::STORAGE,
+                }),
+        );
+        if let Ok(mut guard) = self.weight_buffers.lock() {
+            if guard.len() >= 256 {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&buf));
+        }
+        buf
     }
 
     /// Executes GEMM matrix multiplication: C = A * B on the GPU.
@@ -223,13 +250,7 @@ impl WgpuEngine {
                 usage: wgpu::BufferUsages::STORAGE,
             });
 
-        let buf_b = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Matrix B Buffer"),
-                contents: bytemuck::cast_slice(b),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
+        let buf_b = self.get_or_upload_weight_buffer(b);
 
         let buf_c = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Matrix C Buffer"),

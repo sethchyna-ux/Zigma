@@ -972,7 +972,7 @@ impl TransformerBlock {
             let head_offset = h * self.attn.head_dim;
             let q_head = &q[head_offset..head_offset + self.attn.head_dim];
 
-            if gpu.custom_kernels {
+            if gpu.custom_kernels && gpu.compare_kernels {
                 let mut k_head = Vec::with_capacity(cached_len * self.attn.head_dim);
                 let mut v_head = Vec::with_capacity(cached_len * self.attn.head_dim);
                 for j in 0..cached_len {
