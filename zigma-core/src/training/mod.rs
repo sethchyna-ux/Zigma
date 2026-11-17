@@ -12,8 +12,8 @@ pub mod trainer;
 pub use checkpoint::{CheckpointManager, TrainingCheckpoint};
 pub use dataset::{
     file_identity, BinValidationStats, BinaryTokenStream, DatasetFormat, DatasetManager,
-    DatasetMetadata, ExtractStats, FileTokenStream, SplitStats, SyntheticTokenDataset,
-    TokenStream, TokenizeStats,
+    DatasetMetadata, ExtractStats, FileTokenStream, ParagraphSplitStats, SplitStats,
+    SyntheticTokenDataset, TokenStream, TokenizeStats,
 };
 pub use distributed::{
     pack_f32_to_bf16_bytes, unpack_bf16_bytes_to_f32, DistributedCoordinatorClient,

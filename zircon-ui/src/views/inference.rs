@@ -61,15 +61,44 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         }
 
         ui.separator();
+        ui.label(RichText::new("Kernel Backend:").strong());
+        egui::ComboBox::from_id_salt("inference-kernel-backend")
+            .selected_text(match state.inference_kernel_backend.as_str() {
+                "standard" => "⚙ Burn WGPU Standard",
+                _ => "⚡ Custom WGSL (Tiled + M=1 GEMV)",
+            })
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_value(
+                        &mut state.inference_kernel_backend,
+                        "custom".into(),
+                        "⚡ Custom WGSL (Tiled + M=1 GEMV Decode)",
+                    )
+                    .clicked()
+                {
+                    state.inference_custom = true;
+                }
+                if ui
+                    .selectable_value(
+                        &mut state.inference_kernel_backend,
+                        "standard".into(),
+                        "⚙ Burn WGPU Standard",
+                    )
+                    .clicked()
+                {
+                    state.inference_custom = false;
+                }
+            });
+
         let cb = ui.checkbox(
-            &mut state.inference_custom,
-            "Custom WGSL + CPU GEMM comparison",
+            &mut state.inference_compare_kernels,
+            "Verify with CPU reference GEMM",
         );
         cb.on_hover_text(
             "Runs both GPU WGSL kernels and single-threaded CPU reference GEMM to compare numerical accuracy.\n\
             WARNING: High CPU verification overhead (~500+ ms/tok). Keep UNCHECKED for native GPU speed.",
         );
-        if state.inference_custom {
+        if state.inference_compare_kernels {
             ui.colored_label(
                 egui::Color32::from_rgb(240, 160, 60),
                 "⚠ CPU verification (slow)",
@@ -87,6 +116,18 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         ui.separator();
         ui.label("Seed");
         drag_num(ui, &mut state.inference_seed, 0..=u64::MAX, 1.0, None, None);
+
+        ui.separator();
+        ui.label("GEMM tile");
+        egui::ComboBox::from_id_salt("inference-kernel-tile")
+            .selected_text(format!(
+                "{}x{}",
+                state.inference_kernel_tile, state.inference_kernel_tile
+            ))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.inference_kernel_tile, "16".into(), "16 x 16 (Default)");
+                ui.selectable_value(&mut state.inference_kernel_tile, "32".into(), "32 x 32");
+            });
 
         ui.separator();
         ui.label("Attention tile");
@@ -183,7 +224,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     },
                     prompt: state.inference_prompt.clone(),
                     tokens,
-                    custom: state.inference_custom,
+                    custom: state.inference_kernel_backend == "custom" || state.inference_custom,
+                    compare_kernels: state.inference_compare_kernels,
+                    kernel_tile: state.inference_kernel_tile.parse().unwrap_or(16),
                     attention_tile: state
                         .inference_attention_tile
                         .parse()
@@ -344,7 +387,94 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             state.probe_in_flight = true;
             bridge.send(BridgeCommand::RunKernelProbe);
         }
+        ui.checkbox(
+            &mut state.inference_show_shader_viewer,
+            "👁 View Generated WGSL Shaders",
+        );
     });
+
+    if state.inference_show_shader_viewer {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            let shader_code = match state.inference_selected_shader.as_str() {
+                "gemv_decode_64" => {
+                    let ir = zigma_core::compute::cubecl::portable_kernels::gemv_ir();
+                    zigma_core::compute::cubecl::wgsl::compile(&ir)
+                        .map(|c| c.source().to_string())
+                        .unwrap_or_else(|e| format!("Compilation error: {e}"))
+                }
+                "gemm_tiled_16" => {
+                    let (src, _) = zigma_core::compute::cubecl::portable_kernels::build_tiled_gemm_wgsl(16);
+                    src
+                }
+                "gemm_tiled_32" => {
+                    let (src, _) = zigma_core::compute::cubecl::portable_kernels::build_tiled_gemm_wgsl(32);
+                    src
+                }
+                "reduction" => {
+                    let ir = zigma_core::compute::cubecl::portable_kernels::reduction_ir();
+                    zigma_core::compute::cubecl::wgsl::compile(&ir)
+                        .map(|c| c.source().to_string())
+                        .unwrap_or_else(|e| format!("Compilation error: {e}"))
+                }
+                _ => {
+                    let ir = zigma_core::compute::cubecl::portable_kernels::fma_ir();
+                    zigma_core::compute::cubecl::wgsl::compile(&ir)
+                        .map(|c| c.source().to_string())
+                        .unwrap_or_else(|e| format!("Compilation error: {e}"))
+                }
+            };
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Shader Kernel:").strong());
+                egui::ComboBox::from_id_salt("inference-shader-select")
+                    .selected_text(match state.inference_selected_shader.as_str() {
+                        "gemv_decode_64" => "gemv_decode_64 (M=1 Autoregressive Decode)",
+                        "gemm_tiled_16" => "gemm_tiled_16x16 (Shared Memory Tiled)",
+                        "gemm_tiled_32" => "gemm_tiled_32x32 (Shared Memory Tiled)",
+                        "reduction" => "reduction_tree (Parallel Tree Sum)",
+                        _ => "fma_scalar (Elementwise FMA)",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.inference_selected_shader,
+                            "gemv_decode_64".into(),
+                            "gemv_decode_64 (M=1 Autoregressive Decode)",
+                        );
+                        ui.selectable_value(
+                            &mut state.inference_selected_shader,
+                            "gemm_tiled_16".into(),
+                            "gemm_tiled_16x16 (Shared Memory Tiled)",
+                        );
+                        ui.selectable_value(
+                            &mut state.inference_selected_shader,
+                            "gemm_tiled_32".into(),
+                            "gemm_tiled_32x32 (Shared Memory Tiled)",
+                        );
+                        ui.selectable_value(
+                            &mut state.inference_selected_shader,
+                            "reduction".into(),
+                            "reduction_tree (Parallel Tree Sum)",
+                        );
+                        ui.selectable_value(
+                            &mut state.inference_selected_shader,
+                            "fma".into(),
+                            "fma_scalar (Elementwise FMA)",
+                        );
+                    });
+
+                if ui.small_button("📋 Copy WGSL").clicked() {
+                    ui.ctx().copy_text(shader_code.clone());
+                }
+            });
+
+            egui::ScrollArea::vertical()
+                .id_salt("wgsl-shader-viewer-scroll")
+                .max_height(200.0)
+                .show(ui, |ui| {
+                    ui.monospace(&shader_code);
+                });
+        });
+    }
     if state.inference_kernel_report != "No kernel parity run yet" {
         egui::ScrollArea::vertical()
             .id_salt("kernel-report-scroll")

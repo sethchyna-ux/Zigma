@@ -64,6 +64,8 @@ pub struct GenerationLaunch {
     pub prompt: String,
     pub tokens: usize,
     pub custom: bool,
+    pub compare_kernels: bool,
+    pub kernel_tile: u32,
     pub attention_tile: u32,
     pub temperature: f32,
     pub top_k: usize,
@@ -106,6 +108,7 @@ pub struct PlanLaunch {
     pub lora_alpha: f32,
     pub lora_targets: String,
     pub lora_mode: String,
+    pub stage_split_layer: Option<usize>,
     pub tensor_split: Option<Vec<f64>>,
     pub output: Option<PathBuf>,
 }
@@ -172,6 +175,11 @@ pub enum BridgeCommand {
         val_output: PathBuf,
         val_fraction: f64,
     },
+    SplitParagraphs {
+        input: PathBuf,
+        destination: PathBuf,
+        val_fraction: f64,
+    },
     ExtractJsonl {
         input: PathBuf,
         output: PathBuf,
@@ -180,6 +188,12 @@ pub enum BridgeCommand {
         path: PathBuf,
         vocab_size: usize,
     },
+    RunTerminalCommand {
+        command: String,
+        cwd: PathBuf,
+    },
+    SendTerminalInput(String),
+    InterruptTerminalProcess,
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +218,14 @@ pub enum UiEvent {
     },
     DatasetOperationFinished(String),
     DatasetOperationError(String),
+    TerminalOutput {
+        text: String,
+        is_stderr: bool,
+    },
+    TerminalProcessFinished {
+        exit_code: Option<i32>,
+    },
+    TerminalCwdChanged(PathBuf),
     Fingerprint(String),
     TrainingLine(String),
     TrainingFinished(String),
@@ -221,9 +243,15 @@ pub enum UiEvent {
     Error(String),
 }
 
+pub struct TerminalChildProcess {
+    child: Child,
+    stdin: Option<std::process::ChildStdin>,
+}
+
 struct BridgeContext {
     tx: mpsc::Sender<UiEvent>,
     child_slot: Arc<Mutex<Option<Child>>>,
+    terminal_slot: Arc<Mutex<Option<TerminalChildProcess>>>,
     attached_slot: Arc<Mutex<Option<AttachedProcess>>>,
     checkpoint_watch: Arc<Mutex<(PathBuf, bool, u64)>>,
 }
@@ -238,6 +266,7 @@ impl Bridge {
         let (commands, command_rx) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
         let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let terminal_proc: Arc<Mutex<Option<TerminalChildProcess>>> = Arc::new(Mutex::new(None));
         let attached: Arc<Mutex<Option<AttachedProcess>>> = Arc::new(Mutex::new(None));
         let checkpoint_watch = Arc::new(Mutex::new((PathBuf::from("./checkpoints"), true, 0u64)));
 
@@ -252,15 +281,20 @@ impl Bridge {
         }
 
         let cmd_tx = event_tx.clone();
+        let child_clone = Arc::clone(&child);
+        let term_clone = Arc::clone(&terminal_proc);
+        let attached_clone = Arc::clone(&attached);
+        let watch_clone = Arc::clone(&checkpoint_watch);
         if let Err(err) = thread::Builder::new()
             .name("zircon-bridge".into())
             .spawn(move || {
                 while let Ok(command) = command_rx.recv() {
                     let ctx = BridgeContext {
                         tx: cmd_tx.clone(),
-                        child_slot: Arc::clone(&child),
-                        attached_slot: Arc::clone(&attached),
-                        checkpoint_watch: Arc::clone(&checkpoint_watch),
+                        child_slot: Arc::clone(&child_clone),
+                        terminal_slot: Arc::clone(&term_clone),
+                        attached_slot: Arc::clone(&attached_clone),
+                        checkpoint_watch: Arc::clone(&watch_clone),
                     };
                     thread::spawn(move || handle_command(command, ctx));
                 }
@@ -669,6 +703,35 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
                 }
             }
         }
+        BridgeCommand::SplitParagraphs {
+            input,
+            destination,
+            val_fraction,
+        } => {
+            match zigma_core::training::dataset::DatasetManager::split_corpus_paragraphs(
+                &input,
+                &destination,
+                val_fraction,
+            ) {
+                Ok(stats) => {
+                    let msg = format!(
+                        "Paragraph split complete: {} unique paragraphs ({} duplicates deduped). Train: {} paragraphs ({:.1} KB), Val: {} paragraphs ({:.1} KB) -> manifest.json",
+                        stats.unique_paragraphs,
+                        stats.duplicate_paragraphs,
+                        stats.train_paragraphs,
+                        stats.train_bytes as f64 / 1024.0,
+                        stats.val_paragraphs,
+                        stats.val_bytes as f64 / 1024.0
+                    );
+                    let _ = tx.send(UiEvent::DatasetOperationFinished(msg));
+                    let datasets = zigma_core::training::dataset::DatasetManager::scan_directory(&destination);
+                    let _ = tx.send(UiEvent::Datasets(datasets));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiEvent::DatasetOperationError(format!("Paragraph split failed: {err}")));
+                }
+            }
+        }
         BridgeCommand::ExtractJsonl { input, output } => {
             match zigma_core::training::dataset::DatasetManager::extract_jsonl_to_text(
                 &input,
@@ -711,6 +774,188 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
                     let _ = tx.send(UiEvent::DatasetOperationError(format!("Validation read error: {err}")));
                 }
             }
+        }
+        BridgeCommand::RunTerminalCommand { command, cwd } => {
+            run_terminal_command(command, cwd, tx, ctx.terminal_slot);
+        }
+        BridgeCommand::SendTerminalInput(input) => {
+            if let Ok(mut slot) = ctx.terminal_slot.lock() {
+                if let Some(proc) = slot.as_mut() {
+                    if let Some(stdin) = proc.stdin.as_mut() {
+                        use std::io::Write;
+                        let _ = stdin.write_all(input.as_bytes());
+                        let _ = stdin.flush();
+                    }
+                }
+            }
+        }
+        BridgeCommand::InterruptTerminalProcess => {
+            if let Ok(mut slot) = ctx.terminal_slot.lock() {
+                if let Some(proc) = slot.as_mut() {
+                    #[cfg(unix)]
+                    unsafe {
+                        let _ = libc::kill(proc.child.id() as libc::pid_t, libc::SIGINT);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = proc.child.kill();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_terminal_command(
+    command_str: String,
+    cwd: PathBuf,
+    tx: mpsc::Sender<UiEvent>,
+    terminal_slot: Arc<Mutex<Option<TerminalChildProcess>>>,
+) {
+    let trimmed = command_str.trim();
+    if trimmed.is_empty() {
+        let _ = tx.send(UiEvent::TerminalProcessFinished { exit_code: Some(0) });
+        return;
+    }
+
+    // Built-in cd command handling
+    if trimmed.starts_with("cd ") || trimmed == "cd" {
+        let target = if trimmed == "cd" {
+            std::env::var("HOME").unwrap_or_else(|_| ".".into())
+        } else {
+            trimmed[3..].trim().to_string()
+        };
+        let target_clean = target.trim_matches(|c| c == '\'' || c == '"');
+        let new_path = if target_clean.starts_with('/') {
+            PathBuf::from(target_clean)
+        } else if target_clean == "~" || target_clean.starts_with("~/") {
+            if let Ok(home) = std::env::var("HOME") {
+                if target_clean == "~" {
+                    PathBuf::from(home)
+                } else {
+                    PathBuf::from(home).join(&target_clean[2..])
+                }
+            } else {
+                PathBuf::from(target_clean)
+            }
+        } else {
+            cwd.join(target_clean)
+        };
+
+        if new_path.is_dir() {
+            let canonical = new_path.canonicalize().unwrap_or(new_path);
+            let _ = tx.send(UiEvent::TerminalOutput {
+                text: format!("Changed directory to {}", canonical.display()),
+                is_stderr: false,
+            });
+            let _ = tx.send(UiEvent::TerminalCwdChanged(canonical));
+            let _ = tx.send(UiEvent::TerminalProcessFinished { exit_code: Some(0) });
+        } else {
+            let _ = tx.send(UiEvent::TerminalOutput {
+                text: format!("cd: no such file or directory: {}", target_clean),
+                is_stderr: true,
+            });
+            let _ = tx.send(UiEvent::TerminalProcessFinished { exit_code: Some(1) });
+        }
+        return;
+    }
+
+    let (shell, arg) = if cfg!(windows) {
+        ("cmd.exe", "/C")
+    } else {
+        let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        (sh.leak() as &str, "-c")
+    };
+
+    let mut cmd = Command::new(shell);
+    cmd.arg(arg)
+        .arg(&command_str)
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let stdin = child.stdin.take();
+
+            if let Ok(mut slot) = terminal_slot.lock() {
+                *slot = Some(TerminalChildProcess { child, stdin });
+            }
+
+            let tx_out = tx.clone();
+            if let Some(stdout) = stdout {
+                thread::Builder::new()
+                    .name("term-stdout".into())
+                    .spawn(move || {
+                        let reader = BufReader::new(stdout);
+                        for line in reader.lines().map_while(Result::ok) {
+                            let _ = tx_out.send(UiEvent::TerminalOutput {
+                                text: line,
+                                is_stderr: false,
+                            });
+                        }
+                    })
+                    .ok();
+            }
+
+            let tx_err = tx.clone();
+            if let Some(stderr) = stderr {
+                thread::Builder::new()
+                    .name("term-stderr".into())
+                    .spawn(move || {
+                        let reader = BufReader::new(stderr);
+                        for line in reader.lines().map_while(Result::ok) {
+                            let _ = tx_err.send(UiEvent::TerminalOutput {
+                                text: line,
+                                is_stderr: true,
+                            });
+                        }
+                    })
+                    .ok();
+            }
+
+            let slot_clone = Arc::clone(&terminal_slot);
+            thread::Builder::new()
+                .name("term-wait".into())
+                .spawn(move || {
+                    let mut exit_code = None;
+                    loop {
+                        thread::sleep(std::time::Duration::from_millis(50));
+                        let mut is_done = false;
+                        if let Ok(mut slot) = slot_clone.lock() {
+                            if let Some(proc) = slot.as_mut() {
+                                match proc.child.try_wait() {
+                                    Ok(Some(status)) => {
+                                        exit_code = status.code();
+                                        is_done = true;
+                                    }
+                                    Ok(None) => {}
+                                    Err(_) => {
+                                        is_done = true;
+                                    }
+                                }
+                            } else {
+                                is_done = true;
+                            }
+                            if is_done {
+                                *slot = None;
+                                break;
+                            }
+                        }
+                    }
+                    let _ = tx.send(UiEvent::TerminalProcessFinished { exit_code });
+                })
+                .ok();
+        }
+        Err(err) => {
+            let _ = tx.send(UiEvent::TerminalOutput {
+                text: format!("Failed to spawn process: {err}"),
+                is_stderr: true,
+            });
+            let _ = tx.send(UiEvent::TerminalProcessFinished { exit_code: Some(127) });
         }
     }
 }
@@ -1150,6 +1395,16 @@ fn run_planner(req: PlanLaunch, tx: mpsc::Sender<UiEvent>) {
     ) {
         Ok(plan) => {
             let mut report = plan.to_string();
+            if let Some(split_layer) = req.stage_split_layer {
+                if req.split_mode == SplitMode::Layer {
+                    report.push_str(&format!(
+                        "\nCustom Stage Split Layer Override: L0..L{} (Coordinator) ⇄ L{}..L{} (Worker)",
+                        split_layer.saturating_sub(1),
+                        split_layer,
+                        req.layers.saturating_sub(1)
+                    ));
+                }
+            }
             if let Some(path) = req.output {
                 match serde_json::to_vec_pretty(&plan)
                     .map_err(|error| error.to_string())
@@ -2398,7 +2653,7 @@ fn run_generation(launch: GenerationLaunch, tx: mpsc::Sender<UiEvent>) {
         let gpu_opt = match pollster::block_on(WgpuEngine::new()) {
             Ok(mut engine) => {
                 engine.custom_kernels = launch.custom;
-                engine.compare_kernels = false;
+                engine.compare_kernels = launch.compare_kernels;
                 Some(engine)
             }
             Err(err) => {
@@ -2410,15 +2665,25 @@ fn run_generation(launch: GenerationLaunch, tx: mpsc::Sender<UiEvent>) {
         };
 
         let _ = tx.send(UiEvent::Generation(format!(
-            "=== Generation ({}, tile {}x{}, seed {}) ===\n{}",
+            "=== Generation ({}, GEMM tile {}x{}, Attn tile {}x{}, seed {}) ===\n{}",
             gpu_opt
                 .as_ref()
                 .map(|g| format!(
                     "{} ({})",
                     g.adapter_info.name,
-                    if launch.custom { "custom WGSL" } else { "WGPU" }
+                    if launch.custom {
+                        if launch.compare_kernels {
+                            "custom WGSL + CPU GEMM parity check"
+                        } else {
+                            "custom WGSL (pure GPU)"
+                        }
+                    } else {
+                        "WGPU"
+                    }
                 ))
                 .unwrap_or_else(|| "CPU SIMD KV-cache".into()),
+            launch.kernel_tile,
+            launch.kernel_tile,
             launch.attention_tile,
             launch.attention_tile,
             launch.seed,

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use sha2::{Digest, Sha256};
 use crate::training::tokenizer::Tokenizer;
 
 /// Seekable, cursor-tracked token dataset stream.
@@ -320,6 +321,19 @@ pub struct SplitStats {
     pub val_records: usize,
     pub train_bytes: u64,
     pub val_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParagraphSplitStats {
+    pub source_sha256: String,
+    pub total_paragraphs_seen: usize,
+    pub unique_paragraphs: usize,
+    pub duplicate_paragraphs: usize,
+    pub train_paragraphs: usize,
+    pub val_paragraphs: usize,
+    pub train_bytes: usize,
+    pub val_bytes: usize,
+    pub manifest_path: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -651,6 +665,116 @@ impl DatasetManager {
         })
     }
 
+    /// Creates disjoint, content-hashed paragraph splits with deduplication and manifest.json.
+    /// Replicates the deterministic SHA-256 paragraph hash partitioning from prepare_splits.
+    pub fn split_corpus_paragraphs<P1: AsRef<Path>, P2: AsRef<Path>>(
+        source: P1,
+        destination_dir: P2,
+        val_ratio: f64,
+    ) -> Result<ParagraphSplitStats, std::io::Error> {
+        let source_path = source.as_ref();
+        let dest = destination_dir.as_ref();
+        let raw_bytes = std::fs::read(source_path)?;
+        let mut hasher = Sha256::new();
+        hasher.update(&raw_bytes);
+        let source_sha256 = format!("{:x}", hasher.finalize());
+
+        let text = std::str::from_utf8(&raw_bytes).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("UTF-8 decode error: {e}"))
+        })?;
+
+        let mut train: Vec<&str> = Vec::new();
+        let mut validation: Vec<&str> = Vec::new();
+        let mut seen: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+        let mut total_seen = 0usize;
+
+        let val_ratio = val_ratio.clamp(0.01, 0.50);
+        let val_threshold = (val_ratio * 100.0) as u32;
+
+        for paragraph in text.split("\n\n") {
+            let p_trim = paragraph.trim();
+            if p_trim.is_empty() {
+                continue;
+            }
+            total_seen += 1;
+
+            let mut p_hasher = Sha256::new();
+            p_hasher.update(p_trim.as_bytes());
+            let digest: [u8; 32] = p_hasher.finalize().into();
+
+            if !seen.insert(digest) {
+                continue;
+            }
+
+            let prefix_val = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+            if prefix_val % 100 < val_threshold {
+                validation.push(p_trim);
+            } else {
+                train.push(p_trim);
+            }
+        }
+
+        if train.is_empty() || validation.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Corpus needs enough distinct paragraphs for both train and validation splits",
+            ));
+        }
+
+        std::fs::create_dir_all(dest)?;
+
+        let mut train_data = train.join("\n\n");
+        train_data.push('\n');
+        let train_bytes = train_data.len();
+        std::fs::write(dest.join("train.txt"), train_data.as_bytes())?;
+
+        let mut val_data = validation.join("\n\n");
+        val_data.push('\n');
+        let val_bytes = val_data.len();
+        std::fs::write(dest.join("validation.txt"), val_data.as_bytes())?;
+
+        let mut train_hasher = Sha256::new();
+        train_hasher.update(train_data.as_bytes());
+        let train_sha256 = format!("{:x}", train_hasher.finalize());
+
+        let mut val_hasher = Sha256::new();
+        val_hasher.update(val_data.as_bytes());
+        let val_sha256 = format!("{:x}", val_hasher.finalize());
+
+        let manifest = serde_json::json!({
+            "source": source_path.display().to_string(),
+            "source_sha256": source_sha256,
+            "method": "sha256_paragraph_hash_dedup",
+            "splits": {
+                "train": {
+                    "bytes": train_bytes,
+                    "paragraphs": train.len(),
+                    "sha256": train_sha256
+                },
+                "validation": {
+                    "bytes": val_bytes,
+                    "paragraphs": validation.len(),
+                    "sha256": val_sha256
+                }
+            }
+        });
+
+        let manifest_path = dest.join("manifest.json");
+        std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap_or_default())?;
+
+        Ok(ParagraphSplitStats {
+            source_sha256,
+            total_paragraphs_seen: total_seen,
+            unique_paragraphs: seen.len(),
+            duplicate_paragraphs: total_seen.saturating_sub(seen.len()),
+            train_paragraphs: train.len(),
+            val_paragraphs: validation.len(),
+            train_bytes,
+            val_bytes,
+            manifest_path,
+        })
+    }
+
     /// Extracts clean training text from a JSONL corpus (e.g. instruction/response, chat, prompt/chosen).
     pub fn extract_jsonl_to_text<P1: AsRef<Path>, P2: AsRef<Path>>(
         jsonl_path: P1,
@@ -916,6 +1040,20 @@ mod tests {
             .expect("Split corpus");
         assert!(split_stats.train_records > 0);
         assert_eq!(split_stats.train_records + split_stats.val_records, 5);
+
+        // Test split_corpus_paragraphs (content-hashed deduplication and manifest)
+        let paragraph_dest = temp_dir.join("splits_out");
+        let para_text = "First paragraph here.\n\nSecond paragraph here.\n\nFirst paragraph here.\n\nThird paragraph.\n\nFourth paragraph.\n";
+        let para_src = temp_dir.join("para_corpus.txt");
+        std::fs::write(&para_src, para_text).expect("Write para corpus");
+        let para_stats = DatasetManager::split_corpus_paragraphs(&para_src, &paragraph_dest, 0.20)
+            .expect("Split paragraphs");
+        assert_eq!(para_stats.total_paragraphs_seen, 5);
+        assert_eq!(para_stats.unique_paragraphs, 4);
+        assert_eq!(para_stats.duplicate_paragraphs, 1);
+        assert!(paragraph_dest.join("train.txt").exists());
+        assert!(paragraph_dest.join("validation.txt").exists());
+        assert!(paragraph_dest.join("manifest.json").exists());
 
         // Test JSONL extraction
         std::fs::write(&jsonl_path, "{\"instruction\": \"What is Zigma?\", \"output\": \"An autonomous ML system.\"}\n{\"text\": \"Pure raw text line in jsonl.\"}\n").expect("Write jsonl");

@@ -478,53 +478,127 @@ fn draw_tokenize_tab(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge, da
 fn draw_split_tab(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge, dataset: &DatasetMetadata) {
     ui.add_space(6.0);
     ui.label(RichText::new("Deterministic Train / Validation Corpus Splitter").strong());
-    ui.label("Splits the corpus into deterministic train and validation partitions based on line/record hashes.");
+    ui.label("Splits the corpus into deterministic train and validation partitions.");
 
     ui.add_space(4.0);
-    egui::Grid::new("dataset_split_grid")
-        .num_columns(2)
-        .spacing([12.0, 6.0])
-        .show(ui, |ui| {
-            ui.label("Input File:");
-            ui.monospace(dataset.path.display().to_string());
-            ui.end_row();
+    ui.horizontal(|ui| {
+        ui.label("Split Method:");
+        ui.selectable_value(
+            &mut state.dataset_split_mode,
+            "paragraphs".into(),
+            "Paragraph Deduplication & Manifest (prepare_splits)",
+        );
+        ui.selectable_value(
+            &mut state.dataset_split_mode,
+            "lines".into(),
+            "Line-by-line Partition",
+        );
+    });
 
-            ui.label("Train Split Output:");
-            ui.add(TextEdit::singleline(&mut state.dataset_split_train_path).desired_width(320.0));
-            ui.end_row();
+    ui.add_space(4.0);
+    if state.dataset_split_mode == "paragraphs" {
+        egui::Grid::new("dataset_split_para_grid")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Input File:");
+                ui.monospace(dataset.path.display().to_string());
+                ui.end_row();
 
-            ui.label("Validation Split Output:");
-            ui.add(TextEdit::singleline(&mut state.dataset_split_val_path).desired_width(320.0));
-            ui.end_row();
+                ui.label("Destination Directory:");
+                ui.horizontal(|ui| {
+                    if state.dataset_split_dest_dir.trim().is_empty() {
+                        if let Some(parent) = dataset.path.parent() {
+                            state.dataset_split_dest_dir = parent.join("splits").display().to_string();
+                        }
+                    }
+                    ui.add(TextEdit::singleline(&mut state.dataset_split_dest_dir).desired_width(300.0));
+                    if ui.button("Browse…").clicked() {
+                        if let Some(folder) = rfd::FileDialog::new()
+                            .set_title("Choose splits destination directory")
+                            .pick_folder()
+                        {
+                            state.dataset_split_dest_dir = folder.display().to_string();
+                        }
+                    }
+                });
+                ui.end_row();
 
-            ui.label("Train Ratio:");
-            let mut ratio = state.dataset_split_ratio.trim().parse::<f32>().unwrap_or(0.95);
-            if ui.add(egui::Slider::new(&mut ratio, 0.50..=0.99).text("Train %")).changed() {
-                state.dataset_split_ratio = format!("{ratio:.2}");
-            }
-            ui.end_row();
-        });
+                ui.label("Train Ratio:");
+                let mut ratio = state.dataset_split_ratio.trim().parse::<f32>().unwrap_or(0.95);
+                if ui.add(egui::Slider::new(&mut ratio, 0.50..=0.99).text("Train %")).changed() {
+                    state.dataset_split_ratio = format!("{ratio:.2}");
+                }
+                ui.end_row();
+            });
 
-    ui.add_space(6.0);
-    let can_split = !state.dataset_busy
-        && !state.dataset_split_train_path.trim().is_empty()
-        && !state.dataset_split_val_path.trim().is_empty();
+        ui.add_space(6.0);
+        let can_split = !state.dataset_busy && !state.dataset_split_dest_dir.trim().is_empty();
+        if ui.add_enabled(can_split, egui::Button::new("✂ Execute Paragraph Split & Manifest")).clicked() {
+            let input = dataset.path.clone();
+            let destination = PathBuf::from(state.dataset_split_dest_dir.trim());
+            let ratio = state.dataset_split_ratio.trim().parse::<f64>().unwrap_or(0.95);
 
-    if ui.add_enabled(can_split, egui::Button::new("✂ Execute Split")).clicked() {
-        let input = dataset.path.clone();
-        let train_output = PathBuf::from(state.dataset_split_train_path.trim());
-        let val_output = PathBuf::from(state.dataset_split_val_path.trim());
-        let ratio = state.dataset_split_ratio.trim().parse::<f64>().unwrap_or(0.95);
+            state.dataset_busy = true;
+            state.dataset_status_msg = Some(format!(
+                "Paragraph deduplication & splitting '{}' to '{}' ({:.0}% train)...",
+                dataset.file_name,
+                destination.display(),
+                ratio * 100.0
+            ));
 
-        state.dataset_busy = true;
-        state.dataset_status_msg = Some(format!("Splitting '{}' ({:.0}% train)...", dataset.file_name, ratio * 100.0));
+            bridge.send(BridgeCommand::SplitParagraphs {
+                input,
+                destination,
+                val_fraction: 1.0 - ratio,
+            });
+        }
+    } else {
+        egui::Grid::new("dataset_split_grid")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Input File:");
+                ui.monospace(dataset.path.display().to_string());
+                ui.end_row();
 
-        bridge.send(BridgeCommand::SplitDataset {
-            input,
-            train_output,
-            val_output,
-            val_fraction: 1.0 - ratio,
-        });
+                ui.label("Train Split Output:");
+                ui.add(TextEdit::singleline(&mut state.dataset_split_train_path).desired_width(320.0));
+                ui.end_row();
+
+                ui.label("Validation Split Output:");
+                ui.add(TextEdit::singleline(&mut state.dataset_split_val_path).desired_width(320.0));
+                ui.end_row();
+
+                ui.label("Train Ratio:");
+                let mut ratio = state.dataset_split_ratio.trim().parse::<f32>().unwrap_or(0.95);
+                if ui.add(egui::Slider::new(&mut ratio, 0.50..=0.99).text("Train %")).changed() {
+                    state.dataset_split_ratio = format!("{ratio:.2}");
+                }
+                ui.end_row();
+            });
+
+        ui.add_space(6.0);
+        let can_split = !state.dataset_busy
+            && !state.dataset_split_train_path.trim().is_empty()
+            && !state.dataset_split_val_path.trim().is_empty();
+
+        if ui.add_enabled(can_split, egui::Button::new("✂ Execute Split")).clicked() {
+            let input = dataset.path.clone();
+            let train_output = PathBuf::from(state.dataset_split_train_path.trim());
+            let val_output = PathBuf::from(state.dataset_split_val_path.trim());
+            let ratio = state.dataset_split_ratio.trim().parse::<f64>().unwrap_or(0.95);
+
+            state.dataset_busy = true;
+            state.dataset_status_msg = Some(format!("Splitting '{}' ({:.0}% train)...", dataset.file_name, ratio * 100.0));
+
+            bridge.send(BridgeCommand::SplitDataset {
+                input,
+                train_output,
+                val_output,
+                val_fraction: 1.0 - ratio,
+            });
+        }
     }
 }
 

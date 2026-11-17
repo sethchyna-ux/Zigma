@@ -3,6 +3,7 @@ pub mod datasets;
 pub mod inference;
 pub mod planner;
 pub mod security;
+pub mod terminal;
 pub mod training;
 
 use eframe::egui;

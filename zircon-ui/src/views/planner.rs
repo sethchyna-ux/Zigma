@@ -343,6 +343,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         lora_alpha: state.planner_lora_alpha.parse().unwrap_or(16.0),
                         lora_targets: state.planner_lora_targets.clone(),
                         lora_mode: state.planner_lora_mode.clone(),
+                        stage_split_layer: if state.planner_split_mode == "layer" {
+                            state.planner_split_layer.parse().ok()
+                        } else {
+                            None
+                        },
                         tensor_split: if state.planner_split_mode == "row" {
                             crate::state::parse_tensor_split(&state.planner_tensor_split)
                         } else {

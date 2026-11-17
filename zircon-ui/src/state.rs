@@ -11,6 +11,21 @@ pub enum View {
     Inference,
     Planner,
     Security,
+    Terminal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BottomDrawerTab {
+    Terminal,
+    CliSync,
+}
+
+#[derive(Debug, Clone)]
+pub struct TerminalLine {
+    pub text: String,
+    pub is_stderr: bool,
+    pub is_command: bool,
+    pub timestamp: String,
 }
 
 #[derive(Debug, Clone)]
@@ -323,6 +338,8 @@ pub struct UiState {
     pub dataset_bin_output_path: String,
     pub dataset_split_train_path: String,
     pub dataset_split_val_path: String,
+    pub dataset_split_mode: String,
+    pub dataset_split_dest_dir: String,
     pub dataset_jsonl_output_path: String,
     pub inference_running: bool,
     pub inference_checkpoint: String,
@@ -330,6 +347,11 @@ pub struct UiState {
     pub inference_prompt: String,
     pub inference_output: String,
     pub inference_custom: bool,
+    pub inference_kernel_backend: String,
+    pub inference_compare_kernels: bool,
+    pub inference_kernel_tile: String,
+    pub inference_show_shader_viewer: bool,
+    pub inference_selected_shader: String,
     pub inference_tokens: String,
     pub inference_attention_tile: String,
     pub inference_temperature: String,
@@ -377,6 +399,15 @@ pub struct UiState {
     pub security_envelope_key_hex: String,
     pub security_output: String,
     pub security_audit_history: Vec<zigma_core::db::SecurityAuditRow>,
+    pub terminal_lines: VecDeque<TerminalLine>,
+    pub terminal_input: String,
+    pub terminal_history: Vec<String>,
+    pub terminal_history_index: Option<usize>,
+    pub terminal_is_running: bool,
+    pub terminal_cwd: PathBuf,
+    pub terminal_auto_scroll: bool,
+    pub terminal_scroll_to_bottom: bool,
+    pub bottom_drawer_tab: BottomDrawerTab,
     pub last_error: Option<String>,
 }
 
@@ -438,13 +469,20 @@ impl Default for UiState {
             dataset_bin_output_path: String::new(),
             dataset_split_train_path: String::new(),
             dataset_split_val_path: String::new(),
+            dataset_split_mode: "paragraphs".into(),
+            dataset_split_dest_dir: String::new(),
             dataset_jsonl_output_path: String::new(),
             inference_running: false,
             inference_checkpoint: String::new(),
             inference_tokenizer_path: String::new(),
             inference_prompt: "In the beginning".into(),
             inference_output: String::new(),
-            inference_custom: false,
+            inference_custom: true,
+            inference_kernel_backend: "custom".into(),
+            inference_compare_kernels: false,
+            inference_kernel_tile: "16".into(),
+            inference_show_shader_viewer: false,
+            inference_selected_shader: "gemv_decode_64".into(),
             inference_tokens: "50".into(),
             inference_attention_tile: "16".into(),
             inference_temperature: "0.8".into(),
@@ -492,6 +530,30 @@ impl Default for UiState {
             security_envelope_key_hex: String::new(),
             security_output: String::new(),
             security_audit_history: Vec::new(),
+            terminal_lines: {
+                let mut q = VecDeque::new();
+                q.push_back(TerminalLine {
+                    text: "Zircon Interactive Shell & Engine Console (zsh / bash)".into(),
+                    is_stderr: false,
+                    is_command: false,
+                    timestamp: String::new(),
+                });
+                q.push_back(TerminalLine {
+                    text: "Type any shell command (zigma-cli, cargo, ssh, python) or use presets above.".into(),
+                    is_stderr: false,
+                    is_command: false,
+                    timestamp: String::new(),
+                });
+                q
+            },
+            terminal_input: String::new(),
+            terminal_history: Vec::new(),
+            terminal_history_index: None,
+            terminal_is_running: false,
+            terminal_cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            terminal_auto_scroll: true,
+            terminal_scroll_to_bottom: false,
+            bottom_drawer_tab: BottomDrawerTab::Terminal,
             last_error: None,
         }
     }

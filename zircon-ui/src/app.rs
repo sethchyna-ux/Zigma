@@ -221,6 +221,40 @@ impl ZirconApp {
                     self.state.training_running = false;
                     self.push_training_log(format!("Training process finished: {value}"));
                 }
+                UiEvent::TerminalOutput { text, is_stderr } => {
+                    self.state.terminal_lines.push_back(crate::state::TerminalLine {
+                        text,
+                        is_stderr,
+                        is_command: false,
+                        timestamp: String::new(),
+                    });
+                    if self.state.terminal_lines.len() > 10_000 {
+                        self.state.terminal_lines.pop_front();
+                    }
+                    if self.state.terminal_auto_scroll {
+                        self.state.terminal_scroll_to_bottom = true;
+                    }
+                }
+                UiEvent::TerminalProcessFinished { exit_code } => {
+                    self.state.terminal_is_running = false;
+                    let msg = match exit_code {
+                        Some(0) => "[Process exited successfully with code 0]".to_string(),
+                        Some(code) => format!("[Process exited with error code {code}]"),
+                        None => "[Process terminated]".to_string(),
+                    };
+                    self.state.terminal_lines.push_back(crate::state::TerminalLine {
+                        text: msg,
+                        is_stderr: exit_code.unwrap_or(0) != 0,
+                        is_command: false,
+                        timestamp: String::new(),
+                    });
+                    if self.state.terminal_auto_scroll {
+                        self.state.terminal_scroll_to_bottom = true;
+                    }
+                }
+                UiEvent::TerminalCwdChanged(cwd) => {
+                    self.state.terminal_cwd = cwd;
+                }
                 UiEvent::Generation(value) => self.state.inference_output.push_str(&value),
                 UiEvent::TokenSamples(samples) => self.state.inference_token_heatmap = samples,
                 UiEvent::GenerationFinished => self.state.inference_running = false,
@@ -357,7 +391,8 @@ impl eframe::App for ZirconApp {
         let is_active = self.state.training_running
             || self.state.attached_process.is_some()
             || self.state.inference_running
-            || self.state.probe_in_flight;
+            || self.state.probe_in_flight
+            || self.state.terminal_is_running;
         let repaint_ms = if is_active { 100 } else { 1000 };
         ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
 
@@ -529,6 +564,12 @@ impl eframe::App for ZirconApp {
                 ui.selectable_value(&mut self.state.view, View::Inference, "Inference / WGSL");
                 ui.selectable_value(&mut self.state.view, View::Planner, "Compute planner");
                 ui.selectable_value(&mut self.state.view, View::Security, "Security center");
+                let term_label = if self.state.terminal_is_running {
+                    "📟 Terminal ●"
+                } else {
+                    "📟 Terminal"
+                };
+                ui.selectable_value(&mut self.state.view, View::Terminal, term_label);
                 ui.separator();
                 ui.label("All operations run through background bridge workers.");
                 if let Some(ref attached) = self.state.attached_process {
@@ -550,54 +591,91 @@ impl eframe::App for ZirconApp {
                 }
             });
 
-        egui::TopBottomPanel::bottom("command")
+        egui::TopBottomPanel::bottom("bottom_console")
             .resizable(true)
+            .min_height(36.0)
+            .default_height(220.0)
             .show(ctx, |ui| {
-                ui.collapsing("CLI equivalence & bidirectional sync", |ui| {
-                    let command = command_line(&self.state);
-                    ui.horizontal(|ui| {
-                        if ui.button("Copy command").clicked() {
-                            ui.ctx().copy_text(command.clone());
-                        }
-                        if ui.button("Save workspace defaults").clicked() {
-                            self.state.to_persisted().save();
-                            self.state.cli_parse_status =
-                                Some("Saved workspace settings to .zigma/zircon_ui_state.json".into());
-                        }
-                    });
-                    ui.monospace(command);
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label("Paste CLI command to populate UI:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.state.cli_paste_buffer)
-                                .desired_width(540.0)
-                                .hint_text("zigma-cli --train --model-size 50m --training-backend wgpu ..."),
-                        );
-                        if ui.button("Apply to UI").clicked() {
-                            let input = self.state.cli_paste_buffer.clone();
-                            match self.state.hydrate_from_command_str(&input) {
-                                Ok(count) => {
-                                    self.state.cli_parse_status = Some(format!(
-                                        "Hydrated {count} flags into Training Studio & Planner."
-                                    ));
-                                    self.bridge.send(BridgeCommand::SetCheckpointWatchDir {
-                                        dir: PathBuf::from(self.state.checkpoints_dir.trim()),
-                                        auto_watch: self.state.auto_watch_checkpoints,
-                                    });
-                                    self.state.to_persisted().save();
-                                    self.state.view = View::Training;
-                                }
-                                Err(err) => {
-                                    self.state.cli_parse_status = Some(format!("Parse error: {err}"));
-                                }
+                ui.horizontal(|ui| {
+                    let term_tab_label = if self.state.terminal_is_running {
+                        egui::RichText::new("📟 Terminal ●")
+                            .color(egui::Color32::from_rgb(255, 170, 0))
+                            .strong()
+                    } else {
+                        egui::RichText::new("📟 Terminal").strong()
+                    };
+
+                    ui.selectable_value(
+                        &mut self.state.bottom_drawer_tab,
+                        crate::state::BottomDrawerTab::Terminal,
+                        term_tab_label,
+                    );
+                    ui.selectable_value(
+                        &mut self.state.bottom_drawer_tab,
+                        crate::state::BottomDrawerTab::CliSync,
+                        egui::RichText::new("📋 CLI Sync & Generator").strong(),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.state.view != View::Terminal {
+                            if ui.small_button("↗ Maximize / Full Screen").clicked() {
+                                self.state.view = View::Terminal;
                             }
                         }
                     });
-                    if let Some(ref status) = self.state.cli_parse_status {
-                        ui.small(status);
-                    }
                 });
+                ui.separator();
+
+                match self.state.bottom_drawer_tab {
+                    crate::state::BottomDrawerTab::Terminal => {
+                        views::terminal::draw_compact_drawer(ui, &mut self.state, &self.bridge);
+                    }
+                    crate::state::BottomDrawerTab::CliSync => {
+                        let command = command_line(&self.state);
+                        ui.horizontal(|ui| {
+                            if ui.button("Copy command").clicked() {
+                                ui.ctx().copy_text(command.clone());
+                            }
+                            if ui.button("Save workspace defaults").clicked() {
+                                self.state.to_persisted().save();
+                                self.state.cli_parse_status =
+                                    Some("Saved workspace settings to .zigma/zircon_ui_state.json".into());
+                            }
+                        });
+                        ui.monospace(command);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label("Paste CLI command to populate UI:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.state.cli_paste_buffer)
+                                    .desired_width(540.0)
+                                    .hint_text("zigma-cli --train --model-size 50m --training-backend wgpu ..."),
+                            );
+                            if ui.button("Apply to UI").clicked() {
+                                let input = self.state.cli_paste_buffer.clone();
+                                match self.state.hydrate_from_command_str(&input) {
+                                    Ok(count) => {
+                                        self.state.cli_parse_status = Some(format!(
+                                            "Hydrated {count} flags into Training Studio & Planner."
+                                        ));
+                                        self.bridge.send(BridgeCommand::SetCheckpointWatchDir {
+                                            dir: PathBuf::from(self.state.checkpoints_dir.trim()),
+                                            auto_watch: self.state.auto_watch_checkpoints,
+                                        });
+                                        self.state.to_persisted().save();
+                                        self.state.view = View::Training;
+                                    }
+                                    Err(err) => {
+                                        self.state.cli_parse_status = Some(format!("Parse error: {err}"));
+                                    }
+                                }
+                            }
+                        });
+                        if let Some(ref status) = self.state.cli_parse_status {
+                            ui.small(status);
+                        }
+                    }
+                }
             });
 
         egui::CentralPanel::default().show(ctx, |ui| match self.state.view {
@@ -607,6 +685,7 @@ impl eframe::App for ZirconApp {
             View::Inference => views::inference::draw(ui, &mut self.state, &self.bridge),
             View::Planner => views::planner::draw(ui, &mut self.state, &self.bridge),
             View::Security => views::security::draw(ui, &mut self.state, &self.bridge),
+            View::Terminal => views::terminal::draw(ui, &mut self.state, &self.bridge),
         });
     }
 }
