@@ -13,7 +13,7 @@ pub fn draw(
     bridge: &Bridge,
     preview_texture: Option<&egui::TextureHandle>,
 ) {
-    // Top Studio Toolbar (ComfyUI Queue Prompt Bar + Hardware Target)
+    // Top Studio Toolbar
     ui.horizontal_wrapped(|ui| {
         ui.heading("Zigma Node-Graph Image Studio");
         ui.separator();
@@ -43,11 +43,46 @@ pub fn draw(
             state.image_studio.seed = (next_seed % 9_999_999_999).to_string();
         }
 
-        if ui.button("↺ Reset Graph Layout").clicked() {
+        if ui.button("🔍 Fit Graph").clicked() {
+            fit_graph_to_canvas(state, 960.0, 460.0);
+        }
+
+        if ui.button("↺ Reset Layout").clicked() {
             state.image_studio.nodes = default_comfy_graph_nodes();
             state.image_studio.edges = default_comfy_graph_edges();
-            state.image_studio.canvas_pan = [0.0, 0.0];
+            state.image_studio.canvas_pan = [12.0, 12.0];
+            state.image_studio.canvas_zoom = 0.88;
         }
+
+        ui.separator();
+        ui.label("Zoom:");
+        if ui.small_button("-").clicked() {
+            state.image_studio.canvas_zoom = (state.image_studio.canvas_zoom - 0.08).clamp(0.50, 1.60);
+        }
+        ui.monospace(format!("{:.0}%", state.image_studio.canvas_zoom * 100.0));
+        if ui.small_button("+").clicked() {
+            state.image_studio.canvas_zoom = (state.image_studio.canvas_zoom + 0.08).clamp(0.50, 1.60);
+        }
+
+        ui.separator();
+        ui.label("Engine:");
+        egui::ComboBox::from_id_salt("img-studio-engine-mode")
+            .selected_text(match state.image_studio.diffusion_engine_mode.as_str() {
+                "zigma-micro-dit" => "Option B: Zigma Micro-DiT (Native Patch Transformer)",
+                _ => "Option A: Safetensors Diffusion (Candle / WGPU)",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut state.image_studio.diffusion_engine_mode,
+                    "safetensors-candle".into(),
+                    "Option A: Safetensors Diffusion (Candle / WGPU)",
+                );
+                ui.selectable_value(
+                    &mut state.image_studio.diffusion_engine_mode,
+                    "zigma-micro-dit".into(),
+                    "Option B: Zigma Micro-DiT (Native Patch Transformer)",
+                );
+            });
 
         ui.separator();
         ui.label("Target:");
@@ -75,7 +110,8 @@ pub fn draw(
                 );
             });
 
-        ui.checkbox(&mut state.image_studio.use_llm_expander, "Zigma LLM Prompt Expander");
+        ui.checkbox(&mut state.image_studio.auto_fit_enabled, "Auto-Fit");
+        ui.checkbox(&mut state.image_studio.use_llm_expander, "Zigma LLM Expander");
     });
 
     // Live Progress & Status Bar
@@ -92,15 +128,13 @@ pub fn draw(
     );
     ui.add_space(4.0);
 
-    // Split Workstation: Left 62% Interactive Comfy Node Canvas + Inspector, Right 38% Live Viewport & Gallery
     let avail = ui.available_size();
     ui.horizontal(|ui| {
-        // =====================================================================
-        // LEFT PANE: Interactive Node Graph Canvas + Selected Node Inspector
-        // =====================================================================
+        // LEFT PANE: Interactive Zoomable Node Graph Canvas + Inspector
         ui.vertical(|ui| {
-            ui.set_width((avail.x * 0.61).max(480.0));
-            let canvas_height = (avail.y * 0.60).clamp(280.0, 520.0);
+            let left_w = (avail.x * 0.61).max(480.0);
+            ui.set_width(left_w);
+            let canvas_height = (avail.y * 0.58).clamp(260.0, 500.0);
 
             draw_comfy_node_canvas(ui, state, canvas_height);
 
@@ -110,14 +144,38 @@ pub fn draw(
 
         ui.separator();
 
-        // =====================================================================
-        // RIGHT PANE: Live Progressive Latent Viewport & SQLite History Strip
-        // =====================================================================
+        // RIGHT PANE: Live Viewport & SQLite History Strip
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
             draw_live_viewport_and_gallery(ui, state, bridge, preview_texture);
         });
     });
+}
+
+fn fit_graph_to_canvas(state: &mut UiState, canvas_w: f32, canvas_h: f32) {
+    if state.image_studio.nodes.is_empty() {
+        return;
+    }
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for n in &state.image_studio.nodes {
+        min_x = min_x.min(n.pos[0]);
+        min_y = min_y.min(n.pos[1]);
+        max_x = max_x.max(n.pos[0] + n.size[0]);
+        max_y = max_y.max(n.pos[1] + n.size[1]);
+    }
+    let graph_w = (max_x - min_x + 48.0).max(100.0);
+    let graph_h = (max_y - min_y + 48.0).max(100.0);
+    let zoom_x = canvas_w / graph_w;
+    let zoom_y = canvas_h / graph_h;
+    let zoom = zoom_x.min(zoom_y).clamp(0.55, 1.15);
+    state.image_studio.canvas_zoom = zoom;
+    state.image_studio.canvas_pan = [
+        20.0 - min_x * zoom,
+        18.0 - min_y * zoom,
+    ];
 }
 
 fn port_color(pt: PortType) -> Color32 {
@@ -151,7 +209,32 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
     );
     let painter = ui.painter_at(rect);
 
-    // 1. Dark Blueprint Background + Dot Grid
+    // Handle mouse-wheel / pinch zoom when hovering canvas
+    if canvas_resp.hovered() {
+        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+        let zoom_delta = ui.input(|i| i.zoom_delta());
+        if (zoom_delta - 1.0).abs() > 0.001 {
+            state.image_studio.canvas_zoom =
+                (state.image_studio.canvas_zoom * zoom_delta).clamp(0.50, 1.60);
+        } else if scroll_y.abs() > 0.5 && ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
+            let factor = 1.0 + (scroll_y * 0.0025);
+            state.image_studio.canvas_zoom =
+                (state.image_studio.canvas_zoom * factor).clamp(0.50, 1.60);
+        } else if scroll_y.abs() > 0.5 {
+            let scroll = ui.input(|i| i.smooth_scroll_delta);
+            state.image_studio.canvas_pan[0] += scroll.x;
+            state.image_studio.canvas_pan[1] += scroll.y;
+        }
+    }
+
+    let zoom = if state.image_studio.canvas_zoom <= 0.1 {
+        0.88
+    } else {
+        state.image_studio.canvas_zoom.clamp(0.50, 1.60)
+    };
+    state.image_studio.canvas_zoom = zoom;
+
+    // 1. Dark Blueprint Background + Scaled Dot Grid
     painter.rect_filled(rect, 6.0, Color32::from_rgb(18, 20, 25));
     painter.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, Color32::from_rgb(48, 54, 66)));
 
@@ -165,58 +248,58 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
         state.image_studio.canvas_pan[1] += delta.y;
     }
 
-    let grid_step = 24.0;
+    let grid_step = (24.0 * zoom).max(12.0);
     let pan = Vec2::new(state.image_studio.canvas_pan[0], state.image_studio.canvas_pan[1]);
-    let start_x = rect.left() + (pan.x.rem_euclid(grid_step));
-    let start_y = rect.top() + (pan.y.rem_euclid(grid_step));
+    let start_x = rect.left() + pan.x.rem_euclid(grid_step);
+    let start_y = rect.top() + pan.y.rem_euclid(grid_step);
 
     let mut gx = start_x;
     while gx < rect.right() {
         let mut gy = start_y;
         while gy < rect.bottom() {
-            painter.circle_filled(Pos2::new(gx, gy), 1.0, Color32::from_rgb(42, 46, 56));
+            painter.circle_filled(Pos2::new(gx, gy), (1.1 * zoom).max(0.8), Color32::from_rgb(42, 46, 56));
             gy += grid_step;
         }
         gx += grid_step;
     }
 
-    // Helper to compute world-to-screen port coordinates
     let output_port_pos = |nodes: &[crate::state::StudioNode], node_id: usize, port_idx: usize| -> Option<Pos2> {
         let n = nodes.iter().find(|n| n.id == node_id)?;
-        let x = rect.left() + pan.x + n.pos[0] + n.size[0];
-        let y = rect.top() + pan.y + n.pos[1] + 44.0 + (port_idx as f32 * 20.0);
+        let x = rect.left() + pan.x + (n.pos[0] + n.size[0]) * zoom;
+        let y = rect.top() + pan.y + (n.pos[1] + 44.0 + (port_idx as f32 * 20.0)) * zoom;
         Some(Pos2::new(x, y))
     };
 
     let input_port_pos = |nodes: &[crate::state::StudioNode], node_id: usize, port_idx: usize| -> Option<Pos2> {
         let n = nodes.iter().find(|n| n.id == node_id)?;
-        let x = rect.left() + pan.x + n.pos[0];
-        let y = rect.top() + pan.y + n.pos[1] + 44.0 + (port_idx as f32 * 20.0);
+        let x = rect.left() + pan.x + n.pos[0] * zoom;
+        let y = rect.top() + pan.y + (n.pos[1] + 44.0 + (port_idx as f32 * 20.0)) * zoom;
         Some(Pos2::new(x, y))
     };
 
-    // 2. Draw Cubic Bezier Wires Between Connected Nodes
+    // 2. Draw Scaled Cubic Bezier Wires
     for edge in &state.image_studio.edges {
         if let (Some(p1), Some(p2)) = (
             output_port_pos(&state.image_studio.nodes, edge.from_node, edge.from_output),
             input_port_pos(&state.image_studio.nodes, edge.to_node, edge.to_input),
         ) {
             let color = port_color(edge.port_type);
-            draw_cubic_wire(&painter, p1, p2, color, 2.4);
+            draw_cubic_wire(&painter, p1, p2, color, (2.4 * zoom).max(1.5));
         }
     }
 
-    // 3. Draw Interactive Nodes
+    // 3. Draw Interactive Scaled Nodes
     let pointer_pos = ui.input(|i| i.pointer.interact_pos());
     let mut clicked_node = None;
 
     for idx in 0..state.image_studio.nodes.len() {
         let node = state.image_studio.nodes[idx].clone();
         let min = Pos2::new(
-            rect.left() + pan.x + node.pos[0],
-            rect.top() + pan.y + node.pos[1],
+            rect.left() + pan.x + node.pos[0] * zoom,
+            rect.top() + pan.y + node.pos[1] * zoom,
         );
-        let node_rect = Rect::from_min_size(min, Vec2::new(node.size[0], node.size[1]));
+        let scaled_size = Vec2::new(node.size[0] * zoom, node.size[1] * zoom);
+        let node_rect = Rect::from_min_size(min, scaled_size);
 
         let node_resp = ui.interact(
             node_rect,
@@ -230,7 +313,7 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
         if node_resp.dragged_by(egui::PointerButton::Primary)
             && state.image_studio.dragging_link_from.is_none()
         {
-            let d = node_resp.drag_delta();
+            let d = node_resp.drag_delta() / zoom;
             state.image_studio.nodes[idx].pos[0] += d.x;
             state.image_studio.nodes[idx].pos[1] += d.y;
         }
@@ -238,10 +321,11 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
         let is_selected = state.image_studio.selected_node == Some(node.id);
         let is_executing = state.image_studio.active_execution_node == Some(node.id);
 
-        // Node body + header
-        painter.rect_filled(node_rect, 6.0, Color32::from_rgb(30, 33, 41));
-        let header_rect = Rect::from_min_size(node_rect.min, Vec2::new(node.size[0], 24.0));
-        painter.rect_filled(header_rect, 6.0, node_header_color(node.kind));
+        let corner = (6.0 * zoom).max(3.0);
+        painter.rect_filled(node_rect, corner, Color32::from_rgb(30, 33, 41));
+        let header_h = 24.0 * zoom;
+        let header_rect = Rect::from_min_size(node_rect.min, Vec2::new(scaled_size.x, header_h));
+        painter.rect_filled(header_rect, corner, node_header_color(node.kind));
 
         let border_stroke = if is_executing {
             Stroke::new(2.5_f32, Color32::from_rgb(90, 240, 150))
@@ -250,47 +334,63 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
         } else {
             Stroke::new(1.0_f32, Color32::from_rgb(62, 68, 82))
         };
-        painter.rect_stroke(node_rect, 6.0, border_stroke);
+        painter.rect_stroke(node_rect, corner, border_stroke);
 
-        // Title & timing badge
+        // Truncate title cleanly if needed so it never touches the ms timing pill
+        let max_title_chars = if node.last_ms.is_some() { 23 } else { 28 };
+        let display_title = if node.title.len() > max_title_chars {
+            format!("{}…", &node.title[..max_title_chars - 1])
+        } else {
+            node.title.clone()
+        };
+
         painter.text(
-            Pos2::new(header_rect.left() + 8.0, header_rect.center().y),
+            Pos2::new(header_rect.left() + 8.0 * zoom, header_rect.center().y),
             egui::Align2::LEFT_CENTER,
-            &node.title,
-            egui::FontId::proportional(12.0),
+            display_title,
+            egui::FontId::proportional((11.5 * zoom).clamp(9.0, 14.0)),
             Color32::WHITE,
         );
 
         if let Some(ms) = node.last_ms {
+            let pill_text = format!("{ms:.0}ms");
             painter.text(
-                Pos2::new(header_rect.right() - 6.0, header_rect.center().y),
+                Pos2::new(header_rect.right() - 6.0 * zoom, header_rect.center().y),
                 egui::Align2::RIGHT_CENTER,
-                format!("{ms:.0}ms"),
-                egui::FontId::monospace(10.0),
+                pill_text,
+                egui::FontId::monospace((9.8 * zoom).clamp(8.0, 12.0)),
                 Color32::from_rgb(140, 235, 165),
             );
         }
 
+        let port_r = (5.0 * zoom).clamp(3.2, 6.5);
+        let port_font = egui::FontId::monospace((10.0 * zoom).clamp(8.0, 12.0));
+
         // Input ports (left edge)
         for (in_idx, port) in node.inputs.iter().enumerate() {
-            let p_pos = Pos2::new(node_rect.left(), node_rect.top() + 44.0 + in_idx as f32 * 20.0);
+            let p_pos = Pos2::new(
+                node_rect.left(),
+                node_rect.top() + (44.0 + in_idx as f32 * 20.0) * zoom,
+            );
             let p_color = port_color(port.port_type);
-            painter.circle_filled(p_pos, 5.0, p_color);
-            painter.circle_stroke(p_pos, 5.0, Stroke::new(1.0_f32, Color32::BLACK));
+            painter.circle_filled(p_pos, port_r, p_color);
+            painter.circle_stroke(p_pos, port_r, Stroke::new(1.0_f32, Color32::BLACK));
             painter.text(
-                Pos2::new(p_pos.x + 9.0, p_pos.y),
+                Pos2::new(p_pos.x + 8.5 * zoom, p_pos.y),
                 egui::Align2::LEFT_CENTER,
                 &port.name,
-                egui::FontId::monospace(10.5),
+                port_font.clone(),
                 Color32::from_rgb(200, 205, 215),
             );
 
-            // Drop new link onto compatible input port
             if let Some(ptr) = pointer_pos {
-                if ptr.distance(p_pos) < 10.0 && ui.input(|i| i.pointer.any_released()) {
+                if ptr.distance(p_pos) < 12.0 * zoom && ui.input(|i| i.pointer.any_released()) {
                     if let Some((from_node, from_out, out_type)) = state.image_studio.dragging_link_from {
                         if out_type == port.port_type && from_node != node.id {
-                            state.image_studio.edges.retain(|e| !(e.to_node == node.id && e.to_input == in_idx));
+                            state
+                                .image_studio
+                                .edges
+                                .retain(|e| !(e.to_node == node.id && e.to_input == in_idx));
                             state.image_studio.edges.push(GraphEdge {
                                 from_node,
                                 from_output: from_out,
@@ -306,19 +406,22 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
 
         // Output ports (right edge)
         for (out_idx, port) in node.outputs.iter().enumerate() {
-            let p_pos = Pos2::new(node_rect.right(), node_rect.top() + 44.0 + out_idx as f32 * 20.0);
+            let p_pos = Pos2::new(
+                node_rect.right(),
+                node_rect.top() + (44.0 + out_idx as f32 * 20.0) * zoom,
+            );
             let p_color = port_color(port.port_type);
-            painter.circle_filled(p_pos, 5.0, p_color);
-            painter.circle_stroke(p_pos, 5.0, Stroke::new(1.0_f32, Color32::BLACK));
+            painter.circle_filled(p_pos, port_r, p_color);
+            painter.circle_stroke(p_pos, port_r, Stroke::new(1.0_f32, Color32::BLACK));
             painter.text(
-                Pos2::new(p_pos.x - 9.0, p_pos.y),
+                Pos2::new(p_pos.x - 8.5 * zoom, p_pos.y),
                 egui::Align2::RIGHT_CENTER,
                 &port.name,
-                egui::FontId::monospace(10.5),
+                port_font.clone(),
                 p_color,
             );
 
-            let port_rect = Rect::from_center_size(p_pos, Vec2::splat(14.0));
+            let port_rect = Rect::from_center_size(p_pos, Vec2::splat(15.0 * zoom));
             let port_resp = ui.interact(
                 port_rect,
                 egui::Id::new(("comfy_out_port", node.id, out_idx)),
@@ -329,7 +432,6 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
             }
         }
 
-        // Bottom hardware placement / parameter summary pill
         let footer_text = match node.kind {
             StudioNodeKind::KSampler => format!(
                 "{} steps | CFG {} | {}",
@@ -339,13 +441,20 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
                 "{}x{} latent",
                 state.image_studio.width, state.image_studio.height
             ),
+            StudioNodeKind::CheckpointLoader => {
+                if state.image_studio.diffusion_engine_mode == "zigma-micro-dit" {
+                    "Zigma Micro-DiT (Patch-16)".into()
+                } else {
+                    node.placement_badge.clone()
+                }
+            }
             _ => node.placement_badge.clone(),
         };
         painter.text(
-            Pos2::new(node_rect.left() + 8.0, node_rect.bottom() - 10.0),
+            Pos2::new(node_rect.left() + 8.0 * zoom, node_rect.bottom() - 10.0 * zoom),
             egui::Align2::LEFT_CENTER,
             footer_text,
-            egui::FontId::monospace(10.0),
+            egui::FontId::monospace((9.5 * zoom).clamp(7.5, 11.5)),
             Color32::from_rgb(135, 165, 200),
         );
     }
@@ -360,18 +469,17 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
             output_port_pos(&state.image_studio.nodes, from_node, from_out),
             pointer_pos,
         ) {
-            draw_cubic_wire(&painter, p1, p2, port_color(pt), 2.5);
+            draw_cubic_wire(&painter, p1, p2, port_color(pt), 2.5 * zoom);
         }
         if ui.input(|i| i.pointer.any_released()) {
             state.image_studio.dragging_link_from = None;
         }
     }
 
-    // Canvas overlay legend
     painter.text(
-        Pos2::new(rect.left() + 10.0, rect.bottom() - 10.0),
+        Pos2::new(rect.left() + 10.0, rect.bottom() - 8.0),
         egui::Align2::LEFT_BOTTOM,
-        "Drag nodes to arrange • Drag output ports to re-wire • Shift+Drag canvas to pan • Click any node to inspect",
+        "Drag nodes • Drag ports to re-wire • Two-finger scroll to pan • Cmd+Scroll or +/- to zoom • Click '🔍 Fit Graph' to auto-scale",
         egui::FontId::proportional(11.0),
         Color32::from_rgb(130, 140, 155),
     );
@@ -418,7 +526,9 @@ fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut UiState) {
                 ("Cinema 1024x576", "1024", "576", "24"),
                 ("Fast 512x512", "512", "512", "16"),
             ] {
-                if ui.small_button(preset).clicked() {
+                let selected = state.image_studio.pipeline_preset == preset;
+                if ui.selectable_label(selected, preset).clicked() {
+                    state.image_studio.pipeline_preset = preset.into();
                     state.image_studio.width = w.into();
                     state.image_studio.height = h.into();
                     state.image_studio.steps = steps.into();
@@ -449,7 +559,16 @@ fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut UiState) {
                         .desired_width(170.0)
                         .hint_text("optional style_lora.safetensors"),
                 );
-                drag_num(ui, &mut state.image_studio.lora_scale, 0.0..=2.0, 0.05, Some(2), Some("w:"));
+                ui.horizontal(|ui| {
+                    drag_num(ui, &mut state.image_studio.lora_scale, 0.0..=2.0, 0.05, Some(2), Some("w:"));
+                    egui::ComboBox::from_id_salt("comfy-lora-mode")
+                        .width(68.0)
+                        .selected_text(&state.image_studio.lora_mode)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut state.image_studio.lora_mode, "runtime".into(), "runtime");
+                            ui.selectable_value(&mut state.image_studio.lora_mode, "static".into(), "static");
+                        });
+                });
                 ui.end_row();
 
                 ui.label("Dimensions");
@@ -457,10 +576,11 @@ fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut UiState) {
                     drag_num(ui, &mut state.image_studio.width, 256..=2048, 64.0, None, Some("W:"));
                     drag_num(ui, &mut state.image_studio.height, 256..=2048, 64.0, None, Some("H:"));
                 });
-                ui.label("Steps / CFG");
+                ui.label("Steps / CFG / Denoise");
                 ui.horizontal(|ui| {
                     drag_num(ui, &mut state.image_studio.steps, 1..=100, 1.0, None, Some("S:"));
                     drag_num(ui, &mut state.image_studio.cfg_scale, 1.0..=20.0, 0.5, Some(1), Some("CFG:"));
+                    drag_num(ui, &mut state.image_studio.denoise, 0.0..=1.0, 0.05, Some(2), Some("D:"));
                 });
                 ui.label("Sampler / Seed");
                 ui.horizontal(|ui| {

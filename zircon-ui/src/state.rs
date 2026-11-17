@@ -107,6 +107,8 @@ pub struct ArenaComparisonReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedWorkspaceState {
     pub worker_endpoint: String,
+    #[serde(default = "default_recent_worker_endpoints")]
+    pub recent_worker_endpoints: Vec<String>,
     pub checkpoints_dir: String,
     #[serde(default = "default_datasets_dir")]
     pub datasets_dir: String,
@@ -126,6 +128,14 @@ pub struct PersistedWorkspaceState {
     pub preflight_security_gate: bool,
 }
 
+fn default_recent_worker_endpoints() -> Vec<String> {
+    vec![
+        "http://10.77.0.2:50052".into(),
+        "http://127.0.0.1:50052".into(),
+        "http://192.168.1.150:50051".into(),
+    ]
+}
+
 fn default_datasets_dir() -> String {
     "./data".into()
 }
@@ -141,7 +151,8 @@ fn default_tensor_split() -> String {
 impl Default for PersistedWorkspaceState {
     fn default() -> Self {
         Self {
-            worker_endpoint: "http://127.0.0.1:50052".into(),
+            worker_endpoint: "http://10.77.0.2:50052".into(),
+            recent_worker_endpoints: default_recent_worker_endpoints(),
             checkpoints_dir: "./checkpoints".into(),
             datasets_dir: "./data".into(),
             recent_checkpoint_dirs: Vec::new(),
@@ -289,6 +300,7 @@ pub struct UiState {
     pub worker_status: String,
     pub worker_snapshot_status: String,
     pub worker_endpoint: String,
+    pub recent_worker_endpoints: Vec<String>,
     pub probe_in_flight: bool,
     pub discovered_cli_runs: Vec<DiscoveredRun>,
     pub attached_process: Option<AttachedProcess>,
@@ -420,7 +432,8 @@ impl Default for UiState {
             hardware: "Probe pending".into(),
             worker_status: "Not checked".into(),
             worker_snapshot_status: "No checkpoint snapshot observed".into(),
-            worker_endpoint: "http://127.0.0.1:50052".into(),
+            worker_endpoint: "http://10.77.0.2:50052".into(),
+            recent_worker_endpoints: default_recent_worker_endpoints(),
             probe_in_flight: false,
             discovered_cli_runs: Vec::new(),
             attached_process: None,
@@ -564,8 +577,12 @@ impl Default for UiState {
 
 impl UiState {
     pub fn apply_persisted(&mut self, persisted: PersistedWorkspaceState) {
+        if !persisted.recent_worker_endpoints.is_empty() {
+            self.recent_worker_endpoints = persisted.recent_worker_endpoints;
+        }
         if !persisted.worker_endpoint.trim().is_empty() {
-            self.worker_endpoint = persisted.worker_endpoint;
+            self.worker_endpoint = persisted.worker_endpoint.clone();
+            self.record_recent_worker_endpoint(&persisted.worker_endpoint);
             self.training.worker = self.worker_endpoint.clone();
         }
         if !persisted.checkpoints_dir.trim().is_empty() {
@@ -600,6 +617,7 @@ impl UiState {
     pub fn to_persisted(&self) -> PersistedWorkspaceState {
         PersistedWorkspaceState {
             worker_endpoint: self.worker_endpoint.clone(),
+            recent_worker_endpoints: self.recent_worker_endpoints.clone(),
             checkpoints_dir: self.checkpoints_dir.clone(),
             datasets_dir: self.datasets_dir.clone(),
             recent_checkpoint_dirs: self.recent_checkpoint_dirs.clone(),
@@ -614,6 +632,16 @@ impl UiState {
             circuit_breaker_enabled: self.circuit_breaker_enabled,
             preflight_security_gate: self.preflight_security_gate,
         }
+    }
+
+    pub fn record_recent_worker_endpoint(&mut self, endpoint: &str) {
+        let trimmed = endpoint.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_worker_endpoints.retain(|item| item != trimmed);
+        self.recent_worker_endpoints.insert(0, trimmed.to_string());
+        self.recent_worker_endpoints.truncate(10);
     }
 
     pub fn record_recent_checkpoint_dir(&mut self, dir: &str) {
@@ -1172,6 +1200,8 @@ pub struct ImageStudioState {
     pub selected_node: Option<usize>,
     pub dragging_link_from: Option<(usize, usize, PortType)>,
     pub canvas_pan: [f32; 2],
+    pub canvas_zoom: f32,
+    pub diffusion_engine_mode: String,
     pub active_execution_node: Option<usize>,
     pub pipeline_preset: String,
     pub model_path: String,
@@ -1211,6 +1241,8 @@ impl Default for ImageStudioState {
             selected_node: Some(6),
             dragging_link_from: None,
             canvas_pan: [0.0, 0.0],
+            canvas_zoom: 0.92,
+            diffusion_engine_mode: "safetensors-candle".into(),
             active_execution_node: None,
             pipeline_preset: "SDXL-1024".into(),
             model_path: "models/sdxl_base_1.0.safetensors".into(),
@@ -1250,8 +1282,8 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             id: 0,
             title: "Load Safetensors Checkpoint".into(),
             kind: StudioNodeKind::CheckpointLoader,
-            pos: [24.0, 40.0],
-            size: [195.0, 118.0],
+            pos: [20.0, 26.0],
+            size: [228.0, 118.0],
             placement_badge: "VRAM Tier 1 (Auto-Fit)".into(),
             inputs: vec![],
             outputs: vec![
@@ -1265,8 +1297,8 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             id: 1,
             title: "LoRA Adapter Patcher".into(),
             kind: StudioNodeKind::LoraPatcher,
-            pos: [255.0, 28.0],
-            size: [190.0, 110.0],
+            pos: [285.0, 20.0],
+            size: [215.0, 110.0],
             placement_badge: "Dynamic / Static".into(),
             inputs: vec![
                 GraphPort { name: "model".into(), port_type: PortType::Model },
@@ -1282,8 +1314,8 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             id: 2,
             title: "Zigma LLM Prompt Expander".into(),
             kind: StudioNodeKind::ZigmaLlmExpander,
-            pos: [24.0, 190.0],
-            size: [195.0, 108.0],
+            pos: [20.0, 175.0],
+            size: [228.0, 108.0],
             placement_badge: "Apple M4 (16x16 WGSL)".into(),
             inputs: vec![],
             outputs: vec![
@@ -1295,8 +1327,8 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             id: 3,
             title: "CLIP Text Encode (+)".into(),
             kind: StudioNodeKind::ClipTextEncodePos,
-            pos: [255.0, 165.0],
-            size: [190.0, 105.0],
+            pos: [285.0, 152.0],
+            size: [215.0, 105.0],
             placement_badge: "Apple M4 Metal".into(),
             inputs: vec![
                 GraphPort { name: "clip".into(), port_type: PortType::Clip },
@@ -1311,8 +1343,8 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             id: 4,
             title: "CLIP Text Encode (-)".into(),
             kind: StudioNodeKind::ClipTextEncodeNeg,
-            pos: [255.0, 292.0],
-            size: [190.0, 96.0],
+            pos: [285.0, 276.0],
+            size: [215.0, 96.0],
             placement_badge: "Apple M4 Metal".into(),
             inputs: vec![
                 GraphPort { name: "clip".into(), port_type: PortType::Clip },
@@ -1326,8 +1358,8 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             id: 5,
             title: "Empty Latent Image".into(),
             kind: StudioNodeKind::EmptyLatentImage,
-            pos: [255.0, 408.0],
-            size: [190.0, 92.0],
+            pos: [285.0, 390.0],
+            size: [215.0, 92.0],
             placement_badge: "1024x1024 [4,128,128]".into(),
             inputs: vec![],
             outputs: vec![
@@ -1339,8 +1371,8 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             id: 6,
             title: "KSampler (CubeCL / WGPU)".into(),
             kind: StudioNodeKind::KSampler,
-            pos: [485.0, 130.0],
-            size: [210.0, 175.0],
+            pos: [540.0, 125.0],
+            size: [230.0, 175.0],
             placement_badge: "GTX 1070 + M4 Split".into(),
             inputs: vec![
                 GraphPort { name: "model".into(), port_type: PortType::Model },
@@ -1357,8 +1389,8 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             id: 7,
             title: "VAE Decode (Tiled FP32)".into(),
             kind: StudioNodeKind::VaeDecode,
-            pos: [730.0, 150.0],
-            size: [185.0, 105.0],
+            pos: [805.0, 135.0],
+            size: [205.0, 105.0],
             placement_badge: "Apple M4 Unified RAM".into(),
             inputs: vec![
                 GraphPort { name: "samples".into(), port_type: PortType::Latent },
@@ -1373,8 +1405,8 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             id: 8,
             title: "Preview & SQLite Save".into(),
             kind: StudioNodeKind::SavePreviewImage,
-            pos: [730.0, 290.0],
-            size: [185.0, 96.0],
+            pos: [805.0, 275.0],
+            size: [205.0, 96.0],
             placement_badge: ".zigma/outputs/*.png".into(),
             inputs: vec![
                 GraphPort { name: "images".into(), port_type: PortType::Image },

@@ -70,6 +70,11 @@ impl ZirconApp {
             match event {
                 UiEvent::Hardware(value) => self.state.hardware = value,
                 UiEvent::Worker(value) => {
+                    if value.contains("session=") || value.contains("TCP reachable") {
+                        let ep = self.state.worker_endpoint.clone();
+                        self.state.record_recent_worker_endpoint(&ep);
+                        self.state.to_persisted().save();
+                    }
                     self.state.worker_status = value;
                     if self.state.training.worker.trim().is_empty()
                         && !self.state.worker_endpoint.trim().is_empty()
@@ -503,16 +508,41 @@ impl eframe::App for ZirconApp {
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut self.state.worker_endpoint)
-                            .desired_width(210.0),
+                            .desired_width(185.0),
                     )
                     .changed()
                 {
                     self.state.to_persisted().save();
                 }
+                if !self.state.recent_worker_endpoints.is_empty() {
+                    egui::ComboBox::from_id_salt("recent-worker-ips")
+                        .selected_text("Recent IPs")
+                        .width(95.0)
+                        .show_ui(ui, |ui| {
+                            for saved_ep in self.state.recent_worker_endpoints.clone() {
+                                if ui
+                                    .selectable_label(
+                                        self.state.worker_endpoint == saved_ep,
+                                        &saved_ep,
+                                    )
+                                    .clicked()
+                                {
+                                    self.state.worker_endpoint = saved_ep.clone();
+                                    self.state.training.worker = saved_ep.clone();
+                                    self.state.record_recent_worker_endpoint(&saved_ep);
+                                    self.state.to_persisted().save();
+                                    self.state.probe_in_flight = true;
+                                    self.bridge.send(BridgeCommand::ProbeNode(saved_ep));
+                                }
+                            }
+                        });
+                }
                 if ui.button("Probe node").clicked() {
+                    let ep = self.state.worker_endpoint.trim().to_string();
+                    self.state.record_recent_worker_endpoint(&ep);
+                    self.state.to_persisted().save();
                     self.state.probe_in_flight = true;
-                    self.bridge
-                        .send(BridgeCommand::ProbeNode(self.state.worker_endpoint.clone()));
+                    self.bridge.send(BridgeCommand::ProbeNode(ep));
                 }
             });
             ui.separator();
