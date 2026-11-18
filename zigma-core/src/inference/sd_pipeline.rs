@@ -92,6 +92,155 @@ pub fn sd15_unet_config() -> candle_transformers::models::stable_diffusion::unet
     }
 }
 
+pub fn sdxl_unet_config(
+    sliced_attention_size: Option<usize>,
+) -> candle_transformers::models::stable_diffusion::unet_2d::UNet2DConditionModelConfig {
+    use candle_transformers::models::stable_diffusion::unet_2d::{
+        BlockConfig, UNet2DConditionModelConfig,
+    };
+    UNet2DConditionModelConfig {
+        blocks: vec![
+            BlockConfig { out_channels: 320, use_cross_attn: None, attention_head_dim: 5 },
+            BlockConfig { out_channels: 640, use_cross_attn: Some(2), attention_head_dim: 10 },
+            BlockConfig { out_channels: 1280, use_cross_attn: Some(10), attention_head_dim: 20 },
+        ],
+        center_input_sample: false,
+        cross_attention_dim: 2048,
+        downsample_padding: 1,
+        flip_sin_to_cos: true,
+        freq_shift: 0.,
+        layers_per_block: 2,
+        mid_block_scale_factor: 1.,
+        norm_eps: 1e-5,
+        norm_num_groups: 32,
+        sliced_attention_size,
+        use_linear_projection: true,
+    }
+}
+
+fn remap_sdxl_unet_key(ldm_key: &str) -> String {
+    let k = ldm_key.strip_prefix("model.diffusion_model.").unwrap_or(ldm_key);
+
+    if let Some(rest) = k.strip_prefix("time_embed.0.") {
+        return format!("time_embedding.linear_1.{rest}");
+    }
+    if let Some(rest) = k.strip_prefix("time_embed.2.") {
+        return format!("time_embedding.linear_2.{rest}");
+    }
+    if let Some(rest) = k.strip_prefix("input_blocks.0.0.") {
+        return format!("conv_in.{rest}");
+    }
+    if let Some(rest) = k.strip_prefix("out.0.") {
+        return format!("conv_norm_out.{rest}");
+    }
+    if let Some(rest) = k.strip_prefix("out.2.") {
+        return format!("conv_out.{rest}");
+    }
+    if let Some(rest) = k.strip_prefix("middle_block.0.") {
+        return remap_unet_inner(&format!("mid_block.resnets.0.{rest}"));
+    }
+    if let Some(rest) = k.strip_prefix("middle_block.1.") {
+        return format!("mid_block.attentions.0.{rest}");
+    }
+    if let Some(rest) = k.strip_prefix("middle_block.2.") {
+        return remap_unet_inner(&format!("mid_block.resnets.1.{rest}"));
+    }
+
+    if let Some(rest) = k.strip_prefix("input_blocks.") {
+        if let Some((idx_str, after_idx)) = rest.split_once('.') {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                if (1..=8).contains(&idx) {
+                    let block_id = (idx - 1) / 3;
+                    let layer_id = (idx - 1) % 3;
+                    if let Some((sub_str, tail)) = after_idx.split_once('.') {
+                        if layer_id == 2 && sub_str == "0" {
+                            let tail = tail.strip_prefix("op.").unwrap_or(tail);
+                            return format!("down_blocks.{block_id}.downsamplers.0.conv.{tail}");
+                        } else if sub_str == "0" {
+                            return remap_unet_inner(&format!(
+                                "down_blocks.{block_id}.resnets.{layer_id}.{tail}"
+                            ));
+                        } else if sub_str == "1" {
+                            return format!("down_blocks.{block_id}.attentions.{layer_id}.{tail}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(rest) = k.strip_prefix("output_blocks.") {
+        if let Some((idx_str, after_idx)) = rest.split_once('.') {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                if idx <= 8 {
+                    let block_id = idx / 3;
+                    let layer_id = idx % 3;
+                    if let Some((sub_str, tail)) = after_idx.split_once('.') {
+                        if sub_str == "0" {
+                            return remap_unet_inner(&format!(
+                                "up_blocks.{block_id}.resnets.{layer_id}.{tail}"
+                            ));
+                        } else if sub_str == "1" {
+                            if block_id == 2 {
+                                return format!("up_blocks.{block_id}.attentions.{layer_id}.{tail}");
+                            } else if layer_id == 2 {
+                                return format!("up_blocks.{block_id}.upsamplers.0.{tail}");
+                            } else {
+                                return format!("up_blocks.{block_id}.attentions.{layer_id}.{tail}");
+                            }
+                        } else if sub_str == "2" {
+                            return format!("up_blocks.{block_id}.upsamplers.0.{tail}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    remap_unet_inner(k)
+}
+
+fn insert_sdxl_clip2_tensor(
+    map: &mut HashMap<String, Tensor>,
+    raw_name: &str,
+    t: Tensor,
+) -> Result<(), String> {
+    let Some(rest) = raw_name.strip_prefix("conditioner.embedders.1.model.") else {
+        return Ok(());
+    };
+    if rest == "token_embedding.weight" {
+        map.insert("text_model.embeddings.token_embedding.weight".into(), t);
+    } else if rest == "positional_embedding" {
+        map.insert("text_model.embeddings.position_embedding.weight".into(), t);
+    } else if let Some(ln) = rest.strip_prefix("ln_final.") {
+        map.insert(format!("text_model.final_layer_norm.{ln}"), t);
+    } else if let Some(rb_rest) = rest.strip_prefix("transformer.resblocks.") {
+        if let Some((layer_str, tail)) = rb_rest.split_once('.') {
+            let prefix = format!("text_model.encoder.layers.{layer_str}");
+            if let Some(ln) = tail.strip_prefix("ln_1.") {
+                map.insert(format!("{prefix}.layer_norm1.{ln}"), t);
+            } else if let Some(ln) = tail.strip_prefix("ln_2.") {
+                map.insert(format!("{prefix}.layer_norm2.{ln}"), t);
+            } else if let Some(fc) = tail.strip_prefix("mlp.c_fc.") {
+                map.insert(format!("{prefix}.mlp.fc1.{fc}"), t);
+            } else if let Some(fc) = tail.strip_prefix("mlp.c_proj.") {
+                map.insert(format!("{prefix}.mlp.fc2.{fc}"), t);
+            } else if let Some(out) = tail.strip_prefix("attn.out_proj.") {
+                map.insert(format!("{prefix}.self_attn.out_proj.{out}"), t);
+            } else if tail == "attn.in_proj_weight" || tail == "attn.in_proj_bias" {
+                let suffix = if tail.ends_with("weight") { "weight" } else { "bias" };
+                let chunks = t.chunk(3, 0).map_err(|e| e.to_string())?;
+                if chunks.len() == 3 {
+                    map.insert(format!("{prefix}.self_attn.q_proj.{suffix}"), chunks[0].clone());
+                    map.insert(format!("{prefix}.self_attn.k_proj.{suffix}"), chunks[1].clone());
+                    map.insert(format!("{prefix}.self_attn.v_proj.{suffix}"), chunks[2].clone());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn load_unet_from_safetensors(
     model_path: &Path,
     lora_path: Option<&Path>,
@@ -99,17 +248,35 @@ pub fn load_unet_from_safetensors(
     device: &Device,
     dtype: DType,
 ) -> Result<UNet2DConditionModel, String> {
-    let raw_tensors = candle::safetensors::load(model_path, device)
-        .map_err(|e| format!("Failed to load safetensors {}: {e}", model_path.display()))?;
+    let mmap = unsafe { candle::safetensors::MmapedSafetensors::new(model_path) }
+        .map_err(|e| format!("Failed to mmap safetensors {}: {e}", model_path.display()))?;
+    let all_names: Vec<String> = mmap.tensors().into_iter().map(|(n, _)| n).collect();
+    let is_sdxl = all_names
+        .iter()
+        .any(|n| n.starts_with("conditioner.embedders.1.") || n.contains("add_embedding"));
+
     let mut unet_map = HashMap::new();
-    for (name, tensor) in raw_tensors {
+    for name in &all_names {
         if name.starts_with("model.diffusion_model.") {
-            let t = if tensor.dtype() != dtype {
+            let tensor = mmap.load(name, device).map_err(|e| e.to_string())?;
+            let mut t = if tensor.dtype() != dtype {
                 tensor.to_dtype(dtype).map_err(|e| e.to_string())?
             } else {
                 tensor
             };
-            unet_map.insert(remap_unet_key(&name), t);
+            let mapped = if is_sdxl {
+                if (name.ends_with(".proj_in.weight") || name.ends_with(".proj_out.weight"))
+                    && t.rank() == 4
+                {
+                    if let Ok((oc, ic, 1, 1)) = t.dims4() {
+                        t = t.reshape((oc, ic)).map_err(|e| e.to_string())?;
+                    }
+                }
+                remap_sdxl_unet_key(name)
+            } else {
+                remap_unet_key(name)
+            };
+            unet_map.insert(mapped, t);
         }
     }
     if unet_map.is_empty() {
@@ -122,7 +289,12 @@ pub fn load_unet_from_safetensors(
         }
     }
     let vs_unet = VarBuilder::from_tensors(unet_map, dtype, device);
-    UNet2DConditionModel::new(vs_unet, 4, 4, false, sd15_unet_config())
+    let cfg = if is_sdxl {
+        sdxl_unet_config(Some(1))
+    } else {
+        sd15_unet_config()
+    };
+    UNet2DConditionModel::new(vs_unet, 4, 4, false, cfg)
         .map_err(|e| format!("Failed to build UNet2D: {e}"))
 }
 
@@ -545,71 +717,137 @@ where
     }
     let (device, dtype, device_label) = select_candle_device();
 
-    // Load single-file .safetensors into CPU/Metal and split/remap into CLIP, VAE, UNet
-    let raw_tensors = candle::safetensors::load(&params.model_path, &device)
-        .map_err(|e| format!("Failed to load safetensors {}: {e}", params.model_path.display()))?;
+    // Memory-map .safetensors and auto-detect SDXL vs SD 1.5
+    let mmap = unsafe { candle::safetensors::MmapedSafetensors::new(&params.model_path) }
+        .map_err(|e| format!("Failed to mmap safetensors {}: {e}", params.model_path.display()))?;
+    let all_names: Vec<String> = mmap.tensors().into_iter().map(|(n, _)| n).collect();
+    let is_sdxl = all_names
+        .iter()
+        .any(|n| n.starts_with("conditioner.embedders.1.") || n.contains("add_embedding"));
 
     let mut clip_map = HashMap::new();
-    let mut vae_map = HashMap::new();
-    let mut unet_map = HashMap::new();
-
-    for (name, tensor) in raw_tensors {
-        let t = if tensor.dtype() != dtype {
-            tensor.to_dtype(dtype).map_err(|e| e.to_string())?
-        } else {
-            tensor
-        };
-        if let Some(rest) = name.strip_prefix("cond_stage_model.transformer.") {
+    let mut clip2_map = HashMap::new();
+    for name in &all_names {
+        if let Some(rest) = name
+            .strip_prefix("cond_stage_model.transformer.")
+            .or_else(|| name.strip_prefix("conditioner.embedders.0.transformer."))
+        {
+            let tensor = mmap.load(name, &device).map_err(|e| e.to_string())?;
+            let t = if tensor.dtype() != dtype {
+                tensor.to_dtype(dtype).map_err(|e| e.to_string())?
+            } else {
+                tensor
+            };
             clip_map.insert(rest.to_string(), t);
-        } else if name.starts_with("first_stage_model.") {
-            vae_map.insert(remap_vae_key(&name), t);
-        } else if name.starts_with("model.diffusion_model.") {
-            unet_map.insert(remap_unet_key(&name), t);
+        } else if is_sdxl && name.starts_with("conditioner.embedders.1.model.") {
+            let tensor = mmap.load(name, &device).map_err(|e| e.to_string())?;
+            let t = if tensor.dtype() != dtype {
+                tensor.to_dtype(dtype).map_err(|e| e.to_string())?
+            } else {
+                tensor
+            };
+            insert_sdxl_clip2_tensor(&mut clip2_map, name, t)?;
         }
     }
 
-    if unet_map.is_empty() || vae_map.is_empty() || clip_map.is_empty() {
+    let has_unet = all_names.iter().any(|n| n.starts_with("model.diffusion_model."));
+    let has_vae = all_names.iter().any(|n| n.starts_with("first_stage_model."));
+    if !has_unet || !has_vae || clip_map.is_empty() || (is_sdxl && clip2_map.is_empty()) {
         return Err(format!(
-            "Checkpoint {} is missing LDM components (clip={}, vae={}, unet={}). Currently SD 1.x single-file checkpoints are supported.",
+            "Checkpoint {} is missing LDM components (is_sdxl={}, clip1={}, clip2={}, vae={}, unet={}).",
             params.model_path.display(),
+            is_sdxl,
             clip_map.len(),
-            vae_map.len(),
-            unet_map.len()
+            clip2_map.len(),
+            has_vae,
+            has_unet
         ));
-    }
-
-    if let Some(ref lora) = params.lora_path {
-        if lora.is_file() {
-            let _ = apply_lora_to_maps(lora, params.lora_scale, &mut clip_map, &mut unet_map, &device, dtype)?;
-        }
     }
 
     let width = (params.width / 8).max(32) * 8;
     let height = (params.height / 8).max(32) * 8;
-    let sd_cfg = StableDiffusionConfig::v1_5(None, Some(height), Some(width));
+    let sd_cfg = if is_sdxl {
+        StableDiffusionConfig::sdxl(Some(1), Some(height), Some(width))
+    } else {
+        StableDiffusionConfig::v1_5(None, Some(height), Some(width))
+    };
 
-    // 1. CLIP Text Encode
+    // 1. CLIP Text Encode (and drop CLIP weights immediately to save RAM/VRAM)
     let tokenizer = load_clip_tokenizer()?;
     let vs_clip = VarBuilder::from_tensors(clip_map, dtype, &device);
     let clip_model = ClipTextTransformer::new(vs_clip, &sd_cfg.clip)
         .map_err(|e| format!("Failed to build CLIP transformer: {e}"))?;
-    let pos_emb = encode_clip_prompt(&tokenizer, &clip_model, &params.prompt, &device)?;
-    let neg_emb = encode_clip_prompt(&tokenizer, &clip_model, &params.negative_prompt, &device)?;
-    let text_embeddings = Tensor::cat(&[&neg_emb, &pos_emb], 0)
-        .map_err(|e| format!("CLIP concat error: {e}"))?;
+    let mut pos_emb = encode_clip_prompt(&tokenizer, &clip_model, &params.prompt, &device)?;
+    let mut neg_emb = encode_clip_prompt(&tokenizer, &clip_model, &params.negative_prompt, &device)?;
     drop(clip_model);
 
-    // 2. Build UNet & Scheduler
+    if is_sdxl {
+        if let Some(ref clip2_cfg) = sd_cfg.clip2 {
+            let vs_clip2 = VarBuilder::from_tensors(clip2_map, dtype, &device);
+            let clip2_model = ClipTextTransformer::new(vs_clip2, clip2_cfg)
+                .map_err(|e| format!("Failed to build SDXL OpenCLIP-2: {e}"))?;
+            let pos2 = encode_clip_prompt(&tokenizer, &clip2_model, &params.prompt, &device)?;
+            let neg2 = encode_clip_prompt(&tokenizer, &clip2_model, &params.negative_prompt, &device)?;
+            drop(clip2_model);
+            pos_emb = Tensor::cat(&[&pos_emb, &pos2], candle::D::Minus1)
+                .map_err(|e| format!("SDXL CLIP concat error: {e}"))?;
+            neg_emb = Tensor::cat(&[&neg_emb, &neg2], candle::D::Minus1)
+                .map_err(|e| format!("SDXL CLIP concat error: {e}"))?;
+        }
+    }
+    let text_embeddings = Tensor::cat(&[&neg_emb, &pos_emb], 0)
+        .map_err(|e| format!("CLIP concat error: {e}"))?;
+
+    // 2. Stream UNet from mmap & Build
+    let mut unet_map = HashMap::new();
+    for name in &all_names {
+        if name.starts_with("model.diffusion_model.") {
+            let tensor = mmap.load(name, &device).map_err(|e| e.to_string())?;
+            let mut t = if tensor.dtype() != dtype {
+                tensor.to_dtype(dtype).map_err(|e| e.to_string())?
+            } else {
+                tensor
+            };
+            let mapped = if is_sdxl {
+                if (name.ends_with(".proj_in.weight") || name.ends_with(".proj_out.weight"))
+                    && t.rank() == 4
+                {
+                    if let Ok((oc, ic, 1, 1)) = t.dims4() {
+                        t = t.reshape((oc, ic)).map_err(|e| e.to_string())?;
+                    }
+                }
+                remap_sdxl_unet_key(name)
+            } else {
+                remap_unet_key(name)
+            };
+            unet_map.insert(mapped, t);
+        }
+    }
+    if let Some(ref lora) = params.lora_path {
+        if lora.is_file() {
+            let mut empty_clip = HashMap::new();
+            let _ = apply_lora_to_maps(lora, params.lora_scale, &mut empty_clip, &mut unet_map, &device, dtype)?;
+        }
+    }
     let vs_unet = VarBuilder::from_tensors(unet_map, dtype, &device);
-    let unet = UNet2DConditionModel::new(vs_unet, 4, 4, false, sd15_unet_config())
+    let unet_cfg = if is_sdxl {
+        sdxl_unet_config(Some(1))
+    } else {
+        sd15_unet_config()
+    };
+    let unet = UNet2DConditionModel::new(vs_unet, 4, 4, false, unet_cfg)
         .map_err(|e| format!("Failed to build UNet2D: {e}"))?;
 
-    // Optional Remote Worker CFG Split (Unconditional branch on remote GTX 1070, Conditional on M4 Metal)
+    // Optional Remote Worker CFG Split (SD 1.5: Unconditional branch on GTX 1070, Conditional on M4 Metal)
     let mut final_device_label = device_label.to_string();
-    let rt = params
-        .worker_endpoint
-        .as_ref()
-        .and_then(|_| tokio::runtime::Builder::new_current_thread().enable_all().build().ok());
+    let rt = if !is_sdxl {
+        params
+            .worker_endpoint
+            .as_ref()
+            .and_then(|_| tokio::runtime::Builder::new_current_thread().enable_all().build().ok())
+    } else {
+        None
+    };
     let mut remote_session: Option<(crate::training::distributed::DistributedCoordinatorClient, String)> = None;
     if let (Some(ep), Some(runtime)) = (&params.worker_endpoint, &rt) {
         if let Ok(neg_bytes) = tensor_to_f32_le_bytes(&neg_emb) {
@@ -767,7 +1005,19 @@ where
         let _ = runtime.block_on(client.terminate_diffusion_worker(&sid));
     }
 
-    // 5. VAE Decode
+    // 5. Stream VAE from mmap & Decode (drop UNet already done above)
+    let mut vae_map = HashMap::new();
+    for name in &all_names {
+        if name.starts_with("first_stage_model.") {
+            let tensor = mmap.load(name, &device).map_err(|e| e.to_string())?;
+            let t = if tensor.dtype() != dtype {
+                tensor.to_dtype(dtype).map_err(|e| e.to_string())?
+            } else {
+                tensor
+            };
+            vae_map.insert(remap_vae_key(name), t);
+        }
+    }
     let vae_cfg = candle_transformers::models::stable_diffusion::vae::AutoEncoderKLConfig {
         block_out_channels: vec![128, 256, 512, 512],
         layers_per_block: 2,
@@ -779,7 +1029,8 @@ where
     let vs_vae = VarBuilder::from_tensors(vae_map, dtype, &device);
     let vae = AutoEncoderKL::new(vs_vae, 3, 3, vae_cfg)
         .map_err(|e| format!("Failed to build VAE: {e}"))?;
-    let scaled_latents = (&latents / 0.18215).map_err(|e| e.to_string())?;
+    let vae_scale = if is_sdxl { 0.13025 } else { 0.18215 };
+    let scaled_latents = (&latents / vae_scale).map_err(|e| e.to_string())?;
     let decoded = vae
         .decode(&scaled_latents)
         .map_err(|e| format!("VAE decode error: {e}"))?;
@@ -788,7 +1039,7 @@ where
     Ok(SdGenerationOutput {
         image,
         device_label: final_device_label,
-        architecture: "SD1.5 (Candle)".to_string(),
+        architecture: if is_sdxl { "SDXL (Candle)".into() } else { "SD1.5 (Candle)".into() },
     })
 }
 
