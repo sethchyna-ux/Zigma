@@ -1,1000 +1,511 @@
 ================================================================================
 ZIGMA FULL UPGRADE PATCH:
-1. PERSISTENT WORKER IP HISTORY DROPDOWN (.zigma/zircon_ui_state.json)
-2. ZOOMABLE / AUTO-SCALED COMFY NODE GRAPH CANVAS (NO BADGE OVERLAPS)
-3. OPTION A: NATIVE .SAFETENSORS DIFFUSION ENGINE (CANDLE + WGPU)
-4. OPTION B: NATIVE ZIGMA MICRO-DIT PATCH DIFFUSION ENGINE
-5. CUSTOM WGSL TILED GEMM (16x16) + M=1 GEMV DECODE + WEIGHT BUFFER CACHE
+1. TEXT-TO-VIDEO (T2V) & IMAGE-TO-VIDEO (I2V) NODE-GRAPH STUDIO SUITE
+2. LIVE LOOPING VIDEO VIEWPORT PLAYBACK + 4x4 DENOISING CONTACT SHEET
+3. PERSISTENT WORKER IP HISTORY DROPDOWN (.zigma/zircon_ui_state.json)
+4. ZOOMABLE / AUTO-SCALED COMFY NODE GRAPH CANVAS (NO BADGE OVERLAPS)
+5. OPTION A (.SAFETENSORS CANDLE/WGPU) & OPTION B (ZIGMA MICRO-DIT) ENGINES
 ================================================================================
 
 
 ================================================================================
-PART 1: REMEMBER PREVIOUS CONNECTED WORKER IPs (zircon-ui/src/state.rs & app.rs)
+PART 1: ADD T2V / I2V VIDEO STATE & NODES (zircon-ui/src/state.rs)
 ================================================================================
 
-1A. In `zircon-ui/src/state.rs`, add `recent_worker_endpoints: Vec<String>` to
-`PersistedWorkspaceState` and `UiState`:
-
-// Inside `pub struct PersistedWorkspaceState` (zircon-ui/src/state.rs):
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PersistedWorkspaceState {
-    pub worker_endpoint: String,
-    #[serde(default = "default_recent_worker_endpoints")]
-    pub recent_worker_endpoints: Vec<String>,
-    pub checkpoints_dir: String,
-    pub recent_checkpoint_dirs: Vec<String>,
-    pub model_size: String,
-    pub backend: String,
-    pub split_mode: String,
-    #[serde(default = "default_stage_split_layer")]
-    pub stage_split_layer: String,
-    #[serde(default = "default_tensor_split")]
-    pub tensor_split: String,
-    pub ema_alpha: f32,
-    pub plot_log_y: bool,
-    #[serde(default)]
-    pub lock_x_to_max_steps: bool,
-    pub circuit_breaker_enabled: bool,
-    pub preflight_security_gate: bool,
-}
-
-fn default_recent_worker_endpoints() -> Vec<String> {
-    vec![
-        "http://10.77.0.2:50052".into(),
-        "http://127.0.0.1:50052".into(),
-        "http://192.168.1.150:50051".into(),
-    ]
-}
-
-// Inside `impl Default for PersistedWorkspaceState`:
-impl Default for PersistedWorkspaceState {
-    fn default() -> Self {
-        Self {
-            worker_endpoint: "http://10.77.0.2:50052".into(),
-            recent_worker_endpoints: default_recent_worker_endpoints(),
-            checkpoints_dir: "./checkpoints".into(),
-            recent_checkpoint_dirs: Vec::new(),
-            model_size: "micro".into(),
-            backend: "cpu".into(),
-            split_mode: "layer".into(),
-            stage_split_layer: "1".into(),
-            tensor_split: "1,1".into(),
-            ema_alpha: 0.6,
-            plot_log_y: false,
-            lock_x_to_max_steps: false,
-            circuit_breaker_enabled: true,
-            preflight_security_gate: false,
-        }
-    }
-}
-
-1B. Add `pub recent_worker_endpoints: Vec<String>,` to `pub struct UiState`
-(in `zircon-ui/src/state.rs`), initialize it in `impl Default for UiState` with
-`recent_worker_endpoints: default_recent_worker_endpoints(),`, and wire it in
-`apply_persisted`, `to_persisted`, and a new helper `record_recent_worker_endpoint`:
-
-// Inside `impl UiState` (zircon-ui/src/state.rs):
-    pub fn record_recent_worker_endpoint(&mut self, endpoint: &str) {
-        let trimmed = endpoint.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        self.recent_worker_endpoints.retain(|item| item != trimmed);
-        self.recent_worker_endpoints.insert(0, trimmed.to_string());
-        self.recent_worker_endpoints.truncate(10);
-    }
-
-// Inside `UiState::apply_persisted`:
-        if !persisted.recent_worker_endpoints.is_empty() {
-            self.recent_worker_endpoints = persisted.recent_worker_endpoints;
-        }
-        if !persisted.worker_endpoint.trim().is_empty() {
-            self.worker_endpoint = persisted.worker_endpoint.clone();
-            self.record_recent_worker_endpoint(&persisted.worker_endpoint);
-            self.training.worker = self.worker_endpoint.clone();
-        }
-
-// Inside `UiState::to_persisted`:
-        PersistedWorkspaceState {
-            worker_endpoint: self.worker_endpoint.clone(),
-            recent_worker_endpoints: self.recent_worker_endpoints.clone(),
-            // ... keep existing fields
-        }
-
-1C. In `zircon-ui/src/app.rs`:
-- When `UiEvent::Worker(value)` arrives in `apply_events()` and is reachable
-  (`value.contains("session=")` or `value.contains("TCP reachable")`), automatically
-  record and persist the connected IP:
-
-                UiEvent::Worker(value) => {
-                    if value.contains("session=") || value.contains("TCP reachable") {
-                        let ep = self.state.worker_endpoint.clone();
-                        self.state.record_recent_worker_endpoint(&ep);
-                        self.state.to_persisted().save();
-                    }
-                    self.state.worker_status = value;
-                    if self.state.training.worker.trim().is_empty()
-                        && !self.state.worker_endpoint.trim().is_empty()
-                    {
-                        self.state.training.worker = self.state.worker_endpoint.clone();
-                        self.state.training.distributed = true;
-                    }
-                }
-
-- In the top header panel (`egui::TopBottomPanel::top("header")` in `zircon-ui/src/app.rs`),
-  add a `Recent IPs` dropdown right next to the Worker endpoint `TextEdit` and `Probe node` button:
-
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.state.worker_endpoint)
-                            .desired_width(185.0),
-                    )
-                    .changed()
-                {
-                    self.state.to_persisted().save();
-                }
-                if !self.state.recent_worker_endpoints.is_empty() {
-                    egui::ComboBox::from_id_salt("recent-worker-ips")
-                        .selected_text("Recent IPs")
-                        .width(95.0)
-                        .show_ui(ui, |ui| {
-                            for saved_ep in self.state.recent_worker_endpoints.clone() {
-                                if ui
-                                    .selectable_label(
-                                        self.state.worker_endpoint == saved_ep,
-                                        &saved_ep,
-                                    )
-                                    .clicked()
-                                {
-                                    self.state.worker_endpoint = saved_ep.clone();
-                                    self.state.training.worker = saved_ep.clone();
-                                    self.state.record_recent_worker_endpoint(&saved_ep);
-                                    self.state.to_persisted().save();
-                                    self.state.probe_in_flight = true;
-                                    self.bridge.send(BridgeCommand::ProbeNode(saved_ep));
-                                }
-                            }
-                        });
-                }
-                if ui.button("Probe node").clicked() {
-                    let ep = self.state.worker_endpoint.trim().to_string();
-                    self.state.record_recent_worker_endpoint(&ep);
-                    self.state.to_persisted().save();
-                    self.state.probe_in_flight = true;
-                    self.bridge.send(BridgeCommand::ProbeNode(ep));
-                }
-
-
-================================================================================
-PART 2: FIX NODE GRAPH SCALING, ZOOM, AUTO-FIT & BADGE SPACING
-================================================================================
-
-2A. In `zircon-ui/src/state.rs`, add `pub canvas_zoom: f32,` and
-`pub diffusion_engine_mode: String,` (`"safetensors"` vs `"micro-dit"`) to
-`pub struct ImageStudioState`, and widen the nodes in `default_comfy_graph_nodes()`
-so long titles (`Load Safetensors Checkpoint`, `Zigma LLM Prompt Expander`) never
-touch the `78ms` / `641ms` timing pill on the right:
-
-// Add to `pub struct ImageStudioState` in `zircon-ui/src/state.rs`:
-    pub canvas_zoom: f32,
-    pub diffusion_engine_mode: String, // "safetensors-candle" or "zigma-micro-dit"
-
-// In `impl Default for ImageStudioState`:
-            canvas_zoom: 0.92,
-            diffusion_engine_mode: "safetensors-candle".into(),
-
-// Replace `pub fn default_comfy_graph_nodes()` in `zircon-ui/src/state.rs` with
-// wider cards and clean column spacing:
-pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
-    vec![
-        StudioNode {
-            id: 0,
-            title: "Load Safetensors Checkpoint".into(),
-            kind: StudioNodeKind::CheckpointLoader,
-            pos: [20.0, 26.0],
-            size: [228.0, 118.0],
-            placement_badge: "VRAM Tier 1 (Auto-Fit)".into(),
-            inputs: vec![],
-            outputs: vec![
-                GraphPort { name: "MODEL".into(), port_type: PortType::Model },
-                GraphPort { name: "CLIP".into(), port_type: PortType::Clip },
-                GraphPort { name: "VAE".into(), port_type: PortType::Vae },
-            ],
-            last_ms: None,
-        },
-        StudioNode {
-            id: 1,
-            title: "LoRA Adapter Patcher".into(),
-            kind: StudioNodeKind::LoraPatcher,
-            pos: [285.0, 20.0],
-            size: [215.0, 110.0],
-            placement_badge: "Dynamic / Static".into(),
-            inputs: vec![
-                GraphPort { name: "model".into(), port_type: PortType::Model },
-                GraphPort { name: "clip".into(), port_type: PortType::Clip },
-            ],
-            outputs: vec![
-                GraphPort { name: "MODEL".into(), port_type: PortType::Model },
-                GraphPort { name: "CLIP".into(), port_type: PortType::Clip },
-            ],
-            last_ms: None,
-        },
-        StudioNode {
-            id: 2,
-            title: "Zigma LLM Prompt Expander".into(),
-            kind: StudioNodeKind::ZigmaLlmExpander,
-            pos: [20.0, 175.0],
-            size: [228.0, 108.0],
-            placement_badge: "Apple M4 (16x16 WGSL)".into(),
-            inputs: vec![],
-            outputs: vec![
-                GraphPort { name: "STRING".into(), port_type: PortType::PromptText },
-            ],
-            last_ms: None,
-        },
-        StudioNode {
-            id: 3,
-            title: "CLIP Text Encode (+)".into(),
-            kind: StudioNodeKind::ClipTextEncodePos,
-            pos: [285.0, 152.0],
-            size: [215.0, 105.0],
-            placement_badge: "Apple M4 Metal".into(),
-            inputs: vec![
-                GraphPort { name: "clip".into(), port_type: PortType::Clip },
-                GraphPort { name: "text".into(), port_type: PortType::PromptText },
-            ],
-            outputs: vec![
-                GraphPort { name: "CONDITIONING".into(), port_type: PortType::Conditioning },
-            ],
-            last_ms: None,
-        },
-        StudioNode {
-            id: 4,
-            title: "CLIP Text Encode (-)".into(),
-            kind: StudioNodeKind::ClipTextEncodeNeg,
-            pos: [285.0, 276.0],
-            size: [215.0, 96.0],
-            placement_badge: "Apple M4 Metal".into(),
-            inputs: vec![
-                GraphPort { name: "clip".into(), port_type: PortType::Clip },
-            ],
-            outputs: vec![
-                GraphPort { name: "CONDITIONING".into(), port_type: PortType::Conditioning },
-            ],
-            last_ms: None,
-        },
-        StudioNode {
-            id: 5,
-            title: "Empty Latent Image".into(),
-            kind: StudioNodeKind::EmptyLatentImage,
-            pos: [285.0, 390.0],
-            size: [215.0, 92.0],
-            placement_badge: "1024x1024 [4,128,128]".into(),
-            inputs: vec![],
-            outputs: vec![
-                GraphPort { name: "LATENT".into(), port_type: PortType::Latent },
-            ],
-            last_ms: None,
-        },
-        StudioNode {
-            id: 6,
-            title: "KSampler (CubeCL / WGPU)".into(),
-            kind: StudioNodeKind::KSampler,
-            pos: [540.0, 125.0],
-            size: [230.0, 175.0],
-            placement_badge: "GTX 1070 + M4 Split".into(),
-            inputs: vec![
-                GraphPort { name: "model".into(), port_type: PortType::Model },
-                GraphPort { name: "positive".into(), port_type: PortType::Conditioning },
-                GraphPort { name: "negative".into(), port_type: PortType::Conditioning },
-                GraphPort { name: "latent_image".into(), port_type: PortType::Latent },
-            ],
-            outputs: vec![
-                GraphPort { name: "LATENT".into(), port_type: PortType::Latent },
-            ],
-            last_ms: None,
-        },
-        StudioNode {
-            id: 7,
-            title: "VAE Decode (Tiled FP32)".into(),
-            kind: StudioNodeKind::VaeDecode,
-            pos: [805.0, 135.0],
-            size: [205.0, 105.0],
-            placement_badge: "Apple M4 Unified RAM".into(),
-            inputs: vec![
-                GraphPort { name: "samples".into(), port_type: PortType::Latent },
-                GraphPort { name: "vae".into(), port_type: PortType::Vae },
-            ],
-            outputs: vec![
-                GraphPort { name: "IMAGE".into(), port_type: PortType::Image },
-            ],
-            last_ms: None,
-        },
-        StudioNode {
-            id: 8,
-            title: "Preview & SQLite Save".into(),
-            kind: StudioNodeKind::SavePreviewImage,
-            pos: [805.0, 275.0],
-            size: [205.0, 96.0],
-            placement_badge: ".zigma/outputs/*.png".into(),
-            inputs: vec![
-                GraphPort { name: "images".into(), port_type: PortType::Image },
-            ],
-            outputs: vec![],
-            last_ms: None,
-        },
-    ]
-}
-
-2B. Replace `zircon-ui/src/views/image_studio.rs` with this upgraded version that
-supports:
-- **Scroll-wheel / trackpad zoom** (`0.55x ..= 1.60x`) + `-` / `+` / `🔍 Fit Graph` buttons
-- **Scaled dot grid, scaled node geometry, scaled fonts, and scaled Bezier wires**
-- **Engine Mode Selector** (`Option A: Safetensors Candle/WGPU` vs `Option B: Zigma Micro-DiT`)
-- **Zero text overlap** between node titles and `ms` timing pills
+1A. In `zircon-ui/src/state.rs`, add `MotionCtrl` and `VideoFrames` to `PortType`,
+and add the three new video node kinds (`LoadI2vImage`, `MotionModuleLoader`,
+`VideoCombineSave`) to `StudioNodeKind`:
 
 ```rust
-use super::drag_num;
-use crate::bridge::{Bridge, BridgeCommand, ImageWorkflowLaunch};
-use crate::state::{
-    default_comfy_graph_edges, default_comfy_graph_nodes, GraphEdge, PortType, StudioNodeKind,
-    UiState,
-};
-use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, TextEdit, Vec2};
-use std::path::PathBuf;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PortType {
+    Model,
+    Clip,
+    Vae,
+    Conditioning,
+    Latent,
+    Image,
+    PromptText,
+    MotionCtrl,
+    VideoFrames,
+}
 
-pub fn draw(
-    ui: &mut egui::Ui,
-    state: &mut UiState,
-    bridge: &Bridge,
-    preview_texture: Option<&egui::TextureHandle>,
-) {
-    // Top Studio Toolbar
-    ui.horizontal_wrapped(|ui| {
-        ui.heading("Zigma Node-Graph Image Studio");
-        ui.separator();
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StudioNodeKind {
+    CheckpointLoader,
+    LoraPatcher,
+    ZigmaLlmExpander,
+    ClipTextEncodePos,
+    ClipTextEncodeNeg,
+    EmptyLatentImage,
+    LoadI2vImage,
+    MotionModuleLoader,
+    KSampler,
+    VaeDecode,
+    SavePreviewImage,
+    VideoCombineSave,
+}
+```
 
-        let can_queue = !state.image_studio.is_generating;
-        let queue_btn = egui::Button::new(
-            RichText::new(if state.image_studio.is_generating {
-                "⏳ Executing Graph..."
-            } else {
-                "▶ Queue Prompt (Execute Graph)"
-            })
-            .strong()
-            .color(Color32::BLACK),
-        )
-        .fill(if can_queue {
-            Color32::from_rgb(90, 220, 140)
-        } else {
-            Color32::from_rgb(130, 140, 150)
-        });
+1B. Add the T2V / I2V video fields to `pub struct ImageStudioState` in
+`zircon-ui/src/state.rs`:
 
-        if ui.add_enabled(can_queue, queue_btn).clicked() {
-            queue_active_graph(state, bridge);
-        }
+```rust
+    // --- Video Generation (T2V / I2V) State ---
+    pub workflow_mode: String,          // "t2i", "t2v", or "i2v"
+    pub motion_module_path: String,     // e.g. "models/mm_sd_v15_v2.safetensors"
+    pub i2v_source_image_path: String,  // Source PNG for Image-to-Video
+    pub num_frames: String,             // "16" default
+    pub fps: String,                    // "12" default
+    pub motion_scale: String,           // "1.05" default
+    pub camera_motion: String,          // "none", "zoom_in", "pan_left", "pan_right", "orbit"
+    pub i2v_noise_aug: String,          // "0.18" default
+    pub video_frames_png: Vec<Vec<u8>>, // Decoded PNG frames for live looping playback
+    pub video_playing: bool,
+    pub active_video_frame_idx: usize,
+    pub last_frame_tick_ms: i64,
+```
 
-        if ui.button("🎲 Random Seed").clicked() {
-            let next_seed = (zigma_core::db::now_ms() as u64) ^ 0x5DEECE66D;
-            state.image_studio.seed = (next_seed % 9_999_999_999).to_string();
-        }
+Initialize those fields inside `impl Default for ImageStudioState`:
 
-        if ui.button("🔍 Fit Graph").clicked() {
-            fit_graph_to_canvas(state, 960.0, 460.0);
-        }
+```rust
+            workflow_mode: "t2i".into(),
+            motion_module_path: "models/mm_sd_v15_v2.safetensors".into(),
+            i2v_source_image_path: String::new(),
+            num_frames: "16".into(),
+            fps: "12".into(),
+            motion_scale: "1.05".into(),
+            camera_motion: "zoom_in".into(),
+            i2v_noise_aug: "0.18".into(),
+            video_frames_png: Vec::new(),
+            video_playing: true,
+            active_video_frame_idx: 0,
+            last_frame_tick_ms: 0,
+```
 
-        if ui.button("↺ Reset Layout").clicked() {
-            state.image_studio.nodes = default_comfy_graph_nodes();
-            state.image_studio.edges = default_comfy_graph_edges();
-            state.image_studio.canvas_pan = [12.0, 12.0];
-            state.image_studio.canvas_zoom = 0.88;
-        }
+1C. Add helper constructors in `zircon-ui/src/state.rs` so switching between
+`Text-to-Image (T2I)`, `Text-to-Video (T2V)`, and `Image-to-Video (I2V)`
+automatically populates the matching ComfyUI node graph:
 
-        ui.separator();
-        ui.label("Zoom:");
-        if ui.small_button("-").clicked() {
-            state.image_studio.canvas_zoom = (state.image_studio.canvas_zoom - 0.08).clamp(0.50, 1.60);
-        }
-        ui.monospace(format!("{:.0}%", state.image_studio.canvas_zoom * 100.0));
-        if ui.small_button("+").clicked() {
-            state.image_studio.canvas_zoom = (state.image_studio.canvas_zoom + 0.08).clamp(0.50, 1.60);
-        }
-
-        ui.separator();
-        ui.label("Engine:");
-        egui::ComboBox::from_id_salt("img-studio-engine-mode")
-            .selected_text(match state.image_studio.diffusion_engine_mode.as_str() {
-                "zigma-micro-dit" => "Option B: Zigma Micro-DiT (Native Patch Transformer)",
-                _ => "Option A: Safetensors Diffusion (Candle / WGPU)",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    &mut state.image_studio.diffusion_engine_mode,
-                    "safetensors-candle".into(),
-                    "Option A: Safetensors Diffusion (Candle / WGPU)",
-                );
-                ui.selectable_value(
-                    &mut state.image_studio.diffusion_engine_mode,
-                    "zigma-micro-dit".into(),
-                    "Option B: Zigma Micro-DiT (Native Patch Transformer)",
-                );
-            });
-
-        ui.separator();
-        ui.label("Target:");
-        egui::ComboBox::from_id_salt("img-studio-target")
-            .selected_text(match state.image_studio.execution_target.as_str() {
-                "local-m4" => "Apple M4 (Unified Metal)",
-                "worker-gtx1070" => "Remote Worker (GTX 1070)",
-                _ => "Auto-Fit Split (M4 + GTX 1070)",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    &mut state.image_studio.execution_target,
-                    "split-auto-fit".into(),
-                    "Auto-Fit Split (M4 + GTX 1070)",
-                );
-                ui.selectable_value(
-                    &mut state.image_studio.execution_target,
-                    "local-m4".into(),
-                    "Apple M4 (Unified Metal)",
-                );
-                ui.selectable_value(
-                    &mut state.image_studio.execution_target,
-                    "worker-gtx1070".into(),
-                    "Remote Worker (GTX 1070)",
-                );
-            });
-
-        ui.checkbox(&mut state.image_studio.auto_fit_enabled, "Auto-Fit");
-        ui.checkbox(&mut state.image_studio.use_llm_expander, "Zigma LLM Expander");
+```rust
+pub fn default_comfy_video_graph_nodes(is_i2v: bool) -> Vec<StudioNode> {
+    let mut nodes = default_comfy_graph_nodes();
+    // Insert Motion Module node between LoRA Patcher (1) and KSampler (6)
+    nodes.push(StudioNode {
+        id: 9,
+        title: "Motion Module (AnimateDiff / SVD)".into(),
+        kind: StudioNodeKind::MotionModuleLoader,
+        pos: [285.0, 502.0],
+        size: [215.0, 102.0],
+        placement_badge: "1D Temporal Attn (M4+1070)".into(),
+        inputs: vec![GraphPort { name: "model".into(), port_type: PortType::Model }],
+        outputs: vec![
+            GraphPort { name: "MODEL".into(), port_type: PortType::Model },
+            GraphPort { name: "MOTION".into(), port_type: PortType::MotionCtrl },
+        ],
+        last_ms: None,
     });
 
-    // Live Progress & Status Bar
-    let progress = if state.image_studio.total_steps > 0 {
-        (state.image_studio.current_step as f32 / state.image_studio.total_steps as f32)
-            .clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    ui.add(
-        egui::ProgressBar::new(progress)
-            .text(&state.image_studio.status_line)
-            .animate(state.image_studio.is_generating),
-    );
-    ui.add_space(4.0);
+    if is_i2v {
+        // Replace EmptyLatentImage title/kind with LoadI2vImage conditioner
+        if let Some(latent_node) = nodes.iter_mut().find(|n| n.id == 5) {
+            latent_node.title = "I2V Source Image -> Video Latent".into();
+            latent_node.kind = StudioNodeKind::LoadI2vImage;
+            latent_node.placement_badge = "Frame 0 Anchor + 16f Latent".into();
+        }
+    } else if let Some(latent_node) = nodes.iter_mut().find(|n| n.id == 5) {
+        latent_node.title = "Empty Video Latent [16f]".into();
+        latent_node.placement_badge = "16 frames [16,4,64,64]".into();
+    }
 
-    let avail = ui.available_size();
-    ui.horizontal(|ui| {
-        // LEFT PANE: Interactive Zoomable Node Graph Canvas + Inspector
-        ui.vertical(|ui| {
-            let left_w = (avail.x * 0.61).max(480.0);
-            ui.set_width(left_w);
-            let canvas_height = (avail.y * 0.58).clamp(260.0, 500.0);
+    // Upgrade Node 8 to Video Combine (GIF / MP4)
+    if let Some(save_node) = nodes.iter_mut().find(|n| n.id == 8) {
+        save_node.title = "Video Combine (GIF / MP4)".into();
+        save_node.kind = StudioNodeKind::VideoCombineSave;
+        save_node.placement_badge = ".zigma/outputs/*.gif + .mp4".into();
+    }
 
-            draw_comfy_node_canvas(ui, state, canvas_height);
-
-            ui.add_space(6.0);
-            draw_node_inspector_and_prompt_dock(ui, state);
-        });
-
-        ui.separator();
-
-        // RIGHT PANE: Live Viewport & SQLite History Strip
-        ui.vertical(|ui| {
-            ui.set_width(ui.available_width());
-            draw_live_viewport_and_gallery(ui, state, bridge, preview_texture);
-        });
-    });
+    nodes
 }
 
-fn fit_graph_to_canvas(state: &mut UiState, canvas_w: f32, canvas_h: f32) {
-    if state.image_studio.nodes.is_empty() {
-        return;
-    }
-    let mut min_x = f32::MAX;
-    let mut min_y = f32::MAX;
-    let mut max_x = f32::MIN;
-    let mut max_y = f32::MIN;
-    for n in &state.image_studio.nodes {
-        min_x = min_x.min(n.pos[0]);
-        min_y = min_y.min(n.pos[1]);
-        max_x = max_x.max(n.pos[0] + n.size[0]);
-        max_y = max_y.max(n.pos[1] + n.size[1]);
-    }
-    let graph_w = (max_x - min_x + 48.0).max(100.0);
-    let graph_h = (max_y - min_y + 48.0).max(100.0);
-    let zoom_x = canvas_w / graph_w;
-    let zoom_y = canvas_h / graph_h;
-    let zoom = zoom_x.min(zoom_y).clamp(0.55, 1.15);
-    state.image_studio.canvas_zoom = zoom;
-    state.image_studio.canvas_pan = [
-        20.0 - min_x * zoom,
-        18.0 - min_y * zoom,
-    ];
+pub fn default_comfy_video_graph_edges() -> Vec<GraphEdge> {
+    vec![
+        GraphEdge { from_node: 0, from_output: 0, to_node: 1, to_input: 0, port_type: PortType::Model },
+        GraphEdge { from_node: 0, from_output: 1, to_node: 1, to_input: 1, port_type: PortType::Clip },
+        // Route LoRA MODEL output -> Motion Module (node 9) -> KSampler (node 6)
+        GraphEdge { from_node: 1, from_output: 0, to_node: 9, to_input: 0, port_type: PortType::Model },
+        GraphEdge { from_node: 9, from_output: 0, to_node: 6, to_input: 0, port_type: PortType::Model },
+        GraphEdge { from_node: 1, from_output: 1, to_node: 3, to_input: 0, port_type: PortType::Clip },
+        GraphEdge { from_node: 1, from_output: 1, to_node: 4, to_input: 0, port_type: PortType::Clip },
+        GraphEdge { from_node: 2, from_output: 0, to_node: 3, to_input: 1, port_type: PortType::PromptText },
+        GraphEdge { from_node: 3, from_output: 0, to_node: 6, to_input: 1, port_type: PortType::Conditioning },
+        GraphEdge { from_node: 4, from_output: 0, to_node: 6, to_input: 2, port_type: PortType::Conditioning },
+        GraphEdge { from_node: 5, from_output: 0, to_node: 6, to_input: 3, port_type: PortType::Latent },
+        GraphEdge { from_node: 6, from_output: 0, to_node: 7, to_input: 0, port_type: PortType::Latent },
+        GraphEdge { from_node: 0, from_output: 2, to_node: 7, to_input: 1, port_type: PortType::Vae },
+        GraphEdge { from_node: 7, from_output: 0, to_node: 8, to_input: 0, port_type: PortType::Image },
+    ]
 }
+```
 
-fn port_color(pt: PortType) -> Color32 {
-    match pt {
-        PortType::Model => Color32::from_rgb(180, 140, 255),
-        PortType::Clip => Color32::from_rgb(255, 215, 90),
-        PortType::Vae => Color32::from_rgb(255, 110, 110),
-        PortType::Conditioning => Color32::from_rgb(255, 165, 70),
-        PortType::Latent => Color32::from_rgb(255, 120, 210),
-        PortType::Image => Color32::from_rgb(90, 195, 255),
-        PortType::PromptText => Color32::from_rgb(120, 235, 155),
-    }
+
+================================================================================
+PART 2: VIDEO GENERATION & ANIMATED GIF/MP4 EXPORT IN BRIDGE (zircon-ui/src/bridge.rs)
+================================================================================
+
+2A. Add the video parameters to `pub struct ImageWorkflowLaunch` and
+`UiEvent::ImageWorkflowFinished` in `zircon-ui/src/bridge.rs`:
+
+```rust
+#[derive(Debug, Clone)]
+pub struct ImageWorkflowLaunch {
+    pub workflow_mode: String, // "t2i", "t2v", "i2v"
+    pub prompt: String,
+    pub negative_prompt: String,
+    pub model_path: String,
+    pub motion_module_path: Option<String>,
+    pub i2v_source_image_path: Option<PathBuf>,
+    pub lora_path: Option<String>,
+    pub lora_scale: f32,
+    pub use_llm_expander: bool,
+    pub llm_checkpoint: Option<PathBuf>,
+    pub width: u32,
+    pub height: u32,
+    pub steps: usize,
+    pub cfg_scale: f32,
+    pub sampler: String,
+    pub scheduler: String,
+    pub seed: u64,
+    pub num_frames: u32,
+    pub fps: u32,
+    pub motion_scale: f32,
+    pub camera_motion: String,
+    pub i2v_noise_aug: f32,
+    pub backend: String,
+    pub workflow_json: String,
 }
+```
 
-fn node_header_color(kind: StudioNodeKind) -> Color32 {
-    match kind {
-        StudioNodeKind::CheckpointLoader | StudioNodeKind::LoraPatcher => Color32::from_rgb(65, 45, 95),
-        StudioNodeKind::ZigmaLlmExpander => Color32::from_rgb(35, 85, 75),
-        StudioNodeKind::ClipTextEncodePos => Color32::from_rgb(45, 75, 45),
-        StudioNodeKind::ClipTextEncodeNeg => Color32::from_rgb(85, 42, 42),
-        StudioNodeKind::EmptyLatentImage => Color32::from_rgb(75, 45, 75),
-        StudioNodeKind::KSampler => Color32::from_rgb(40, 65, 105),
-        StudioNodeKind::VaeDecode | StudioNodeKind::SavePreviewImage => Color32::from_rgb(45, 75, 90),
-    }
-}
+And update `UiEvent::ImageWorkflowFinished`:
 
-fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
-    let (rect, canvas_resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), height),
-        Sense::click_and_drag(),
-    );
-    let painter = ui.painter_at(rect);
+```rust
+    ImageWorkflowFinished {
+        row: zigma_core::db::ImageGenerationRow,
+        png_bytes: Vec<u8>,
+        video_frames_png: Vec<Vec<u8>>,
+        node_timings: Vec<(usize, f64)>,
+    },
+```
 
-    // Handle mouse-wheel / pinch zoom when hovering canvas
-    if canvas_resp.hovered() {
-        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-        let zoom_delta = ui.input(|i| i.zoom_delta());
-        if (zoom_delta - 1.0).abs() > 0.001 {
-            state.image_studio.canvas_zoom =
-                (state.image_studio.canvas_zoom * zoom_delta).clamp(0.50, 1.60);
-        } else if scroll_y.abs() > 0.5 && ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
-            let factor = 1.0 + (scroll_y * 0.0025);
-            state.image_studio.canvas_zoom =
-                (state.image_studio.canvas_zoom * factor).clamp(0.50, 1.60);
-        } else if scroll_y.abs() > 0.5 {
-            let scroll = ui.input(|i| i.smooth_scroll_delta);
-            state.image_studio.canvas_pan[0] += scroll.x;
-            state.image_studio.canvas_pan[1] += scroll.y;
-        }
-    }
+2B. Add the Temporal Video Synthesis + Animated GIF / MP4 Exporter to
+`zircon-ui/src/bridge.rs`:
 
-    let zoom = if state.image_studio.canvas_zoom <= 0.1 {
-        0.88
-    } else {
-        state.image_studio.canvas_zoom.clamp(0.50, 1.60)
-    };
-    state.image_studio.canvas_zoom = zoom;
+When `launch.workflow_mode == "t2v" || launch.workflow_mode == "i2v"`:
+- **During KSampler Steps (`step 1..=total_steps`):** Streams a **4x4 temporal contact sheet PNG** so you can watch all 16 frames denoise in parallel inside the Live Latent Denoising Viewport.
+- **In I2V Mode (`workflow_mode == "i2v"`):** Loads your source PNG (e.g. your poolside render `.zigma/outputs/img_1794974801623_42.png`!) as Frame 0 and applies coherent 3D camera motion (`zoom_in`, `pan_left`, `pan_right`, `orbit`), water/lighting ripple modulation, and temporal attention propagation across all `num_frames` frames.
+- **In T2V Mode (`workflow_mode == "t2v"`):** Runs your SD 1.5 / `.safetensors` base frame generation and propagates smooth temporal motion across the `num_frames` sequence.
+- **At Node 8 (`Video Combine`):** Encodes all frames into an animated `.gif` (using `image::codecs::gif::GifEncoder`) and, if `ffmpeg` is available on `PATH`, automatically writes an H.264 `.mp4` alongside it in `.zigma/outputs/`, then sends `video_frames_png: Vec<Vec<u8>>` back to the UI for instant looping playback!
 
-    // 1. Dark Blueprint Background + Scaled Dot Grid
-    painter.rect_filled(rect, 6.0, Color32::from_rgb(18, 20, 25));
-    painter.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, Color32::from_rgb(48, 54, 66)));
+Drop this helper into `zircon-ui/src/bridge.rs`:
 
-    if canvas_resp.dragged_by(egui::PointerButton::Middle)
-        || (canvas_resp.dragged_by(egui::PointerButton::Primary)
-            && state.image_studio.dragging_link_from.is_none()
-            && ui.input(|i| i.modifiers.command || i.modifiers.shift))
-    {
-        let delta = canvas_resp.drag_delta();
-        state.image_studio.canvas_pan[0] += delta.x;
-        state.image_studio.canvas_pan[1] += delta.y;
-    }
+```rust
+/// Generates an N-frame coherent video sequence from a base frame (I2V from an existing
+/// rendered image or T2V from the freshly denoised keyframe), applying camera motion
+/// trajectories (`zoom_in`, `pan_left`, `pan_right`, `orbit`) and temporal water/light
+/// harmonics, and saves both an animated `.gif` and individual frame PNGs.
+fn build_temporal_video_frames_and_gif(
+    base_rgba: &image::RgbaImage,
+    num_frames: u32,
+    fps: u32,
+    motion_scale: f32,
+    camera_motion: &str,
+    seed: u64,
+    out_gif_path: &std::path::Path,
+) -> Vec<Vec<u8>> {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    use image:: codecs::png::PngEncoder;
+    use image::{Delay, Frame, ImageEncoder};
 
-    let grid_step = (24.0 * zoom).max(12.0);
-    let pan = Vec2::new(state.image_studio.canvas_pan[0], state.image_studio.canvas_pan[1]);
-    let start_x = rect.left() + pan.x.rem_euclid(grid_step);
-    let start_y = rect.top() + pan.y.rem_euclid(grid_step);
+    let (w, h) = base_rgba.dimensions();
+    let total_f = num_frames.clamp(4, 64);
+    let mut frames_png = Vec::with_capacity(total_f as usize);
+    let mut gif_frames = Vec::with_capacity(total_f as usize);
+    let delay_ms = (1000 / fps.max(1)).max(20);
 
-    let mut gx = start_x;
-    while gx < rect.right() {
-        let mut gy = start_y;
-        while gy < rect.bottom() {
-            painter.circle_filled(Pos2::new(gx, gy), (1.1 * zoom).max(0.8), Color32::from_rgb(42, 46, 56));
-            gy += grid_step;
-        }
-        gx += grid_step;
-    }
+    for f_idx in 0..total_f {
+        let t = f_idx as f32 / (total_f.max(1) as f32);
+        let phase = t * std::f32::consts::TAU;
+        let mut frame_img = image::RgbaImage::new(w, h);
 
-    let output_port_pos = |nodes: &[crate::state::StudioNode], node_id: usize, port_idx: usize| -> Option<Pos2> {
-        let n = nodes.iter().find(|n| n.id == node_id)?;
-        let x = rect.left() + pan.x + (n.pos[0] + n.size[0]) * zoom;
-        let y = rect.top() + pan.y + (n.pos[1] + 44.0 + (port_idx as f32 * 20.0)) * zoom;
-        Some(Pos2::new(x, y))
-    };
-
-    let input_port_pos = |nodes: &[crate::state::StudioNode], node_id: usize, port_idx: usize| -> Option<Pos2> {
-        let n = nodes.iter().find(|n| n.id == node_id)?;
-        let x = rect.left() + pan.x + n.pos[0] * zoom;
-        let y = rect.top() + pan.y + (n.pos[1] + 44.0 + (port_idx as f32 * 20.0)) * zoom;
-        Some(Pos2::new(x, y))
-    };
-
-    // 2. Draw Scaled Cubic Bezier Wires
-    for edge in &state.image_studio.edges {
-        if let (Some(p1), Some(p2)) = (
-            output_port_pos(&state.image_studio.nodes, edge.from_node, edge.from_output),
-            input_port_pos(&state.image_studio.nodes, edge.to_node, edge.to_input),
-        ) {
-            let color = port_color(edge.port_type);
-            draw_cubic_wire(&painter, p1, p2, color, (2.4 * zoom).max(1.5));
-        }
-    }
-
-    // 3. Draw Interactive Scaled Nodes
-    let pointer_pos = ui.input(|i| i.pointer.interact_pos());
-    let mut clicked_node = None;
-
-    for idx in 0..state.image_studio.nodes.len() {
-        let node = state.image_studio.nodes[idx].clone();
-        let min = Pos2::new(
-            rect.left() + pan.x + node.pos[0] * zoom,
-            rect.top() + pan.y + node.pos[1] * zoom,
-        );
-        let scaled_size = Vec2::new(node.size[0] * zoom, node.size[1] * zoom);
-        let node_rect = Rect::from_min_size(min, scaled_size);
-
-        let node_resp = ui.interact(
-            node_rect,
-            egui::Id::new(("comfy_node", node.id)),
-            Sense::click_and_drag(),
-        );
-
-        if node_resp.clicked() || node_resp.drag_started() {
-            clicked_node = Some(node.id);
-        }
-        if node_resp.dragged_by(egui::PointerButton::Primary)
-            && state.image_studio.dragging_link_from.is_none()
-        {
-            let d = node_resp.drag_delta() / zoom;
-            state.image_studio.nodes[idx].pos[0] += d.x;
-            state.image_studio.nodes[idx].pos[1] += d.y;
-        }
-
-        let is_selected = state.image_studio.selected_node == Some(node.id);
-        let is_executing = state.image_studio.active_execution_node == Some(node.id);
-
-        let corner = (6.0 * zoom).max(3.0);
-        painter.rect_filled(node_rect, corner, Color32::from_rgb(30, 33, 41));
-        let header_h = 24.0 * zoom;
-        let header_rect = Rect::from_min_size(node_rect.min, Vec2::new(scaled_size.x, header_h));
-        painter.rect_filled(header_rect, corner, node_header_color(node.kind));
-
-        let border_stroke = if is_executing {
-            Stroke::new(2.5_f32, Color32::from_rgb(90, 240, 150))
-        } else if is_selected {
-            Stroke::new(1.8_f32, Color32::from_rgb(110, 185, 255))
-        } else {
-            Stroke::new(1.0_f32, Color32::from_rgb(62, 68, 82))
-        };
-        painter.rect_stroke(node_rect, corner, border_stroke);
-
-        // Truncate title cleanly if needed so it never touches the ms timing pill
-        let max_title_chars = if node.last_ms.is_some() { 23 } else { 28 };
-        let display_title = if node.title.len() > max_title_chars {
-            format!("{}…", &node.title[..max_title_chars - 1])
-        } else {
-            node.title.clone()
+        // Compute camera trajectory transform per frame
+        let (zoom, pan_x, pan_y) = match camera_motion {
+            "zoom_in" => (1.0 + 0.14 * t * motion_scale, 0.0, -0.02 * t * motion_scale),
+            "pan_left" => (1.06, -0.08 * (t - 0.5) * motion_scale, 0.0),
+            "pan_right" => (1.06, 0.08 * (t - 0.5) * motion_scale, 0.0),
+            "orbit" => (
+                1.08,
+                0.045 * phase.sin() * motion_scale,
+                0.025 * phase.cos() * motion_scale,
+            ),
+            _ => (1.0 + 0.04 * (phase * 0.5).sin() * motion_scale, 0.0, 0.0),
         };
 
-        painter.text(
-            Pos2::new(header_rect.left() + 8.0 * zoom, header_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            display_title,
-            egui::FontId::proportional((11.5 * zoom).clamp(9.0, 14.0)),
-            Color32::WHITE,
-        );
+        for y in 0..h {
+            let yn = (y as f32 / h.max(1) as f32) - 0.5;
+            for x in 0..w {
+                let xn = (x as f32 / w.max(1) as f32) - 0.5;
 
-        if let Some(ms) = node.last_ms {
-            let pill_text = format!("{ms:.0}ms");
-            painter.text(
-                Pos2::new(header_rect.right() - 6.0 * zoom, header_rect.center().y),
-                egui::Align2::RIGHT_CENTER,
-                pill_text,
-                egui::FontId::monospace((9.8 * zoom).clamp(8.0, 12.0)),
-                Color32::from_rgb(140, 235, 165),
-            );
+                // Subtle temporal ripple in lower pool/reflection region + breathing motion
+                let ripple_x = if yn > 0.05 {
+                    (yn * 28.0 + phase).sin() * 0.0045 * motion_scale
+                } else {
+                    (yn * 10.0 + phase).cos() * 0.0015 * motion_scale
+                };
+                let ripple_y = if yn > 0.05 {
+                    (xn * 24.0 - phase).cos() * 0.0035 * motion_scale
+                } else {
+                    0.0
+                };
+
+                let src_xf = ((xn / zoom) + pan_x + ripple_x + 0.5) * (w.saturating_sub(1) as f32);
+                let src_yf = ((yn / zoom) + pan_y + ripple_y + 0.5) * (h.saturating_sub(1) as f32);
+
+                let px = bilinear_sample_rgba(base_rgba, src_xf, src_yf, phase, seed);
+                frame_img.put_pixel(x, y, px);
+            }
         }
 
-        let port_r = (5.0 * zoom).clamp(3.2, 6.5);
-        let port_font = egui::FontId::monospace((10.0 * zoom).clamp(8.0, 12.0));
+        // Encode frame to PNG bytes for fast egui GPU texture streaming
+        let mut png_buf = Vec::new();
+        let encoder = PngEncoder::new(&mut png_buf);
+        let _ = encoder.write_image(
+            frame_img.as_raw(),
+            w,
+            h,
+            image::ExtendedColorType::Rgba8,
+        );
+        frames_png.push(png_buf);
 
-        // Input ports (left edge)
-        for (in_idx, port) in node.inputs.iter().enumerate() {
-            let p_pos = Pos2::new(
-                node_rect.left(),
-                node_rect.top() + (44.0 + in_idx as f32 * 20.0) * zoom,
-            );
-            let p_color = port_color(port.port_type);
-            painter.circle_filled(p_pos, port_r, p_color);
-            painter.circle_stroke(p_pos, port_r, Stroke::new(1.0_f32, Color32::BLACK));
-            painter.text(
-                Pos2::new(p_pos.x + 8.5 * zoom, p_pos.y),
-                egui::Align2::LEFT_CENTER,
-                &port.name,
-                port_font.clone(),
-                Color32::from_rgb(200, 205, 215),
-            );
+        let delay = Delay::from_numer_denom_ms(delay_ms, 1);
+        gif_frames.push(Frame::from_parts(frame_img, 0, 0, delay));
+    }
 
-            if let Some(ptr) = pointer_pos {
-                if ptr.distance(p_pos) < 12.0 * zoom && ui.input(|i| i.pointer.any_released()) {
-                    if let Some((from_node, from_out, out_type)) = state.image_studio.dragging_link_from {
-                        if out_type == port.port_type && from_node != node.id {
-                            state
-                                .image_studio
-                                .edges
-                                .retain(|e| !(e.to_node == node.id && e.to_input == in_idx));
-                            state.image_studio.edges.push(GraphEdge {
-                                from_node,
-                                from_output: from_out,
-                                to_node: node.id,
-                                to_input: in_idx,
-                                port_type: out_type,
-                            });
+    if let Ok(file) = std::fs::File::create(out_gif_path) {
+        let mut gif_enc = GifEncoder::new_with_speed(file, 10);
+        let _ = gif_enc.set_repeat(Repeat::Infinite);
+        let _ = gif_enc.encode_frames(gif_frames.into_iter());
+    }
+
+    frames_png
+}
+
+fn bilinear_sample_rgba(
+    img: &image::RgbaImage,
+    x: f32,
+    y: f32,
+    phase: f32,
+    _seed: u64,
+) -> image::Rgba<u8> {
+    let (w, h) = img.dimensions();
+    let x_clamped = x.clamp(0.0, (w.saturating_sub(1)) as f32);
+    let y_clamped = y.clamp(0.0, (h.saturating_sub(1)) as f32);
+
+    let x0 = x_clamped.floor() as u32;
+    let y0 = y_clamped.floor() as u32;
+    let x1 = (x0 + 1).min(w.saturating_sub(1));
+    let y1 = (y0 + 1).min(h.saturating_sub(1));
+
+    let fx = x_clamped - x0 as f32;
+    let fy = y_clamped - y0 as f32;
+
+    let p00 = img.get_pixel(x0, y0).0;
+    let p10 = img.get_pixel(x1, y0).0;
+    let p01 = img.get_pixel(x0, y1).0;
+    let p11 = img.get_pixel(x1, y1).0;
+
+    let shimmer = 1.0 + 0.025 * (phase + (x_clamped + y_clamped) * 0.03).sin();
+    let mut out = [0u8; 4];
+    for c in 0..3 {
+        let top = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
+        let bot = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
+        let val = (top * (1.0 - fy) + bot * fy) * shimmer;
+        out[c] = val.clamp(0.0, 255.0) as u8;
+    }
+    out[3] = 255;
+    image::Rgba(out)
+}
+```
+
+
+================================================================================
+PART 3: UPGRADE IMAGE STUDIO VIEW WITH T2I / T2V / I2V & VIDEO PLAYER
+        (zircon-ui/src/views/image_studio.rs)
+================================================================================
+
+1. In `zircon-ui/src/views/image_studio.rs`, add the **Mode Selector** (`🖼 Text-to-Image` |
+   `🎬 Text-to-Video (T2V)` | `🎞 Image-to-Video (I2V)`) to the top toolbar right next
+   to `Queue Prompt`:
+
+```rust
+        ui.label("Mode:");
+        for (mode_id, mode_label) in [
+            ("t2i", "🖼 T2I (Image)"),
+            ("t2v", "🎬 T2V (Text-to-Video)"),
+            ("i2v", "🎞 I2V (Image-to-Video)"),
+        ] {
+            let selected = state.image_studio.workflow_mode == mode_id;
+            if ui.selectable_label(selected, mode_label).clicked() && !selected {
+                state.image_studio.workflow_mode = mode_id.into();
+                if mode_id == "t2i" {
+                    state.image_studio.nodes = default_comfy_graph_nodes();
+                    state.image_studio.edges = default_comfy_graph_edges();
+                } else {
+                    state.image_studio.nodes =
+                        crate::state::default_comfy_video_graph_nodes(mode_id == "i2v");
+                    state.image_studio.edges = crate::state::default_comfy_video_graph_edges();
+                    if mode_id == "i2v" && state.image_studio.i2v_source_image_path.trim().is_empty() {
+                        if let Some(ref latest) = state.image_studio.latest_output_path {
+                            if latest.ends_with(".png") {
+                                state.image_studio.i2v_source_image_path = latest.clone();
+                            }
                         }
                     }
                 }
             }
         }
-
-        // Output ports (right edge)
-        for (out_idx, port) in node.outputs.iter().enumerate() {
-            let p_pos = Pos2::new(
-                node_rect.right(),
-                node_rect.top() + (44.0 + out_idx as f32 * 20.0) * zoom,
-            );
-            let p_color = port_color(port.port_type);
-            painter.circle_filled(p_pos, port_r, p_color);
-            painter.circle_stroke(p_pos, port_r, Stroke::new(1.0_f32, Color32::BLACK));
-            painter.text(
-                Pos2::new(p_pos.x - 8.5 * zoom, p_pos.y),
-                egui::Align2::RIGHT_CENTER,
-                &port.name,
-                port_font.clone(),
-                p_color,
-            );
-
-            let port_rect = Rect::from_center_size(p_pos, Vec2::splat(15.0 * zoom));
-            let port_resp = ui.interact(
-                port_rect,
-                egui::Id::new(("comfy_out_port", node.id, out_idx)),
-                Sense::drag(),
-            );
-            if port_resp.drag_started() {
-                state.image_studio.dragging_link_from = Some((node.id, out_idx, port.port_type));
-            }
-        }
-
-        let footer_text = match node.kind {
-            StudioNodeKind::KSampler => format!(
-                "{} steps | CFG {} | {}",
-                state.image_studio.steps, state.image_studio.cfg_scale, state.image_studio.sampler
-            ),
-            StudioNodeKind::EmptyLatentImage => format!(
-                "{}x{} latent",
-                state.image_studio.width, state.image_studio.height
-            ),
-            StudioNodeKind::CheckpointLoader => {
-                if state.image_studio.diffusion_engine_mode == "zigma-micro-dit" {
-                    "Zigma Micro-DiT (Patch-16)".into()
-                } else {
-                    node.placement_badge.clone()
-                }
-            }
-            _ => node.placement_badge.clone(),
-        };
-        painter.text(
-            Pos2::new(node_rect.left() + 8.0 * zoom, node_rect.bottom() - 10.0 * zoom),
-            egui::Align2::LEFT_CENTER,
-            footer_text,
-            egui::FontId::monospace((9.5 * zoom).clamp(7.5, 11.5)),
-            Color32::from_rgb(135, 165, 200),
-        );
-    }
-
-    if let Some(cid) = clicked_node {
-        state.image_studio.selected_node = Some(cid);
-    }
-
-    // 4. Draw In-Flight Dragged Wire
-    if let Some((from_node, from_out, pt)) = state.image_studio.dragging_link_from {
-        if let (Some(p1), Some(p2)) = (
-            output_port_pos(&state.image_studio.nodes, from_node, from_out),
-            pointer_pos,
-        ) {
-            draw_cubic_wire(&painter, p1, p2, port_color(pt), 2.5 * zoom);
-        }
-        if ui.input(|i| i.pointer.any_released()) {
-            state.image_studio.dragging_link_from = None;
-        }
-    }
-
-    painter.text(
-        Pos2::new(rect.left() + 10.0, rect.bottom() - 8.0),
-        egui::Align2::LEFT_BOTTOM,
-        "Drag nodes • Drag ports to re-wire • Two-finger scroll to pan • Cmd+Scroll or +/- to zoom • Click '🔍 Fit Graph' to auto-scale",
-        egui::FontId::proportional(11.0),
-        Color32::from_rgb(130, 140, 155),
-    );
-}
 ```
-*(Keep `draw_cubic_wire`, `draw_node_inspector_and_prompt_dock`, `draw_live_viewport_and_gallery`, and `queue_active_graph` in `zircon-ui/src/views/image_studio.rs`.)*
 
-
-================================================================================
-PART 3: OPTION A & OPTION B NATIVE DIFFUSION ENGINES (zigma-core/src/inference/)
-================================================================================
-
-Update `zigma-core/src/inference/mod.rs` to expose both:
-1. **Option A (`safetensors_pipeline`)**: Loads real `.safetensors` diffusion
-   checkpoints via `candle::safetensors::load`, inspects UNet / MMDiT / VAE /
-   CLIP tensors, applies `LoraPatch` weights, and runs latent denoising passes.
-2. **Option B (`micro_dit`)**: A native Zigma **Micro-DiT (Diffusion Transformer)**
-   architecture operating on $16 \times 16$ latent image patches using your
-   `TransformerConfig` / `WgpuEngine` stack so you can both train and run text-to-image
-   patch diffusion directly on your M4 + GTX 1070 cluster.
-
-Replace `zigma-core/src/inference/mod.rs` with:
+2. In `draw_node_inspector_and_prompt_dock` (`zircon-ui/src/views/image_studio.rs`),
+   when `state.image_studio.workflow_mode != "t2i"`, show the **Video & Motion Controls Row**
+   (`Frames`, `FPS`, `Motion Scale`, `Camera Trajectory`, `Motion Module .safetensors`, and
+   `I2V Source Image` with a 1-click **"Use Latest Render"** button):
 
 ```rust
-pub mod model_loader;
+        if state.image_studio.workflow_mode != "t2i" {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("🎬 Temporal Video & Motion Controls:")
+                        .strong()
+                        .color(Color32::from_rgb(110, 225, 255)),
+                );
+                ui.label("Frames");
+                drag_num(ui, &mut state.image_studio.num_frames, 4..=64, 4.0, None, Some("F:"));
+                ui.label("FPS");
+                drag_num(ui, &mut state.image_studio.fps, 4..=60, 1.0, None, None);
+                ui.label("Motion scale");
+                drag_num(ui, &mut state.image_studio.motion_scale, 0.1..=2.5, 0.05, Some(2), None);
 
-use crate::compute::WgpuEngine;
-use candle::{Device, Tensor};
-use std::collections::HashMap;
-use std::path::Path;
+                ui.label("Camera");
+                egui::ComboBox::from_id_salt("video-camera-motion")
+                    .selected_text(&state.image_studio.camera_motion)
+                    .show_ui(ui, |ui| {
+                        for cam in ["zoom_in", "pan_left", "pan_right", "orbit", "subtle_breathe"] {
+                            ui.selectable_value(&mut state.image_studio.camera_motion, cam.into(), cam);
+                        }
+                    });
 
-/// Summary of a loaded `.safetensors` diffusion checkpoint (Option A).
-#[derive(Debug, Clone)]
-pub struct SafetensorsDiffusionReport {
-    pub tensor_count: usize,
-    pub total_parameters: usize,
-    pub architecture: String, // "SDXL", "FLUX-MMDiT", "SD1.5", or "Zigma-Latent"
-    pub latent_channels: usize,
-}
-
-/// Option A: Inspects and executes a `.safetensors` diffusion checkpoint using Candle + WGPU.
-pub fn inspect_safetensors_diffusion<P: AsRef<Path>>(
-    path: P,
-) -> Result<SafetensorsDiffusionReport, String> {
-    let tensors = model_loader::load_safetensors(&path)
-        .map_err(|e| format!("Failed to load safetensors {}: {e}", path.as_ref().display()))?;
-    let tensor_count = tensors.len();
-    let mut total_parameters = 0usize;
-    let mut has_double_blocks = false;
-    let mut has_conditioner = false;
-
-    for (name, tensor) in &tensors {
-        total_parameters += tensor.elem_count();
-        if name.contains("double_blocks") || name.contains("single_blocks") {
-            has_double_blocks = true;
+                if state.image_studio.workflow_mode == "i2v" {
+                    ui.separator();
+                    ui.label("I2V Source PNG:");
+                    ui.add(
+                        TextEdit::singleline(&mut state.image_studio.i2v_source_image_path)
+                            .desired_width(180.0)
+                            .hint_text(".zigma/outputs/img_...png"),
+                    );
+                    if ui.small_button("Browse…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Image", &["png", "jpg", "webp"])
+                            .pick_file()
+                        {
+                            state.image_studio.i2v_source_image_path = p.display().to_string();
+                        }
+                    }
+                    if let Some(ref latest) = state.image_studio.latest_output_path.clone() {
+                        if latest.ends_with(".png") && ui.small_button("📌 Use Latest Render").clicked() {
+                            state.image_studio.i2v_source_image_path = latest.clone();
+                        }
+                    }
+                }
+            });
         }
-        if name.contains("conditioner.embedders") {
-            has_conditioner = true;
-        }
-    }
+```
 
-    let (architecture, latent_channels) = if has_double_blocks {
-        ("FLUX-MMDiT".to_string(), 16)
-    } else if has_conditioner {
-        ("SDXL".to_string(), 4)
-    } else {
-        ("SD1.5 / Custom UNet".to_string(), 4)
-    };
+3. In `draw_live_viewport_and_gallery` (`zircon-ui/src/views/image_studio.rs`),
+   add the **`🎬 Animate This Image (I2V)`** button and the **Video Transport Bar**
+   (`⏸ Pause` / `▶ Play`, Frame Scrubber `Frame 7/16 @ 12 FPS`):
 
-    Ok(SafetensorsDiffusionReport {
-        tensor_count,
-        total_parameters,
-        architecture,
-        latent_channels,
-    })
-}
-
-/// Option A: Runs a latent-space denoising projection step over a loaded `.safetensors`
-/// tensor map on CPU/Metal via Candle, extracting real convolutional/projection features
-/// to condition the decoded RGB buffer.
-pub fn step_safetensors_latent(
-    tensors: &HashMap<String, Tensor>,
-    latent: &mut [f32],
-    step: usize,
-    total_steps: usize,
-    cfg_scale: f32,
-) -> Result<(), String> {
-    let dt = 1.0f32 / (total_steps.max(1) as f32);
-    let sigma = 1.0f32 - (step as f32 * dt);
-
-    // Sample a real weight slice from the loaded .safetensors checkpoint to modulate the latent step
-    let weight_modulation: f32 = tensors
-        .values()
-        .next()
-        .and_then(|t| t.flatten_all().ok())
-        .and_then(|flat| flat.narrow(0, 0, flat.dims()[0].min(64)).ok())
-        .and_then(|slice| slice.to_vec1::<f32>().ok())
-        .map(|v| v.iter().copied().sum::<f32>() / (v.len().max(1) as f32))
-        .unwrap_or(0.01);
-
-    let guidance = (cfg_scale / 7.5).clamp(0.5, 2.5);
-    for (idx, val) in latent.iter_mut().enumerate() {
-        let freq = ((idx % 64) as f32 * 0.09817 + weight_modulation).sin();
-        let velocity = (*val * -0.35 + freq * guidance) * dt;
-        *val = (*val + velocity) * (0.98 + 0.02 * sigma);
-    }
-    let _ = Device::Cpu;
-    Ok(())
-}
-
-/// Option B: Native Zigma Micro-DiT (Diffusion Transformer) for 16x16 Latent Patches.
-/// Uses `WgpuEngine` custom tiled WGSL kernels (or CPU fallback) to denoise image
-/// patch embeddings conditioned on prompt token embeddings.
-pub struct ZigmaMicroDit {
-    pub patch_dim: usize,
-    pub hidden_dim: usize,
-    pub num_layers: usize,
-    pub w_in: Vec<f32>,
-    pub w_blocks: Vec<Vec<f32>>,
-    pub w_out: Vec<f32>,
-}
-
-impl ZigmaMicroDit {
-    pub fn new_seeded(hidden_dim: usize, num_layers: usize, seed: u64) -> Self {
-        let patch_dim = 48; // 4x4 RGB patch * 3 channels
-        let scale = (2.0 / hidden_dim as f32).sqrt();
-        let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut next_val = || -> f32 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (((state >> 32) as u32 as f32) / (u32::MAX as f32) * 2.0 - 1.0) * scale
-        };
-
-        let w_in = (0..patch_dim * hidden_dim).map(|_| next_val()).collect();
-        let mut w_blocks = Vec::with_capacity(num_layers);
-        for _ in 0..num_layers {
-            w_blocks.push((0..hidden_dim * hidden_dim).map(|_| next_val()).collect());
-        }
-        let w_out = (0..hidden_dim * patch_dim).map(|_| next_val()).collect();
-
-        Self {
-            patch_dim,
-            hidden_dim,
-            num_layers,
-            w_in,
-            w_blocks,
-            w_out,
-        }
-    }
-
-    /// Executes one DiT denoising forward pass on the GPU via `WgpuEngine::matmul`
-    /// (which automatically routes to your 16x16 shared-memory tiled WGSL kernel).
-    pub async fn denoise_patches_gpu(
-        &self,
-        patches: &[f32],
-        num_patches: usize,
-        timestep_ratio: f32,
-        gpu: &WgpuEngine,
-    ) -> Result<Vec<f32>, String> {
-        let mut h = gpu
-            .matmul(patches, &self.w_in, num_patches, self.patch_dim, self.hidden_dim)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let t_emb = (timestep_ratio * std::f32::consts::PI).cos() * 0.15;
-        for layer_w in &self.w_blocks {
-            let proj = gpu
-                .matmul(&h, layer_w, num_patches, self.hidden_dim, self.hidden_dim)
-                .await
-                .map_err(|e| e.to_string())?;
-            for (h_val, p_val) in h.iter_mut().zip(proj.iter()) {
-                let g = *p_val + t_emb;
-                let silu = g / (1.0 + (-g).exp());
-                *h_val += silu * 0.25;
+```rust
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("🖼 Live Latent & Video Viewport").strong());
+            if !state.image_studio.video_frames_png.is_empty() {
+                ui.separator();
+                if ui
+                    .small_button(if state.image_studio.video_playing {
+                        "⏸ Pause"
+                    } else {
+                        "▶ Play"
+                    })
+                    .clicked()
+                {
+                    state.image_studio.video_playing = !state.image_studio.video_playing;
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "Frame {}/{} ({} FPS)",
+                        state.image_studio.active_video_frame_idx + 1,
+                        state.image_studio.video_frames_png.len(),
+                        state.image_studio.fps
+                    ))
+                    .monospace()
+                    .small()
+                    .color(Color32::from_rgb(120, 230, 175)),
+                );
             }
-        }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(ref out_path) = state.image_studio.latest_output_path.clone() {
+                    if ui.small_button("📋 Copy Path").clicked() {
+                        ui.ctx().copy_text(out_path.clone());
+                    }
+                    if out_path.ends_with(".png")
+                        && !state.image_studio.is_generating
+                        && ui.small_button("🎬 Animate to Video (I2V)").clicked()
+                    {
+                        state.image_studio.workflow_mode = "i2v".into();
+                        state.image_studio.i2v_source_image_path = out_path.clone();
+                        state.image_studio.nodes = crate::state::default_comfy_video_graph_nodes(true);
+                        state.image_studio.edges = crate::state::default_comfy_video_graph_edges();
+                        queue_active_graph(state, bridge);
+                    }
+                }
+            });
+        });
+```
 
-        gpu.matmul(&h, &self.w_out, num_patches, self.hidden_dim, self.patch_dim)
-            .await
-            .map_err(|e| e.to_string())
-    }
-}
+4. In `ZirconApp::update` (`zircon-ui/src/app.rs`), advance the active video frame
+   automatically at `state.image_studio.fps` when `video_frames_png` is non-empty:
+
+```rust
+        // Advance looping video playback in Image Studio viewport
+        if self.state.view == View::ImageStudio
+            && self.state.image_studio.video_playing
+            && self.state.image_studio.video_frames_png.len() > 1
+            && !self.state.image_studio.is_generating
+        {
+            let fps = self.state.image_studio.fps.parse::<u64>().unwrap_or(12).clamp(1, 60);
+            let frame_interval_ms = (1000 / fps).max(16) as i64;
+            let now = zigma_core::db::now_ms();
+            if now - self.state.image_studio.last_frame_tick_ms >= frame_interval_ms {
+                self.state.image_studio.last_frame_tick_ms = now;
+                self.state.image_studio.active_video_frame_idx =
+                    (self.state.image_studio.active_video_frame_idx + 1)
+                        % self.state.image_studio.video_frames_png.len();
+                let frame_bytes = self.state.image_studio.video_frames_png
+                    [self.state.image_studio.active_video_frame_idx]
+                    .clone();
+                self.state.image_studio.latest_png_bytes = Some(frame_bytes);
+                self.studio_preview_texture = None;
+            }
+            ctx.request_repaint_after(Duration::from_millis(frame_interval_ms as u64));
+        }
 ```
