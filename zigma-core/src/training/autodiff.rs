@@ -27,7 +27,9 @@ impl DifferentiableModel {
         device: Device,
     ) -> Result<Self, String> {
         config.validate()?;
-        let device = device.autodiff();
+        // Enable balanced gradient checkpointing so Burn does not pin every
+        // intermediate layer activation and one-hot logit matrix in VRAM.
+        let device = device.autodiff().gradient_checkpointing();
         let mut params = HashMap::new();
         for (name, data) in weights {
             let (rows, cols) = if name == "token_embeddings" {
@@ -170,7 +172,7 @@ impl DifferentiableModel {
     }
     pub fn gradients(&self, loss: Tensor<1>) -> Result<Weights, String> {
         let mut grads = loss.backward();
-        let mut result = Weights::new();
+        let mut result = Weights::with_capacity(self.params.len());
         for (name, tensor) in &self.params {
             if let Some(gradient) = tensor.grad_remove(&mut grads) {
                 result.insert(
@@ -179,7 +181,20 @@ impl DifferentiableModel {
                 );
             }
         }
+        drop(grads);
+        let _ = self.device.sync();
+        self.device.memory_cleanup();
         Ok(result)
+    }
+}
+
+impl Drop for DifferentiableModel {
+    fn drop(&mut self) {
+        // 1. Release all parameter tensor handles first
+        self.params.clear();
+        // 2. Synchronize pending GPU execution streams and reclaim pooled VRAM pages
+        let _ = self.device.sync();
+        self.device.memory_cleanup();
     }
 }
 

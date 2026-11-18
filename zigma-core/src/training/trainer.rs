@@ -356,29 +356,42 @@ impl Trainer {
                     "wgpu" => burn::tensor::Device::wgpu(Default::default()),
                     _ => return TrainExitStatus::Aborted("Unknown training backend".into()),
                 };
-                let graph = match crate::training::autodiff::DifferentiableModel::new(
-                    &self.model.config,
-                    &self.model.export_weights(),
-                    device,
-                ) {
-                    Ok(g) => g,
-                    Err(e) => return TrainExitStatus::Aborted(e),
+                let (loss_value, gradients) = {
+                    let graph = match crate::training::autodiff::DifferentiableModel::new(
+                        &self.model.config,
+                        &self.model.export_weights(),
+                        device.clone(),
+                    ) {
+                        Ok(g) => g,
+                        Err(e) => return TrainExitStatus::Aborted(e),
+                    };
+                    let hidden =
+                        graph.layers(graph.embeddings(&inputs), 0, self.model.config.num_layers);
+                    let loss = graph.loss(graph.head(hidden), &targets);
+                    let loss_value = {
+                        let loss_probe = loss.clone();
+                        match crate::training::autodiff::values(loss_probe) {
+                            Ok(v) => match v.first().copied() {
+                                Some(val) => val,
+                                None => return TrainExitStatus::Aborted("Missing scalar loss".into()),
+                            },
+                            Err(e) => return TrainExitStatus::Aborted(e),
+                        }
+                    };
+                    if !loss_value.is_finite() {
+                        return TrainExitStatus::Aborted("Non-finite loss".into());
+                    }
+                    let gradients = match graph.gradients(loss) {
+                        Ok(g) => g,
+                        Err(e) => return TrainExitStatus::Aborted(e),
+                    };
+                    drop(graph);
+                    (loss_value, gradients)
                 };
-                let hidden =
-                    graph.layers(graph.embeddings(&inputs), 0, self.model.config.num_layers);
-                let loss = graph.loss(graph.head(hidden), &targets);
-                let loss_value = match crate::training::autodiff::values(loss.clone()) {
-                    Ok(v) => v[0],
-                    Err(e) => return TrainExitStatus::Aborted(e),
-                };
-                if !loss_value.is_finite() {
-                    return TrainExitStatus::Aborted("Non-finite loss".into());
-                }
+                let _ = device.sync();
+                device.memory_cleanup();
+
                 accumulated_loss += loss_value;
-                let gradients = match graph.gradients(loss) {
-                    Ok(g) => g,
-                    Err(e) => return TrainExitStatus::Aborted(e),
-                };
                 for (name, gradient) in gradients {
                     let entry = accumulated_gradients
                         .entry(name)

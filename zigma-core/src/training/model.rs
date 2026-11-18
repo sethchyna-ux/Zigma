@@ -1481,14 +1481,18 @@ impl TransformerLm {
         {
             return Err("Invalid stage-one input".into());
         }
-        let graph = crate::training::autodiff::DifferentiableModel::new(
-            &self.config,
-            &self.export_weights(),
-            burn::tensor::Device::flex(),
-        )?;
-        let hidden = graph.layers(graph.embeddings(_tokens), 0, stage_end_layer);
-        let upstream = graph.tensor(d_activations, _tokens.len(), self.config.d_model);
-        let gradients = graph.gradients((hidden * upstream).sum())?;
+        let gradients = {
+            let graph = crate::training::autodiff::DifferentiableModel::new(
+                &self.config,
+                &self.export_weights(),
+                burn::tensor::Device::flex(),
+            )?;
+            let hidden = graph.layers(graph.embeddings(_tokens), 0, stage_end_layer);
+            let upstream = graph.tensor(d_activations, _tokens.len(), self.config.d_model);
+            let gradients = graph.gradients((hidden * upstream).sum())?;
+            drop(graph);
+            gradients
+        };
         let mut weights = self.export_weights();
         let config = crate::training::trainer::TrainerConfig {
             learning_rate: lr as f64,

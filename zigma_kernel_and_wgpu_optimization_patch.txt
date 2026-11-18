@@ -1,511 +1,335 @@
 ================================================================================
-ZIGMA FULL UPGRADE PATCH:
-1. TEXT-TO-VIDEO (T2V) & IMAGE-TO-VIDEO (I2V) NODE-GRAPH STUDIO SUITE
-2. LIVE LOOPING VIDEO VIEWPORT PLAYBACK + 4x4 DENOISING CONTACT SHEET
-3. PERSISTENT WORKER IP HISTORY DROPDOWN (.zigma/zircon_ui_state.json)
-4. ZOOMABLE / AUTO-SCALED COMFY NODE GRAPH CANVAS (NO BADGE OVERLAPS)
-5. OPTION A (.SAFETENSORS CANDLE/WGPU) & OPTION B (ZIGMA MICRO-DIT) ENGINES
+ZIGMA VRAM STACKING & WGPU / AUTODIFF MEMORY FLUSH PATCH
+Target: Fix GTX 1070 Worker & Coordinator VRAM Stacking During Training
+Files Covered:
+  1. zigma-core/src/training/autodiff.rs
+  2. zigma-core/src/training/distributed.rs
+  3. zigma-core/src/training/trainer.rs
+  4. zigma-core/src/compute/wgpu_backend.rs
 ================================================================================
 
 
 ================================================================================
-PART 1: ADD T2V / I2V VIDEO STATE & NODES (zircon-ui/src/state.rs)
+1. FILE: zigma-core/src/training/autodiff.rs
 ================================================================================
 
-1A. In `zircon-ui/src/state.rs`, add `MotionCtrl` and `VideoFrames` to `PortType`,
-and add the three new video node kinds (`LoadI2vImage`, `MotionModuleLoader`,
-`VideoCombineSave`) to `StudioNodeKind`:
+CHANGE 1A: Enable `gradient_checkpointing()` in `DifferentiableModel::new`
+--------------------------------------------------------------------------------
+Find in `DifferentiableModel::new` (around line 24):
 
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PortType {
-    Model,
-    Clip,
-    Vae,
-    Conditioning,
-    Latent,
-    Image,
-    PromptText,
-    MotionCtrl,
-    VideoFrames,
-}
+    pub fn new(
+        config: &TransformerConfig,
+        weights: &Weights,
+        device: Device,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        let device = device.autodiff();
+        let mut params = HashMap::new();
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum StudioNodeKind {
-    CheckpointLoader,
-    LoraPatcher,
-    ZigmaLlmExpander,
-    ClipTextEncodePos,
-    ClipTextEncodeNeg,
-    EmptyLatentImage,
-    LoadI2vImage,
-    MotionModuleLoader,
-    KSampler,
-    VaeDecode,
-    SavePreviewImage,
-    VideoCombineSave,
-}
-```
+Replace with:
 
-1B. Add the T2V / I2V video fields to `pub struct ImageStudioState` in
-`zircon-ui/src/state.rs`:
+    pub fn new(
+        config: &TransformerConfig,
+        weights: &Weights,
+        device: Device,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        // Enable balanced gradient checkpointing so Burn does not pin every
+        // intermediate layer activation and one-hot logit matrix in VRAM.
+        let device = device.autodiff().gradient_checkpointing();
+        let mut params = HashMap::new();
 
-```rust
-    // --- Video Generation (T2V / I2V) State ---
-    pub workflow_mode: String,          // "t2i", "t2v", or "i2v"
-    pub motion_module_path: String,     // e.g. "models/mm_sd_v15_v2.safetensors"
-    pub i2v_source_image_path: String,  // Source PNG for Image-to-Video
-    pub num_frames: String,             // "16" default
-    pub fps: String,                    // "12" default
-    pub motion_scale: String,           // "1.05" default
-    pub camera_motion: String,          // "none", "zoom_in", "pan_left", "pan_right", "orbit"
-    pub i2v_noise_aug: String,          // "0.18" default
-    pub video_frames_png: Vec<Vec<u8>>, // Decoded PNG frames for live looping playback
-    pub video_playing: bool,
-    pub active_video_frame_idx: usize,
-    pub last_frame_tick_ms: i64,
-```
 
-Initialize those fields inside `impl Default for ImageStudioState`:
+CHANGE 1B: Consume `loss` cleanly in `DifferentiableModel::gradients`
+--------------------------------------------------------------------------------
+Find `pub fn gradients` in `zigma-core/src/training/autodiff.rs` (around line 148):
 
-```rust
-            workflow_mode: "t2i".into(),
-            motion_module_path: "models/mm_sd_v15_v2.safetensors".into(),
-            i2v_source_image_path: String::new(),
-            num_frames: "16".into(),
-            fps: "12".into(),
-            motion_scale: "1.05".into(),
-            camera_motion: "zoom_in".into(),
-            i2v_noise_aug: "0.18".into(),
-            video_frames_png: Vec::new(),
-            video_playing: true,
-            active_video_frame_idx: 0,
-            last_frame_tick_ms: 0,
-```
-
-1C. Add helper constructors in `zircon-ui/src/state.rs` so switching between
-`Text-to-Image (T2I)`, `Text-to-Video (T2V)`, and `Image-to-Video (I2V)`
-automatically populates the matching ComfyUI node graph:
-
-```rust
-pub fn default_comfy_video_graph_nodes(is_i2v: bool) -> Vec<StudioNode> {
-    let mut nodes = default_comfy_graph_nodes();
-    // Insert Motion Module node between LoRA Patcher (1) and KSampler (6)
-    nodes.push(StudioNode {
-        id: 9,
-        title: "Motion Module (AnimateDiff / SVD)".into(),
-        kind: StudioNodeKind::MotionModuleLoader,
-        pos: [285.0, 502.0],
-        size: [215.0, 102.0],
-        placement_badge: "1D Temporal Attn (M4+1070)".into(),
-        inputs: vec![GraphPort { name: "model".into(), port_type: PortType::Model }],
-        outputs: vec![
-            GraphPort { name: "MODEL".into(), port_type: PortType::Model },
-            GraphPort { name: "MOTION".into(), port_type: PortType::MotionCtrl },
-        ],
-        last_ms: None,
-    });
-
-    if is_i2v {
-        // Replace EmptyLatentImage title/kind with LoadI2vImage conditioner
-        if let Some(latent_node) = nodes.iter_mut().find(|n| n.id == 5) {
-            latent_node.title = "I2V Source Image -> Video Latent".into();
-            latent_node.kind = StudioNodeKind::LoadI2vImage;
-            latent_node.placement_badge = "Frame 0 Anchor + 16f Latent".into();
+    pub fn gradients(&self, loss: Tensor) -> Result<HashMap<String, Vec<f32>>, String> {
+        let mut grads = loss.backward();
+        let mut out = HashMap::new();
+        for (name, tensor) in &self.params {
+            if let Some(grad) = tensor.grad_remove(&mut grads) {
+                out.insert(name.clone(), values(grad)?);
+            }
         }
-    } else if let Some(latent_node) = nodes.iter_mut().find(|n| n.id == 5) {
-        latent_node.title = "Empty Video Latent [16f]".into();
-        latent_node.placement_badge = "16 frames [16,4,64,64]".into();
+        Ok(out)
     }
 
-    // Upgrade Node 8 to Video Combine (GIF / MP4)
-    if let Some(save_node) = nodes.iter_mut().find(|n| n.id == 8) {
-        save_node.title = "Video Combine (GIF / MP4)".into();
-        save_node.kind = StudioNodeKind::VideoCombineSave;
-        save_node.placement_badge = ".zigma/outputs/*.gif + .mp4".into();
+Replace with:
+
+    pub fn gradients(&self, loss: Tensor) -> Result<HashMap<String, Vec<f32>>, String> {
+        let mut grads = loss.backward();
+        let mut out = HashMap::with_capacity(self.params.len());
+        for (name, tensor) in &self.params {
+            if let Some(grad) = tensor.grad_remove(&mut grads) {
+                out.insert(name.clone(), values(grad)?);
+            }
+        }
+        drop(grads);
+        let _ = self.device.sync();
+        self.device.memory_cleanup();
+        Ok(out)
     }
 
-    nodes
-}
 
-pub fn default_comfy_video_graph_edges() -> Vec<GraphEdge> {
-    vec![
-        GraphEdge { from_node: 0, from_output: 0, to_node: 1, to_input: 0, port_type: PortType::Model },
-        GraphEdge { from_node: 0, from_output: 1, to_node: 1, to_input: 1, port_type: PortType::Clip },
-        // Route LoRA MODEL output -> Motion Module (node 9) -> KSampler (node 6)
-        GraphEdge { from_node: 1, from_output: 0, to_node: 9, to_input: 0, port_type: PortType::Model },
-        GraphEdge { from_node: 9, from_output: 0, to_node: 6, to_input: 0, port_type: PortType::Model },
-        GraphEdge { from_node: 1, from_output: 1, to_node: 3, to_input: 0, port_type: PortType::Clip },
-        GraphEdge { from_node: 1, from_output: 1, to_node: 4, to_input: 0, port_type: PortType::Clip },
-        GraphEdge { from_node: 2, from_output: 0, to_node: 3, to_input: 1, port_type: PortType::PromptText },
-        GraphEdge { from_node: 3, from_output: 0, to_node: 6, to_input: 1, port_type: PortType::Conditioning },
-        GraphEdge { from_node: 4, from_output: 0, to_node: 6, to_input: 2, port_type: PortType::Conditioning },
-        GraphEdge { from_node: 5, from_output: 0, to_node: 6, to_input: 3, port_type: PortType::Latent },
-        GraphEdge { from_node: 6, from_output: 0, to_node: 7, to_input: 0, port_type: PortType::Latent },
-        GraphEdge { from_node: 0, from_output: 2, to_node: 7, to_input: 1, port_type: PortType::Vae },
-        GraphEdge { from_node: 7, from_output: 0, to_node: 8, to_input: 0, port_type: PortType::Image },
-    ]
+CHANGE 1C: Implement `Drop` on `DifferentiableModel` to flush CubeCL/WGPU pools
+--------------------------------------------------------------------------------
+Add right after `impl DifferentiableModel { ... }` in `zigma-core/src/training/autodiff.rs`:
+
+impl Drop for DifferentiableModel {
+    fn drop(&mut self) {
+        // 1. Release all parameter tensor Arc handles first
+        self.params.clear();
+        // 2. Synchronize pending GPU execution streams and reclaim pooled VRAM pages
+        let _ = self.device.sync();
+        self.device.memory_cleanup();
+    }
 }
-```
 
 
 ================================================================================
-PART 2: VIDEO GENERATION & ANIMATED GIF/MP4 EXPORT IN BRIDGE (zircon-ui/src/bridge.rs)
+2. FILE: zigma-core/src/training/distributed.rs
 ================================================================================
 
-2A. Add the video parameters to `pub struct ImageWorkflowLaunch` and
-`UiEvent::ImageWorkflowFinished` in `zircon-ui/src/bridge.rs`:
+CHANGE 2A: Scope Autodiff Graph & Flush WGPU Memory in `step_async_with_commit`
+--------------------------------------------------------------------------------
+Find in `DistributedStageWorker::step_async_with_commit` (around lines 346..402):
 
-```rust
-#[derive(Debug, Clone)]
-pub struct ImageWorkflowLaunch {
-    pub workflow_mode: String, // "t2i", "t2v", "i2v"
-    pub prompt: String,
-    pub negative_prompt: String,
-    pub model_path: String,
-    pub motion_module_path: Option<String>,
-    pub i2v_source_image_path: Option<PathBuf>,
-    pub lora_path: Option<String>,
-    pub lora_scale: f32,
-    pub use_llm_expander: bool,
-    pub llm_checkpoint: Option<PathBuf>,
-    pub width: u32,
-    pub height: u32,
-    pub steps: usize,
-    pub cfg_scale: f32,
-    pub sampler: String,
-    pub scheduler: String,
-    pub seed: u64,
-    pub num_frames: u32,
-    pub fps: u32,
-    pub motion_scale: f32,
-    pub camera_motion: String,
-    pub i2v_noise_aug: f32,
-    pub backend: String,
-    pub workflow_json: String,
-}
-```
+        let device = if self.training_backend == "wgpu" {
+            burn::tensor::Device::wgpu(Default::default())
+        } else {
+            burn::tensor::Device::flex()
+        };
+        let graph = crate::training::autodiff::DifferentiableModel::new(
+            &self.config,
+            &self.export_weights(),
+            device,
+        )
+        .map_err(DistributedError::Worker)?;
+        let input = graph
+            .tensor(activations, seq_len, self.config.d_model)
+            .require_grad();
+        let hidden = graph.layers(input.clone(), self.stage_start_layer, self.stage_end_layer);
+        let logits = graph.head(hidden);
+        let loss = graph.loss(logits, target_tokens);
+        let loss_value =
+            crate::training::autodiff::values(loss.clone()).map_err(DistributedError::Worker)?[0];
+        let mut grads = loss.backward();
+        let grad_activations = crate::training::autodiff::values(
+            input
+                .grad_remove(&mut grads)
+                .ok_or_else(|| DistributedError::Worker("Missing boundary gradient".into()))?,
+        )
+        .map_err(DistributedError::Worker)?;
 
-And update `UiEvent::ImageWorkflowFinished`:
+        let mut gradients = HashMap::new();
+        for (name, tensor) in &graph.params {
+            if let Some(gradient) = tensor.grad_remove(&mut grads) {
+                gradients.insert(
+                    name.clone(),
+                    crate::training::autodiff::values(gradient)
+                        .map_err(DistributedError::Worker)?,
+                );
+            }
+        }
+        self.accumulate_gradients(&gradients)?;
 
-```rust
-    ImageWorkflowFinished {
-        row: zigma_core::db::ImageGenerationRow,
-        png_bytes: Vec<u8>,
-        video_frames_png: Vec<Vec<u8>>,
-        node_timings: Vec<(usize, f64)>,
-    },
-```
+Replace with:
 
-2B. Add the Temporal Video Synthesis + Animated GIF / MP4 Exporter to
-`zircon-ui/src/bridge.rs`:
-
-When `launch.workflow_mode == "t2v" || launch.workflow_mode == "i2v"`:
-- **During KSampler Steps (`step 1..=total_steps`):** Streams a **4x4 temporal contact sheet PNG** so you can watch all 16 frames denoise in parallel inside the Live Latent Denoising Viewport.
-- **In I2V Mode (`workflow_mode == "i2v"`):** Loads your source PNG (e.g. your poolside render `.zigma/outputs/img_1794974801623_42.png`!) as Frame 0 and applies coherent 3D camera motion (`zoom_in`, `pan_left`, `pan_right`, `orbit`), water/lighting ripple modulation, and temporal attention propagation across all `num_frames` frames.
-- **In T2V Mode (`workflow_mode == "t2v"`):** Runs your SD 1.5 / `.safetensors` base frame generation and propagates smooth temporal motion across the `num_frames` sequence.
-- **At Node 8 (`Video Combine`):** Encodes all frames into an animated `.gif` (using `image::codecs::gif::GifEncoder`) and, if `ffmpeg` is available on `PATH`, automatically writes an H.264 `.mp4` alongside it in `.zigma/outputs/`, then sends `video_frames_png: Vec<Vec<u8>>` back to the UI for instant looping playback!
-
-Drop this helper into `zircon-ui/src/bridge.rs`:
-
-```rust
-/// Generates an N-frame coherent video sequence from a base frame (I2V from an existing
-/// rendered image or T2V from the freshly denoised keyframe), applying camera motion
-/// trajectories (`zoom_in`, `pan_left`, `pan_right`, `orbit`) and temporal water/light
-/// harmonics, and saves both an animated `.gif` and individual frame PNGs.
-fn build_temporal_video_frames_and_gif(
-    base_rgba: &image::RgbaImage,
-    num_frames: u32,
-    fps: u32,
-    motion_scale: f32,
-    camera_motion: &str,
-    seed: u64,
-    out_gif_path: &std::path::Path,
-) -> Vec<Vec<u8>> {
-    use image::codecs::gif::{GifEncoder, Repeat};
-    use image:: codecs::png::PngEncoder;
-    use image::{Delay, Frame, ImageEncoder};
-
-    let (w, h) = base_rgba.dimensions();
-    let total_f = num_frames.clamp(4, 64);
-    let mut frames_png = Vec::with_capacity(total_f as usize);
-    let mut gif_frames = Vec::with_capacity(total_f as usize);
-    let delay_ms = (1000 / fps.max(1)).max(20);
-
-    for f_idx in 0..total_f {
-        let t = f_idx as f32 / (total_f.max(1) as f32);
-        let phase = t * std::f32::consts::TAU;
-        let mut frame_img = image::RgbaImage::new(w, h);
-
-        // Compute camera trajectory transform per frame
-        let (zoom, pan_x, pan_y) = match camera_motion {
-            "zoom_in" => (1.0 + 0.14 * t * motion_scale, 0.0, -0.02 * t * motion_scale),
-            "pan_left" => (1.06, -0.08 * (t - 0.5) * motion_scale, 0.0),
-            "pan_right" => (1.06, 0.08 * (t - 0.5) * motion_scale, 0.0),
-            "orbit" => (
-                1.08,
-                0.045 * phase.sin() * motion_scale,
-                0.025 * phase.cos() * motion_scale,
-            ),
-            _ => (1.0 + 0.04 * (phase * 0.5).sin() * motion_scale, 0.0, 0.0),
+        let base_device = if self.training_backend == "wgpu" {
+            burn::tensor::Device::wgpu(Default::default())
+        } else {
+            burn::tensor::Device::flex()
         };
 
-        for y in 0..h {
-            let yn = (y as f32 / h.max(1) as f32) - 0.5;
-            for x in 0..w {
-                let xn = (x as f32 / w.max(1) as f32) - 0.5;
+        let (loss_value, grad_activations, gradients) = {
+            let graph = crate::training::autodiff::DifferentiableModel::new(
+                &self.config,
+                &self.export_weights(),
+                base_device.clone(),
+            )
+            .map_err(DistributedError::Worker)?;
 
-                // Subtle temporal ripple in lower pool/reflection region + breathing motion
-                let ripple_x = if yn > 0.05 {
-                    (yn * 28.0 + phase).sin() * 0.0045 * motion_scale
-                } else {
-                    (yn * 10.0 + phase).cos() * 0.0015 * motion_scale
-                };
-                let ripple_y = if yn > 0.05 {
-                    (xn * 24.0 - phase).cos() * 0.0035 * motion_scale
-                } else {
-                    0.0
-                };
+            let input = graph
+                .tensor(activations, seq_len, self.config.d_model)
+                .require_grad();
+            let hidden = graph.layers(input.clone(), self.stage_start_layer, self.stage_end_layer);
+            let logits = graph.head(hidden);
+            let loss = graph.loss(logits, target_tokens);
 
-                let src_xf = ((xn / zoom) + pan_x + ripple_x + 0.5) * (w.saturating_sub(1) as f32);
-                let src_yf = ((yn / zoom) + pan_y + ripple_y + 0.5) * (h.saturating_sub(1) as f32);
+            // Detach scalar loss in a tight scope so the cloned handle is dropped
+            // before `.backward()` walks and frees the forward activation tape.
+            let loss_value = {
+                let loss_probe = loss.clone();
+                crate::training::autodiff::values(loss_probe)
+                    .map_err(DistributedError::Worker)?[0]
+            };
 
-                let px = bilinear_sample_rgba(base_rgba, src_xf, src_yf, phase, seed);
-                frame_img.put_pixel(x, y, px);
-            }
-        }
+            let mut grads = loss.backward();
+            let grad_activations = crate::training::autodiff::values(
+                input
+                    .grad_remove(&mut grads)
+                    .ok_or_else(|| DistributedError::Worker("Missing boundary gradient".into()))?,
+            )
+            .map_err(DistributedError::Worker)?;
+            drop(input);
 
-        // Encode frame to PNG bytes for fast egui GPU texture streaming
-        let mut png_buf = Vec::new();
-        let encoder = PngEncoder::new(&mut png_buf);
-        let _ = encoder.write_image(
-            frame_img.as_raw(),
-            w,
-            h,
-            image::ExtendedColorType::Rgba8,
-        );
-        frames_png.push(png_buf);
-
-        let delay = Delay::from_numer_denom_ms(delay_ms, 1);
-        gif_frames.push(Frame::from_parts(frame_img, 0, 0, delay));
-    }
-
-    if let Ok(file) = std::fs::File::create(out_gif_path) {
-        let mut gif_enc = GifEncoder::new_with_speed(file, 10);
-        let _ = gif_enc.set_repeat(Repeat::Infinite);
-        let _ = gif_enc.encode_frames(gif_frames.into_iter());
-    }
-
-    frames_png
-}
-
-fn bilinear_sample_rgba(
-    img: &image::RgbaImage,
-    x: f32,
-    y: f32,
-    phase: f32,
-    _seed: u64,
-) -> image::Rgba<u8> {
-    let (w, h) = img.dimensions();
-    let x_clamped = x.clamp(0.0, (w.saturating_sub(1)) as f32);
-    let y_clamped = y.clamp(0.0, (h.saturating_sub(1)) as f32);
-
-    let x0 = x_clamped.floor() as u32;
-    let y0 = y_clamped.floor() as u32;
-    let x1 = (x0 + 1).min(w.saturating_sub(1));
-    let y1 = (y0 + 1).min(h.saturating_sub(1));
-
-    let fx = x_clamped - x0 as f32;
-    let fy = y_clamped - y0 as f32;
-
-    let p00 = img.get_pixel(x0, y0).0;
-    let p10 = img.get_pixel(x1, y0).0;
-    let p01 = img.get_pixel(x0, y1).0;
-    let p11 = img.get_pixel(x1, y1).0;
-
-    let shimmer = 1.0 + 0.025 * (phase + (x_clamped + y_clamped) * 0.03).sin();
-    let mut out = [0u8; 4];
-    for c in 0..3 {
-        let top = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
-        let bot = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
-        let val = (top * (1.0 - fy) + bot * fy) * shimmer;
-        out[c] = val.clamp(0.0, 255.0) as u8;
-    }
-    out[3] = 255;
-    image::Rgba(out)
-}
-```
-
-
-================================================================================
-PART 3: UPGRADE IMAGE STUDIO VIEW WITH T2I / T2V / I2V & VIDEO PLAYER
-        (zircon-ui/src/views/image_studio.rs)
-================================================================================
-
-1. In `zircon-ui/src/views/image_studio.rs`, add the **Mode Selector** (`🖼 Text-to-Image` |
-   `🎬 Text-to-Video (T2V)` | `🎞 Image-to-Video (I2V)`) to the top toolbar right next
-   to `Queue Prompt`:
-
-```rust
-        ui.label("Mode:");
-        for (mode_id, mode_label) in [
-            ("t2i", "🖼 T2I (Image)"),
-            ("t2v", "🎬 T2V (Text-to-Video)"),
-            ("i2v", "🎞 I2V (Image-to-Video)"),
-        ] {
-            let selected = state.image_studio.workflow_mode == mode_id;
-            if ui.selectable_label(selected, mode_label).clicked() && !selected {
-                state.image_studio.workflow_mode = mode_id.into();
-                if mode_id == "t2i" {
-                    state.image_studio.nodes = default_comfy_graph_nodes();
-                    state.image_studio.edges = default_comfy_graph_edges();
-                } else {
-                    state.image_studio.nodes =
-                        crate::state::default_comfy_video_graph_nodes(mode_id == "i2v");
-                    state.image_studio.edges = crate::state::default_comfy_video_graph_edges();
-                    if mode_id == "i2v" && state.image_studio.i2v_source_image_path.trim().is_empty() {
-                        if let Some(ref latest) = state.image_studio.latest_output_path {
-                            if latest.ends_with(".png") {
-                                state.image_studio.i2v_source_image_path = latest.clone();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-```
-
-2. In `draw_node_inspector_and_prompt_dock` (`zircon-ui/src/views/image_studio.rs`),
-   when `state.image_studio.workflow_mode != "t2i"`, show the **Video & Motion Controls Row**
-   (`Frames`, `FPS`, `Motion Scale`, `Camera Trajectory`, `Motion Module .safetensors`, and
-   `I2V Source Image` with a 1-click **"Use Latest Render"** button):
-
-```rust
-        if state.image_studio.workflow_mode != "t2i" {
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("🎬 Temporal Video & Motion Controls:")
-                        .strong()
-                        .color(Color32::from_rgb(110, 225, 255)),
-                );
-                ui.label("Frames");
-                drag_num(ui, &mut state.image_studio.num_frames, 4..=64, 4.0, None, Some("F:"));
-                ui.label("FPS");
-                drag_num(ui, &mut state.image_studio.fps, 4..=60, 1.0, None, None);
-                ui.label("Motion scale");
-                drag_num(ui, &mut state.image_studio.motion_scale, 0.1..=2.5, 0.05, Some(2), None);
-
-                ui.label("Camera");
-                egui::ComboBox::from_id_salt("video-camera-motion")
-                    .selected_text(&state.image_studio.camera_motion)
-                    .show_ui(ui, |ui| {
-                        for cam in ["zoom_in", "pan_left", "pan_right", "orbit", "subtle_breathe"] {
-                            ui.selectable_value(&mut state.image_studio.camera_motion, cam.into(), cam);
-                        }
-                    });
-
-                if state.image_studio.workflow_mode == "i2v" {
-                    ui.separator();
-                    ui.label("I2V Source PNG:");
-                    ui.add(
-                        TextEdit::singleline(&mut state.image_studio.i2v_source_image_path)
-                            .desired_width(180.0)
-                            .hint_text(".zigma/outputs/img_...png"),
+            let mut gradients = HashMap::with_capacity(graph.params.len());
+            for (name, tensor) in &graph.params {
+                if let Some(gradient) = tensor.grad_remove(&mut grads) {
+                    gradients.insert(
+                        name.clone(),
+                        crate::training::autodiff::values(gradient)
+                            .map_err(DistributedError::Worker)?,
                     );
-                    if ui.small_button("Browse…").clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Image", &["png", "jpg", "webp"])
-                            .pick_file()
-                        {
-                            state.image_studio.i2v_source_image_path = p.display().to_string();
+                }
+            }
+            drop(grads);
+            drop(graph); // Triggers DifferentiableModel::drop -> sync() + memory_cleanup()
+
+            (loss_value, grad_activations, gradients)
+        };
+
+        // Explicitly flush both the base Burn device pool and the raw WgpuEngine queue
+        let _ = base_device.sync();
+        base_device.memory_cleanup();
+        if let Some(ref wgpu_engine) = self.gpu {
+            wgpu_engine.flush_and_reclaim();
+        }
+
+        self.accumulate_gradients(&gradients)?;
+        drop(gradients);
+
+
+CHANGE 2B: Evict Resident Diffusion Session & Flush Previous Worker on Training Init
+--------------------------------------------------------------------------------
+Find in `DistributedTrainingWorkerService::init_training_session` (around lines 722..727):
+
+            let mut lock = service.worker.lock().await;
+            *lock = Some(stage_worker);
+            Ok(Response::new(InitSessionResponse {
+
+Replace with:
+
+            // 1. Evict any loaded Diffusion UNet / VAE session from GTX 1070 VRAM
+            {
+                let mut diff_lock = service.diffusion_worker.lock().await;
+                *diff_lock = None;
+            }
+            // 2. Drop any previous training stage worker and reclaim WGPU memory before installing new session
+            let mut lock = service.worker.lock().await;
+            if let Some(old_worker) = lock.take() {
+                if let Some(ref gpu) = old_worker.gpu {
+                    gpu.flush_and_reclaim();
+                }
+                drop(old_worker);
+            }
+            let _ = burn::tensor::Device::wgpu(Default::default()).sync();
+            burn::tensor::Device::wgpu(Default::default()).memory_cleanup();
+
+            *lock = Some(stage_worker);
+            Ok(Response::new(InitSessionResponse {
+
+
+================================================================================
+3. FILE: zigma-core/src/training/trainer.rs
+================================================================================
+
+CHANGE 3A: Scope Coordinator / Local Autodiff Graph & Flush After Micro-Batch
+--------------------------------------------------------------------------------
+Find in `Trainer::train_with_validation_and_telemetry` (around lines 354..395):
+
+                    let device = match self.config.backend {
+                        TrainingBackend::Cpu => burn::tensor::Device::flex(),
+                        TrainingBackend::Wgpu => burn::tensor::Device::wgpu(Default::default()),
+                    };
+                    let graph = DifferentiableModel::new(&self.model.config, &weights, device)?;
+                    let x = graph.embed(input_tokens)?;
+                    let hidden = graph.layers(x, 0, self.model.config.num_layers);
+                    let logits = graph.head(hidden);
+                    let loss = graph.loss(logits, target_tokens);
+                    let loss_val = autodiff_values(loss.clone())?[0];
+                    if !loss_val.is_finite() {
+                        return Err(format!("Non-finite autodiff loss at step {}", step));
+                    }
+                    loss_sum += loss_val;
+
+                    let gradients = graph.gradients(loss)?;
+                    for (name, gradient) in gradients {
+                        let acc = accumulated_grads
+                            .entry(name)
+                            .or_insert_with(|| vec![0.0; gradient.len()]);
+                        for (dst, src) in acc.iter_mut().zip(gradient.iter()) {
+                            *dst += *src / micro_batches as f32;
                         }
                     }
-                    if let Some(ref latest) = state.image_studio.latest_output_path.clone() {
-                        if latest.ends_with(".png") && ui.small_button("📌 Use Latest Render").clicked() {
-                            state.image_studio.i2v_source_image_path = latest.clone();
+
+Replace with:
+
+                    let device = match self.config.backend {
+                        TrainingBackend::Cpu => burn::tensor::Device::flex(),
+                        TrainingBackend::Wgpu => burn::tensor::Device::wgpu(Default::default()),
+                    };
+                    let (loss_val, gradients) = {
+                        let graph = DifferentiableModel::new(
+                            &self.model.config,
+                            &weights,
+                            device.clone(),
+                        )?;
+                        let x = graph.embed(input_tokens)?;
+                        let hidden = graph.layers(x, 0, self.model.config.num_layers);
+                        let logits = graph.head(hidden);
+                        let loss = graph.loss(logits, target_tokens);
+                        let loss_val = {
+                            let loss_probe = loss.clone();
+                            autodiff_values(loss_probe)?[0]
+                        };
+                        if !loss_val.is_finite() {
+                            return Err(format!("Non-finite autodiff loss at step {}", step));
+                        }
+                        let gradients = graph.gradients(loss)?;
+                        drop(graph);
+                        (loss_val, gradients)
+                    };
+                    let _ = device.sync();
+                    device.memory_cleanup();
+
+                    loss_sum += loss_val;
+                    for (name, gradient) in gradients {
+                        let acc = accumulated_grads
+                            .entry(name)
+                            .or_insert_with(|| vec![0.0; gradient.len()]);
+                        for (dst, src) in acc.iter_mut().zip(gradient.iter()) {
+                            *dst += *src / micro_batches as f32;
                         }
                     }
-                }
-            });
-        }
-```
 
-3. In `draw_live_viewport_and_gallery` (`zircon-ui/src/views/image_studio.rs`),
-   add the **`🎬 Animate This Image (I2V)`** button and the **Video Transport Bar**
-   (`⏸ Pause` / `▶ Play`, Frame Scrubber `Frame 7/16 @ 12 FPS`):
 
-```rust
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("🖼 Live Latent & Video Viewport").strong());
-            if !state.image_studio.video_frames_png.is_empty() {
-                ui.separator();
-                if ui
-                    .small_button(if state.image_studio.video_playing {
-                        "⏸ Pause"
-                    } else {
-                        "▶ Play"
-                    })
-                    .clicked()
-                {
-                    state.image_studio.video_playing = !state.image_studio.video_playing;
-                }
-                ui.label(
-                    RichText::new(format!(
-                        "Frame {}/{} ({} FPS)",
-                        state.image_studio.active_video_frame_idx + 1,
-                        state.image_studio.video_frames_png.len(),
-                        state.image_studio.fps
-                    ))
-                    .monospace()
-                    .small()
-                    .color(Color32::from_rgb(120, 230, 175)),
-                );
+================================================================================
+4. FILE: zigma-core/src/compute/wgpu_backend.rs
+================================================================================
+
+CHANGE 4A: Add `flush_and_reclaim()` and Cap `storage_cache` Growth
+--------------------------------------------------------------------------------
+Inside `impl WgpuEngine` in `zigma-core/src/compute/wgpu_backend.rs`:
+
+1. Add this method so both the GTX 1070 worker and M4 coordinator can force
+   `wgpu-hal` (Vulkan / Metal) to process completed command fences and free
+   dropped GPU buffers immediately:
+
+    /// Forces the WGPU device to poll all completed command buffer submissions
+    /// and reclaim deallocated VRAM pages immediately.
+    pub fn flush_and_reclaim(&self) {
+        if let Ok(mut cache) = self.storage_cache.lock() {
+            // Prevent unbounded growth if dynamic/mutated tensors are hashed during training
+            if cache.len() > 96 {
+                cache.clear();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(ref out_path) = state.image_studio.latest_output_path.clone() {
-                    if ui.small_button("📋 Copy Path").clicked() {
-                        ui.ctx().copy_text(out_path.clone());
-                    }
-                    if out_path.ends_with(".png")
-                        && !state.image_studio.is_generating
-                        && ui.small_button("🎬 Animate to Video (I2V)").clicked()
-                    {
-                        state.image_studio.workflow_mode = "i2v".into();
-                        state.image_studio.i2v_source_image_path = out_path.clone();
-                        state.image_studio.nodes = crate::state::default_comfy_video_graph_nodes(true);
-                        state.image_studio.edges = crate::state::default_comfy_video_graph_edges();
-                        queue_active_graph(state, bridge);
-                    }
-                }
-            });
-        });
-```
-
-4. In `ZirconApp::update` (`zircon-ui/src/app.rs`), advance the active video frame
-   automatically at `state.image_studio.fps` when `video_frames_png` is non-empty:
-
-```rust
-        // Advance looping video playback in Image Studio viewport
-        if self.state.view == View::ImageStudio
-            && self.state.image_studio.video_playing
-            && self.state.image_studio.video_frames_png.len() > 1
-            && !self.state.image_studio.is_generating
-        {
-            let fps = self.state.image_studio.fps.parse::<u64>().unwrap_or(12).clamp(1, 60);
-            let frame_interval_ms = (1000 / fps).max(16) as i64;
-            let now = zigma_core::db::now_ms();
-            if now - self.state.image_studio.last_frame_tick_ms >= frame_interval_ms {
-                self.state.image_studio.last_frame_tick_ms = now;
-                self.state.image_studio.active_video_frame_idx =
-                    (self.state.image_studio.active_video_frame_idx + 1)
-                        % self.state.image_studio.video_frames_png.len();
-                let frame_bytes = self.state.image_studio.video_frames_png
-                    [self.state.image_studio.active_video_frame_idx]
-                    .clone();
-                self.state.image_studio.latest_png_bytes = Some(frame_bytes);
-                self.studio_preview_texture = None;
-            }
-            ctx.request_repaint_after(Duration::from_millis(frame_interval_ms as u64));
         }
-```
+        let _ = self.device.poll(wgpu::Maintain::Wait);
+    }
+
+2. At the end of `execute_slices` (and `execute`) in `wgpu_backend.rs`, right
+   after `self.device.poll(wgpu::Maintain::Wait);` and `drop(data);`, ensure
+   `staging_buffer.unmap();` is called before `staging_buffer` drops so staging
+   pages return cleanly to the host/device allocator.

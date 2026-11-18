@@ -343,40 +343,70 @@ impl DistributedStageWorker {
         {
             return Err(DistributedError::Worker("invalid training batch".into()));
         }
-        let graph = crate::training::autodiff::DifferentiableModel::new(
-            &self.config,
-            &self.export_weights(),
-            if self.training_backend == "wgpu" {
-                burn::tensor::Device::wgpu(Default::default())
-            } else {
-                burn::tensor::Device::flex()
-            },
-        )
-        .map_err(DistributedError::Worker)?;
-        let input = graph
-            .tensor(activations, seq_len, self.config.d_model)
-            .require_grad();
-        let hidden = graph.layers(input.clone(), self.stage_start_layer, self.stage_end_layer);
-        let loss = graph.loss(graph.head(hidden), target_tokens);
-        let loss_value =
-            crate::training::autodiff::values(loss.clone()).map_err(DistributedError::Worker)?[0];
-        let mut grads = loss.backward();
-        let grad_activations = crate::training::autodiff::values(
-            input
-                .grad_remove(&mut grads)
-                .ok_or_else(|| DistributedError::Worker("Missing boundary gradient".into()))?,
-        )
-        .map_err(DistributedError::Worker)?;
-        let mut gradients = HashMap::new();
-        for (name, tensor) in &graph.params {
-            if let Some(gradient) = tensor.grad_remove(&mut grads) {
-                gradients.insert(
-                    name.clone(),
-                    crate::training::autodiff::values(gradient)
-                        .map_err(DistributedError::Worker)?,
-                );
+        let base_device = if self.training_backend == "wgpu" {
+            burn::tensor::Device::wgpu(Default::default())
+        } else {
+            burn::tensor::Device::flex()
+        };
+
+        let (loss_value, grad_activations, gradients) = {
+            let graph = crate::training::autodiff::DifferentiableModel::new(
+                &self.config,
+                &self.export_weights(),
+                base_device.clone(),
+            )
+            .map_err(DistributedError::Worker)?;
+
+            let input = graph
+                .tensor(activations, seq_len, self.config.d_model)
+                .require_grad();
+            let hidden = graph.layers(input.clone(), self.stage_start_layer, self.stage_end_layer);
+            let logits = graph.head(hidden);
+            let loss = graph.loss(logits, target_tokens);
+
+            // Detach scalar loss in a tight scope so the cloned handle is dropped
+            // before `.backward()` walks and frees the forward activation tape.
+            let loss_value = {
+                let loss_probe = loss.clone();
+                crate::training::autodiff::values(loss_probe)
+                    .map_err(DistributedError::Worker)?
+                    .first()
+                    .copied()
+                    .ok_or_else(|| DistributedError::Worker("Missing scalar loss".into()))?
+            };
+
+            let mut grads = loss.backward();
+            let grad_activations = crate::training::autodiff::values(
+                input
+                    .grad_remove(&mut grads)
+                    .ok_or_else(|| DistributedError::Worker("Missing boundary gradient".into()))?,
+            )
+            .map_err(DistributedError::Worker)?;
+            drop(input);
+
+            let mut gradients = HashMap::with_capacity(graph.params.len());
+            for (name, tensor) in &graph.params {
+                if let Some(gradient) = tensor.grad_remove(&mut grads) {
+                    gradients.insert(
+                        name.clone(),
+                        crate::training::autodiff::values(gradient)
+                            .map_err(DistributedError::Worker)?,
+                    );
+                }
             }
+            drop(grads);
+            drop(graph); // Triggers DifferentiableModel::drop -> sync() + memory_cleanup()
+
+            (loss_value, grad_activations, gradients)
+        };
+
+        // Explicitly flush both the base Burn device pool and the raw WgpuEngine queue
+        let _ = base_device.sync();
+        base_device.memory_cleanup();
+        if let Some(ref wgpu_engine) = self.gpu {
+            wgpu_engine.flush_and_reclaim();
         }
+
         for (name, gradient) in gradients {
             let entry = self
                 .pending_gradients
@@ -828,7 +858,29 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             .map_err(Status::invalid_argument)?;
             let allocated_layers = req.stage_end_layer.saturating_sub(req.stage_start_layer);
 
+            // 1. Evict any loaded Diffusion UNet / VAE session from worker VRAM
+            {
+                let mut diff_lock = service.diffusion_worker.lock().await;
+                *diff_lock = None;
+            }
+            // 2. Drop any previous training stage worker and reclaim WGPU memory before installing new session
             let mut lock = service.worker.lock().await;
+            let mut should_flush_wgpu =
+                stage_worker.training_backend == "wgpu" || service.gpu.is_some();
+            if let Some(old_worker) = lock.take() {
+                if old_worker.training_backend == "wgpu" {
+                    should_flush_wgpu = true;
+                }
+                if let Some(ref gpu) = old_worker.gpu {
+                    gpu.flush_and_reclaim();
+                }
+                drop(old_worker);
+            }
+            if should_flush_wgpu {
+                let wgpu_dev = burn::tensor::Device::wgpu(Default::default());
+                let _ = wgpu_dev.sync();
+                wgpu_dev.memory_cleanup();
+            }
             *lock = Some(stage_worker);
 
             let backend = format!(

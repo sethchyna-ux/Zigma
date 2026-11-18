@@ -188,7 +188,7 @@ impl WgpuEngine {
                     }),
             );
             if let Ok(mut guard) = self.weight_buffers.lock() {
-                if guard.len() >= 256 {
+                if guard.len() >= 96 {
                     guard.clear();
                 }
                 guard.insert(key, Arc::clone(&buf));
@@ -203,6 +203,18 @@ impl WgpuEngine {
                     usage: wgpu::BufferUsages::STORAGE,
                 }),
         )
+    }
+
+    /// Forces the WGPU device to poll all completed command buffer submissions
+    /// and reclaim deallocated VRAM pages immediately.
+    pub fn flush_and_reclaim(&self) {
+        if let Ok(mut cache) = self.weight_buffers.lock() {
+            // Prevent unbounded growth if dynamic/mutated tensors are cached during training
+            if cache.len() > 96 {
+                cache.clear();
+            }
+        }
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
     /// Executes GEMM matrix multiplication: C = A * B on the GPU.

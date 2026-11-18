@@ -1526,6 +1526,7 @@ async fn main() -> anyhow::Result<()> {
                     let gradients = graph
                         .gradients((hidden * upstream).sum())
                         .map_err(anyhow::Error::msg)?;
+                    drop(graph);
                     for (name, gradient) in gradients {
                         let entry = accumulated_gradients
                             .entry(name)
@@ -1556,6 +1557,7 @@ async fn main() -> anyhow::Result<()> {
                     let gradients = graph
                         .gradients((hidden * upstream).sum())
                         .map_err(anyhow::Error::msg)?;
+                    drop(graph);
                     for (name, gradient) in gradients {
                         let entry = accumulated_gradients
                             .entry(name)
@@ -2154,15 +2156,18 @@ async fn evaluate_distributed(
             } else {
                 zigma_core::burn::tensor::Device::flex()
             };
-            let graph = zigma_core::training::autodiff::DifferentiableModel::new(
-                &spec.model.config,
-                &spec.model.export_weights(),
-                device,
-            )
-            .map_err(anyhow::Error::msg)?;
-            let hidden = graph.layers(graph.embeddings(&inputs), 0, spec.stage_split_layer);
-            let boundary =
-                zigma_core::training::autodiff::values(hidden).map_err(anyhow::Error::msg)?;
+            let boundary = {
+                let graph = zigma_core::training::autodiff::DifferentiableModel::new(
+                    &spec.model.config,
+                    &spec.model.export_weights(),
+                    device.clone(),
+                )
+                .map_err(anyhow::Error::msg)?;
+                let hidden = graph.layers(graph.embeddings(&inputs), 0, spec.stage_split_layer);
+                zigma_core::training::autodiff::values(hidden).map_err(anyhow::Error::msg)?
+            };
+            let _ = device.sync();
+            device.memory_cleanup();
             let loss = client
                 .evaluate_pipeline(
                     "zigma-training-session",
