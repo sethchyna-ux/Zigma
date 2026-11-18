@@ -303,6 +303,7 @@ impl ZirconApp {
                 UiEvent::ImageWorkflowFinished {
                     row,
                     png_bytes,
+                    video_frames_png,
                     node_timings,
                 } => {
                     self.state.image_studio.is_generating = false;
@@ -325,6 +326,11 @@ impl ZirconApp {
                     }
                     self.state.image_studio.latest_output_path = Some(row.output_png_path.clone());
                     self.state.image_studio.latest_png_bytes = Some(png_bytes);
+                    self.state.image_studio.video_frames_png = video_frames_png;
+                    self.state.image_studio.active_video_frame_idx = 0;
+                    self.state.image_studio.last_frame_tick_ms = zigma_core::db::now_ms();
+                    self.state.image_studio.video_playing =
+                        !self.state.image_studio.video_frames_png.is_empty();
                     self.studio_preview_texture = None;
                     self.state.image_studio.history.insert(0, row);
                 }
@@ -456,6 +462,35 @@ impl eframe::App for ZirconApp {
                 self.logo_texture =
                     Some(ctx.load_texture("zigma_logo", color_image, egui::TextureOptions::LINEAR));
             }
+        }
+
+        // Advance looping video playback in Image Studio viewport
+        if self.state.view == View::ImageStudio
+            && self.state.image_studio.video_playing
+            && self.state.image_studio.video_frames_png.len() > 1
+            && !self.state.image_studio.is_generating
+        {
+            let fps = self
+                .state
+                .image_studio
+                .fps
+                .parse::<u64>()
+                .unwrap_or(12)
+                .clamp(1, 60);
+            let frame_interval_ms = (1000 / fps).max(16) as i64;
+            let now = zigma_core::db::now_ms();
+            if now - self.state.image_studio.last_frame_tick_ms >= frame_interval_ms {
+                self.state.image_studio.last_frame_tick_ms = now;
+                self.state.image_studio.active_video_frame_idx =
+                    (self.state.image_studio.active_video_frame_idx + 1)
+                        % self.state.image_studio.video_frames_png.len();
+                let frame_bytes = self.state.image_studio.video_frames_png
+                    [self.state.image_studio.active_video_frame_idx]
+                    .clone();
+                self.state.image_studio.latest_png_bytes = Some(frame_bytes);
+                self.studio_preview_texture = None;
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(frame_interval_ms as u64));
         }
 
         if self.studio_preview_texture.is_none() {

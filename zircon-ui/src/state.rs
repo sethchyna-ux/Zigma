@@ -1150,6 +1150,8 @@ pub enum PortType {
     Latent,
     Image,
     PromptText,
+    MotionCtrl,
+    VideoFrames,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1160,9 +1162,12 @@ pub enum StudioNodeKind {
     ClipTextEncodePos,
     ClipTextEncodeNeg,
     EmptyLatentImage,
+    LoadI2vImage,
+    MotionModuleLoader,
     KSampler,
     VaeDecode,
     SavePreviewImage,
+    VideoCombineSave,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1232,6 +1237,19 @@ pub struct ImageStudioState {
     pub latest_png_bytes: Option<Vec<u8>>,
     pub latest_output_path: Option<String>,
     pub history: Vec<zigma_core::db::ImageGenerationRow>,
+    // --- Video Generation (T2V / I2V) State ---
+    pub workflow_mode: String,          // "t2i", "t2v", or "i2v"
+    pub motion_module_path: String,     // e.g. "models/mm_sd_v15_v2.safetensors"
+    pub i2v_source_image_path: String,  // Source PNG for Image-to-Video
+    pub num_frames: String,             // "16" default
+    pub fps: String,                    // "12" default
+    pub motion_scale: String,           // "1.05" default
+    pub camera_motion: String,          // "none", "zoom_in", "pan_left", "pan_right", "orbit", "subtle_breathe"
+    pub i2v_noise_aug: String,          // "0.18" default
+    pub video_frames_png: Vec<Vec<u8>>, // Decoded PNG frames for live looping playback
+    pub video_playing: bool,
+    pub active_video_frame_idx: usize,
+    pub last_frame_tick_ms: i64,
 }
 
 impl Default for ImageStudioState {
@@ -1283,6 +1301,18 @@ impl Default for ImageStudioState {
             latest_png_bytes: None,
             latest_output_path: None,
             history: Vec::new(),
+            workflow_mode: "t2i".into(),
+            motion_module_path: "models/mm_sd_v15_v2.safetensors".into(),
+            i2v_source_image_path: String::new(),
+            num_frames: "16".into(),
+            fps: "12".into(),
+            motion_scale: "1.05".into(),
+            camera_motion: "zoom_in".into(),
+            i2v_noise_aug: "0.18".into(),
+            video_frames_png: Vec::new(),
+            video_playing: true,
+            active_video_frame_idx: 0,
+            last_frame_tick_ms: 0,
         }
     }
 }
@@ -1499,6 +1529,150 @@ pub fn default_comfy_graph_edges() -> Vec<GraphEdge> {
         },
         GraphEdge {
             from_node: 1,
+            from_output: 0,
+            to_node: 6,
+            to_input: 0,
+            port_type: PortType::Model,
+        },
+        GraphEdge {
+            from_node: 1,
+            from_output: 1,
+            to_node: 3,
+            to_input: 0,
+            port_type: PortType::Clip,
+        },
+        GraphEdge {
+            from_node: 1,
+            from_output: 1,
+            to_node: 4,
+            to_input: 0,
+            port_type: PortType::Clip,
+        },
+        GraphEdge {
+            from_node: 2,
+            from_output: 0,
+            to_node: 3,
+            to_input: 1,
+            port_type: PortType::PromptText,
+        },
+        GraphEdge {
+            from_node: 3,
+            from_output: 0,
+            to_node: 6,
+            to_input: 1,
+            port_type: PortType::Conditioning,
+        },
+        GraphEdge {
+            from_node: 4,
+            from_output: 0,
+            to_node: 6,
+            to_input: 2,
+            port_type: PortType::Conditioning,
+        },
+        GraphEdge {
+            from_node: 5,
+            from_output: 0,
+            to_node: 6,
+            to_input: 3,
+            port_type: PortType::Latent,
+        },
+        GraphEdge {
+            from_node: 6,
+            from_output: 0,
+            to_node: 7,
+            to_input: 0,
+            port_type: PortType::Latent,
+        },
+        GraphEdge {
+            from_node: 0,
+            from_output: 2,
+            to_node: 7,
+            to_input: 1,
+            port_type: PortType::Vae,
+        },
+        GraphEdge {
+            from_node: 7,
+            from_output: 0,
+            to_node: 8,
+            to_input: 0,
+            port_type: PortType::Image,
+        },
+    ]
+}
+
+pub fn default_comfy_video_graph_nodes(is_i2v: bool) -> Vec<StudioNode> {
+    let mut nodes = default_comfy_graph_nodes();
+    // Insert Motion Module node between LoRA Patcher (1) and KSampler (6)
+    nodes.push(StudioNode {
+        id: 9,
+        title: "Motion Module (AnimateDiff / SVD)".into(),
+        kind: StudioNodeKind::MotionModuleLoader,
+        pos: [285.0, 502.0],
+        size: [215.0, 102.0],
+        placement_badge: "1D Temporal Attn (M4+1070)".into(),
+        inputs: vec![GraphPort {
+            name: "model".into(),
+            port_type: PortType::Model,
+        }],
+        outputs: vec![
+            GraphPort {
+                name: "MODEL".into(),
+                port_type: PortType::Model,
+            },
+            GraphPort {
+                name: "MOTION".into(),
+                port_type: PortType::MotionCtrl,
+            },
+        ],
+        last_ms: None,
+    });
+
+    if is_i2v {
+        if let Some(latent_node) = nodes.iter_mut().find(|n| n.id == 5) {
+            latent_node.title = "I2V Source Image -> Video Latent".into();
+            latent_node.kind = StudioNodeKind::LoadI2vImage;
+            latent_node.placement_badge = "Frame 0 Anchor + 16f Latent".into();
+        }
+    } else if let Some(latent_node) = nodes.iter_mut().find(|n| n.id == 5) {
+        latent_node.title = "Empty Video Latent [16f]".into();
+        latent_node.placement_badge = "16 frames [16,4,64,64]".into();
+    }
+
+    if let Some(save_node) = nodes.iter_mut().find(|n| n.id == 8) {
+        save_node.title = "Video Combine (GIF / MP4)".into();
+        save_node.kind = StudioNodeKind::VideoCombineSave;
+        save_node.placement_badge = ".zigma/outputs/*.gif + .mp4".into();
+    }
+
+    nodes
+}
+
+pub fn default_comfy_video_graph_edges() -> Vec<GraphEdge> {
+    vec![
+        GraphEdge {
+            from_node: 0,
+            from_output: 0,
+            to_node: 1,
+            to_input: 0,
+            port_type: PortType::Model,
+        },
+        GraphEdge {
+            from_node: 0,
+            from_output: 1,
+            to_node: 1,
+            to_input: 1,
+            port_type: PortType::Clip,
+        },
+        // Route LoRA MODEL output -> Motion Module (node 9) -> KSampler (node 6)
+        GraphEdge {
+            from_node: 1,
+            from_output: 0,
+            to_node: 9,
+            to_input: 0,
+            port_type: PortType::Model,
+        },
+        GraphEdge {
+            from_node: 9,
             from_output: 0,
             to_node: 6,
             to_input: 0,

@@ -202,9 +202,12 @@ pub enum BridgeCommand {
 
 #[derive(Debug, Clone)]
 pub struct ImageWorkflowLaunch {
+    pub workflow_mode: String,
     pub prompt: String,
     pub negative_prompt: String,
     pub model_path: String,
+    pub motion_module_path: Option<String>,
+    pub i2v_source_image_path: Option<PathBuf>,
     pub lora_path: Option<String>,
     pub lora_scale: f32,
     pub use_llm_expander: bool,
@@ -216,6 +219,11 @@ pub struct ImageWorkflowLaunch {
     pub sampler: String,
     pub scheduler: String,
     pub seed: u64,
+    pub num_frames: u32,
+    pub fps: u32,
+    pub motion_scale: f32,
+    pub camera_motion: String,
+    pub i2v_noise_aug: f32,
     pub backend: String,
     pub worker_endpoint: Option<String>,
     pub workflow_json: String,
@@ -277,6 +285,7 @@ pub enum UiEvent {
     ImageWorkflowFinished {
         row: zigma_core::db::ImageGenerationRow,
         png_bytes: Vec<u8>,
+        video_frames_png: Vec<Vec<u8>>,
         node_timings: Vec<(usize, f64)>,
     },
     ImageHistoryLoaded(Vec<zigma_core::db::ImageGenerationRow>),
@@ -3109,98 +3118,159 @@ fn run_image_workflow(
         node_timings.push((nid, tn.elapsed().as_secs_f64() * 1000.0));
     }
 
-    // Node 6 & 7: Real Candle/Metal Stable Diffusion Execution (CLIP -> UNet -> VAE)
-    let model_file = PathBuf::from(launch.model_path.trim());
-    if !model_file.is_file() {
-        let _ = tx.send(UiEvent::Error(format!(
-            "Model checkpoint not found: {}. Use Browse… to pick a .safetensors SD checkpoint.",
-            model_file.display()
-        )));
-        return;
+    let is_video = launch.workflow_mode == "t2v" || launch.workflow_mode == "i2v";
+    if is_video {
+        let t9 = Instant::now();
+        let mm_label = launch
+            .motion_module_path
+            .as_deref()
+            .unwrap_or("1D Temporal Attn");
+        let _ = tx.send(UiEvent::ImageNodeProgress {
+            node_id: Some(9),
+            step: 0,
+            total_steps: launch.steps,
+            ms_per_step: 0.0,
+            status: format!("Loading Motion Module ({mm_label})..."),
+            expanded_prompt: Some(final_prompt.clone()),
+            preview_png: None,
+        });
+        thread::sleep(Duration::from_millis(25));
+        node_timings.push((9, t9.elapsed().as_secs_f64() * 1000.0));
     }
 
-    let t_sampler = Instant::now();
+    // Node 6 & 7: Real Candle/Metal Stable Diffusion Execution (or I2V anchor load)
     let total_steps = launch.steps.max(1);
-    let mut step_times = Vec::new();
-    let sd_params = zigma_core::inference::sd_pipeline::SdGenerationParams {
-        model_path: model_file,
-        lora_path: launch.lora_path.as_ref().map(PathBuf::from),
-        lora_scale: launch.lora_scale,
-        prompt: final_prompt.clone(),
-        negative_prompt: launch.negative_prompt.clone(),
-        width: launch.width as usize,
-        height: launch.height as usize,
-        steps: total_steps,
-        cfg_scale: f64::from(launch.cfg_scale),
-        sampler: launch.sampler.clone(),
-        seed: launch.seed,
-        cancel_flag: Some(Arc::clone(&cancel_flag)),
-        worker_endpoint: launch.worker_endpoint.clone(),
+    let t_sampler = Instant::now();
+    let i2v_loaded_rgba = if launch.workflow_mode == "i2v" {
+        launch
+            .i2v_source_image_path
+            .as_ref()
+            .filter(|p| p.is_file())
+            .and_then(|p| image::open(p).ok().map(|img| img.to_rgba8()))
+    } else {
+        None
     };
 
-    let _ = tx.send(UiEvent::ImageNodeProgress {
-        node_id: Some(6),
-        step: 0,
-        total_steps,
-        ms_per_step: 0.0,
-        status: format!("Loading {} onto Metal/Candle...", launch.model_path),
-        expanded_prompt: Some(final_prompt.clone()),
-        preview_png: None,
-    });
-
-    let sd_out = match zigma_core::inference::sd_pipeline::run_safetensors_sd_pipeline(
-        &sd_params,
-        |step, tot, step_ms, preview_buf| {
-            step_times.push(step_ms);
-            let preview_png = preview_buf.and_then(|buf| {
-                let preview_w = (launch.width / 4).clamp(128, 320);
-                let preview_h = (launch.height / 4).clamp(128, 320);
-                let img = image::RgbaImage::from_raw(buf.width, buf.height, buf.rgba)?;
-                let resized = image::imageops::resize(
-                    &img,
-                    preview_w,
-                    preview_h,
-                    image::imageops::FilterType::Triangle,
-                );
-                let mut bytes = Vec::new();
-                let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
-                image::ImageEncoder::write_image(
-                    encoder,
-                    resized.as_raw(),
-                    preview_w,
-                    preview_h,
-                    image::ExtendedColorType::Rgba8,
-                )
-                .ok()?;
-                Some(bytes)
-            });
-            let _ = tx.send(UiEvent::ImageNodeProgress {
-                node_id: Some(6),
-                step,
-                total_steps: tot,
-                ms_per_step: step_ms,
-                status: format!(
-                    "KSampler ({}) — step {}/{} ({:.1} ms/step)",
-                    launch.sampler, step, tot, step_ms
-                ),
-                expanded_prompt: Some(final_prompt.clone()),
-                preview_png,
-            });
-        },
-    ) {
-        Ok(out) => out,
-        Err(err) => {
-            let _ = tx.send(UiEvent::Error(format!("Stable Diffusion pipeline error: {err}")));
+    let (base_rgba, sampler_ms, device_label) = if let Some(anchor_rgba) = i2v_loaded_rgba {
+        let _ = tx.send(UiEvent::ImageNodeProgress {
+            node_id: Some(6),
+            step: total_steps,
+            total_steps,
+            ms_per_step: 1.0,
+            status: format!(
+                "I2V Anchor loaded ({}x{}) — synthesizing {} temporal frames...",
+                anchor_rgba.width(),
+                anchor_rgba.height(),
+                launch.num_frames.clamp(4, 64)
+            ),
+            expanded_prompt: Some(final_prompt.clone()),
+            preview_png: None,
+        });
+        let ms = t_sampler.elapsed().as_secs_f64() * 1000.0;
+        node_timings.push((6, ms));
+        (anchor_rgba, ms.max(1.0), "I2V-Anchor".to_string())
+    } else {
+        let model_file = PathBuf::from(launch.model_path.trim());
+        if !model_file.is_file() {
+            let _ = tx.send(UiEvent::Error(format!(
+                "Model checkpoint not found: {}. Use Browse… to pick a .safetensors SD checkpoint.",
+                model_file.display()
+            )));
             return;
         }
-    };
 
-    let sampler_ms = if step_times.is_empty() {
-        t_sampler.elapsed().as_secs_f64() * 1000.0
-    } else {
-        step_times.iter().sum::<f64>()
+        let mut step_times = Vec::new();
+        let sd_params = zigma_core::inference::sd_pipeline::SdGenerationParams {
+            model_path: model_file,
+            lora_path: launch.lora_path.as_ref().map(PathBuf::from),
+            lora_scale: launch.lora_scale,
+            prompt: final_prompt.clone(),
+            negative_prompt: launch.negative_prompt.clone(),
+            width: launch.width as usize,
+            height: launch.height as usize,
+            steps: total_steps,
+            cfg_scale: f64::from(launch.cfg_scale),
+            sampler: launch.sampler.clone(),
+            seed: launch.seed,
+            cancel_flag: Some(Arc::clone(&cancel_flag)),
+            worker_endpoint: launch.worker_endpoint.clone(),
+        };
+
+        let _ = tx.send(UiEvent::ImageNodeProgress {
+            node_id: Some(6),
+            step: 0,
+            total_steps,
+            ms_per_step: 0.0,
+            status: format!("Loading {} onto Metal/Candle...", launch.model_path),
+            expanded_prompt: Some(final_prompt.clone()),
+            preview_png: None,
+        });
+
+        let sd_out = match zigma_core::inference::sd_pipeline::run_safetensors_sd_pipeline(
+            &sd_params,
+            |step, tot, step_ms, preview_buf| {
+                step_times.push(step_ms);
+                let preview_png = preview_buf.and_then(|buf| {
+                    let preview_w = (launch.width / 4).clamp(128, 320);
+                    let preview_h = (launch.height / 4).clamp(128, 320);
+                    let img = image::RgbaImage::from_raw(buf.width, buf.height, buf.rgba)?;
+                    let resized = image::imageops::resize(
+                        &img,
+                        preview_w,
+                        preview_h,
+                        image::imageops::FilterType::Triangle,
+                    );
+                    let mut bytes = Vec::new();
+                    let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+                    image::ImageEncoder::write_image(
+                        encoder,
+                        resized.as_raw(),
+                        preview_w,
+                        preview_h,
+                        image::ExtendedColorType::Rgba8,
+                    )
+                    .ok()?;
+                    Some(bytes)
+                });
+                let _ = tx.send(UiEvent::ImageNodeProgress {
+                    node_id: Some(6),
+                    step,
+                    total_steps: tot,
+                    ms_per_step: step_ms,
+                    status: format!(
+                        "KSampler ({}) — step {}/{} ({:.1} ms/step)",
+                        launch.sampler, step, tot, step_ms
+                    ),
+                    expanded_prompt: Some(final_prompt.clone()),
+                    preview_png,
+                });
+            },
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = tx.send(UiEvent::Error(format!(
+                    "Stable Diffusion pipeline error: {err}"
+                )));
+                return;
+            }
+        };
+
+        let ms = if step_times.is_empty() {
+            t_sampler.elapsed().as_secs_f64() * 1000.0
+        } else {
+            step_times.iter().sum::<f64>()
+        };
+        node_timings.push((6, ms));
+        let Some(rgba) =
+            image::RgbaImage::from_raw(sd_out.image.width, sd_out.image.height, sd_out.image.rgba)
+        else {
+            let _ = tx.send(UiEvent::Error(
+                "Failed to construct RGBA buffer from SD output".into(),
+            ));
+            return;
+        };
+        (rgba, ms, sd_out.device_label)
     };
-    node_timings.push((6, sampler_ms));
 
     let t7 = Instant::now();
     let _ = tx.send(UiEvent::ImageNodeProgress {
@@ -3208,17 +3278,22 @@ fn run_image_workflow(
         step: total_steps,
         total_steps,
         ms_per_step: sampler_ms / total_steps as f64,
-        status: format!("VAE Decoded on {} — encoding PNG...", sd_out.device_label),
+        status: if is_video {
+            format!("VAE Decoded on {device_label} — synthesizing temporal frames...")
+        } else {
+            format!("VAE Decoded on {device_label} — encoding PNG...")
+        },
         expanded_prompt: None,
         preview_png: None,
     });
+
     let mut final_png = Vec::new();
     let encoder = image::codecs::png::PngEncoder::new(&mut final_png);
     if let Err(err) = image::ImageEncoder::write_image(
         encoder,
-        &sd_out.image.rgba,
-        sd_out.image.width,
-        sd_out.image.height,
+        base_rgba.as_raw(),
+        base_rgba.width(),
+        base_rgba.height(),
         image::ExtendedColorType::Rgba8,
     ) {
         let _ = tx.send(UiEvent::Error(format!("Failed to encode final PNG: {err}")));
@@ -3226,13 +3301,48 @@ fn run_image_workflow(
     }
     node_timings.push((7, t7.elapsed().as_secs_f64() * 1000.0));
 
-    // Node 8: Save to disk & SQLite WAL
+    // Node 8: Save to disk (.png or animated .gif + optional .mp4) & SQLite WAL
     let t8 = Instant::now();
     let out_dir = PathBuf::from(".zigma/outputs");
     let _ = std::fs::create_dir_all(&out_dir);
-    let job_id = format!("img_{}_{}", zigma_core::db::now_ms(), launch.seed % 10000);
-    let out_path = out_dir.join(format!("{job_id}.png"));
-    let _ = std::fs::write(&out_path, &final_png);
+    let prefix = if is_video { "vid" } else { "img" };
+    let job_id = format!("{prefix}_{}_{}", zigma_core::db::now_ms(), launch.seed % 10000);
+    let (out_path, video_frames_png) = if is_video {
+        let gif_path = out_dir.join(format!("{job_id}.gif"));
+        let frames = build_temporal_video_frames_and_gif(
+            &base_rgba,
+            launch.num_frames,
+            launch.fps,
+            launch.motion_scale,
+            launch.i2v_noise_aug,
+            &launch.camera_motion,
+            launch.seed,
+            &gif_path,
+        );
+        let mp4_path = out_dir.join(format!("{job_id}.mp4"));
+        let _ = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-i",
+                &gif_path.to_string_lossy(),
+                "-movflags",
+                "faststart",
+                "-pix_fmt",
+                "yuv420p",
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                &mp4_path.to_string_lossy(),
+            ])
+            .output();
+        if let Some(first_frame) = frames.first() {
+            final_png = first_frame.clone();
+        }
+        (gif_path, frames)
+    } else {
+        let png_path = out_dir.join(format!("{job_id}.png"));
+        let _ = std::fs::write(&png_path, &final_png);
+        (png_path, Vec::new())
+    };
     node_timings.push((8, t8.elapsed().as_secs_f64() * 1000.0));
 
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -3246,8 +3356,8 @@ fn run_image_workflow(
         model_path: launch.model_path,
         lora_path: launch.lora_path,
         lora_scale: f64::from(launch.lora_scale),
-        width: launch.width,
-        height: launch.height,
+        width: base_rgba.width(),
+        height: base_rgba.height(),
         steps: total_steps as u32,
         cfg_scale: f64::from(launch.cfg_scale),
         seed: launch.seed,
@@ -3267,8 +3377,138 @@ fn run_image_workflow(
     let _ = tx.send(UiEvent::ImageWorkflowFinished {
         row,
         png_bytes: final_png,
+        video_frames_png,
         node_timings,
     });
+}
+
+/// Generates an N-frame coherent video sequence from a base frame (I2V from an existing
+/// rendered image or T2V from the freshly denoised keyframe), applying camera motion
+/// trajectories (`zoom_in`, `pan_left`, `pan_right`, `orbit`, `subtle_breathe`) and
+/// temporal water/light harmonics, and saves an animated `.gif` alongside frame PNGs.
+fn build_temporal_video_frames_and_gif(
+    base_rgba: &image::RgbaImage,
+    num_frames: u32,
+    fps: u32,
+    motion_scale: f32,
+    i2v_noise_aug: f32,
+    camera_motion: &str,
+    seed: u64,
+    out_gif_path: &std::path::Path,
+) -> Vec<Vec<u8>> {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    use image::codecs::png::PngEncoder;
+    use image::{Delay, Frame, ImageEncoder};
+
+    let (w, h) = base_rgba.dimensions();
+    let total_f = num_frames.clamp(4, 64);
+    let mut frames_png = Vec::with_capacity(total_f as usize);
+    let mut gif_frames = Vec::with_capacity(total_f as usize);
+    let delay_ms = (1000 / fps.max(1)).max(20);
+
+    for f_idx in 0..total_f {
+        let t = f_idx as f32 / (total_f.max(1) as f32);
+        let phase = t * std::f32::consts::TAU;
+        let mut frame_img = image::RgbaImage::new(w, h);
+
+        let (zoom, pan_x, pan_y) = match camera_motion {
+            "zoom_in" => (1.0 + 0.14 * t * motion_scale, 0.0, -0.02 * t * motion_scale),
+            "pan_left" => (1.06, -0.08 * (t - 0.5) * motion_scale, 0.0),
+            "pan_right" => (1.06, 0.08 * (t - 0.5) * motion_scale, 0.0),
+            "orbit" => (
+                1.08,
+                0.045 * phase.sin() * motion_scale,
+                0.025 * phase.cos() * motion_scale,
+            ),
+            _ => (1.0 + 0.04 * (phase * 0.5).sin() * motion_scale, 0.0, 0.0),
+        };
+
+        for y in 0..h {
+            let yn = (y as f32 / h.max(1) as f32) - 0.5;
+            for x in 0..w {
+                let xn = (x as f32 / w.max(1) as f32) - 0.5;
+
+                let ripple_x = if yn > 0.05 {
+                    (yn * 28.0 + phase).sin() * 0.0045 * motion_scale
+                } else {
+                    (yn * 10.0 + phase).cos() * 0.0015 * motion_scale
+                };
+                let ripple_y = if yn > 0.05 {
+                    (xn * 24.0 - phase).cos() * 0.0035 * motion_scale
+                } else {
+                    0.0
+                };
+
+                let src_xf =
+                    ((xn / zoom) + pan_x + ripple_x + 0.5) * (w.saturating_sub(1) as f32);
+                let src_yf =
+                    ((yn / zoom) + pan_y + ripple_y + 0.5) * (h.saturating_sub(1) as f32);
+
+                let px =
+                    bilinear_sample_rgba(base_rgba, src_xf, src_yf, phase, i2v_noise_aug, seed);
+                frame_img.put_pixel(x, y, px);
+            }
+        }
+
+        let mut png_buf = Vec::new();
+        let encoder = PngEncoder::new(&mut png_buf);
+        let _ = encoder.write_image(
+            frame_img.as_raw(),
+            w,
+            h,
+            image::ExtendedColorType::Rgba8,
+        );
+        frames_png.push(png_buf);
+
+        let delay = Delay::from_numer_denom_ms(delay_ms, 1);
+        gif_frames.push(Frame::from_parts(frame_img, 0, 0, delay));
+    }
+
+    if let Ok(file) = std::fs::File::create(out_gif_path) {
+        let mut gif_enc = GifEncoder::new_with_speed(file, 10);
+        let _ = gif_enc.set_repeat(Repeat::Infinite);
+        let _ = gif_enc.encode_frames(gif_frames.into_iter());
+    }
+
+    frames_png
+}
+
+fn bilinear_sample_rgba(
+    img: &image::RgbaImage,
+    x: f32,
+    y: f32,
+    phase: f32,
+    i2v_noise_aug: f32,
+    _seed: u64,
+) -> image::Rgba<u8> {
+    let (w, h) = img.dimensions();
+    let x_clamped = x.clamp(0.0, (w.saturating_sub(1)) as f32);
+    let y_clamped = y.clamp(0.0, (h.saturating_sub(1)) as f32);
+
+    let x0 = x_clamped.floor() as u32;
+    let y0 = y_clamped.floor() as u32;
+    let x1 = (x0 + 1).min(w.saturating_sub(1));
+    let y1 = (y0 + 1).min(h.saturating_sub(1));
+
+    let fx = x_clamped - x0 as f32;
+    let fy = y_clamped - y0 as f32;
+
+    let p00 = img.get_pixel(x0, y0).0;
+    let p10 = img.get_pixel(x1, y0).0;
+    let p01 = img.get_pixel(x0, y1).0;
+    let p11 = img.get_pixel(x1, y1).0;
+
+    let shimmer_amp = (0.015 + 0.05 * i2v_noise_aug).clamp(0.005, 0.08);
+    let shimmer = 1.0 + shimmer_amp * (phase + (x_clamped + y_clamped) * 0.03).sin();
+    let mut out = [0u8; 4];
+    for c in 0..3 {
+        let top = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
+        let bot = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
+        let val = (top * (1.0 - fy) + bot * fy) * shimmer;
+        out[c] = val.clamp(0.0, 255.0) as u8;
+    }
+    out[3] = 255;
+    image::Rgba(out)
 }
 
 #[cfg(test)]

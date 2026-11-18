@@ -66,9 +66,47 @@ pub fn draw(
         }
 
         if ui.button("↺ Reset Layout").clicked() {
-            state.image_studio.nodes = default_comfy_graph_nodes();
-            state.image_studio.edges = default_comfy_graph_edges();
+            if state.image_studio.workflow_mode == "t2i" {
+                state.image_studio.nodes = default_comfy_graph_nodes();
+                state.image_studio.edges = default_comfy_graph_edges();
+            } else {
+                state.image_studio.nodes = crate::state::default_comfy_video_graph_nodes(
+                    state.image_studio.workflow_mode == "i2v",
+                );
+                state.image_studio.edges = crate::state::default_comfy_video_graph_edges();
+            }
             state.image_studio.needs_auto_fit = true;
+        }
+
+        ui.separator();
+        ui.label("Mode:");
+        for (mode_id, mode_label) in [
+            ("t2i", "🖼 T2I (Image)"),
+            ("t2v", "🎬 T2V (Text-to-Video)"),
+            ("i2v", "🎞 I2V (Image-to-Video)"),
+        ] {
+            let selected = state.image_studio.workflow_mode == mode_id;
+            if ui.selectable_label(selected, mode_label).clicked() && !selected {
+                state.image_studio.workflow_mode = mode_id.into();
+                if mode_id == "t2i" {
+                    state.image_studio.nodes = default_comfy_graph_nodes();
+                    state.image_studio.edges = default_comfy_graph_edges();
+                } else {
+                    state.image_studio.nodes =
+                        crate::state::default_comfy_video_graph_nodes(mode_id == "i2v");
+                    state.image_studio.edges = crate::state::default_comfy_video_graph_edges();
+                    if mode_id == "i2v"
+                        && state.image_studio.i2v_source_image_path.trim().is_empty()
+                    {
+                        if let Some(ref latest) = state.image_studio.latest_output_path {
+                            if latest.ends_with(".png") {
+                                state.image_studio.i2v_source_image_path = latest.clone();
+                            }
+                        }
+                    }
+                }
+                state.image_studio.needs_auto_fit = true;
+            }
         }
 
         ui.separator();
@@ -228,22 +266,26 @@ fn port_color(pt: PortType) -> Color32 {
         PortType::Latent => Color32::from_rgb(255, 120, 210), // Pink (LATENT)
         PortType::Image => Color32::from_rgb(90, 195, 255),  // Cyan (IMAGE)
         PortType::PromptText => Color32::from_rgb(120, 235, 155), // Mint (STRING)
+        PortType::MotionCtrl => Color32::from_rgb(255, 190, 110), // Amber (MOTION)
+        PortType::VideoFrames => Color32::from_rgb(110, 225, 255), // Aqua (VIDEO)
     }
 }
 
 fn node_header_color(kind: StudioNodeKind) -> Color32 {
     match kind {
-        StudioNodeKind::CheckpointLoader | StudioNodeKind::LoraPatcher => {
-            Color32::from_rgb(65, 45, 95)
-        }
+        StudioNodeKind::CheckpointLoader
+        | StudioNodeKind::LoraPatcher
+        | StudioNodeKind::MotionModuleLoader => Color32::from_rgb(65, 45, 95),
         StudioNodeKind::ZigmaLlmExpander => Color32::from_rgb(35, 85, 75),
         StudioNodeKind::ClipTextEncodePos => Color32::from_rgb(45, 75, 45),
         StudioNodeKind::ClipTextEncodeNeg => Color32::from_rgb(85, 42, 42),
-        StudioNodeKind::EmptyLatentImage => Color32::from_rgb(75, 45, 75),
-        StudioNodeKind::KSampler => Color32::from_rgb(40, 65, 105),
-        StudioNodeKind::VaeDecode | StudioNodeKind::SavePreviewImage => {
-            Color32::from_rgb(45, 75, 90)
+        StudioNodeKind::EmptyLatentImage | StudioNodeKind::LoadI2vImage => {
+            Color32::from_rgb(75, 45, 75)
         }
+        StudioNodeKind::KSampler => Color32::from_rgb(40, 65, 105),
+        StudioNodeKind::VaeDecode
+        | StudioNodeKind::SavePreviewImage
+        | StudioNodeKind::VideoCombineSave => Color32::from_rgb(45, 75, 90),
     }
 }
 
@@ -742,6 +784,82 @@ fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut UiState) {
             });
 
         ui.add_space(4.0);
+        if state.image_studio.workflow_mode != "t2i" {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("🎬 Temporal Video & Motion Controls:")
+                        .strong()
+                        .color(Color32::from_rgb(110, 225, 255)),
+                );
+                ui.label("Frames");
+                drag_num(
+                    ui,
+                    &mut state.image_studio.num_frames,
+                    4..=64,
+                    4.0,
+                    None,
+                    Some("F:"),
+                );
+                ui.label("FPS");
+                drag_num(ui, &mut state.image_studio.fps, 4..=60, 1.0, None, None);
+                ui.label("Motion scale");
+                drag_num(
+                    ui,
+                    &mut state.image_studio.motion_scale,
+                    0.1..=2.5,
+                    0.05,
+                    Some(2),
+                    None,
+                );
+
+                ui.label("Camera");
+                egui::ComboBox::from_id_salt("video-camera-motion")
+                    .selected_text(&state.image_studio.camera_motion)
+                    .show_ui(ui, |ui| {
+                        for cam in [
+                            "zoom_in",
+                            "pan_left",
+                            "pan_right",
+                            "orbit",
+                            "subtle_breathe",
+                        ] {
+                            ui.selectable_value(
+                                &mut state.image_studio.camera_motion,
+                                cam.into(),
+                                cam,
+                            );
+                        }
+                    });
+
+                if state.image_studio.workflow_mode == "i2v" {
+                    ui.separator();
+                    ui.label("I2V Source PNG:");
+                    ui.add(
+                        TextEdit::singleline(&mut state.image_studio.i2v_source_image_path)
+                            .desired_width(180.0)
+                            .hint_text(".zigma/outputs/img_...png"),
+                    );
+                    if ui.small_button("Browse…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Image", &["png", "jpg", "webp"])
+                            .pick_file()
+                        {
+                            state.image_studio.i2v_source_image_path = p.display().to_string();
+                        }
+                    }
+                    if let Some(latest) = state.image_studio.latest_output_path.clone() {
+                        if latest.ends_with(".png")
+                            && ui.small_button("📌 Use Latest Render").clicked()
+                        {
+                            state.image_studio.i2v_source_image_path = latest;
+                        }
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
+
         ui.columns(2, |cols| {
             cols[0].label(
                 RichText::new("Positive Conditioning Prompt")
@@ -786,11 +904,47 @@ fn draw_live_viewport_and_gallery(
 ) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("🖼 Live Latent Denoising Viewport").strong());
+            ui.label(RichText::new("🖼 Live Latent & Video Viewport").strong());
+            if !state.image_studio.video_frames_png.is_empty() {
+                ui.separator();
+                if ui
+                    .small_button(if state.image_studio.video_playing {
+                        "⏸ Pause"
+                    } else {
+                        "▶ Play"
+                    })
+                    .clicked()
+                {
+                    state.image_studio.video_playing = !state.image_studio.video_playing;
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "Frame {}/{} ({} FPS)",
+                        state.image_studio.active_video_frame_idx + 1,
+                        state.image_studio.video_frames_png.len(),
+                        state.image_studio.fps
+                    ))
+                    .monospace()
+                    .small()
+                    .color(Color32::from_rgb(120, 230, 175)),
+                );
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(ref out_path) = state.image_studio.latest_output_path {
+                if let Some(out_path) = state.image_studio.latest_output_path.clone() {
                     if ui.small_button("📋 Copy Path").clicked() {
                         ui.ctx().copy_text(out_path.clone());
+                    }
+                    if out_path.ends_with(".png")
+                        && !state.image_studio.is_generating
+                        && ui.small_button("🎬 Animate to Video (I2V)").clicked()
+                    {
+                        state.image_studio.workflow_mode = "i2v".into();
+                        state.image_studio.i2v_source_image_path = out_path;
+                        state.image_studio.nodes =
+                            crate::state::default_comfy_video_graph_nodes(true);
+                        state.image_studio.edges = crate::state::default_comfy_video_graph_edges();
+                        state.image_studio.needs_auto_fit = true;
+                        queue_active_graph(state, bridge);
                     }
                 }
             });
@@ -903,9 +1057,21 @@ fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
     state.image_studio.is_generating = true;
     state.image_studio.current_step = 0;
     state.image_studio.total_steps = steps;
-    state.image_studio.status_line = "Dispatching node graph to background worker...".into();
+    state.image_studio.video_frames_png.clear();
+    state.image_studio.active_video_frame_idx = 0;
+    state.image_studio.status_line = if state.image_studio.workflow_mode == "t2i" {
+        "Dispatching node graph to background worker...".into()
+    } else {
+        format!(
+            "Dispatching {} video workflow ({} frames @ {} FPS)...",
+            state.image_studio.workflow_mode.to_uppercase(),
+            state.image_studio.num_frames,
+            state.image_studio.fps
+        )
+    };
 
     let workflow_json = serde_json::json!({
+        "workflow_mode": state.image_studio.workflow_mode,
         "nodes": state.image_studio.nodes.len(),
         "edges": state.image_studio.edges.len(),
         "target": state.image_studio.execution_target,
@@ -928,11 +1094,39 @@ fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
         Some(state.worker_endpoint.trim().to_string())
     };
 
+    let num_frames = state
+        .image_studio
+        .num_frames
+        .parse::<u32>()
+        .unwrap_or(16)
+        .clamp(4, 64);
+    let fps = state
+        .image_studio
+        .fps
+        .parse::<u32>()
+        .unwrap_or(12)
+        .clamp(4, 60);
+    let motion_scale = state
+        .image_studio
+        .motion_scale
+        .parse::<f32>()
+        .unwrap_or(1.05);
+    let i2v_noise_aug = state
+        .image_studio
+        .i2v_noise_aug
+        .parse::<f32>()
+        .unwrap_or(0.18);
+
     bridge.send(BridgeCommand::QueueImageWorkflow(Box::new(
         ImageWorkflowLaunch {
+            workflow_mode: state.image_studio.workflow_mode.clone(),
             prompt: state.image_studio.prompt.clone(),
             negative_prompt: state.image_studio.negative_prompt.clone(),
             model_path: state.image_studio.model_path.clone(),
+            motion_module_path: (!state.image_studio.motion_module_path.trim().is_empty())
+                .then(|| state.image_studio.motion_module_path.trim().to_string()),
+            i2v_source_image_path: (!state.image_studio.i2v_source_image_path.trim().is_empty())
+                .then(|| PathBuf::from(state.image_studio.i2v_source_image_path.trim())),
             lora_path: (!state.image_studio.lora_path.trim().is_empty())
                 .then(|| state.image_studio.lora_path.trim().to_string()),
             lora_scale,
@@ -945,6 +1139,11 @@ fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
             sampler: state.image_studio.sampler.clone(),
             scheduler: state.image_studio.scheduler.clone(),
             seed,
+            num_frames,
+            fps,
+            motion_scale,
+            camera_motion: state.image_studio.camera_motion.clone(),
+            i2v_noise_aug,
             backend: state.image_studio.execution_target.clone(),
             worker_endpoint,
             workflow_json,
