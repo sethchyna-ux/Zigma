@@ -7,10 +7,10 @@ import math
 import os
 import struct
 import sys
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from safetensors.torch import load_file
+import torch  # type: ignore[missing-import]
+import torch.nn as nn  # type: ignore[missing-import]
+import torch.nn.functional as F  # type: ignore[missing-import]
+from safetensors.torch import load_file  # type: ignore[missing-import]
 
 
 def timestep_embedding(timesteps: torch.Tensor, dim: int, max_period: int = 10000) -> torch.Tensor:
