@@ -305,9 +305,12 @@ impl ZirconApp {
                     png_bytes,
                     video_frames_png,
                     node_timings,
+                    batch_done,
                 } => {
-                    self.state.image_studio.is_generating = false;
-                    self.state.image_studio.active_execution_node = None;
+                    if batch_done {
+                        self.state.image_studio.is_generating = false;
+                        self.state.image_studio.active_execution_node = None;
+                    }
                     self.state.image_studio.current_step = self.state.image_studio.total_steps;
                     self.state.image_studio.status_line = format!(
                         "Completed in {:.0} ms ({:.1} ms/step) -> {}",
@@ -529,7 +532,7 @@ impl eframe::App for ZirconApp {
                 || self.state.worker_status.contains("failed");
 
             ui.horizontal_wrapped(|ui| {
-                ui.heading("Zircon / Zigma");
+                ui.heading("Zigma UI");
                 ui.separator();
                 let adapter_color = if adapter_ok {
                     egui::Color32::from_rgb(46, 204, 113)
@@ -718,12 +721,6 @@ impl eframe::App for ZirconApp {
                 );
                 ui.selectable_value(&mut self.state.view, View::Planner, "Compute planner");
                 ui.selectable_value(&mut self.state.view, View::Security, "Security center");
-                let term_label = if self.state.terminal_is_running {
-                    "📟 Terminal ●"
-                } else {
-                    "📟 Terminal"
-                };
-                ui.selectable_value(&mut self.state.view, View::Terminal, term_label);
                 ui.separator();
                 ui.label("All operations run through background bridge workers.");
                 if let Some(ref attached) = self.state.attached_process {
@@ -745,39 +742,58 @@ impl eframe::App for ZirconApp {
                 }
             });
 
-        egui::TopBottomPanel::bottom("bottom_console")
-            .resizable(true)
-            .min_height(36.0)
-            .default_height(220.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let term_tab_label = if self.state.terminal_is_running {
-                        egui::RichText::new("📟 Terminal ●")
-                            .color(egui::Color32::from_rgb(255, 170, 0))
-                            .strong()
+        let collapse_id = egui::Id::new("zigma_bottom_drawer_collapsed");
+        let mut is_collapsed = ctx
+            .data(|d| d.get_temp::<bool>(collapse_id))
+            .unwrap_or(false);
+
+        let bottom_panel = if is_collapsed {
+            egui::TopBottomPanel::bottom("bottom_console")
+                .resizable(false)
+                .exact_height(28.0)
+        } else {
+            egui::TopBottomPanel::bottom("bottom_console")
+                .resizable(true)
+                .min_height(36.0)
+                .default_height(220.0)
+        };
+
+        bottom_panel.show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button(if is_collapsed {
+                        "▲ Show Console"
                     } else {
-                        egui::RichText::new("📟 Terminal").strong()
-                    };
+                        "▼ Hide"
+                    })
+                    .clicked()
+                {
+                    is_collapsed = !is_collapsed;
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(collapse_id, is_collapsed));
+                }
 
-                    ui.selectable_value(
-                        &mut self.state.bottom_drawer_tab,
-                        crate::state::BottomDrawerTab::Terminal,
-                        term_tab_label,
-                    );
-                    ui.selectable_value(
-                        &mut self.state.bottom_drawer_tab,
-                        crate::state::BottomDrawerTab::CliSync,
-                        egui::RichText::new("📋 CLI Sync & Generator").strong(),
-                    );
+                let term_tab_label = if self.state.terminal_is_running {
+                    egui::RichText::new("📟 Terminal ●")
+                        .color(egui::Color32::from_rgb(255, 170, 0))
+                        .strong()
+                } else {
+                    egui::RichText::new("📟 Terminal").strong()
+                };
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.state.view != View::Terminal {
-                            if ui.small_button("↗ Maximize / Full Screen").clicked() {
-                                self.state.view = View::Terminal;
-                            }
-                        }
-                    });
-                });
+                ui.selectable_value(
+                    &mut self.state.bottom_drawer_tab,
+                    crate::state::BottomDrawerTab::Terminal,
+                    term_tab_label,
+                );
+                ui.selectable_value(
+                    &mut self.state.bottom_drawer_tab,
+                    crate::state::BottomDrawerTab::CliSync,
+                    egui::RichText::new("📋 CLI Sync & Generator").strong(),
+                );
+            });
+
+            if !is_collapsed {
                 ui.separator();
 
                 match self.state.bottom_drawer_tab {
@@ -830,7 +846,8 @@ impl eframe::App for ZirconApp {
                         }
                     }
                 }
-            });
+            }
+        });
 
         egui::CentralPanel::default().show(ctx, |ui| match self.state.view {
             View::Training => views::training::draw(ui, &mut self.state, &self.bridge),
@@ -845,7 +862,6 @@ impl eframe::App for ZirconApp {
             ),
             View::Planner => views::planner::draw(ui, &mut self.state, &self.bridge),
             View::Security => views::security::draw(ui, &mut self.state, &self.bridge),
-            View::Terminal => views::terminal::draw(ui, &mut self.state, &self.bridge),
         });
     }
 }

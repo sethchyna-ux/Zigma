@@ -2,13 +2,6 @@ use crate::bridge::{Bridge, BridgeCommand};
 use crate::state::{TerminalLine, UiState};
 use eframe::egui::{self, Color32, Key, RichText, ScrollArea, TextEdit};
 
-pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
-    ui.heading("Integrated Terminal & Execution Console");
-    ui.add_space(4.0);
-
-    draw_terminal_surface(ui, state, bridge, false);
-}
-
 pub fn draw_compact_drawer(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     draw_terminal_surface(ui, state, bridge, true);
 }

@@ -1,5 +1,5 @@
 [workspace]
-members = ["zigma-core", "zigma-cli", "zircon-ui", "zigma-node", "zigma-cubecl-macros"]
+members = ["zigma-core", "zigma-cli", "zigma-ui", "zigma-node", "zigma-cubecl-macros"]
 resolver = "2"
 
 [profile.release]

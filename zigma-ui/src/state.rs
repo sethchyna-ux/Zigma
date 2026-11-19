@@ -12,7 +12,6 @@ pub enum View {
     ImageStudio,
     Planner,
     Security,
-    Terminal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

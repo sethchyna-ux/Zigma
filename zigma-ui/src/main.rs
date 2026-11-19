@@ -48,7 +48,7 @@ fn main() -> Result<(), eframe::Error> {
         ..Default::default()
     };
     eframe::run_native(
-        "Zircon / Zigma",
+        "Zigma Studio (zigma-ui)",
         options,
         Box::new(|_cc| Ok(Box::new(app::ZirconApp::new()))),
     )

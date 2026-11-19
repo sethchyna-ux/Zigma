@@ -15,11 +15,11 @@ if [ -z "${ZIGMA_CLI_BIN:-}" ]; then
 fi
 export ZIGMA_CLI_BIN
 
-if [ -x "$ROOT_DIR/target/release/zircon-ui" ]; then
-    exec "$ROOT_DIR/target/release/zircon-ui" "$@"
-elif [ -x "$ROOT_DIR/target/debug/zircon-ui" ]; then
-    exec "$ROOT_DIR/target/debug/zircon-ui" "$@"
+if [ -x "$ROOT_DIR/target/release/zigma-ui" ]; then
+    exec "$ROOT_DIR/target/release/zigma-ui" "$@"
+elif [ -x "$ROOT_DIR/target/debug/zigma-ui" ]; then
+    exec "$ROOT_DIR/target/debug/zigma-ui" "$@"
 fi
 
-cargo build -p zircon-ui
-exec "$ROOT_DIR/target/debug/zircon-ui" "$@"
+cargo build -p zigma-ui
+exec "$ROOT_DIR/target/debug/zigma-ui" "$@"

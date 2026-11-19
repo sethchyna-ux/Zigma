@@ -227,6 +227,7 @@ pub struct ImageWorkflowLaunch {
     pub backend: String,
     pub worker_endpoint: Option<String>,
     pub workflow_json: String,
+    pub batch_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -287,6 +288,7 @@ pub enum UiEvent {
         png_bytes: Vec<u8>,
         video_frames_png: Vec<Vec<u8>>,
         node_timings: Vec<(usize, f64)>,
+        batch_done: bool,
     },
     ImageHistoryLoaded(Vec<zigma_core::db::ImageGenerationRow>),
     Error(String),
@@ -877,8 +879,28 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
             let tx_clone = tx.clone();
             let cancel_flag = Arc::clone(&ctx.image_cancel);
             let _ = thread::Builder::new()
-                .name("zircon-image-gen".into())
-                .spawn(move || run_image_workflow(*launch, tx_clone, cancel_flag));
+                .name("zigma-image-gen".into())
+                .spawn(move || {
+                    let total_batch = launch.batch_count.clamp(1, 4);
+                    let base_seed = launch.seed;
+                    for b_idx in 0..total_batch {
+                        if b_idx > 0 && cancel_flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let mut item = (*launch).clone();
+                        item.seed = base_seed.wrapping_add(b_idx as u64);
+                        let batch_done = b_idx + 1 == total_batch;
+                        let ok = run_image_workflow(
+                            item,
+                            tx_clone.clone(),
+                            Arc::clone(&cancel_flag),
+                            batch_done,
+                        );
+                        if !ok {
+                            break;
+                        }
+                    }
+                });
         }
         BridgeCommand::CancelImageWorkflow => {
             ctx.image_cancel.store(true, Ordering::SeqCst);
@@ -3025,12 +3047,13 @@ fn run_image_workflow(
     launch: ImageWorkflowLaunch,
     tx: mpsc::Sender<UiEvent>,
     cancel_flag: Arc<AtomicBool>,
-) {
+    batch_done: bool,
+) -> bool {
     let started = Instant::now();
     let guardrail = SecretGuardrail::new();
     if let Err(violation) = guardrail.validate_prompt_template(&launch.prompt) {
         let _ = tx.send(UiEvent::Error(format!("Day-Zero Security Guardrail blocked prompt: {violation}")));
-        return;
+        return false;
     }
     let mut node_timings = Vec::new();
 
@@ -3176,7 +3199,7 @@ fn run_image_workflow(
                 "Model checkpoint not found: {}. Use Browse… to pick a .safetensors SD checkpoint.",
                 model_file.display()
             )));
-            return;
+            return false;
         }
 
         let mut step_times = Vec::new();
@@ -3251,7 +3274,7 @@ fn run_image_workflow(
                 let _ = tx.send(UiEvent::Error(format!(
                     "Stable Diffusion pipeline error: {err}"
                 )));
-                return;
+                return false;
             }
         };
 
@@ -3267,7 +3290,7 @@ fn run_image_workflow(
             let _ = tx.send(UiEvent::Error(
                 "Failed to construct RGBA buffer from SD output".into(),
             ));
-            return;
+            return false;
         };
         (rgba, ms, sd_out.device_label)
     };
@@ -3297,7 +3320,7 @@ fn run_image_workflow(
         image::ExtendedColorType::Rgba8,
     ) {
         let _ = tx.send(UiEvent::Error(format!("Failed to encode final PNG: {err}")));
-        return;
+        return false;
     }
     node_timings.push((7, t7.elapsed().as_secs_f64() * 1000.0));
 
@@ -3379,7 +3402,9 @@ fn run_image_workflow(
         png_bytes: final_png,
         video_frames_png,
         node_timings,
+        batch_done,
     });
+    true
 }
 
 /// Generates an N-frame coherent video sequence from a base frame (I2V from an existing
