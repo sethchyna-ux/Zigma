@@ -12,7 +12,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use zigma_core::compute::{
-    cubecl::portable_kernels, GpuAdapterSummary, GpuDevice, InterconnectLink, InterconnectTopology,
+    GpuAdapterSummary, GpuDevice, GpuModelSession, InterconnectLink, InterconnectTopology,
     InterconnectType, LoraAdapter, LoraApplyMode, ModelSpec, MultiGpuPlanner, SplitMode,
     WgpuEngine,
 };
@@ -21,9 +21,9 @@ use zigma_core::security::privacy::{MaskingStrategy, PrivacyFilter};
 use zigma_core::security::tenant::TenantId;
 use zigma_core::security::SecretGuardrail;
 use zigma_core::training::{
-    discover_runs, is_pid_alive, CheckpointManager,
-    DistributedCoordinatorClient, ModelKvCache, TelemetryRecord, Tokenizer, TransformerConfig,
-    TransformerLm,
+    discover_runs, is_pid_alive, resolve_converter_tokenizer, resolve_inference_tokenizer,
+    CheckpointManager, CorpusBpeTokenizer, DistributedCoordinatorClient, InferenceTokenizerSpec,
+    ModelKvCache, TelemetryRecord, Tokenizer, TransformerConfig, TransformerLm,
 };
 
 #[derive(Debug, Clone)]
@@ -54,6 +54,8 @@ pub struct TrainingLaunch {
     pub d_ff: usize,
     pub vocab_size: usize,
     pub seed: u64,
+    pub auto_snapshot_on_failure: bool,
+    pub loss_spike_multiplier: f64,
     pub resume: Option<PathBuf>,
     pub warm_start: Option<PathBuf>,
 }
@@ -67,11 +69,11 @@ pub struct GenerationLaunch {
     pub custom: bool,
     pub compare_kernels: bool,
     pub kernel_tile: u32,
-    pub attention_tile: u32,
     pub temperature: f32,
     pub top_k: usize,
     pub top_p: f32,
     pub seed: u64,
+    pub stop_sequence: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +124,8 @@ pub enum BridgeCommand {
     AttachExternalRun(DiscoveredRun),
     DetachExternalRun,
     PauseExternalRun(u32),
+    KillAllCliRuns,
+    FlushStaleRuns,
     LoadSecurityAudits,
     SetCheckpointWatchDir {
         dir: PathBuf,
@@ -187,6 +191,14 @@ pub enum BridgeCommand {
     },
     ValidateDataset {
         path: PathBuf,
+        vocab_size: usize,
+    },
+    BuildBpe8kDataset {
+        train_input: PathBuf,
+        train_output: PathBuf,
+        val_input: Option<PathBuf>,
+        val_output: Option<PathBuf>,
+        tokenizer_path: PathBuf,
         vocab_size: usize,
     },
     RunTerminalCommand {
@@ -284,7 +296,7 @@ pub enum UiEvent {
         preview_png: Option<Vec<u8>>,
     },
     ImageWorkflowFinished {
-        row: zigma_core::db::ImageGenerationRow,
+        row: Box<zigma_core::db::ImageGenerationRow>,
         png_bytes: Vec<u8>,
         video_frames_png: Vec<Vec<u8>>,
         node_timings: Vec<(usize, f64)>,
@@ -391,10 +403,18 @@ fn watcher_loop(
         let _ = tx.send(UiEvent::ExternalRunsUpdated(runs));
 
         if let Ok(mut guard) = attached_slot.lock() {
+            let mut should_detach = false;
             if let Some(ref mut proc_state) = *guard {
                 if !poll_attached_run_db(proc_state, persistent_db.as_ref(), &tx) {
                     tail_attached_run(proc_state, &tx);
                 }
+                if !is_pid_alive(proc_state.pid) {
+                    should_detach = true;
+                }
+            }
+            if should_detach {
+                *guard = None;
+                let _ = tx.send(UiEvent::ExternalRunDetached);
             }
         }
 
@@ -551,6 +571,52 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
                 let _ = tx.send(UiEvent::Error(format!("pause PID {pid}: {err}")));
             }
         }
+        BridgeCommand::KillAllCliRuns => {
+            if let Ok(mut slot) = ctx.child_slot.lock() {
+                if let Some(mut child) = slot.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            let db = ZirconDb::open_default().ok();
+            let runs = scan_all_external_runs(db.as_ref());
+            for run in &runs {
+                if run.is_alive {
+                    #[cfg(unix)]
+                    unsafe {
+                        let _ = libc::kill(run.pid as libc::pid_t, libc::SIGTERM);
+                    }
+                }
+            }
+            #[cfg(unix)]
+            {
+                let _ = Command::new("pkill")
+                    .args(["-f", "zigma-cli.*--train"])
+                    .status();
+            }
+            if let Ok(mut guard) = ctx.attached_slot.lock() {
+                *guard = None;
+            }
+            let _ = tx.send(UiEvent::ExternalRunDetached);
+            let _ = tx.send(UiEvent::TrainingFinished("Killed by user".into()));
+            let _ = tx.send(UiEvent::ExternalRunsUpdated(scan_all_external_runs(
+                db.as_ref(),
+            )));
+        }
+        BridgeCommand::FlushStaleRuns => {
+            let db = ZirconDb::open_default().ok();
+            let live_runs = scan_all_external_runs(db.as_ref());
+            if let Ok(mut guard) = ctx.attached_slot.lock() {
+                if guard
+                    .as_ref()
+                    .is_some_and(|proc_state| !is_pid_alive(proc_state.pid))
+                {
+                    *guard = None;
+                    let _ = tx.send(UiEvent::ExternalRunDetached);
+                }
+            }
+            let _ = tx.send(UiEvent::ExternalRunsUpdated(live_runs));
+        }
         BridgeCommand::SetCheckpointWatchDir { dir, auto_watch } => {
             if let Ok(mut guard) = ctx.checkpoint_watch.lock() {
                 *guard = (dir.clone(), auto_watch, u64::MAX);
@@ -640,7 +706,9 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         BridgeCommand::InspectCheckpoint(path) => inspect_checkpoint(path, tx),
         BridgeCommand::LoadPlan(path) => match std::fs::read(&path) {
             Ok(bytes) => {
-                if let Ok(plan) = serde_json::from_slice::<zigma_core::compute::MultiGpuExecutionPlan>(&bytes) {
+                if let Ok(plan) =
+                    serde_json::from_slice::<zigma_core::compute::MultiGpuExecutionPlan>(&bytes)
+                {
                     let _ = tx.send(UiEvent::Planner {
                         report: format!(
                             "Loaded executable plan from {}\n\n{}",
@@ -649,7 +717,9 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
                         ),
                         plan: Box::new(Some(plan)),
                     });
-                } else if let Ok(input) = serde_json::from_slice::<zigma_core::compute::PlanningInput>(&bytes) {
+                } else if let Ok(input) =
+                    serde_json::from_slice::<zigma_core::compute::PlanningInput>(&bytes)
+                {
                     match input.to_execution_plan() {
                         Ok(plan) => {
                             let _ = tx.send(UiEvent::Planner {
@@ -669,10 +739,12 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
                         }
                     }
                 } else {
-                    let serde_err = serde_json::from_slice::<zigma_core::compute::MultiGpuExecutionPlan>(&bytes)
-                        .err()
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| "unknown syntax error".into());
+                    let serde_err = serde_json::from_slice::<
+                        zigma_core::compute::MultiGpuExecutionPlan,
+                    >(&bytes)
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "unknown syntax error".into());
                     let _ = tx.send(UiEvent::Error(format!(
                         "load planner JSON {}: {serde_err}",
                         path.display()
@@ -699,40 +771,57 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
             tokenizer_path,
             vocab_size,
         } => {
-            let tx_prog = tx.clone();
-            let tokenizer = zigma_core::training::load_auto_tokenizer(
-                tokenizer_path.as_deref(),
-                None,
-                vocab_size,
-            );
-            match zigma_core::training::dataset::DatasetManager::tokenize_to_bin(
-                &input,
-                &output,
-                tokenizer.as_ref(),
-                move |curr, tot| {
-                    let _ = tx_prog.send(UiEvent::DatasetOperationProgress {
-                        task: "Tokenizing".into(),
-                        current: curr,
-                        total: tot,
-                    });
-                },
-            ) {
-                Ok(stats) => {
-                    let msg = format!(
-                        "Tokenized {} tokens in {:.2}s ({:.0} tok/s) -> {}",
-                        stats.total_tokens,
-                        stats.duration_ms as f64 / 1000.0,
-                        stats.tok_per_sec,
-                        output.display()
-                    );
+            let outcome = (|| -> Result<String, String> {
+                let tokenizer =
+                    resolve_converter_tokenizer(tokenizer_path.as_deref(), None, Some(vocab_size))?;
+                if vocab_size < tokenizer.vocab_size() {
+                    return Err(format!(
+                        "Configured vocab_size ({vocab_size}) is smaller than tokenizer '{}' vocabulary ({})",
+                        tokenizer.identity(),
+                        tokenizer.vocab_size()
+                    ));
+                }
+                let tx_prog = tx.clone();
+                let stats = zigma_core::training::dataset::DatasetManager::tokenize_to_bin(
+                    &input,
+                    &output,
+                    tokenizer.as_ref(),
+                    move |curr, tot| {
+                        let _ = tx_prog.send(UiEvent::DatasetOperationProgress {
+                            task: "Tokenizing".into(),
+                            current: curr,
+                            total: tot,
+                        });
+                    },
+                )
+                .map_err(|err| err.to_string())?;
+                let skipped_note = if stats.skipped_lines > 0 {
+                    format!(", skipped {} lines", stats.skipped_lines)
+                } else {
+                    String::new()
+                };
+                Ok(format!(
+                    "Tokenized {} tokens via {} ({:.2}s, {:.0} tok/s{skipped_note}) -> {}",
+                    stats.total_tokens,
+                    tokenizer.identity(),
+                    stats.duration_ms as f64 / 1000.0,
+                    stats.tok_per_sec,
+                    output.display()
+                ))
+            })();
+            match outcome {
+                Ok(msg) => {
                     let _ = tx.send(UiEvent::DatasetOperationFinished(msg));
                     if let Some(parent) = output.parent() {
-                        let datasets = zigma_core::training::dataset::DatasetManager::scan_directory(parent);
+                        let datasets =
+                            zigma_core::training::dataset::DatasetManager::scan_directory(parent);
                         let _ = tx.send(UiEvent::Datasets(datasets));
                     }
                 }
                 Err(err) => {
-                    let _ = tx.send(UiEvent::DatasetOperationError(format!("Tokenize failed: {err}")));
+                    let _ = tx.send(UiEvent::DatasetOperationError(format!(
+                        "Tokenize failed: {err}"
+                    )));
                 }
             }
         }
@@ -758,12 +847,15 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
                     );
                     let _ = tx.send(UiEvent::DatasetOperationFinished(msg));
                     if let Some(parent) = train_output.parent() {
-                        let datasets = zigma_core::training::dataset::DatasetManager::scan_directory(parent);
+                        let datasets =
+                            zigma_core::training::dataset::DatasetManager::scan_directory(parent);
                         let _ = tx.send(UiEvent::Datasets(datasets));
                     }
                 }
                 Err(err) => {
-                    let _ = tx.send(UiEvent::DatasetOperationError(format!("Split failed: {err}")));
+                    let _ = tx.send(UiEvent::DatasetOperationError(format!(
+                        "Split failed: {err}"
+                    )));
                 }
             }
         }
@@ -788,18 +880,20 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
                         stats.val_bytes as f64 / 1024.0
                     );
                     let _ = tx.send(UiEvent::DatasetOperationFinished(msg));
-                    let datasets = zigma_core::training::dataset::DatasetManager::scan_directory(&destination);
+                    let datasets =
+                        zigma_core::training::dataset::DatasetManager::scan_directory(&destination);
                     let _ = tx.send(UiEvent::Datasets(datasets));
                 }
                 Err(err) => {
-                    let _ = tx.send(UiEvent::DatasetOperationError(format!("Paragraph split failed: {err}")));
+                    let _ = tx.send(UiEvent::DatasetOperationError(format!(
+                        "Paragraph split failed: {err}"
+                    )));
                 }
             }
         }
         BridgeCommand::ExtractJsonl { input, output } => {
             match zigma_core::training::dataset::DatasetManager::extract_jsonl_to_text(
-                &input,
-                &output,
+                &input, &output,
             ) {
                 Ok(stats) => {
                     let msg = format!(
@@ -811,17 +905,21 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
                     );
                     let _ = tx.send(UiEvent::DatasetOperationFinished(msg));
                     if let Some(parent) = output.parent() {
-                        let datasets = zigma_core::training::dataset::DatasetManager::scan_directory(parent);
+                        let datasets =
+                            zigma_core::training::dataset::DatasetManager::scan_directory(parent);
                         let _ = tx.send(UiEvent::Datasets(datasets));
                     }
                 }
                 Err(err) => {
-                    let _ = tx.send(UiEvent::DatasetOperationError(format!("Extract failed: {err}")));
+                    let _ = tx.send(UiEvent::DatasetOperationError(format!(
+                        "Extract failed: {err}"
+                    )));
                 }
             }
         }
         BridgeCommand::ValidateDataset { path, vocab_size } => {
-            match zigma_core::training::dataset::DatasetManager::validate_binary(&path, vocab_size) {
+            match zigma_core::training::dataset::DatasetManager::validate_binary(&path, vocab_size)
+            {
                 Ok(stats) => {
                     if stats.is_valid {
                         let msg = format!(
@@ -830,12 +928,118 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
                         );
                         let _ = tx.send(UiEvent::DatasetOperationFinished(msg));
                     } else {
-                        let err = stats.error.unwrap_or_else(|| "Unknown validation error".into());
+                        let err = stats
+                            .error
+                            .unwrap_or_else(|| "Unknown validation error".into());
                         let _ = tx.send(UiEvent::DatasetOperationError(err));
                     }
                 }
                 Err(err) => {
-                    let _ = tx.send(UiEvent::DatasetOperationError(format!("Validation read error: {err}")));
+                    let _ = tx.send(UiEvent::DatasetOperationError(format!(
+                        "Validation read error: {err}"
+                    )));
+                }
+            }
+        }
+        BridgeCommand::BuildBpe8kDataset {
+            train_input,
+            train_output,
+            val_input,
+            val_output,
+            tokenizer_path,
+            vocab_size,
+        } => {
+            let outcome = (|| -> Result<String, String> {
+                if !train_input.is_file() {
+                    return Err(format!(
+                        "Training corpus not found: {}",
+                        train_input.display()
+                    ));
+                }
+                if let Some(parent) = tokenizer_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            format!(
+                                "Failed to create tokenizer directory {}: {e}",
+                                parent.display()
+                            )
+                        })?;
+                    }
+                }
+                let _ = tx.send(UiEvent::DatasetOperationProgress {
+                    task: format!("Training BPE-{vocab_size} tokenizer"),
+                    current: 0,
+                    total: 1,
+                });
+                let corpus_tok = CorpusBpeTokenizer::train(&train_input, vocab_size)?;
+                corpus_tok.save(&tokenizer_path)?;
+                let tokenizer = resolve_converter_tokenizer(
+                    Some(&tokenizer_path),
+                    Some("bpe"),
+                    Some(vocab_size),
+                )?;
+
+                let tx_prog = tx.clone();
+                let train_stats = zigma_core::training::dataset::DatasetManager::tokenize_to_bin(
+                    &train_input,
+                    &train_output,
+                    tokenizer.as_ref(),
+                    move |curr, tot| {
+                        let _ = tx_prog.send(UiEvent::DatasetOperationProgress {
+                            task: "Tokenizing train.bin".into(),
+                            current: curr,
+                            total: tot,
+                        });
+                    },
+                )
+                .map_err(|e| format!("Tokenize train.bin failed: {e}"))?;
+
+                let mut summary = format!(
+                    "Trained {} (vocab={}) -> {} & built train.bin ({} tokens{})",
+                    tokenizer.identity(),
+                    tokenizer.vocab_size(),
+                    tokenizer_path.display(),
+                    train_stats.total_tokens,
+                    if train_stats.skipped_lines > 0 {
+                        format!(", skipped {} lines", train_stats.skipped_lines)
+                    } else {
+                        String::new()
+                    }
+                );
+                if let (Some(v_in), Some(v_out)) = (val_input, val_output) {
+                    if v_in.is_file() {
+                        let tx_val = tx.clone();
+                        let val_stats =
+                            zigma_core::training::dataset::DatasetManager::tokenize_to_bin(
+                                &v_in,
+                                &v_out,
+                                tokenizer.as_ref(),
+                                move |curr, tot| {
+                                    let _ = tx_val.send(UiEvent::DatasetOperationProgress {
+                                        task: "Tokenizing val.bin".into(),
+                                        current: curr,
+                                        total: tot,
+                                    });
+                                },
+                            )
+                            .map_err(|e| format!("Tokenize val.bin failed: {e}"))?;
+                        summary
+                            .push_str(&format!(" + val.bin ({} tokens)", val_stats.total_tokens));
+                    }
+                }
+                Ok(summary)
+            })();
+            match outcome {
+                Ok(summary) => {
+                    let _ = tx.send(UiEvent::DatasetOperationFinished(summary));
+                    if let Some(parent) = train_output.parent() {
+                        let datasets =
+                            zigma_core::training::dataset::DatasetManager::scan_directory(parent);
+                        let _ = tx.send(UiEvent::Datasets(datasets));
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(UiEvent::DatasetOperationError(err));
                 }
             }
         }
@@ -1057,7 +1261,9 @@ fn run_terminal_command(
                 text: format!("Failed to spawn process: {err}"),
                 is_stderr: true,
             });
-            let _ = tx.send(UiEvent::TerminalProcessFinished { exit_code: Some(127) });
+            let _ = tx.send(UiEvent::TerminalProcessFinished {
+                exit_code: Some(127),
+            });
         }
     }
 }
@@ -1137,16 +1343,19 @@ fn scan_all_external_runs(persistent_db: Option<&ZirconDb>) -> Vec<DiscoveredRun
             continue;
         };
         for (row, latest_step) in rows {
+            let alive = is_pid_alive(row.pid);
+            if !alive {
+                if row.status == "running" || row.status == "starting" {
+                    let _ = db.update_run_status(&row.run_id, "stopped");
+                }
+                let sock = format!("/tmp/zigma_ctrl_{}.sock", row.pid);
+                let _ = std::fs::remove_file(&sock);
+                continue;
+            }
             if !seen_run_ids.insert(row.run_id.clone()) {
                 continue;
             }
             let argv: Vec<String> = serde_json::from_str(&row.argv_json).unwrap_or_default();
-            let alive = is_pid_alive(row.pid);
-            let status = if !alive && row.status == "running" {
-                "stale".to_string()
-            } else {
-                row.status
-            };
             discovered.push(DiscoveredRun {
                 manifest_path: db_path.clone(),
                 pid: row.pid,
@@ -1157,16 +1366,26 @@ fn scan_all_external_runs(persistent_db: Option<&ZirconDb>) -> Vec<DiscoveredRun
                 plan_path: row.plan_path,
                 telemetry_jsonl: PathBuf::new(),
                 control_sock: format!("/tmp/zigma_ctrl_{}.sock", row.pid),
-                status,
+                status: row.status,
                 max_steps: row.max_steps as usize,
                 current_step: latest_step as usize,
-                is_alive: alive,
+                is_alive: true,
                 db_path: Some(db_path.clone()),
+                failure_reason: None,
+                recovery_checkpoint: None,
             });
         }
     }
 
     for run in scan_external_runs() {
+        if !run.is_alive && run.status != "Tripped" {
+            let _ = std::fs::remove_file(&run.manifest_path);
+            let _ = std::fs::remove_file(&run.control_sock);
+            continue;
+        }
+        if !run.is_alive {
+            let _ = std::fs::remove_file(&run.control_sock);
+        }
         if seen_run_ids.insert(run.run_id.clone()) {
             discovered.push(run);
         }
@@ -1261,6 +1480,8 @@ fn scan_external_runs() -> Vec<DiscoveredRun> {
             current_step: manifest.current_step,
             is_alive,
             db_path: None,
+            failure_reason: manifest.failure_reason,
+            recovery_checkpoint: manifest.recovery_checkpoint,
         })
         .collect()
 }
@@ -1338,21 +1559,48 @@ fn run_preflight_security_gate(
     let hash = fingerprint(data_path).map_err(|err| format!("pre-flight fingerprint: {err}"))?;
     let _ = tx.send(UiEvent::Fingerprint(hash.clone()));
 
-    let file =
+    let mut file =
         std::fs::File::open(data_path).map_err(|err| format!("pre-flight dataset open: {err}"))?;
-    let mut buf = Vec::new();
-    let max_scan_bytes = 4 * 1024 * 1024;
-    file.take(max_scan_bytes)
-        .read_to_end(&mut buf)
-        .map_err(|err| format!("pre-flight dataset read: {err}"))?;
-    let text = String::from_utf8_lossy(&buf);
     let guardrail = SecretGuardrail::new();
-    let findings = guardrail.detect_secrets(&text);
+    const CHUNK_BYTES: usize = 2 * 1024 * 1024;
+    const OVERLAP_BYTES: usize = 512;
+    let mut raw = vec![0u8; OVERLAP_BYTES + CHUNK_BYTES];
+    let mut carry_len = 0usize;
+    let mut window_base = 0usize;
+    let mut bytes_scanned = 0u64;
+    let mut findings = Vec::new();
+    loop {
+        let n = file
+            .read(&mut raw[carry_len..])
+            .map_err(|err| format!("pre-flight dataset read: {err}"))?;
+        if n == 0 {
+            break;
+        }
+        bytes_scanned += n as u64;
+        let total_window = carry_len + n;
+        let text = String::from_utf8_lossy(&raw[..total_window]);
+        let detected = guardrail.detect_secrets(&text);
+        if !detected.is_empty() {
+            findings = detected
+                .into_iter()
+                .map(|mut finding| {
+                    finding.start = finding.start.saturating_add(window_base);
+                    finding.end = finding.end.saturating_add(window_base);
+                    finding
+                })
+                .collect();
+            break;
+        }
+        let keep = total_window.min(OVERLAP_BYTES);
+        let drop_prefix = total_window - keep;
+        raw.copy_within(drop_prefix..total_window, 0);
+        carry_len = keep;
+        window_base = window_base.saturating_add(drop_prefix);
+    }
     if findings.is_empty() {
         let report = format!(
-            "Pre-flight security gate PASSED for {}\nFingerprint: {hash}\nScanned {} bytes: 0 credential patterns detected.",
-            data_path.display(),
-            buf.len()
+            "Pre-flight security gate PASSED for {}\nFingerprint: {hash}\nScanned {bytes_scanned} bytes: 0 credential patterns detected.",
+            data_path.display()
         );
         record_security_audit_and_emit(
             tx,
@@ -1365,7 +1613,7 @@ fn run_preflight_security_gate(
                 hmac_signature: None,
                 details_json: &serde_json::json!({
                     "fingerprint": hash,
-                    "bytes": buf.len(),
+                    "bytes": bytes_scanned,
                     "findings": 0
                 })
                 .to_string(),
@@ -1386,7 +1634,7 @@ fn run_preflight_security_gate(
             .collect::<Vec<_>>()
             .join("\n");
         let report = format!(
-            "Pre-flight security gate BLOCKED training for {}\nFingerprint: {hash}\nDetected {} secret findings:\n{summary}",
+            "Pre-flight security gate BLOCKED training for {}\nFingerprint: {hash}\nDetected {} secret findings (scanned {bytes_scanned} bytes):\n{summary}",
             data_path.display(),
             findings.len()
         );
@@ -1500,7 +1748,7 @@ fn run_planner(req: PlanLaunch, tx: mpsc::Sender<UiEvent>) {
             if let Some(split_layer) = req.stage_split_layer {
                 if req.split_mode == SplitMode::Layer {
                     report.push_str(&format!(
-                        "\nCustom Stage Split Layer Override: L0..L{} (Coordinator) ⇄ L{}..L{} (Worker)",
+                        "\nCustom Stage Split Layer Override: L0..L{} (Coordinator) <-> L{}..L{} (Worker)",
                         split_layer.saturating_sub(1),
                         split_layer,
                         req.layers.saturating_sub(1)
@@ -1759,21 +2007,24 @@ fn scan_secret_text(text: String, tx: mpsc::Sender<UiEvent>) {
     let _ = tx.send(UiEvent::Security(report));
 }
 
+static UI_PRIVACY_FILTER: std::sync::OnceLock<PrivacyFilter> = std::sync::OnceLock::new();
+
 fn redact_pii_text_with_budget(
     text: String,
     tenant_id: String,
     epsilon_cost: f64,
     tx: mpsc::Sender<UiEvent>,
 ) {
-    let filter = PrivacyFilter::default();
+    let filter = UI_PRIVACY_FILTER.get_or_init(PrivacyFilter::default);
     let tenant = TenantId::new(tenant_id.clone());
     let target_hash = format!("sha256:{:x}", Sha256::digest(text.as_bytes()));
-    match filter.sanitize(
-        &tenant,
-        &text,
-        &MaskingStrategy::Redact,
-        epsilon_cost.max(0.0),
-    ) {
+    if !epsilon_cost.is_finite() || epsilon_cost < 0.0 {
+        let _ = tx.send(UiEvent::Error(
+            "PII redaction: epsilon cost must be finite and non-negative".into(),
+        ));
+        return;
+    }
+    match filter.sanitize(&tenant, &text, &MaskingStrategy::Redact, epsilon_cost) {
         Ok(report) => {
             let found_count = report.detected_pii.len();
             let mut output = format!(
@@ -1810,7 +2061,7 @@ fn redact_pii_text_with_budget(
 }
 
 fn inspect_checkpoint(path: PathBuf, tx: mpsc::Sender<UiEvent>) {
-    match parse_checkpoint_metadata_fast(&path) {
+    match parse_checkpoint_metadata_fast(&path, None, None) {
         Ok(info) => {
             let topology = if info.has_worker {
                 "distributed pipeline stage worker"
@@ -1952,6 +2203,9 @@ fn verify_envelope(
 
 fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
     let value = value.trim();
+    if !value.is_ascii() {
+        return Err("invalid non-ASCII hex character".into());
+    }
     if !value.len().is_multiple_of(2) {
         return Err("hex key must have an even number of digits".into());
     }
@@ -1966,14 +2220,38 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
 
 fn extract_json_string(source: &str, key: &str) -> Option<String> {
     let pos = source.find(key)?;
-    let after = &source[pos + key.len()..];
-    let start = after.find('"')? + 1;
-    let end = after[start..].find('"')? + start;
-    Some(after[start..end].to_string())
+    let mut after = source[pos + key.len()..].trim_start();
+    if let Some(rest) = after.strip_prefix(':') {
+        after = rest.trim_start();
+    }
+    let rest = after.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            },
+            other => out.push(other),
+        }
+    }
+    None
 }
 
 fn parse_checkpoint_metadata_fast(
     path: &Path,
+    db: Option<&ZirconDb>,
+    cached_rows: Option<&std::collections::HashMap<String, zigma_core::db::CheckpointRow>>,
 ) -> Result<CheckpointInfo, Box<dyn std::error::Error + Send + Sync>> {
     let checkpoint_file = if path.is_file() {
         path.to_path_buf()
@@ -1981,46 +2259,74 @@ fn parse_checkpoint_metadata_fast(
         path.join("checkpoint.json")
     };
     let meta = std::fs::metadata(&checkpoint_file)?;
-    let bytes = meta.len();
+    let mut bytes = meta.len();
+
+    if bytes <= 512 * 1024 {
+        if let Ok(ckpt_meta) = CheckpointManager::load_metadata(&checkpoint_file) {
+            if let (Some(rel), Some(parent)) =
+                (ckpt_meta.tensors_file.as_deref(), checkpoint_file.parent())
+            {
+                if let Ok(bin_meta) = std::fs::metadata(parent.join(rel)) {
+                    bytes = bytes.saturating_add(bin_meta.len());
+                }
+            }
+            let info = CheckpointInfo {
+                path: path.to_path_buf(),
+                step: ckpt_meta.step,
+                loss: ckpt_meta.loss,
+                validation_loss: ckpt_meta.validation_loss,
+                timestamp: ckpt_meta.timestamp_utc,
+                version: ckpt_meta.version,
+                dataset_identity: ckpt_meta.dataset_identity,
+                dataset_cursor: ckpt_meta.dataset_cursor,
+                parameters: ckpt_meta.config.parameter_count(),
+                has_worker: ckpt_meta.has_worker,
+                worker_snapshot_hash: ckpt_meta.worker_snapshot_hash,
+                execution_plan_hash: ckpt_meta.execution_plan_hash,
+                optimizer_tensors: if ckpt_meta.has_worker { 2 } else { 0 },
+                bytes,
+            };
+            if let Some(db) = db {
+                upsert_checkpoint_cache(db, &info);
+            }
+            return Ok(info);
+        }
+    }
 
     let p_str = path.display().to_string();
-    if let Ok(db) = ZirconDb::open_default() {
-        if let Ok(rows) = db.list_cached_checkpoints(500) {
-            if let Some(row) = rows.into_iter().find(|r| r.checkpoint_path == p_str) {
-                let has_worker = row.zgs2_shards != "local";
-                let worker_snapshot_hash = if has_worker && row.zgs2_shards != "worker" {
-                    Some(row.zgs2_shards)
-                } else {
-                    None
-                };
-                let execution_plan_hash = if row.plan_hash != "none" {
-                    Some(row.plan_hash)
-                } else {
-                    None
-                };
-                let dataset_identity = if row.dataset_sha256 != "none" {
-                    Some(row.dataset_sha256)
-                } else {
-                    None
-                };
-                return Ok(CheckpointInfo {
-                    path: path.to_path_buf(),
-                    step: row.step as usize,
-                    loss: row.train_loss as f32,
-                    validation_loss: row.val_loss.map(|v| v as f32),
-                    timestamp: String::new(),
-                    version: 2,
-                    dataset_identity,
-                    dataset_cursor: 0,
-                    parameters: 0,
-                    has_worker,
-                    worker_snapshot_hash,
-                    execution_plan_hash,
-                    optimizer_tensors: if has_worker { 2 } else { 0 },
-                    bytes,
-                });
-            }
-        }
+    if let Some(row) = cached_rows.and_then(|rows| rows.get(&p_str)) {
+        let has_worker = row.zgs2_shards != "local";
+        let worker_snapshot_hash = if has_worker && row.zgs2_shards != "worker" {
+            Some(row.zgs2_shards.clone())
+        } else {
+            None
+        };
+        let execution_plan_hash = if row.plan_hash != "none" {
+            Some(row.plan_hash.clone())
+        } else {
+            None
+        };
+        let dataset_identity = if row.dataset_sha256 != "none" {
+            Some(row.dataset_sha256.clone())
+        } else {
+            None
+        };
+        return Ok(CheckpointInfo {
+            path: path.to_path_buf(),
+            step: row.step as usize,
+            loss: row.train_loss as f32,
+            validation_loss: row.val_loss.map(|v| v as f32),
+            timestamp: String::new(),
+            version: 2,
+            dataset_identity,
+            dataset_cursor: 0,
+            parameters: 0,
+            has_worker,
+            worker_snapshot_hash,
+            execution_plan_hash,
+            optimizer_tensors: if has_worker { 2 } else { 0 },
+            bytes,
+        });
     }
 
     let mut file = std::fs::File::open(&checkpoint_file)?;
@@ -2150,34 +2456,38 @@ fn parse_checkpoint_metadata_fast(
         bytes,
     };
 
-    if let Ok(db) = ZirconDb::open_default() {
-        let _ = db.upsert_checkpoint(&CheckpointRow {
-            checkpoint_path: info.path.display().to_string(),
-            run_id: None,
-            step: info.step as u64,
-            train_loss: f64::from(info.loss),
-            val_loss: info.validation_loss.map(f64::from),
-            dataset_sha256: info
-                .dataset_identity
-                .clone()
-                .unwrap_or_else(|| "none".into()),
-            plan_hash: info
-                .execution_plan_hash
-                .clone()
-                .unwrap_or_else(|| "none".into()),
-            zgs2_shards: if info.has_worker {
-                info.worker_snapshot_hash
-                    .clone()
-                    .unwrap_or_else(|| "worker".into())
-            } else {
-                "local".into()
-            },
-            verified_ok: true,
-            created_at_ms: 0,
-        });
+    if let Some(db) = db {
+        upsert_checkpoint_cache(db, &info);
     }
 
     Ok(info)
+}
+
+fn upsert_checkpoint_cache(db: &ZirconDb, info: &CheckpointInfo) {
+    let _ = db.upsert_checkpoint(&CheckpointRow {
+        checkpoint_path: info.path.display().to_string(),
+        run_id: None,
+        step: info.step as u64,
+        train_loss: f64::from(info.loss),
+        val_loss: info.validation_loss.map(f64::from),
+        dataset_sha256: info
+            .dataset_identity
+            .clone()
+            .unwrap_or_else(|| "none".into()),
+        plan_hash: info
+            .execution_plan_hash
+            .clone()
+            .unwrap_or_else(|| "none".into()),
+        zgs2_shards: if info.has_worker {
+            info.worker_snapshot_hash
+                .clone()
+                .unwrap_or_else(|| "worker".into())
+        } else {
+            "local".into()
+        },
+        verified_ok: true,
+        created_at_ms: 0,
+    });
 }
 
 fn scan_checkpoints(
@@ -2200,7 +2510,9 @@ fn scan_checkpoints(
         dir.to_path_buf()
     };
 
-    if target_dir.is_file() && target_dir.file_name() == Some(std::ffi::OsStr::new("checkpoint.json")) {
+    if target_dir.is_file()
+        && target_dir.file_name() == Some(std::ffi::OsStr::new("checkpoint.json"))
+    {
         if let Some(parent) = target_dir.parent() {
             paths.push(parent.to_path_buf());
             if let Some(grandparent) = parent.parent() {
@@ -2228,8 +2540,17 @@ fn scan_checkpoints(
         seen.insert(canon)
     });
 
+    let db = ZirconDb::open_default().ok();
+    let cached_rows = db
+        .as_ref()
+        .and_then(|conn| conn.list_cached_checkpoints(500).ok())
+        .map(|rows| {
+            rows.into_iter()
+                .map(|row| (row.checkpoint_path.clone(), row))
+                .collect::<std::collections::HashMap<_, _>>()
+        });
     for path in paths {
-        if let Ok(info) = parse_checkpoint_metadata_fast(&path) {
+        if let Ok(info) = parse_checkpoint_metadata_fast(&path, db.as_ref(), cached_rows.as_ref()) {
             output.push(info);
         }
     }
@@ -2302,10 +2623,16 @@ fn workspace_root() -> PathBuf {
             }
         }
     }
-    for base in ["/Users/yocan/Zigma", "/Volumes/remove/Zigma"] {
-        let p = Path::new(base);
+    if let Some(ws) = std::env::var_os("ZIGMA_WORKSPACE_DIR") {
+        let p = PathBuf::from(ws);
         if p.join("Cargo.toml").is_file() {
-            return p.to_path_buf();
+            return p;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home).join("Zigma");
+        if p.join("Cargo.toml").is_file() {
+            return p;
         }
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
@@ -2318,11 +2645,12 @@ fn cli_path() -> PathBuf {
             return p;
         }
     }
+    let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let candidate = dir.join("zigma-cli");
             if candidate.is_file() {
-                return candidate;
+                candidates.push(candidate);
             }
             for rel in [
                 "../../../target/release/zigma-cli",
@@ -2332,20 +2660,42 @@ fn cli_path() -> PathBuf {
             ] {
                 let bundle_rel = dir.join(rel);
                 if bundle_rel.is_file() {
-                    return bundle_rel;
+                    candidates.push(bundle_rel);
                 }
             }
         }
     }
-    for base in ["/Users/yocan/Zigma", "/Volumes/remove/Zigma"] {
-        let rel = Path::new(base).join("target/release/zigma-cli");
+    for base in [
+        std::env::var_os("ZIGMA_WORKSPACE_DIR").map(PathBuf::from),
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Zigma")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let rel = base.join("target/release/zigma-cli");
         if rel.is_file() {
-            return rel;
+            candidates.push(rel);
         }
-        let deb = Path::new(base).join("target/debug/zigma-cli");
+        let deb = base.join("target/debug/zigma-cli");
         if deb.is_file() {
-            return deb;
+            candidates.push(deb);
         }
+    }
+    let release = PathBuf::from("target/release/zigma-cli");
+    if release.is_file() {
+        candidates.push(release);
+    }
+    let debug = PathBuf::from("target/debug/zigma-cli");
+    if debug.is_file() {
+        candidates.push(debug);
+    }
+    // Prefer the most recently built binary so workspace rebuilds are used even when launched from Zigma.app
+    if let Some(newest) = candidates.into_iter().max_by_key(|p| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    }) {
+        return newest;
     }
     if let Some(home) = std::env::var_os("HOME") {
         let cargo_bin = PathBuf::from(home).join(".cargo/bin/zigma-cli");
@@ -2381,14 +2731,17 @@ fn run_cli(
         .arg("--train")
         .arg("--training-backend")
         .arg(&launch.backend)
-        .arg("--model-size")
-        .arg(&launch.model_size)
         .arg("--tokenizer")
         .arg(&launch.tokenizer)
         .arg("--split-mode")
         .arg(&launch.split_mode);
+    if launch.resume.is_none() {
+        command.arg("--model-size").arg(&launch.model_size);
+    }
     if let Some(stage_split) = launch.stage_split_layer {
-        command.arg("--stage-split-layer").arg(stage_split.to_string());
+        command
+            .arg("--stage-split-layer")
+            .arg(stage_split.to_string());
     }
     if let Some(ref tensor_split) = launch.tensor_split {
         command.arg("--tensor-split").arg(tensor_split);
@@ -2413,17 +2766,28 @@ fn run_cli(
         .arg("--checkpoint-dir")
         .arg(&launch.checkpoint_dir)
         .arg("--seed")
-        .arg(launch.seed.to_string())
-        .arg("--d-model")
-        .arg(launch.d_model.to_string())
-        .arg("--num-layers")
-        .arg(launch.layers.to_string())
-        .arg("--num-heads")
-        .arg(launch.heads.to_string())
-        .arg("--d-ff")
-        .arg(launch.d_ff.to_string())
-        .arg("--vocab-size")
-        .arg(launch.vocab_size.to_string());
+        .arg(launch.seed.to_string());
+    if launch.loss_spike_multiplier > 0.0 {
+        command
+            .arg("--loss-spike-multiplier")
+            .arg(launch.loss_spike_multiplier.to_string());
+    }
+    if !launch.auto_snapshot_on_failure {
+        command.arg("--no-auto-snapshot-on-failure");
+    }
+    if launch.resume.is_none() {
+        command
+            .arg("--d-model")
+            .arg(launch.d_model.to_string())
+            .arg("--num-layers")
+            .arg(launch.layers.to_string())
+            .arg("--num-heads")
+            .arg(launch.heads.to_string())
+            .arg("--d-ff")
+            .arg(launch.d_ff.to_string())
+            .arg("--vocab-size")
+            .arg(launch.vocab_size.to_string());
+    }
     if let Some(tokenizer_path) = launch.tokenizer_path {
         command.arg("--tokenizer-path").arg(tokenizer_path);
     }
@@ -2449,19 +2813,50 @@ fn run_cli(
     match command.spawn() {
         Ok(mut child) => {
             let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
             if let Ok(mut slot) = child_slot.lock() {
                 *slot = Some(child);
             }
+            let stderr_tx = tx.clone();
+            let stderr_handle = stderr.map(|pipe| {
+                std::thread::spawn(move || -> Vec<String> {
+                    let mut tail = std::collections::VecDeque::with_capacity(10);
+                    for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                        if tail.len() == 10 {
+                            tail.pop_front();
+                        }
+                        tail.push_back(line.clone());
+                        let _ = stderr_tx.send(UiEvent::TrainingLine(format!("[stderr] {line}")));
+                    }
+                    tail.into_iter().collect()
+                })
+            });
             if let Some(stdout) = stdout {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                     let _ = tx.send(UiEvent::TrainingLine(line));
                 }
             }
+            let stderr_tail = stderr_handle
+                .and_then(|handle| handle.join().ok())
+                .unwrap_or_default();
             let status = if let Ok(mut slot) = child_slot.lock() {
                 slot.take().and_then(|mut child| child.wait().ok())
             } else {
                 None
             };
+            if let Some(exit) = status {
+                if !exit.success() {
+                    let detail = if stderr_tail.is_empty() {
+                        format!("training process exited with {exit}")
+                    } else {
+                        format!(
+                            "training process exited with {exit}: {}",
+                            stderr_tail.join(" | ")
+                        )
+                    };
+                    let _ = tx.send(UiEvent::Error(detail));
+                }
+            }
             let _ = tx.send(UiEvent::TrainingFinished(
                 status
                     .map(|value| value.to_string())
@@ -2510,9 +2905,44 @@ struct SequenceRunOutcome {
     token_ids: Vec<u32>,
     prefill_logits: Vec<f32>,
     ttft_ms: f64,
+    prefill_tok_per_sec: f64,
     tpot_ms: f64,
     tok_per_sec: f64,
+    stop_reason: Option<String>,
     samples: Vec<TokenSampleTelemetry>,
+}
+
+struct CachedInferenceState {
+    checkpoint_path: PathBuf,
+    file_len: u64,
+    modified_ns: u128,
+    gemm_tile: u32,
+    checkpoint_tokenizer_id: Option<String>,
+    checkpoint_tokenizer_sha256: Option<String>,
+    model: Arc<TransformerLm>,
+    gpu: Option<Arc<WgpuEngine>>,
+    session: Option<GpuModelSession>,
+}
+
+static INFERENCE_SESSION_CACHE: std::sync::OnceLock<Mutex<Option<CachedInferenceState>>> =
+    std::sync::OnceLock::new();
+
+fn file_stamp(path: &Path) -> (u64, u128) {
+    let target = if path.is_file() {
+        path.to_path_buf()
+    } else {
+        path.join("checkpoint.json")
+    };
+    let Ok(meta) = std::fs::metadata(target) else {
+        return (0, 0);
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (meta.len(), mtime)
 }
 
 fn sample_with_telemetry(
@@ -2558,10 +2988,16 @@ fn sample_with_telemetry(
     }
 
     let mut ranked: Vec<(usize, f32)> = full_probs.iter().copied().enumerate().collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let keep_top = ranked.len().min(5);
+    if keep_top > 0 {
+        if ranked.len() > keep_top {
+            ranked.select_nth_unstable_by(keep_top - 1, |a, b| b.1.total_cmp(&a.1));
+            ranked.truncate(keep_top);
+        }
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    }
     let top_candidates = ranked
         .iter()
-        .take(5)
         .map(|&(id, prob)| (decode_token(id as u32), prob))
         .collect();
 
@@ -2573,10 +3009,11 @@ fn sample_with_telemetry(
             .enumerate()
             .map(|(i, &l)| (i, l / temperature))
             .collect();
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
         if top_k > 0 && top_k < candidates.len() {
+            candidates.select_nth_unstable_by(top_k - 1, |a, b| b.1.total_cmp(&a.1));
             candidates.truncate(top_k);
         }
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
         let max_scaled = candidates.first().map(|c| c.1).unwrap_or(0.0);
         let mut sum_scaled = 0.0f32;
         for (_, logit) in &mut candidates {
@@ -2645,42 +3082,76 @@ struct SamplingParams<'a> {
     seed: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_model_generation<F: FnMut(&str)>(
     model: &TransformerLm,
     params: &SamplingParams<'_>,
-    gpu: Option<&WgpuEngine>,
+    mut session: Option<&mut GpuModelSession>,
+    fallback_gpu: Option<&WgpuEngine>,
+    compare_cpu: bool,
     tokenizer: &dyn Tokenizer,
+    stop_sequence: Option<&str>,
     mut on_chunk: F,
 ) -> Result<SequenceRunOutcome, String> {
-    let encode_prompt = |text: &str| -> Vec<u32> {
-        let mut ids = tokenizer.encode(text);
+    let encode_prompt = |text: &str| -> Result<Vec<u32>, String> {
+        let mut ids = tokenizer.encode_checked(text)?;
         if ids.is_empty() {
             ids.push(0);
         }
-        ids
+        Ok(ids)
     };
-    let decode_one = |id: u32| -> String {
-        tokenizer.decode(&[id])
-    };
+    let decode_one = |id: u32| -> String { tokenizer.decode(&[id]) };
 
-    let prompt_tokens = encode_prompt(params.prompt);
-    let mut cache = ModelKvCache::new(
-        model.config.num_layers,
-        model.config.max_seq_len,
-        model.config.d_model,
-    );
+    let prompt_tokens = encode_prompt(params.prompt)?;
+    let mut cache = if session.is_none() || compare_cpu {
+        Some(ModelKvCache::new(
+            model.config.num_layers,
+            model.config.max_seq_len,
+            model.config.d_model,
+        ))
+    } else {
+        None
+    };
     let mut rng = SeededRng::new(params.seed);
 
     let prefill_start = Instant::now();
-    let mut last_logits = vec![0.0; model.config.vocab_size];
-    for (pos, &tok) in prompt_tokens.iter().enumerate() {
-        last_logits = if let Some(engine) = gpu {
-            pollster::block_on(model.forward_one_token_gpu(tok, pos, &mut cache, engine))
-                .map_err(|err| err.to_string())?
-        } else {
-            model.forward_one_token(tok, pos, &mut cache)
-        };
-    }
+    let last_logits = if let Some(ref mut gpu_sess) = session {
+        let gpu_logits =
+            pollster::block_on(gpu_sess.prefill(&prompt_tokens)).map_err(|err| err.to_string())?;
+        if compare_cpu {
+            if let Some(ref mut cpu_cache) = cache {
+                let mut cpu_logits = Vec::new();
+                for (pos, &tok) in prompt_tokens.iter().enumerate() {
+                    cpu_logits = model.forward_one_token(tok, pos, cpu_cache);
+                }
+                let max_diff = gpu_logits
+                    .iter()
+                    .zip(&cpu_logits)
+                    .map(|(g, c)| (g - c).abs())
+                    .fold(0.0f32, f32::max);
+                if !max_diff.is_finite() || max_diff > 1e-2 {
+                    return Err(format!(
+                        "GPU WGSL prefill diverged from CPU reference (max_abs_diff = {max_diff:.4e})"
+                    ));
+                }
+            }
+        }
+        gpu_logits
+    } else {
+        let mut logits = vec![0.0; model.config.vocab_size];
+        let c = cache
+            .as_mut()
+            .ok_or_else(|| "missing KV cache for non-session execution".to_string())?;
+        for (pos, &tok) in prompt_tokens.iter().enumerate() {
+            logits = if let Some(engine) = fallback_gpu {
+                pollster::block_on(model.forward_one_token_gpu(tok, pos, c, engine))
+                    .map_err(|err| err.to_string())?
+            } else {
+                model.forward_one_token(tok, pos, c)
+            };
+        }
+        logits
+    };
     let prefill_logits = last_logits.clone();
     let first_sample = sample_with_telemetry(
         &last_logits,
@@ -2691,38 +3162,88 @@ fn execute_model_generation<F: FnMut(&str)>(
         &decode_one,
     );
     let ttft_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+    let prefill_tok_per_sec = prompt_tokens.len() as f64 / (ttft_ms / 1000.0).max(1e-6);
 
     let mut generated_ids = Vec::with_capacity(params.tokens);
     let mut samples = Vec::with_capacity(params.tokens);
+    let mut generated_text = String::new();
+    let stop_seq = stop_sequence.filter(|s| !s.is_empty());
+    let mut stop_reason = None;
+    let mut hit_stop = false;
     if params.tokens > 0 {
         on_chunk(&first_sample.telemetry.text);
+        if let Some(stop) = stop_seq {
+            generated_text.push_str(&first_sample.telemetry.text);
+            if generated_text.contains(stop) {
+                hit_stop = true;
+                stop_reason = Some(format!("stopped on {stop:?} after 1 token"));
+            }
+        }
         generated_ids.push(first_sample.token_id);
         samples.push(first_sample.telemetry);
     }
 
     let decode_start = Instant::now();
-    for step in 1..params.tokens {
-        let prev_tok = *generated_ids.last().unwrap_or(&0);
-        let pos = prompt_tokens.len() + step - 1;
-        last_logits = if let Some(engine) = gpu {
-            pollster::block_on(model.forward_one_token_gpu(prev_tok, pos, &mut cache, engine))
-                .map_err(|err| err.to_string())?
-        } else {
-            model.forward_one_token(prev_tok, pos, &mut cache)
-        };
-        let sampled = sample_with_telemetry(
-            &last_logits,
-            params.temperature,
-            params.top_k,
-            params.top_p,
-            &mut rng,
-            &decode_one,
-        );
-        on_chunk(&sampled.telemetry.text);
-        generated_ids.push(sampled.token_id);
-        samples.push(sampled.telemetry);
+    if !hit_stop {
+        for step in 1..params.tokens {
+            let prev_tok = *generated_ids.last().unwrap_or(&0);
+            let pos = prompt_tokens.len() + step - 1;
+            let step_logits = if let Some(ref mut gpu_sess) = session {
+                let gpu_logits = pollster::block_on(gpu_sess.decode_token(prev_tok))
+                    .map_err(|err| err.to_string())?;
+                if compare_cpu {
+                    if let Some(ref mut cpu_cache) = cache {
+                        let cpu_logits = model.forward_one_token(prev_tok, pos, cpu_cache);
+                        let max_diff = gpu_logits
+                            .iter()
+                            .zip(&cpu_logits)
+                            .map(|(g, c)| (g - c).abs())
+                            .fold(0.0f32, f32::max);
+                        if !max_diff.is_finite() || max_diff > 1e-2 {
+                            return Err(format!(
+                                "GPU decode step {step} diverged from CPU reference (max_abs_diff = {max_diff:.4e})"
+                            ));
+                        }
+                    }
+                }
+                gpu_logits
+            } else {
+                let c = cache
+                    .as_mut()
+                    .ok_or_else(|| "missing KV cache for non-session execution".to_string())?;
+                if let Some(engine) = fallback_gpu {
+                    pollster::block_on(model.forward_one_token_gpu(prev_tok, pos, c, engine))
+                        .map_err(|err| err.to_string())?
+                } else {
+                    model.forward_one_token(prev_tok, pos, c)
+                }
+            };
+            let sampled = sample_with_telemetry(
+                &step_logits,
+                params.temperature,
+                params.top_k,
+                params.top_p,
+                &mut rng,
+                &decode_one,
+            );
+            on_chunk(&sampled.telemetry.text);
+            generated_ids.push(sampled.token_id);
+            let emitted_text = sampled.telemetry.text.clone();
+            samples.push(sampled.telemetry);
+            if let Some(stop) = stop_seq {
+                generated_text.push_str(&emitted_text);
+                if generated_text.contains(stop) {
+                    stop_reason = Some(format!(
+                        "stopped on {stop:?} after {} tokens",
+                        generated_ids.len()
+                    ));
+                    break;
+                }
+            }
+        }
     }
-    let decode_elapsed_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+    let decode_elapsed_secs = decode_start.elapsed().as_secs_f64();
+    let decode_elapsed_ms = decode_elapsed_secs * 1000.0;
     let total_elapsed_secs = prefill_start.elapsed().as_secs_f64().max(1e-6);
     let decode_steps = generated_ids.len().saturating_sub(1);
     let tpot_ms = if decode_steps > 0 {
@@ -2730,8 +3251,12 @@ fn execute_model_generation<F: FnMut(&str)>(
     } else {
         0.0
     };
-    let tok_per_sec = generated_ids.len() as f64 / total_elapsed_secs;
-    let mut full = prompt_tokens.clone();
+    let tok_per_sec = if decode_steps > 0 && decode_elapsed_secs > 1e-6 {
+        decode_steps as f64 / decode_elapsed_secs
+    } else {
+        generated_ids.len() as f64 / total_elapsed_secs
+    };
+    let mut full = prompt_tokens;
     full.extend_from_slice(&generated_ids);
     let text = tokenizer.decode(&full);
 
@@ -2740,54 +3265,195 @@ fn execute_model_generation<F: FnMut(&str)>(
         token_ids: generated_ids,
         prefill_logits,
         ttft_ms,
+        prefill_tok_per_sec,
         tpot_ms,
         tok_per_sec,
+        stop_reason,
         samples,
     })
 }
 
 fn run_generation(launch: GenerationLaunch, tx: mpsc::Sender<UiEvent>) {
-    let result = (|| -> Result<(), String> {
-        let ckpt = CheckpointManager::load(&launch.checkpoint).map_err(|e| e.to_string())?;
-        let mut model = TransformerLm::new(ckpt.config);
-        model.load_weights(&ckpt.weights);
-
-        let gpu_opt = match pollster::block_on(WgpuEngine::new()) {
-            Ok(mut engine) => {
-                engine.custom_kernels = launch.custom;
-                engine.compare_kernels = launch.compare_kernels;
-                Some(engine)
+    let is_safetensors = launch
+        .checkpoint
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"));
+    if is_safetensors {
+        let result = (|| -> Result<(), String> {
+            let _ = tx.send(UiEvent::Generation(format!(
+                "=== Generation (Candle Safetensors LLM Engine: {}, seed {}) ===\nUser: {}\n\nCora: ",
+                launch.checkpoint.display(),
+                launch.seed,
+                launch.prompt
+            )));
+            let llm_params = zigma_core::inference::model_loader::SafetensorsLlmParams {
+                model_path: launch.checkpoint.clone(),
+                tokenizer_path: launch.tokenizer_path.clone(),
+                prompt: launch.prompt.clone(),
+                system_prompt: None,
+                max_new_tokens: launch.tokens,
+                temperature: launch.temperature,
+                top_k: launch.top_k,
+                top_p: launch.top_p,
+                seed: launch.seed,
+                stop_sequence: launch.stop_sequence.clone(),
+            };
+            let outcome = zigma_core::inference::model_loader::run_safetensors_llm_generation(
+                &llm_params,
+                |chunk| {
+                    let _ = tx.send(UiEvent::Generation(chunk.to_string()));
+                },
+            )?;
+            let stop_note = outcome
+                .stop_reason
+                .as_deref()
+                .map(|r| format!(" | {r}"))
+                .unwrap_or_default();
+            let _ = tx.send(UiEvent::Generation(format!(
+                "\n\n[{} on {} | TTFT {:.1} ms ({:.0} tok/s prefill) | TPOT {:.2} ms/tok | {:.1} tok/s{stop_note}]\n",
+                outcome.model_label,
+                outcome.device_label,
+                outcome.ttft_ms,
+                outcome.prefill_tok_per_sec,
+                outcome.tpot_ms,
+                outcome.tok_per_sec
+            )));
+            let ui_samples: Vec<TokenSampleTelemetry> = outcome
+                .samples
+                .into_iter()
+                .map(|s| TokenSampleTelemetry {
+                    token_id: s.token_id,
+                    text: s.text,
+                    probability: s.probability,
+                    entropy: s.entropy,
+                    top_candidates: s.top_candidates,
+                })
+                .collect();
+            let _ = tx.send(UiEvent::TokenSamples(ui_samples));
+            if let Ok(db) = ZirconDb::open_default() {
+                let prompt_hash = format!("sha256:{:x}", Sha256::digest(launch.prompt.as_bytes()));
+                let _ = db.record_inference_benchmark(
+                    &launch.checkpoint.display().to_string(),
+                    0,
+                    &outcome.device_label,
+                    &prompt_hash,
+                    outcome.ttft_ms,
+                    outcome.tok_per_sec,
+                    0.0,
+                );
             }
-            Err(err) => {
-                if launch.custom {
-                    return Err(format!("Custom WGSL inference requires a GPU: {err}"));
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = tx.send(UiEvent::Error(format!("generation: {error}")));
+        }
+        let _ = tx.send(UiEvent::GenerationFinished);
+        return;
+    }
+
+    let result = (|| -> Result<(), String> {
+        let (file_len, modified_ns) = file_stamp(&launch.checkpoint);
+        let cache_mutex = INFERENCE_SESSION_CACHE.get_or_init(|| Mutex::new(None));
+        let mut cached = cache_mutex
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+            .filter(|c| {
+                c.checkpoint_path == launch.checkpoint
+                    && c.file_len == file_len
+                    && c.modified_ns == modified_ns
+            });
+
+        let mut state = match cached.take() {
+            Some(existing) => existing,
+            None => {
+                let ckpt =
+                    CheckpointManager::load(&launch.checkpoint).map_err(|e| e.to_string())?;
+                let mut model = TransformerLm::new(ckpt.config);
+                model.load_weights(&ckpt.weights);
+                let ckpt_trainer = ckpt.resume.trainer.as_ref();
+                CachedInferenceState {
+                    checkpoint_path: launch.checkpoint.clone(),
+                    file_len,
+                    modified_ns,
+                    gemm_tile: launch.kernel_tile,
+                    checkpoint_tokenizer_id: ckpt_trainer.and_then(|t| t.tokenizer_id.clone()),
+                    checkpoint_tokenizer_sha256: ckpt_trainer
+                        .and_then(|t| t.tokenizer_sha256.clone()),
+                    model: Arc::new(model),
+                    gpu: None,
+                    session: None,
                 }
-                None
             }
         };
 
-        let _ = tx.send(UiEvent::Generation(format!(
-            "=== Generation ({}, GEMM tile {}x{}, Attn tile {}x{}, seed {}) ===\n{}",
-            gpu_opt
-                .as_ref()
-                .map(|g| format!(
-                    "{} ({})",
-                    g.adapter_info.name,
-                    if launch.custom {
-                        if launch.compare_kernels {
-                            "custom WGSL + CPU GEMM parity check"
-                        } else {
-                            "custom WGSL (pure GPU)"
-                        }
-                    } else {
-                        "WGPU"
+        let mut fallback_gpu = None;
+        if launch.custom {
+            if let Some(gpu_arc) = state.gpu.as_mut() {
+                if let Some(engine) = Arc::get_mut(gpu_arc) {
+                    engine.gemm_tile = launch.kernel_tile;
+                    engine.compare_kernels = launch.compare_kernels;
+                }
+            } else {
+                let mut engine =
+                    pollster::block_on(WgpuEngine::new()).map_err(|err| err.to_string())?;
+                engine.gemm_tile = launch.kernel_tile;
+                engine.compare_kernels = launch.compare_kernels;
+                state.gpu = Some(Arc::new(engine));
+            }
+            if let Some(ref gpu) = state.gpu {
+                let head_dim = state.model.config.d_model / state.model.config.num_heads.max(1);
+                if head_dim <= 256 && head_dim.is_multiple_of(2) {
+                    if state.session.is_none() || state.gemm_tile != launch.kernel_tile {
+                        state.session = Some(
+                            GpuModelSession::from_engine(gpu, &state.model, launch.kernel_tile)
+                                .map_err(|e| e.to_string())?,
+                        );
+                        state.gemm_tile = launch.kernel_tile;
                     }
-                ))
-                .unwrap_or_else(|| "CPU SIMD KV-cache".into()),
-            launch.kernel_tile,
-            launch.kernel_tile,
-            launch.attention_tile,
-            launch.attention_tile,
+                } else {
+                    fallback_gpu = Some(Arc::clone(gpu));
+                }
+            }
+        }
+
+        let actual_tile = state
+            .session
+            .as_ref()
+            .map(|s| s.gemm_tile())
+            .unwrap_or(launch.kernel_tile);
+        let backend_banner = if let Some(gpu) = state.gpu.as_ref().filter(|_| launch.custom) {
+            format!(
+                "{} ({})",
+                gpu.adapter_info.name,
+                if launch.compare_kernels {
+                    "unified custom WGSL + CPU parity check"
+                } else {
+                    "unified custom WGSL (single-submit GPU session)"
+                }
+            )
+        } else {
+            "CPU SIMD KV-cache".into()
+        };
+
+        let tokenizer = resolve_inference_tokenizer(&InferenceTokenizerSpec {
+            explicit_path: launch.tokenizer_path.as_deref(),
+            explicit_strategy: None,
+            checkpoint_path: Some(&launch.checkpoint),
+            model_vocab_size: state.model.config.vocab_size,
+            checkpoint_tokenizer_id: state.checkpoint_tokenizer_id.as_deref(),
+            checkpoint_tokenizer_sha256: state.checkpoint_tokenizer_sha256.as_deref(),
+        })?;
+
+        let attn_info = state
+            .session
+            .as_ref()
+            .filter(|_| launch.custom)
+            .map(|s| format!(", Attn WG {}", s.attn_workgroup_size()))
+            .unwrap_or_default();
+        let _ = tx.send(UiEvent::Generation(format!(
+            "=== Generation ({backend_banner}, GEMM tile {actual_tile}x{actual_tile}{attn_info}, seed {}) ===\n{}",
             launch.seed,
             launch.prompt
         )));
@@ -2800,40 +3466,49 @@ fn run_generation(launch: GenerationLaunch, tx: mpsc::Sender<UiEvent>) {
             top_p: launch.top_p,
             seed: launch.seed,
         };
-        let tokenizer = zigma_core::training::load_auto_tokenizer(
-            launch.tokenizer_path.as_deref(),
-            Some(&launch.checkpoint),
-            model.config.vocab_size,
-        );
+        let active_session = if launch.custom {
+            state.session.as_mut()
+        } else {
+            None
+        };
         let outcome = execute_model_generation(
-            &model,
+            &state.model,
             &params,
-            gpu_opt.as_ref(),
+            active_session,
+            fallback_gpu.as_deref(),
+            launch.compare_kernels,
             tokenizer.as_ref(),
+            launch.stop_sequence.as_deref(),
             |chunk| {
                 let _ = tx.send(UiEvent::Generation(chunk.to_string()));
             },
         )?;
 
+        let stop_note = outcome
+            .stop_reason
+            .as_deref()
+            .map(|r| format!(" | {r}"))
+            .unwrap_or_default();
         let _ = tx.send(UiEvent::Generation(format!(
-            "\n\n[TTFT {:.1} ms | TPOT {:.2} ms/tok | {:.1} tok/s]\n",
-            outcome.ttft_ms, outcome.tpot_ms, outcome.tok_per_sec
+            "\n\n[TTFT {:.1} ms ({:.0} tok/s prefill) | TPOT {:.2} ms/tok | {:.1} tok/s{stop_note}]\n",
+            outcome.ttft_ms,
+            outcome.prefill_tok_per_sec,
+            outcome.tpot_ms,
+            outcome.tok_per_sec
         )));
         if let Ok(db) = ZirconDb::open_default() {
             let prompt_hash = format!("sha256:{:x}", Sha256::digest(launch.prompt.as_bytes()));
-            let backend_label = gpu_opt
-                .as_ref()
-                .map(|g| {
-                    if launch.custom {
-                        format!("{} (custom WGSL)", g.adapter_info.name)
-                    } else {
-                        g.adapter_info.name.clone()
-                    }
-                })
-                .unwrap_or_else(|| "CPU SIMD KV-cache".into());
+            let backend_label = if let Some(g) = state.gpu.as_ref().filter(|_| launch.custom) {
+                format!(
+                    "{} (Unified WGSL {}x{})",
+                    g.adapter_info.name, actual_tile, actual_tile
+                )
+            } else {
+                "CPU SIMD KV-cache".into()
+            };
             let _ = db.record_inference_benchmark(
                 &launch.checkpoint.display().to_string(),
-                launch.attention_tile,
+                if launch.custom { actual_tile } else { 0 },
                 &backend_label,
                 &prompt_hash,
                 outcome.ttft_ms,
@@ -2842,6 +3517,9 @@ fn run_generation(launch: GenerationLaunch, tx: mpsc::Sender<UiEvent>) {
             );
         }
         let _ = tx.send(UiEvent::TokenSamples(outcome.samples));
+        if let Ok(mut guard) = cache_mutex.lock() {
+            *guard = Some(state);
+        }
         Ok(())
     })();
 
@@ -2866,11 +3544,15 @@ fn run_arena_comparison(launch: ArenaLaunch, tx: mpsc::Sender<UiEvent>) {
             seed: launch.seed,
         };
 
-        let tok_a = zigma_core::training::load_auto_tokenizer(
-            launch.tokenizer_path.as_deref(),
-            Some(&launch.checkpoint_a),
-            model_a.config.vocab_size,
-        );
+        let ckpt_a_trainer = ckpt_a.resume.trainer.as_ref();
+        let tok_a = resolve_inference_tokenizer(&InferenceTokenizerSpec {
+            explicit_path: launch.tokenizer_path.as_deref(),
+            explicit_strategy: None,
+            checkpoint_path: Some(&launch.checkpoint_a),
+            model_vocab_size: model_a.config.vocab_size,
+            checkpoint_tokenizer_id: ckpt_a_trainer.and_then(|t| t.tokenizer_id.as_deref()),
+            checkpoint_tokenizer_sha256: ckpt_a_trainer.and_then(|t| t.tokenizer_sha256.as_deref()),
+        })?;
 
         let (label_a, label_b, outcome_a, outcome_b) = if launch.mode == "checkpoint_a_vs_b" {
             let path_b = launch
@@ -2880,24 +3562,51 @@ fn run_arena_comparison(launch: ArenaLaunch, tx: mpsc::Sender<UiEvent>) {
             let ckpt_b = CheckpointManager::load(path_b).map_err(|e| e.to_string())?;
             let mut model_b = TransformerLm::new(ckpt_b.config);
             model_b.load_weights(&ckpt_b.weights);
-            let tok_b = zigma_core::training::load_auto_tokenizer(
-                launch.tokenizer_path.as_deref(),
-                Some(path_b),
-                model_b.config.vocab_size,
-            );
+            let ckpt_b_trainer = ckpt_b.resume.trainer.as_ref();
+            let tok_b = resolve_inference_tokenizer(&InferenceTokenizerSpec {
+                explicit_path: launch.tokenizer_path.as_deref(),
+                explicit_strategy: None,
+                checkpoint_path: Some(path_b),
+                model_vocab_size: model_b.config.vocab_size,
+                checkpoint_tokenizer_id: ckpt_b_trainer.and_then(|t| t.tokenizer_id.as_deref()),
+                checkpoint_tokenizer_sha256: ckpt_b_trainer
+                    .and_then(|t| t.tokenizer_sha256.as_deref()),
+            })?;
             let gpu_opt = pollster::block_on(WgpuEngine::new()).ok();
+            let mut sess_a = gpu_opt
+                .as_ref()
+                .and_then(|g| GpuModelSession::from_engine(g, &model_a, 16).ok());
+            let mut sess_b = gpu_opt
+                .as_ref()
+                .and_then(|g| GpuModelSession::from_engine(g, &model_b, 16).ok());
+            let fallback_a = if sess_a.is_none() {
+                gpu_opt.as_ref()
+            } else {
+                None
+            };
             let out_a = execute_model_generation(
                 &model_a,
                 &params,
-                gpu_opt.as_ref(),
+                sess_a.as_mut(),
+                fallback_a,
+                false,
                 tok_a.as_ref(),
+                None,
                 |_| {},
             )?;
+            let fallback_b = if sess_b.is_none() {
+                gpu_opt.as_ref()
+            } else {
+                None
+            };
             let out_b = execute_model_generation(
                 &model_b,
                 &params,
-                gpu_opt.as_ref(),
+                sess_b.as_mut(),
+                fallback_b,
+                false,
                 tok_b.as_ref(),
+                None,
                 |_| {},
             )?;
             (
@@ -2907,66 +3616,68 @@ fn run_arena_comparison(launch: ArenaLaunch, tx: mpsc::Sender<UiEvent>) {
                 out_b,
             )
         } else {
-            let gpu_standard = pollster::block_on(WgpuEngine::new()).ok();
-            let gpu_custom = pollster::block_on(WgpuEngine::new()).ok().map(|mut eng| {
-                eng.custom_kernels = true;
-                eng.compare_kernels = false;
-                eng
-            });
-            let mut tile_note_a = String::new();
-            let mut tile_note_b = String::new();
-            if let Some(ref gpu) = gpu_standard {
-                let seq = 16usize;
-                let dim = model_a.config.d_model / model_a.config.num_heads.max(1);
-                let q = vec![0.05f32; seq * dim.max(4)];
-                let k = vec![0.04f32; seq * dim.max(4)];
-                let t16 = Instant::now();
-                let _ = pollster::block_on(portable_kernels::flash_attention_scores_tiled(
-                    gpu,
-                    &q,
-                    &k,
-                    seq,
-                    dim.max(4),
-                    16,
-                ));
-                tile_note_a = format!(
-                    " (tile 16x16 {:.2} ms)",
-                    t16.elapsed().as_secs_f64() * 1000.0
-                );
-                let t32 = Instant::now();
-                let _ = pollster::block_on(portable_kernels::flash_attention_scores_tiled(
-                    gpu,
-                    &q,
-                    &k,
-                    seq,
-                    dim.max(4),
-                    32,
-                ));
-                tile_note_b = format!(
-                    " (tile 32x32 {:.2} ms)",
-                    t32.elapsed().as_secs_f64() * 1000.0
-                );
-            }
+            let gpu = pollster::block_on(WgpuEngine::new()).ok();
+            let mut sess_16 = gpu
+                .as_ref()
+                .and_then(|g| GpuModelSession::from_engine(g, &model_a, 16).ok());
+            let mut sess_32 = gpu
+                .as_ref()
+                .and_then(|g| GpuModelSession::from_engine(g, &model_a, 32).ok());
+            let label_a = if let Some(ref s) = sess_16 {
+                format!(
+                    "WGSL Session (GEMM {}x{}, Attn WG {})",
+                    s.gemm_tile(),
+                    s.gemm_tile(),
+                    s.attn_workgroup_size()
+                )
+            } else if gpu.is_some() {
+                "WGSL Fallback (GEMM 16x16)".into()
+            } else {
+                "CPU SIMD KV-cache".into()
+            };
+            let label_b = if let Some(ref s) = sess_32 {
+                format!(
+                    "WGSL Session (GEMM {}x{}, Attn WG {})",
+                    s.gemm_tile(),
+                    s.gemm_tile(),
+                    s.attn_workgroup_size()
+                )
+            } else if gpu.is_some() {
+                "WGSL Fallback (GEMM 32x32)".into()
+            } else {
+                "CPU SIMD KV-cache".into()
+            };
+            let fallback_16 = if sess_16.is_none() {
+                gpu.as_ref()
+            } else {
+                None
+            };
             let out_a = execute_model_generation(
                 &model_a,
                 &params,
-                gpu_standard.as_ref(),
+                sess_16.as_mut(),
+                fallback_16,
+                false,
                 tok_a.as_ref(),
+                None,
                 |_| {},
             )?;
+            let fallback_32 = if sess_32.is_none() {
+                gpu.as_ref()
+            } else {
+                None
+            };
             let out_b = execute_model_generation(
                 &model_a,
                 &params,
-                gpu_custom.as_ref(),
+                sess_32.as_mut(),
+                fallback_32,
+                false,
                 tok_a.as_ref(),
+                None,
                 |_| {},
             )?;
-            (
-                format!("Standard KV{tile_note_a}"),
-                format!("Custom WGSL{tile_note_b}"),
-                out_a,
-                out_b,
-            )
+            (label_a, label_b, out_a, out_b)
         };
 
         let logit_max_abs_diff = if outcome_a.prefill_logits.len() == outcome_b.prefill_logits.len()
@@ -3052,7 +3763,9 @@ fn run_image_workflow(
     let started = Instant::now();
     let guardrail = SecretGuardrail::new();
     if let Err(violation) = guardrail.validate_prompt_template(&launch.prompt) {
-        let _ = tx.send(UiEvent::Error(format!("Day-Zero Security Guardrail blocked prompt: {violation}")));
+        let _ = tx.send(UiEvent::Error(format!(
+            "Day-Zero Security Guardrail blocked prompt: {violation}"
+        )));
         return false;
     }
     let mut node_timings = Vec::new();
@@ -3084,39 +3797,97 @@ fn run_image_workflow(
     thread::sleep(Duration::from_millis(35));
     node_timings.push((1, t1.elapsed().as_secs_f64() * 1000.0));
 
-    // Node 2: Optional Zigma LLM Prompt Expander
+    // Node 2: Optional Zigma / Cora LLM Prompt Expander
     let t2 = Instant::now();
     let mut final_prompt = launch.prompt.clone();
-    if launch.use_llm_expander {
+    let model_is_cora_llm = zigma_core::inference::model_loader::is_llm_safetensors(Path::new(
+        launch.model_path.trim(),
+    ));
+    let effective_llm_ckpt = if model_is_cora_llm {
+        Some(PathBuf::from(launch.model_path.trim()))
+    } else {
+        launch.llm_checkpoint.clone()
+    };
+    if launch.use_llm_expander || model_is_cora_llm {
         let _ = tx.send(UiEvent::ImageNodeProgress {
             node_id: Some(2),
             step: 0,
             total_steps: launch.steps,
             ms_per_step: 0.0,
-            status: "Expanding prompt with Zigma LLM checkpoint...".into(),
+            status: "Expanding prompt with Cora / Zigma LLM checkpoint...".into(),
             expanded_prompt: None,
             preview_png: None,
         });
-        if let Some(ref ckpt_path) = launch.llm_checkpoint {
-            if let Ok(ckpt) = CheckpointManager::load(ckpt_path) {
-                let mut model = TransformerLm::new(ckpt.config);
-                model.load_weights(&ckpt.weights);
-                let tok = zigma_core::training::load_auto_tokenizer(None, Some(ckpt_path), model.config.vocab_size);
-                let params = SamplingParams {
-                    prompt: &launch.prompt,
-                    tokens: 18,
+        if let Some(ref ckpt_path) = effective_llm_ckpt {
+            if zigma_core::inference::model_loader::is_llm_safetensors(ckpt_path) {
+                let director_sys = "You are Cora's Visual Photography Director. Convert the user's idea into a single comma-separated 35mm photography prompt featuring Cora (18yo female, neon purple hair, hazel eyes, East Tennessee cyberpunk systems engineer, playful knowing smirk), describing her pose, outfit, setting, and lighting. Output ONLY comma-separated visual tags.";
+                let llm_params = zigma_core::inference::model_loader::SafetensorsLlmParams {
+                    model_path: ckpt_path.clone(),
+                    tokenizer_path: None,
+                    prompt: format!("Scene idea: {}\nVisual photography tags:", launch.prompt),
+                    system_prompt: Some(director_sys.to_string()),
+                    max_new_tokens: 48,
                     temperature: 0.7,
-                    top_k: 30,
+                    top_k: 40,
                     top_p: 0.9,
                     seed: launch.seed,
+                    stop_sequence: Some("\n".to_string()),
                 };
-                if let Ok(out) = execute_model_generation(&model, &params, None, tok.as_ref(), |_| {}) {
-                    final_prompt = format!("{}, volumetric lighting, ultra-detailed, sharp focus", out.text.trim());
+                if let Ok(out) = zigma_core::inference::model_loader::run_safetensors_llm_generation(
+                    &llm_params,
+                    |_| {},
+                ) {
+                    let cleaned = out.text.trim();
+                    if !cleaned.is_empty() {
+                        final_prompt = format!(
+                            "cora persona, {cleaned}, candid raw 35mm photography, volumetric lighting, sharp focus"
+                        );
+                    }
+                }
+            } else if let Ok(ckpt) = CheckpointManager::load(ckpt_path) {
+                let mut model = TransformerLm::new(ckpt.config);
+                model.load_weights(&ckpt.weights);
+                let ckpt_trainer = ckpt.resume.trainer.as_ref();
+                if let Ok(tok) = resolve_inference_tokenizer(&InferenceTokenizerSpec {
+                    explicit_path: None,
+                    explicit_strategy: None,
+                    checkpoint_path: Some(ckpt_path),
+                    model_vocab_size: model.config.vocab_size,
+                    checkpoint_tokenizer_id: ckpt_trainer.and_then(|t| t.tokenizer_id.as_deref()),
+                    checkpoint_tokenizer_sha256: ckpt_trainer
+                        .and_then(|t| t.tokenizer_sha256.as_deref()),
+                }) {
+                    let params = SamplingParams {
+                        prompt: &launch.prompt,
+                        tokens: 18,
+                        temperature: 0.7,
+                        top_k: 30,
+                        top_p: 0.9,
+                        seed: launch.seed,
+                    };
+                    if let Ok(out) = execute_model_generation(
+                        &model,
+                        &params,
+                        None,
+                        None,
+                        false,
+                        tok.as_ref(),
+                        None,
+                        |_| {},
+                    ) {
+                        final_prompt = format!(
+                            "{}, volumetric lighting, ultra-detailed, sharp focus",
+                            out.text.trim()
+                        );
+                    }
                 }
             }
         }
         if final_prompt == launch.prompt {
-            final_prompt = format!("{}, volumetric lighting, subsurface scattering, 8k masterwork", launch.prompt.trim());
+            final_prompt = format!(
+                "{}, volumetric lighting, subsurface scattering, 8k masterwork",
+                launch.prompt.trim()
+            );
         }
     }
     node_timings.push((2, t2.elapsed().as_secs_f64() * 1000.0));
@@ -3193,7 +3964,18 @@ fn run_image_workflow(
         node_timings.push((6, ms));
         (anchor_rgba, ms.max(1.0), "I2V-Anchor".to_string())
     } else {
-        let model_file = PathBuf::from(launch.model_path.trim());
+        let mut model_file = PathBuf::from(launch.model_path.trim());
+        if zigma_core::inference::model_loader::is_llm_safetensors(&model_file) {
+            for sd_fallback in [
+                PathBuf::from("models/CyberRealistic_FINAL_FP16.safetensors"),
+                PathBuf::from("/Users/yocan/Zigma/models/CyberRealistic_FINAL_FP16.safetensors"),
+            ] {
+                if sd_fallback.is_file() {
+                    model_file = sd_fallback;
+                    break;
+                }
+            }
+        }
         if !model_file.is_file() {
             let _ = tx.send(UiEvent::Error(format!(
                 "Model checkpoint not found: {}. Use Browse… to pick a .safetensors SD checkpoint.",
@@ -3329,7 +4111,11 @@ fn run_image_workflow(
     let out_dir = PathBuf::from(".zigma/outputs");
     let _ = std::fs::create_dir_all(&out_dir);
     let prefix = if is_video { "vid" } else { "img" };
-    let job_id = format!("{prefix}_{}_{}", zigma_core::db::now_ms(), launch.seed % 10000);
+    let job_id = format!(
+        "{prefix}_{}_{}",
+        zigma_core::db::now_ms(),
+        launch.seed % 10000
+    );
     let (out_path, video_frames_png) = if is_video {
         let gif_path = out_dir.join(format!("{job_id}.gif"));
         let frames = build_temporal_video_frames_and_gif(
@@ -3398,7 +4184,7 @@ fn run_image_workflow(
     }
 
     let _ = tx.send(UiEvent::ImageWorkflowFinished {
-        row,
+        row: Box::new(row),
         png_bytes: final_png,
         video_frames_png,
         node_timings,
@@ -3411,6 +4197,7 @@ fn run_image_workflow(
 /// rendered image or T2V from the freshly denoised keyframe), applying camera motion
 /// trajectories (`zoom_in`, `pan_left`, `pan_right`, `orbit`, `subtle_breathe`) and
 /// temporal water/light harmonics, and saves an animated `.gif` alongside frame PNGs.
+#[allow(clippy::too_many_arguments)]
 fn build_temporal_video_frames_and_gif(
     base_rgba: &image::RgbaImage,
     num_frames: u32,
@@ -3464,10 +4251,8 @@ fn build_temporal_video_frames_and_gif(
                     0.0
                 };
 
-                let src_xf =
-                    ((xn / zoom) + pan_x + ripple_x + 0.5) * (w.saturating_sub(1) as f32);
-                let src_yf =
-                    ((yn / zoom) + pan_y + ripple_y + 0.5) * (h.saturating_sub(1) as f32);
+                let src_xf = ((xn / zoom) + pan_x + ripple_x + 0.5) * (w.saturating_sub(1) as f32);
+                let src_yf = ((yn / zoom) + pan_y + ripple_y + 0.5) * (h.saturating_sub(1) as f32);
 
                 let px =
                     bilinear_sample_rgba(base_rgba, src_xf, src_yf, phase, i2v_noise_aug, seed);
@@ -3477,12 +4262,7 @@ fn build_temporal_video_frames_and_gif(
 
         let mut png_buf = Vec::new();
         let encoder = PngEncoder::new(&mut png_buf);
-        let _ = encoder.write_image(
-            frame_img.as_raw(),
-            w,
-            h,
-            image::ExtendedColorType::Rgba8,
-        );
+        let _ = encoder.write_image(frame_img.as_raw(), w, h, image::ExtendedColorType::Rgba8);
         frames_png.push(png_buf);
 
         let delay = Delay::from_numer_denom_ms(delay_ms, 1);
@@ -3492,7 +4272,7 @@ fn build_temporal_video_frames_and_gif(
     if let Ok(file) = std::fs::File::create(out_gif_path) {
         let mut gif_enc = GifEncoder::new_with_speed(file, 10);
         let _ = gif_enc.set_repeat(Repeat::Infinite);
-        let _ = gif_enc.encode_frames(gif_frames.into_iter());
+        let _ = gif_enc.encode_frames(gif_frames);
     }
 
     frames_png
@@ -3574,8 +4354,10 @@ mod tests {
 
     #[test]
     fn scans_real_or_mock_checkpoint_metadata_without_deserializing_weights() {
-        let real_dir = std::path::PathBuf::from("/Users/yocan/Zigma/runs/bpem/checkpoints");
-        if real_dir.is_dir() {
+        if let Some(real_dir) = std::env::var_os("ZIGMA_TEST_CHECKPOINT_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|d| d.is_dir())
+        {
             let scanned = super::scan_checkpoints(&real_dir).expect("scan checkpoints");
             assert!(!scanned.is_empty(), "Expected to discover real checkpoints");
             for ckpt in &scanned {
@@ -3583,6 +4365,58 @@ mod tests {
                 assert!(ckpt.loss > 0.0);
                 assert!(ckpt.bytes > 1_000_000);
             }
+        } else {
+            let temp_dir = std::env::temp_dir().join(format!(
+                "zigma-ui-scan-{}-{}",
+                std::process::id(),
+                zigma_core::db::now_ms()
+            ));
+            let manager = zigma_core::training::CheckpointManager::new(&temp_dir).expect("mgr");
+            let mut weights = std::collections::HashMap::new();
+            weights.insert("token_embeddings".to_string(), vec![0.25f32; 16]);
+            let ckpt = zigma_core::training::TrainingCheckpoint {
+                resume: Default::default(),
+                step: 1500,
+                epoch: 1,
+                loss: 2.5,
+                validation_loss: None,
+                learning_rate: 1e-3,
+                dataset_cursor: 0,
+                config: zigma_core::training::TransformerConfig::micro_config(),
+                weights,
+                optimizer_m: std::collections::HashMap::new(),
+                optimizer_v: std::collections::HashMap::new(),
+                timestamp_utc: "2026-11-19T00:00:00Z".into(),
+            };
+            manager.save(&ckpt).expect("save mock ckpt");
+            let scanned = super::scan_checkpoints(&temp_dir).expect("scan mock checkpoints");
+            assert_eq!(scanned.len(), 1);
+            assert_eq!(scanned[0].step, 1500);
+            assert!((scanned[0].loss - 2.5).abs() < 1e-4);
+            let _ = std::fs::remove_dir_all(&temp_dir);
         }
+    }
+
+    #[test]
+    fn extract_json_string_handles_null_and_escapes() {
+        let src = r#"{"execution_plan_hash": null, "next_key": "value", "escaped": "a\"b\\c"}"#;
+        assert_eq!(
+            super::extract_json_string(src, "\"execution_plan_hash\":"),
+            None
+        );
+        assert_eq!(
+            super::extract_json_string(src, "\"next_key\":").as_deref(),
+            Some("value")
+        );
+        assert_eq!(
+            super::extract_json_string(src, "\"escaped\":").as_deref(),
+            Some(r#"a"b\c"#)
+        );
+    }
+
+    #[test]
+    fn decode_hex_rejects_multibyte_utf8_without_panic() {
+        assert!(super::decode_hex("aéa").is_err());
+        assert!(super::decode_hex("🔑").is_err());
     }
 }

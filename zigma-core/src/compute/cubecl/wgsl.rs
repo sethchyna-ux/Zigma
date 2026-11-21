@@ -21,13 +21,15 @@ pub struct CompiledWgsl {
     workgroup_size: [u32; 3],
     inputs: usize,
     outputs: usize,
+    input_alignments: Vec<usize>,
+    output_alignments: Vec<usize>,
     shared_bytes: usize,
 }
 
 struct Emitter<'a> {
     ir: &'a KernelIR,
     source: String,
-    locals: BTreeMap<usize, ElemType>,
+    locals: BTreeMap<usize, (ElemType, VectorWidth)>,
     defined: HashSet<usize>,
     bindings: BTreeMap<usize, &'a KernelArg>,
     in_branch: usize,
@@ -40,7 +42,7 @@ impl Emitter<'_> {
             message: message.into(),
         }
     }
-    fn ty(&self, t: ElemType) -> Result<&'static str> {
+    fn scalar_ty(&self, t: ElemType) -> Result<&'static str> {
         match t {
             ElemType::F32 => Ok("f32"),
             ElemType::U32 => Ok("u32"),
@@ -48,51 +50,76 @@ impl Emitter<'_> {
             _ => Err(self.error(format!("unsupported scalar type {t}"))),
         }
     }
+    fn wgsl_ty(&self, t: ElemType, w: VectorWidth) -> Result<String> {
+        match w {
+            VectorWidth::Scalar => Ok(self.scalar_ty(t)?.to_string()),
+            VectorWidth::Vec4 => match t {
+                ElemType::F32 => Ok("vec4<f32>".to_string()),
+                ElemType::U32 => Ok("vec4<u32>".to_string()),
+                _ => Err(self.error(format!("unsupported vec4 element type {t}"))),
+            },
+            _ => Err(self.error(format!("unsupported vector width {w}"))),
+        }
+    }
     fn dest(&mut self, v: &Variable) -> Result<String> {
-        if v.vector_width != VectorWidth::Scalar
+        if !matches!(v.vector_width, VectorWidth::Scalar | VectorWidth::Vec4)
             || !matches!(v.kind, VariableKind::LocalRegister { .. })
         {
-            return Err(self.error("destination must be a scalar local"));
+            return Err(self.error("destination must be a scalar or vec4 local"));
         }
-        self.ty(v.elem_type)?;
-        if let Some(old) = self.locals.insert(v.id.0, v.elem_type) {
-            if old != v.elem_type {
-                return Err(self.error("variable changes type"));
+        self.wgsl_ty(v.elem_type, v.vector_width)?;
+        if let Some(old) = self.locals.insert(v.id.0, (v.elem_type, v.vector_width)) {
+            if old != (v.elem_type, v.vector_width) {
+                return Err(self.error("variable changes type or vector width"));
             }
         }
         self.defined.insert(v.id.0);
         Ok(format!("v{}", v.id.0))
     }
     fn value(&self, v: &Variable) -> Result<String> {
-        if v.vector_width != VectorWidth::Scalar {
-            return Err(self.error("vectorization is not supported yet"));
+        if !matches!(v.vector_width, VectorWidth::Scalar | VectorWidth::Vec4) {
+            return Err(self.error("unsupported vector width"));
         }
-        self.ty(v.elem_type)?;
+        let ty_str = self.wgsl_ty(v.elem_type, v.vector_width)?;
         match &v.kind {
             VariableKind::Constant(LiteralValue::F32(x))
                 if x.is_finite() && v.elem_type == ElemType::F32 =>
             {
-                Ok(format!("{x:?}f"))
+                if v.vector_width == VectorWidth::Vec4 {
+                    Ok(format!("{ty_str}({x:?}f)"))
+                } else {
+                    Ok(format!("{x:?}f"))
+                }
             }
             VariableKind::Constant(LiteralValue::U32(x)) if v.elem_type == ElemType::U32 => {
-                Ok(format!("{x}u"))
+                if v.vector_width == VectorWidth::Vec4 {
+                    Ok(format!("{ty_str}({x}u)"))
+                } else {
+                    Ok(format!("{x}u"))
+                }
             }
-            VariableKind::Constant(LiteralValue::Bool(x)) if v.elem_type == ElemType::Bool => {
+            VariableKind::Constant(LiteralValue::Bool(x))
+                if v.elem_type == ElemType::Bool && v.vector_width == VectorWidth::Scalar =>
+            {
                 Ok(x.to_string())
             }
             VariableKind::LocalRegister { .. }
                 if self.defined.contains(&v.id.0)
-                    && self.locals.get(&v.id.0) == Some(&v.elem_type) =>
+                    && self.locals.get(&v.id.0) == Some(&(v.elem_type, v.vector_width)) =>
             {
                 Ok(format!("v{}", v.id.0))
             }
-            VariableKind::Builtin(b) if v.elem_type == ElemType::U32 => match b {
-                BuiltinVariable::GlobalInvocationId(a) => Ok(format!("gid.{a}")),
-                BuiltinVariable::LocalInvocationId(a) => Ok(format!("lid.{a}")),
-                BuiltinVariable::WorkgroupId(a) => Ok(format!("wid.{a}")),
-                BuiltinVariable::NumWorkgroups(a) => Ok(format!("nwg.{a}")),
-                _ => Err(self.error("subgroup operations are not supported")),
-            },
+            VariableKind::Builtin(b)
+                if v.elem_type == ElemType::U32 && v.vector_width == VectorWidth::Scalar =>
+            {
+                match b {
+                    BuiltinVariable::GlobalInvocationId(a) => Ok(format!("gid.{a}")),
+                    BuiltinVariable::LocalInvocationId(a) => Ok(format!("lid.{a}")),
+                    BuiltinVariable::WorkgroupId(a) => Ok(format!("wid.{a}")),
+                    BuiltinVariable::NumWorkgroups(a) => Ok(format!("nwg.{a}")),
+                    _ => Err(self.error("subgroup operations are not supported")),
+                }
+            }
             _ => Err(self.error(format!("undefined or invalid value {}", v.id.0))),
         }
     }
@@ -127,6 +154,9 @@ impl Emitter<'_> {
     fn instruction(&mut self, inst: &Instruction, depth: usize) -> Result<()> {
         match inst {
             Instruction::Assign { dest, src } => {
+                if dest.elem_type != src.elem_type || dest.vector_width != src.vector_width {
+                    return Err(self.error("mismatched assign types"));
+                }
                 let x = self.value(src)?;
                 let d = self.dest(dest)?;
                 writeln!(self.source, "{d} = {x};").unwrap();
@@ -137,7 +167,11 @@ impl Emitter<'_> {
                 offset,
             } => {
                 let b = self.buffer(*tensor_id, false)?;
-                if dest.elem_type != b.elem_type || offset.elem_type != ElemType::U32 {
+                if dest.elem_type != b.elem_type
+                    || dest.vector_width != b.vector_width
+                    || offset.elem_type != ElemType::U32
+                    || offset.vector_width != VectorWidth::Scalar
+                {
                     return Err(self.error("invalid load types"));
                 }
                 let x = self.value(offset)?;
@@ -150,7 +184,11 @@ impl Emitter<'_> {
                 value,
             } => {
                 let b = self.buffer(*tensor_id, true)?;
-                if value.elem_type != b.elem_type || offset.elem_type != ElemType::U32 {
+                if value.elem_type != b.elem_type
+                    || value.vector_width != b.vector_width
+                    || offset.elem_type != ElemType::U32
+                    || offset.vector_width != VectorWidth::Scalar
+                {
                     return Err(self.error("invalid store types"));
                 }
                 let x = self.value(offset)?;
@@ -162,7 +200,11 @@ impl Emitter<'_> {
                 shared_id,
                 offset,
             } => {
-                if dest.elem_type != self.shared(*shared_id)? || offset.elem_type != ElemType::U32 {
+                if dest.elem_type != self.shared(*shared_id)?
+                    || dest.vector_width != VectorWidth::Scalar
+                    || offset.elem_type != ElemType::U32
+                    || offset.vector_width != VectorWidth::Scalar
+                {
                     return Err(self.error("invalid shared load"));
                 }
                 let x = self.value(offset)?;
@@ -174,7 +216,10 @@ impl Emitter<'_> {
                 offset,
                 value,
             } => {
-                if value.elem_type != self.shared(*shared_id)? || offset.elem_type != ElemType::U32
+                if value.elem_type != self.shared(*shared_id)?
+                    || value.vector_width != VectorWidth::Scalar
+                    || offset.elem_type != ElemType::U32
+                    || offset.vector_width != VectorWidth::Scalar
                 {
                     return Err(self.error("invalid shared store"));
                 }
@@ -183,8 +228,27 @@ impl Emitter<'_> {
                 writeln!(self.source, "s{}[{x}] = {v};", shared_id.0).unwrap();
             }
             Instruction::BinaryOp { op, dest, lhs, rhs } => {
-                if lhs.elem_type != rhs.elem_type {
+                if lhs.elem_type != rhs.elem_type || lhs.vector_width != rhs.vector_width {
                     return Err(self.error("mixed operand types"));
+                }
+                let is_cmp = matches!(
+                    op,
+                    BinaryOperator::Equal
+                        | BinaryOperator::NotEqual
+                        | BinaryOperator::LessThan
+                        | BinaryOperator::LessEqual
+                        | BinaryOperator::GreaterThan
+                        | BinaryOperator::GreaterEqual
+                );
+                if is_cmp {
+                    if lhs.vector_width != VectorWidth::Scalar
+                        || dest.elem_type != ElemType::Bool
+                        || dest.vector_width != VectorWidth::Scalar
+                    {
+                        return Err(self.error("invalid comparison operand or destination type"));
+                    }
+                } else if dest.elem_type != lhs.elem_type || dest.vector_width != lhs.vector_width {
+                    return Err(self.error("binary op destination type mismatch"));
                 }
                 let a = self.value(lhs)?;
                 let b = self.value(rhs)?;
@@ -192,6 +256,9 @@ impl Emitter<'_> {
                 writeln!(self.source, "{d} = ({a} {op} {b});").unwrap();
             }
             Instruction::UnaryOp { op, dest, src } => {
+                if dest.elem_type != src.elem_type || dest.vector_width != src.vector_width {
+                    return Err(self.error("unary op type mismatch"));
+                }
                 let x = self.value(src)?;
                 let d = self.dest(dest)?;
                 let expression = match op {
@@ -202,6 +269,15 @@ impl Emitter<'_> {
                 writeln!(self.source, "{d} = {expression};").unwrap();
             }
             Instruction::Fma { dest, a, b, c } => {
+                if a.elem_type != b.elem_type
+                    || b.elem_type != c.elem_type
+                    || dest.elem_type != a.elem_type
+                    || a.vector_width != b.vector_width
+                    || b.vector_width != c.vector_width
+                    || dest.vector_width != a.vector_width
+                {
+                    return Err(self.error("fma operand type or vector width mismatch"));
+                }
                 let a = self.value(a)?;
                 let b = self.value(b)?;
                 let c = self.value(c)?;
@@ -277,16 +353,28 @@ pub fn compile(ir: &KernelIR) -> Result<CompiledWgsl> {
     }
     let mut header = String::new();
     let mut seen = HashSet::new();
+    let mut input_alignments = Vec::with_capacity(ir.inputs.len());
+    let mut output_alignments = Vec::with_capacity(ir.outputs.len());
     for (i, b) in ir.inputs.iter().chain(&ir.outputs).enumerate() {
         if b.binding != i as u32
             || !seen.insert(b.id.0)
-            || b.vector_width != VectorWidth::Scalar
+            || !matches!(b.vector_width, VectorWidth::Scalar | VectorWidth::Vec4)
             || b.elem_type == ElemType::Bool
             || b.is_output != (i >= ir.inputs.len())
         {
             return Err(e.error("invalid binding layout"));
         }
-        let ty = e.ty(b.elem_type)?;
+        let align = if b.vector_width == VectorWidth::Vec4 {
+            16
+        } else {
+            4
+        };
+        if b.is_output {
+            output_alignments.push(align);
+        } else {
+            input_alignments.push(align);
+        }
+        let ty = e.wgsl_ty(b.elem_type, b.vector_width)?;
         writeln!(
             header,
             "@group(0) @binding({i}) var<storage, {}> b{}: array<{ty}>;",
@@ -301,7 +389,7 @@ pub fn compile(ir: &KernelIR) -> Result<CompiledWgsl> {
         if *n == 0 || !seen.insert(id.0) {
             return Err(e.error("invalid shared allocation"));
         }
-        let ty = e.ty(*t)?;
+        let ty = e.scalar_ty(*t)?;
         shared_bytes = usize::checked_add(
             shared_bytes,
             n.checked_mul(t.size_bytes())
@@ -313,11 +401,11 @@ pub fn compile(ir: &KernelIR) -> Result<CompiledWgsl> {
     e.scope(&ir.body, 0)?;
     let [x, y, z] = ir.local_workgroup_size;
     writeln!(header,"@compute @workgroup_size({x},{y},{z}) fn main(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(local_invocation_id) lid:vec3<u32>, @builtin(workgroup_id) wid:vec3<u32>, @builtin(num_workgroups) nwg:vec3<u32>) {{").unwrap();
-    for (id, t) in &e.locals {
+    for (id, &(t, w)) in &e.locals {
         if seen.contains(id) {
             return Err(e.error("local aliases a buffer"));
         }
-        writeln!(header, "var v{id}: {};", e.ty(*t)?).unwrap();
+        writeln!(header, "var v{id}: {};", e.wgsl_ty(t, w)?).unwrap();
     }
     header.push_str(&e.source);
     header.push_str("}\n");
@@ -336,6 +424,8 @@ pub fn compile(ir: &KernelIR) -> Result<CompiledWgsl> {
         workgroup_size: ir.local_workgroup_size,
         inputs: ir.inputs.len(),
         outputs: ir.outputs.len(),
+        input_alignments,
+        output_alignments,
         shared_bytes,
     })
 }
@@ -366,6 +456,53 @@ impl CompiledWgsl {
     pub fn shared_bytes(&self) -> usize {
         self.shared_bytes
     }
+
+    /// Validates that workgroup geometry, shared memory, and storage binding counts
+    /// fit within the target `wgpu::Device` limits before shader/pipeline creation.
+    pub fn validate_limits(&self, limits: &wgpu::Limits) -> Result<()> {
+        if self.workgroup_size.contains(&0) {
+            return Err(CompileError::Execution(
+                "workgroup size contains zero".into(),
+            ));
+        }
+        if self.workgroup_size[0] > limits.max_compute_workgroup_size_x
+            || self.workgroup_size[1] > limits.max_compute_workgroup_size_y
+            || self.workgroup_size[2] > limits.max_compute_workgroup_size_z
+        {
+            return Err(CompileError::Execution(format!(
+                "workgroup size {:?} exceeds adapter per-axis limits ({}, {}, {})",
+                self.workgroup_size,
+                limits.max_compute_workgroup_size_x,
+                limits.max_compute_workgroup_size_y,
+                limits.max_compute_workgroup_size_z
+            )));
+        }
+        let invocations = u64::from(self.workgroup_size[0])
+            * u64::from(self.workgroup_size[1])
+            * u64::from(self.workgroup_size[2]);
+        if invocations > u64::from(limits.max_compute_invocations_per_workgroup) {
+            return Err(CompileError::Execution(format!(
+                "workgroup size {:?} ({invocations} invocations) exceeds adapter max_compute_invocations_per_workgroup ({})",
+                self.workgroup_size,
+                limits.max_compute_invocations_per_workgroup
+            )));
+        }
+        if self.shared_bytes > limits.max_compute_workgroup_storage_size as usize {
+            return Err(CompileError::Execution(format!(
+                "kernel shared memory {} bytes exceeds adapter max_compute_workgroup_storage_size ({})",
+                self.shared_bytes,
+                limits.max_compute_workgroup_storage_size
+            )));
+        }
+        if self.inputs + self.outputs > limits.max_storage_buffers_per_shader_stage as usize {
+            return Err(CompileError::Execution(format!(
+                "kernel storage bindings {} exceed adapter max_storage_buffers_per_shader_stage ({})",
+                self.inputs + self.outputs,
+                limits.max_storage_buffers_per_shader_stage
+            )));
+        }
+        Ok(())
+    }
     pub async fn execute(
         &self,
         engine: &crate::compute::WgpuEngine,
@@ -385,43 +522,19 @@ impl CompiledWgsl {
         output_elements: &[usize],
         grid: [u32; 3],
     ) -> Result<Execution> {
+        self.execute_slices_cached(engine, inputs, &[], output_elements, grid)
+            .await
+    }
+
+    pub async fn execute_slices_cached(
+        &self,
+        engine: &crate::compute::WgpuEngine,
+        inputs: &[&[u8]],
+        cacheable_inputs: &[bool],
+        output_elements: &[usize],
+        grid: [u32; 3],
+    ) -> Result<Execution> {
         let fail = |s: &str| CompileError::Execution(s.into());
-        let limits = engine.device.limits();
-        if inputs.len() != self.inputs
-            || output_elements.len() != self.outputs
-            || grid.contains(&0)
-            || grid
-                .iter()
-                .any(|&n| n > limits.max_compute_workgroups_per_dimension)
-            || self.workgroup_size[0] > limits.max_compute_workgroup_size_x
-            || self.workgroup_size[1] > limits.max_compute_workgroup_size_y
-            || self.workgroup_size[2] > limits.max_compute_workgroup_size_z
-            || self
-                .workgroup_size
-                .iter()
-                .map(|&v| v as u64)
-                .product::<u64>()
-                > limits.max_compute_invocations_per_workgroup as u64
-            || self.shared_bytes > limits.max_compute_workgroup_storage_size as usize
-            || self.inputs + self.outputs > limits.max_storage_buffers_per_shader_stage as usize
-        {
-            return Err(fail(
-                "invalid binding count, grid, or device resource limits",
-            ));
-        }
-        let output_sizes: Vec<_> = output_elements
-            .iter()
-            .map(|&n| n.checked_mul(4).ok_or_else(|| fail("buffer size overflow")))
-            .collect::<Result<_>>()?;
-        if inputs
-            .iter()
-            .map(|s| s.len())
-            .chain(output_sizes.iter().copied())
-            .any(|n| n == 0 || n % 4 != 0 || n as u64 > limits.max_storage_buffer_binding_size)
-        {
-            return Err(fail("invalid buffer size"));
-        }
-        let started = std::time::Instant::now();
         let cache_key = format!(
             "{}:{}:{}",
             self.hash, engine.adapter_info.name, engine.adapter_info.backend
@@ -435,6 +548,7 @@ impl CompiledWgsl {
         let pipeline = if let Some(p) = cached {
             p
         } else {
+            self.validate_limits(&engine.device.limits())?;
             let errors = engine
                 .device
                 .push_error_scope(wgpu::ErrorFilter::Validation);
@@ -464,12 +578,65 @@ impl CompiledWgsl {
                 .insert(cache_key, pipeline.clone());
             pipeline
         };
+        self.execute_slices_with_pipeline(
+            engine,
+            &pipeline,
+            inputs,
+            cacheable_inputs,
+            output_elements,
+            grid,
+        )
+        .await
+    }
+
+    pub async fn execute_slices_with_pipeline(
+        &self,
+        engine: &crate::compute::WgpuEngine,
+        pipeline: &wgpu::ComputePipeline,
+        inputs: &[&[u8]],
+        cacheable_inputs: &[bool],
+        output_elements: &[usize],
+        grid: [u32; 3],
+    ) -> Result<Execution> {
+        let fail = |s: &str| CompileError::Execution(s.into());
+        let limits = engine.device.limits();
+        self.validate_limits(&limits)?;
+        if inputs.len() != self.inputs
+            || output_elements.len() != self.outputs
+            || grid.contains(&0)
+            || grid
+                .iter()
+                .any(|&n| n > limits.max_compute_workgroups_per_dimension)
+        {
+            return Err(fail("invalid binding count or workgroup grid dimensions"));
+        }
+        let output_sizes: Vec<_> = output_elements
+            .iter()
+            .map(|&n| n.checked_mul(4).ok_or_else(|| fail("buffer size overflow")))
+            .collect::<Result<_>>()?;
+        if inputs
+            .iter()
+            .zip(&self.input_alignments)
+            .map(|(s, &align)| (s.len(), align))
+            .chain(
+                output_sizes
+                    .iter()
+                    .copied()
+                    .zip(self.output_alignments.iter().copied()),
+            )
+            .any(|(n, align)| {
+                n == 0 || n % align != 0 || n as u64 > limits.max_storage_buffer_binding_size
+            })
+        {
+            return Err(fail("invalid buffer size or vector alignment"));
+        }
+        let started = std::time::Instant::now();
         let mut buffers: Vec<std::sync::Arc<wgpu::Buffer>> = inputs
             .iter()
             .enumerate()
             .map(|(idx, data)| {
-                // Cache stationary weight matrices (binding 1 in GEMM/GEMV)
-                engine.get_or_upload_storage_bytes(data, idx == 1)
+                let cacheable = cacheable_inputs.get(idx).copied().unwrap_or(false);
+                engine.get_or_upload_storage_bytes(data, cacheable)
             })
             .collect();
         for &n in &output_sizes {
@@ -501,7 +668,7 @@ impl CompiledWgsl {
                 label: Some("custom dispatch"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(grid[0], grid[1], grid[2]);
         }

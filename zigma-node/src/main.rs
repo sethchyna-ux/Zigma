@@ -1,38 +1,85 @@
 use clap::Parser;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use tonic::transport::Server;
-use zigma_core::config::Config;
-use zigma_core::training::{DistributedTrainingServiceServer, DistributedTrainingWorkerService};
-
-mod node;
-use node::NodeScheduler;
+use std::path::{Path, PathBuf};
+use tonic::transport::{Identity, Server, ServerTlsConfig};
+use zigma_core::training::{
+    configured_grpc_max_message_bytes, DistributedTrainingServiceServer,
+    DistributedTrainingWorkerService, MAX_GRPC_MESSAGE_BYTES,
+};
 
 #[derive(Parser)]
 #[command(
     author,
     version,
-    about = "Zigma node agent – registers GPUs, executes distributed pipeline stages, and receives jobs"
+    about = "Zigma node agent – executes distributed pipeline stages and worker inference sessions"
 )]
 struct Args {
-    #[arg(long, value_name = "FILE")]
-    config: Option<PathBuf>,
-
     /// Run in distributed training worker mode.
     #[arg(long)]
     worker: bool,
 
-    /// Bind socket address for distributed training worker gRPC service
-    #[arg(long, default_value = "0.0.0.0:50051")]
+    /// Bind socket address for distributed training worker gRPC service.
+    #[arg(long, default_value = "127.0.0.1:50051")]
     listen: String,
 
-    /// Unique node identifier (e.g. arch-worker-nvidia)
+    /// Unique node identifier (e.g. arch-worker-nvidia).
     #[arg(long, default_value = "arch-worker-nvidia")]
     node_id: String,
 
-    /// Address of the central scheduler (e.g. http://127.0.0.1:50051)
-    #[arg(long, default_value = "http://127.0.0.1:50051")]
-    scheduler_addr: String,
+    /// Optional bearer token required on all worker gRPC calls (or ZIGMA_RPC_TOKEN env var).
+    /// Mandatory when binding any non-loopback address.
+    #[arg(long)]
+    auth_token: Option<String>,
+
+    /// Path to PEM server certificate for gRPC TLS (or ZIGMA_TLS_CERT env var).
+    #[arg(long)]
+    tls_cert: Option<PathBuf>,
+
+    /// Path to PEM private key for gRPC TLS (or ZIGMA_TLS_KEY env var).
+    #[arg(long)]
+    tls_key: Option<PathBuf>,
+
+    /// Allowed base directories for safetensors worker paths (colon-separated or repeated).
+    #[arg(long = "allowed-model-dir", value_delimiter = ':')]
+    allowed_model_dirs: Vec<PathBuf>,
+
+    /// Maximum gRPC message size in MiB (1..=1024; or ZIGMA_RPC_MAX_MESSAGE_MIB env var).
+    #[arg(long)]
+    max_message_mib: Option<usize>,
+}
+
+fn validate_worker_bind_policy(
+    addr: SocketAddr,
+    auth_token: Option<&str>,
+    tls_cert: Option<&Path>,
+    tls_key: Option<&Path>,
+) -> Result<(), String> {
+    if !addr.ip().is_loopback() && auth_token.is_none_or(|t| t.trim().is_empty()) {
+        return Err(format!(
+            "refusing to bind non-loopback address {addr} without --auth-token or ZIGMA_RPC_TOKEN"
+        ));
+    }
+    match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => {
+            if !cert.is_file() {
+                return Err(format!(
+                    "TLS certificate file not found: {}",
+                    cert.display()
+                ));
+            }
+            if !key.is_file() {
+                return Err(format!("TLS private key file not found: {}", key.display()));
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(
+                "TLS requires both --tls-cert (ZIGMA_TLS_CERT) and --tls-key (ZIGMA_TLS_KEY)"
+                    .into(),
+            );
+        }
+        (None, None) => {}
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -43,47 +90,131 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("Generation-node mode is unsupported; use --worker for distributed training");
     }
 
-    if args.worker {
-        let addr: SocketAddr = args.listen.parse()?;
-        println!(
-            "================================================================================"
+    let addr: SocketAddr = args.listen.parse()?;
+    let auth_token = args
+        .auth_token
+        .or_else(|| std::env::var("ZIGMA_RPC_TOKEN").ok())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let tls_cert = args
+        .tls_cert
+        .or_else(|| std::env::var_os("ZIGMA_TLS_CERT").map(PathBuf::from))
+        .filter(|p| !p.as_os_str().is_empty());
+    let tls_key = args
+        .tls_key
+        .or_else(|| std::env::var_os("ZIGMA_TLS_KEY").map(PathBuf::from))
+        .filter(|p| !p.as_os_str().is_empty());
+    validate_worker_bind_policy(
+        addr,
+        auth_token.as_deref(),
+        tls_cert.as_deref(),
+        tls_key.as_deref(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    let auth_configured = auth_token.is_some();
+    let tls_configured = tls_cert.is_some() && tls_key.is_some();
+    if !addr.ip().is_loopback() && !tls_configured {
+        eprintln!(
+            "[SECURITY WARNING] zigma-node is binding non-loopback address {addr} without TLS (--tls-cert / --tls-key); traffic is protected only by bearer auth."
         );
-        println!("          ZIGMA DISTRIBUTED TRAINING COMPUTE WORKER          ");
-        println!(
-            "================================================================================"
-        );
-        println!("Node Identifier:        {}", args.node_id);
-        println!("Compute Backend:        Selected per training session");
-        println!("Listening Endpoint:     {} (gRPC HTTP/2 Transport)", addr);
-        println!("Pipeline Role:          Stage 2 Transformer Layers, LM Head, CrossEntropyLoss");
-        println!("Status:                 Starting training worker service...");
-        println!(
-            "================================================================================"
-        );
-
-        // The session request selects Burn's CPU/WGPU training backend. Probing
-        // an unrelated inference engine here initialized EGL even for CPU jobs.
-        println!("Training backend is selected by the coordinator; no startup GPU probe.");
-        let worker_service = DistributedTrainingWorkerService::new(&args.node_id);
-        let svc = DistributedTrainingServiceServer::new(worker_service)
-            // 100M-class optimizer snapshots can be ~700 MiB even in the
-            // compact ZGS2 binary format; allow them to cross gRPC intact.
-            .max_decoding_message_size(1024 * 1024 * 1024)
-            .max_encoding_message_size(1024 * 1024 * 1024);
-        Server::builder()
-            .tcp_nodelay(true)
-            .tcp_keepalive(Some(std::time::Duration::from_secs(10)))
-            .http2_keepalive_interval(Some(std::time::Duration::from_secs(10)))
-            .http2_keepalive_timeout(Some(std::time::Duration::from_secs(20)))
-            .timeout(std::time::Duration::from_secs(300))
-            .add_service(svc)
-            .serve(addr)
-            .await?;
-        return Ok(());
     }
 
-    let cfg = Config::load(args.config)?;
-    let node = NodeScheduler::new(cfg, args.scheduler_addr).await?;
-    node.run().await?;
+    let max_bytes = args
+        .max_message_mib
+        .map(|mib| {
+            mib.clamp(1, MAX_GRPC_MESSAGE_BYTES / (1024 * 1024))
+                .saturating_mul(1024 * 1024)
+        })
+        .unwrap_or_else(configured_grpc_max_message_bytes);
+    println!("================================================================================");
+    println!("          ZIGMA DISTRIBUTED TRAINING COMPUTE WORKER          ");
+    println!("================================================================================");
+    println!("Node Identifier:        {}", args.node_id);
+    println!("Compute Backend:        Selected per training session");
+    println!("Listening Endpoint:     {} (gRPC HTTP/2 Transport)", addr);
+    println!(
+        "Bearer Auth:            {}",
+        if auth_configured {
+            "enabled"
+        } else {
+            "disabled (loopback only)"
+        }
+    );
+    println!(
+        "Transport TLS:          {}",
+        if tls_configured {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
+    println!("Max gRPC Frame Size:    {} MiB", max_bytes / (1024 * 1024));
+    println!("Pipeline Role:          Stage 2 Transformer Layers, LM Head, CrossEntropyLoss");
+    println!("Status:                 Starting training worker service...");
+    println!("================================================================================");
+
+    // The session request selects Burn's CPU/WGPU training backend. Probing
+    // an unrelated inference engine here initialized EGL even for CPU jobs.
+    println!("Training backend is selected by the coordinator; no startup GPU probe.");
+    let mut allowed_dirs = args.allowed_model_dirs;
+    if allowed_dirs.is_empty() {
+        if let Some(raw) = std::env::var_os("ZIGMA_ALLOWED_MODEL_DIRS") {
+            allowed_dirs.extend(std::env::split_paths(&raw));
+        }
+    }
+    let mut worker_service =
+        DistributedTrainingWorkerService::new(&args.node_id).with_auth_token(auth_token);
+    if !allowed_dirs.is_empty() {
+        worker_service = worker_service.with_allowed_model_dirs(allowed_dirs);
+    }
+
+    let svc = DistributedTrainingServiceServer::new(worker_service)
+        .max_decoding_message_size(max_bytes)
+        .max_encoding_message_size(max_bytes);
+    let mut server = Server::builder()
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(std::time::Duration::from_secs(10)))
+        .initial_stream_window_size(16 * 1024 * 1024)
+        .initial_connection_window_size(32 * 1024 * 1024)
+        .http2_keepalive_interval(Some(std::time::Duration::from_secs(10)))
+        .http2_keepalive_timeout(Some(std::time::Duration::from_secs(20)))
+        .timeout(std::time::Duration::from_secs(300));
+    if let (Some(cert_path), Some(key_path)) = (tls_cert.as_ref(), tls_key.as_ref()) {
+        let cert_pem = std::fs::read(cert_path)?;
+        let key_pem = std::fs::read(key_path)?;
+        let identity = Identity::from_pem(cert_pem, key_pem);
+        server = server.tls_config(ServerTlsConfig::new().identity(identity))?;
+    }
+    server.add_service(svc).serve(addr).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_worker_bind_policy;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn non_loopback_bind_requires_bearer_token_and_complete_tls_pair() {
+        let non_loopback: SocketAddr = "0.0.0.0:50051".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:50051".parse().unwrap();
+
+        assert!(validate_worker_bind_policy(non_loopback, None, None, None).is_err());
+        assert!(validate_worker_bind_policy(non_loopback, Some("  "), None, None).is_err());
+        assert!(validate_worker_bind_policy(non_loopback, Some("secret"), None, None).is_ok());
+        assert!(validate_worker_bind_policy(loopback, None, None, None).is_ok());
+
+        let temp_dir = std::env::temp_dir().join(format!("zigma-tls-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let cert = temp_dir.join("cert.pem");
+        let key = temp_dir.join("key.pem");
+        std::fs::write(&cert, b"cert").unwrap();
+        std::fs::write(&key, b"key").unwrap();
+
+        assert!(validate_worker_bind_policy(loopback, None, Some(&cert), None).is_err());
+        assert!(validate_worker_bind_policy(loopback, None, None, Some(&key)).is_err());
+        assert!(validate_worker_bind_policy(loopback, None, Some(&cert), Some(&key)).is_ok());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

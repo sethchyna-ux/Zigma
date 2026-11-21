@@ -10,6 +10,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     ui.heading("Training & distributed pipeline studio");
     ui.add_space(4.0);
 
+    egui::ScrollArea::vertical()
+        .id_salt("training_studio_main_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            draw_training_studio_body(ui, state, bridge);
+        });
+}
+
+fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     if let Some(ref attached) = state.attached_process {
         ui.horizontal_wrapped(|ui| {
             let kind = if attached.is_external {
@@ -64,14 +73,18 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         state.training.apply_preset(preset);
                     }
                 }
-            });
+            })
+            .response
+            .on_hover_text("Select an architecture preset (micro, 15m, 50m) or choose custom to edit dimensions manually");
         ui.label("Backend");
         egui::ComboBox::from_id_salt("training-backend")
             .selected_text(&state.training.backend)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut state.training.backend, "cpu".into(), "CPU / Burn Flex");
                 ui.selectable_value(&mut state.training.backend, "wgpu".into(), "WGPU autodiff");
-            });
+            })
+            .response
+            .on_hover_text("Choose Burn Flex (CPU) or Burn WGPU autodiff (Metal on Mac / Vulkan on Linux)");
         ui.label("Tokenizer");
         egui::ComboBox::from_id_salt("tokenizer")
             .selected_text(&state.training.tokenizer)
@@ -88,9 +101,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         }
                     }
                 }
-            });
+            })
+            .response
+            .on_hover_text("Tokenization mode: byte (256), char, or BPE (tokenizer.json / GPT-2)");
         let dist_changed = ui
             .checkbox(&mut state.training.distributed, "Distributed pipeline")
+            .on_hover_text("Split layers or tensor rows between this coordinator and a remote zigma-node gRPC worker")
             .changed();
         if dist_changed
             && state.training.distributed
@@ -148,12 +164,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         .unwrap_or(1)
                         .clamp(1, max_split);
                     let partition_tag = if total_layers <= 1 {
-                        "(need ≥2 layers for pipeline split)".to_string()
+                        "(need >=2 layers for pipeline split)".to_string()
                     } else if split_val == 1 && total_layers == 2 {
-                        "Stage 0 / Local: L0 (1 layer) ⇄ Stage 1 / Worker: L1 (1 layer)".to_string()
+                        "Stage 0 / Local: L0 (1 layer) <-> Stage 1 / Worker: L1 (1 layer)".to_string()
                     } else {
                         format!(
-                            "Stage 0 / Local: L0..L{} ({} layers) ⇄ Stage 1 / Worker: L{}..L{} ({} layers)",
+                            "Stage 0 / Local: L0..L{} ({} layers) <-> Stage 1 / Worker: L{}..L{} ({} layers)",
                             split_val.saturating_sub(1),
                             split_val,
                             split_val,
@@ -207,12 +223,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         ui.checkbox(
             &mut state.circuit_breaker_enabled,
             "Auto-pause & snapshot if loss > 3x moving avg or NaN",
-        );
+        )
+        .on_hover_text("Automatically pauses training and saves an atomic checkpoint if loss spikes >3x EMA or becomes NaN");
         ui.add_space(8.0);
         ui.checkbox(
             &mut state.preflight_security_gate,
             "Pre-flight SecretGuardrail + SHA-256 dataset gate",
-        );
+        )
+        .on_hover_text("Scans the dataset for leaked secrets/keys and verifies dataset fingerprint before launching");
     });
 
     ui.separator();
@@ -314,11 +332,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 ui,
                 &mut state.training.resume,
                 275.0,
-                "Exact resume checkpoint.json",
+                "Exact resume checkpoint.json or tensors.zbin",
                 "Choose checkpoint for exact resume",
                 false,
             ) {
-                state.training.warm_start.clear();
+                let raw = state.training.resume.clone();
+                if state.populate_from_checkpoint_path(&raw, true) {
+                    bridge.send(BridgeCommand::SetCheckpointWatchDir {
+                        dir: PathBuf::from(state.training.checkpoint_dir.trim()),
+                        auto_watch: state.auto_watch_checkpoints,
+                    });
+                } else {
+                    state.training.warm_start.clear();
+                }
             }
 
             ui.label("Warm start");
@@ -326,11 +352,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 ui,
                 &mut state.training.warm_start,
                 275.0,
-                "Warm start checkpoint.json",
+                "Warm start checkpoint.json or tensors.zbin",
                 "Choose checkpoint for warm start",
                 false,
             ) {
-                state.training.resume.clear();
+                let raw = state.training.warm_start.clone();
+                if state.populate_from_checkpoint_path(&raw, false) {
+                    bridge.send(BridgeCommand::SetCheckpointWatchDir {
+                        dir: PathBuf::from(state.training.checkpoint_dir.trim()),
+                        auto_watch: state.auto_watch_checkpoints,
+                    });
+                } else {
+                    state.training.resume.clear();
+                }
             }
             ui.end_row();
 
@@ -339,7 +373,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 let response = ui.add(
                     TextEdit::singleline(&mut state.training.worker)
                         .desired_width(260.0)
-                        .hint_text("http://10.77.0.2:50052"),
+                        .hint_text("http://127.0.0.1:50051"),
                 );
                 if response.changed() && !state.training.worker.trim().is_empty() {
                     state.training.distributed = true;
@@ -354,14 +388,28 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             });
 
             ui.label("Tokenizer JSON");
-            path_with_browse(
+            if path_with_browse(
                 ui,
                 &mut state.training.tokenizer_path,
                 275.0,
                 "optional tokenizer.json",
                 "Choose BPE tokenizer JSON",
                 false,
-            );
+            ) {
+                let trimmed = state.training.tokenizer_path.trim();
+                if !trimmed.is_empty() {
+                    let fname = std::path::Path::new(trimmed)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    state.training.tokenizer = if fname.contains("vocab") {
+                        "char".into()
+                    } else {
+                        "bpe".into()
+                    };
+                }
+            }
             ui.end_row();
 
             ui.label("");
@@ -562,6 +610,24 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 bridge.send(BridgeCommand::PauseExternalRun(pid));
             }
         }
+        if ui
+            .button("🛑 Kill CLI")
+            .on_hover_text(
+                "Force-terminate any running or stuck zigma-cli training process and detach",
+            )
+            .clicked()
+        {
+            state.training_running = false;
+            state.attached_process = None;
+            bridge.send(BridgeCommand::KillAllCliRuns);
+        }
+        if ui
+            .button("🧹 Flush Stale")
+            .on_hover_text("Flush dead/stale CLI run records from SQLite and .zigma/runs")
+            .clicked()
+        {
+            bridge.send(BridgeCommand::FlushStaleRuns);
+        }
     });
 
     // Live ETA & Token Budget Progress Bar
@@ -570,19 +636,25 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         .max(state.training.steps.parse::<usize>().unwrap_or(0))
         .max(1);
     let seq_len = state.training.seq_len.parse::<usize>().unwrap_or(64);
-    let batch = state
-        .training
-        .batch_size
-        .parse::<usize>()
-        .unwrap_or(1)
-        .max(1);
+    let effective_batch = if state.training.distributed {
+        1
+    } else {
+        state
+            .training
+            .batch_size
+            .parse::<usize>()
+            .unwrap_or(1)
+            .max(1)
+    };
     let micro = state
         .training
         .micro_batches
         .parse::<usize>()
         .unwrap_or(1)
         .max(1);
-    let tokens_per_step = batch.saturating_mul(micro).saturating_mul(seq_len);
+    let tokens_per_step = effective_batch
+        .saturating_mul(micro)
+        .saturating_mul(seq_len);
     let tokens_done = state.current_step.saturating_mul(tokens_per_step);
     let token_budget = total_steps.saturating_mul(tokens_per_step);
     let avg_tps = state.rolling_avg_tok_per_sec();
@@ -629,7 +701,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         format!("Training log ({} lines)", state.training_log.len()),
         |ui| {
             egui::ScrollArea::vertical()
-                .max_height(150.0)
+                .max_height(105.0)
                 .show(ui, |ui| {
                     for line in state.training_log.iter().rev().take(80) {
                         ui.monospace(line);
@@ -667,34 +739,38 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         );
     });
 
-    let transform = |pts: Vec<[f64; 2]>| -> Vec<[f64; 2]> {
-        if !state.plot_log_y {
-            return pts;
-        }
-        pts.into_iter()
-            .map(|[x, y]| [x, y.max(1e-6).log10()])
-            .collect()
-    };
-    let raw_downsampled = transform(lttb_downsample(&state.loss_points, state.lttb_max_points));
-    let ema_series = transform(lttb_downsample(
-        &compute_ema(&state.loss_points, state.ema_alpha),
+    let plot_key = (
+        state.loss_points.len(),
+        state.validation_points.len(),
+        state.ema_alpha.to_bits(),
         state.lttb_max_points,
-    ));
-    let val_downsampled = transform(lttb_downsample(
-        &state.validation_points,
-        state.lttb_max_points,
-    ));
+        state.plot_log_y,
+    );
+    if state.cached_plot_key != Some(plot_key) {
+        let log_y = state.plot_log_y;
+        let transform = |pts: Vec<[f64; 2]>| -> Vec<[f64; 2]> {
+            if !log_y {
+                return pts;
+            }
+            pts.into_iter()
+                .map(|[x, y]| [x, y.max(1e-6).log10()])
+                .collect()
+        };
+        state.cached_raw_plot =
+            transform(lttb_downsample(&state.loss_points, state.lttb_max_points));
+        state.cached_ema_plot = transform(lttb_downsample(
+            &compute_ema(&state.loss_points, state.ema_alpha),
+            state.lttb_max_points,
+        ));
+        state.cached_val_plot = transform(lttb_downsample(
+            &state.validation_points,
+            state.lttb_max_points,
+        ));
+        state.cached_plot_key = Some(plot_key);
+    }
 
-    let min_observed_step = state
-        .loss_points
-        .first()
-        .map(|p| p[0])
-        .unwrap_or(0.0);
-    let max_observed_step = state
-        .loss_points
-        .last()
-        .map(|p| p[0])
-        .unwrap_or(100.0);
+    let min_observed_step = state.loss_points.first().map(|p| p[0]).unwrap_or(0.0);
+    let max_observed_step = state.loss_points.last().map(|p| p[0]).unwrap_or(100.0);
 
     let x_max = if state.lock_x_to_max_steps {
         total_steps.max(100) as f64
@@ -702,7 +778,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         (max_observed_step * 1.15).max(min_observed_step + 100.0)
     };
 
-    let plot_height = (ui.available_height() - 28.0).max(180.0);
+    let plot_height = (ui.available_height() - 28.0).max(200.0);
     Plot::new("training_loss_plot")
         .height(plot_height)
         .legend(Legend::default().position(Corner::RightTop))
@@ -720,24 +796,24 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             "Loss"
         })
         .show(ui, |plot_ui| {
-            if !raw_downsampled.is_empty() {
+            if !state.cached_raw_plot.is_empty() {
                 plot_ui.line(
-                    Line::new(PlotPoints::from_iter(raw_downsampled))
+                    Line::new(PlotPoints::from(state.cached_raw_plot.clone()))
                         .name("Train Loss (Raw)")
                         .color(Color32::from_rgba_unmultiplied(100, 160, 255, 95)),
                 );
             }
-            if !ema_series.is_empty() && state.ema_alpha > 0.0 {
+            if !state.cached_ema_plot.is_empty() && state.ema_alpha > 0.0 {
                 plot_ui.line(
-                    Line::new(PlotPoints::from_iter(ema_series))
+                    Line::new(PlotPoints::from(state.cached_ema_plot.clone()))
                         .name(format!("Train Loss (EMA {:.2})", state.ema_alpha))
                         .color(Color32::from_rgb(80, 200, 255))
                         .width(2.0_f32),
                 );
             }
-            if !val_downsampled.is_empty() {
+            if !state.cached_val_plot.is_empty() {
                 plot_ui.line(
-                    Line::new(PlotPoints::from_iter(val_downsampled))
+                    Line::new(PlotPoints::from(state.cached_val_plot.clone()))
                         .name("Validation Loss")
                         .color(Color32::from_rgb(255, 165, 70))
                         .width(2.0_f32),
@@ -756,11 +832,14 @@ fn path_with_browse(
 ) -> bool {
     let mut picked = false;
     ui.horizontal(|ui| {
-        ui.add(
+        let resp = ui.add(
             TextEdit::singleline(value)
                 .desired_width(width)
                 .hint_text(hint),
         );
+        if resp.lost_focus() && !value.trim().is_empty() {
+            picked = true;
+        }
         if ui.button("Browse…").clicked() {
             let dialog = rfd::FileDialog::new().set_title(dialog_title);
             let chosen = if folder {
@@ -812,9 +891,16 @@ fn config_from_form(form: &crate::state::TrainingForm) -> Result<TransformerConf
 }
 
 fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm_start: bool) {
+    if exact_resume && !state.training.resume.trim().is_empty() {
+        let raw = state.training.resume.clone();
+        state.populate_from_checkpoint_path(&raw, true);
+    } else if warm_start && !state.training.warm_start.trim().is_empty() {
+        let raw = state.training.warm_start.clone();
+        state.populate_from_checkpoint_path(&raw, false);
+    }
     if state.training.distributed && state.training.worker.trim().is_empty() {
         state.last_error = Some(
-            "Distributed pipeline requires an --arch-worker endpoint (for example http://10.77.0.2:50052)".into(),
+            "Distributed pipeline requires an --arch-worker endpoint (for example http://127.0.0.1:50051)".into(),
         );
         return;
     }
@@ -833,32 +919,8 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
             return None;
         }
         let p = PathBuf::from(trimmed);
-        if p.is_file() {
-            return Some(p);
-        }
-        if p.is_dir() {
-            let json = p.join("checkpoint.json");
-            if json.is_file() {
-                return Some(json);
-            }
-            return Some(p);
-        }
-        if let Some(parent) = p.parent() {
-            if parent.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(parent) {
-                    let mut steps = Vec::new();
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.is_dir() && path.join("checkpoint.json").is_file() {
-                            steps.push(path);
-                        }
-                    }
-                    steps.sort();
-                    if let Some(latest) = steps.last() {
-                        return Some(latest.join("checkpoint.json"));
-                    }
-                }
-            }
+        if let Ok(resolved) = zigma_core::training::CheckpointManager::resolve_checkpoint_file(&p) {
+            return Some(resolved);
         }
         Some(p)
     };
@@ -874,13 +936,19 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
         execution_plan: (!state.training.execution_plan.trim().is_empty())
             .then(|| PathBuf::from(state.training.execution_plan.trim())),
         split_mode: state.training.split_mode.clone(),
-        stage_split_layer: (state.training.split_mode == "layer"
-            && state.training.distributed)
-            .then(|| state.training.stage_split_layer.trim().parse::<usize>().unwrap_or(1)),
+        stage_split_layer: (state.training.split_mode == "layer" && state.training.distributed)
+            .then(|| {
+                state
+                    .training
+                    .stage_split_layer
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap_or(1)
+            }),
         tensor_split: (state.training.split_mode == "row"
             && state.training.distributed
             && !state.training.tensor_split.trim().is_empty())
-            .then(|| state.training.tensor_split.trim().to_string()),
+        .then(|| state.training.tensor_split.trim().to_string()),
         checkpoint_dir: PathBuf::from(state.training.checkpoint_dir.trim()),
         worker: (state.training.distributed && !state.training.worker.trim().is_empty())
             .then(|| state.training.worker.trim().to_string()),
@@ -900,8 +968,18 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
         d_ff: config.d_ff,
         vocab_size: config.vocab_size,
         seed: state.training.seed.parse().unwrap_or(42),
-        resume: exact_resume.then(|| sanitize_ckpt(&state.training.resume)).flatten(),
-        warm_start: warm_start.then(|| sanitize_ckpt(&state.training.warm_start)).flatten(),
+        auto_snapshot_on_failure: state.circuit_breaker_enabled,
+        loss_spike_multiplier: if state.circuit_breaker_enabled {
+            3.0
+        } else {
+            0.0
+        },
+        resume: exact_resume
+            .then(|| sanitize_ckpt(&state.training.resume))
+            .flatten(),
+        warm_start: warm_start
+            .then(|| sanitize_ckpt(&state.training.warm_start))
+            .flatten(),
     };
     state.record_recent_checkpoint_dir(&state.training.checkpoint_dir.clone());
     state.to_persisted().save();
@@ -928,7 +1006,10 @@ mod tests {
         assert_eq!(format_eta(45.0), "00:00:45");
         assert_eq!(format_eta(3665.0), "01:01:05");
         assert_eq!(format_eta(90000.0), "1d 01h 00m"); // 25 hours
-        assert_eq!(format_eta(86400.0 * 12.0 + 3600.0 * 2.0 + 60.0 * 14.0), "12d 02h 14m");
+        assert_eq!(
+            format_eta(86400.0 * 12.0 + 3600.0 * 2.0 + 60.0 * 14.0),
+            "12d 02h 14m"
+        );
         assert_eq!(format_eta(-1.0), "--:--:--");
     }
 }

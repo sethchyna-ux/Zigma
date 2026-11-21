@@ -1,26 +1,25 @@
-use clap::Parser;
+use clap::{parser::ValueSource, CommandFactory, FromArgMatches, Parser};
 
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use tonic::transport::Server;
+use std::sync::Arc;
 use zigma_core::{
     compute::{
         DiffusionPipelineSpec, DiskOffloadSpec, GpuDevice, HostRamSpec, InterconnectTopology,
         InterconnectType, LoraAdapter, LoraApplyMode, LoraPatch, ModelSpec, MultiGpuExecutionPlan,
         MultiGpuPlanner, PagedTensorStore, RuntimeOffloadStore, SplitMode,
     },
-    config::Config,
     db::{MetricPoint, RunRow, ZirconDb},
-    rpc::server::GrpcServer,
-    scheduler::Scheduler,
     training::{
-        BinaryTokenStream, BpeTokenizer, ByteTokenizer, CharTokenizer, CheckpointManager,
-        DistributedCoordinatorClient, DistributedTrainingSpec, FileTokenStream, GenerationConfig,
-        NodeHardwareProfile, RunRegistryWriter, SyntheticTokenDataset, TelemetryRecord,
-        TextGenerator, TokenStream, Tokenizer, TrainExitStatus, Trainer, TrainerConfig,
-        TransformerConfig, TransformerLm,
+        autodiff, resolve_converter_tokenizer, resolve_inference_tokenizer,
+        resolve_training_tokenizer, BinaryDatasetMeta, BinaryTokenStream, CheckpointManager,
+        CorpusBpeTokenizer, DistributedCoordinatorClient, DistributedError,
+        DistributedTrainingSpec, FailureKind, FileTokenStream, GenerationConfig,
+        InferenceTokenizerSpec, NodeHardwareProfile, ResumeOverridePolicy, RunRegistryWriter,
+        SyntheticTokenDataset, TelemetryRecord, TextGenerator, TokenStream, TokenizedTextStream,
+        Tokenizer, TrainExitStatus, Trainer, TrainerConfig, TransformerConfig, TransformerLm,
     },
-    zgeneration,
 };
 
 #[derive(Parser, Debug)]
@@ -30,16 +29,16 @@ use zigma_core::{
     about = "Zigma Native AI Execution Engine & Scheduler"
 )]
 struct Args {
-    /// Inference GEMM implementation: existing (default) or custom generated WGSL.
-    #[arg(long, default_value="existing", value_parser=["existing","custom"])]
+    /// Inference execution backend: unified custom WGSL IR (default) or CPU fallback.
+    #[arg(long, default_value="custom", value_parser=["custom","wgsl","cpu","existing"])]
     kernel_backend: String,
-    /// Compare every custom inference GEMM with a CPU reference; requires custom.
+    /// Compare GPU inference outputs against the CPU reference.
     #[arg(long)]
     compare_kernels: bool,
     /// Workgroup tile edge for custom GEMM probes (16 or 32).
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=32))]
     kernel_tile: u32,
-    /// Workgroup tile edge for custom FlashAttention score probes (16 or 32).
+    /// Workgroup tile edge for --cubecl-probe FlashAttention score probes (16 or 32; unused by --generate).
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=32))]
     attention_tile: u32,
     /// Include the validated generated WGSL source in `--cubecl-probe` output.
@@ -185,12 +184,36 @@ struct Args {
     model_size: String,
 
     /// Tokenizer strategy: 'byte' (default 256), 'char' (character vocabulary from vocab.json), or 'bpe' (GPT-2 BPE)
-    #[arg(long, default_value = "byte")]
+    #[arg(long, default_value = "byte", value_parser = ["byte", "char", "bpe"])]
     tokenizer: String,
 
     /// Path to a vocab.json file (for character tokenizer or custom vocabulary)
     #[arg(long, value_name = "FILE")]
     vocab_file: Option<PathBuf>,
+
+    /// Path to a trained tokenizer.json / vocab artifact (alias of --vocab-file for UI & BPE parity)
+    #[arg(long, value_name = "FILE")]
+    tokenizer_path: Option<PathBuf>,
+
+    /// Train a corpus byte-level BPE tokenizer from --data and save it to --tokenizer-out
+    #[arg(long)]
+    train_tokenizer: bool,
+
+    /// Maximum vocabulary size when training a corpus BPE tokenizer
+    #[arg(long, default_value_t = 8192)]
+    tokenizer_vocab: usize,
+
+    /// Destination tokenizer.json path for --train-tokenizer
+    #[arg(long, value_name = "FILE")]
+    tokenizer_out: Option<PathBuf>,
+
+    /// Pre-tokenize --data using the CorpusBpeTokenizer at --tokenizer-path into a u16 .bin file
+    #[arg(long)]
+    tokenize_data: bool,
+
+    /// Global gradient L2 norm clipping threshold (0.0 disables clipping)
+    #[arg(long, default_value_t = 0.0)]
+    grad_clip: f64,
 
     /// Override model embedding dimension d_model
     #[arg(long)]
@@ -244,6 +267,18 @@ struct Args {
     #[arg(long, value_name = "CKPT")]
     resume: Option<PathBuf>,
 
+    /// Allow explicit CLI flags to override checkpointed batch/sequence/optimizer settings on --resume
+    #[arg(long)]
+    allow_resume_overrides: bool,
+
+    /// Disable automatic last-good checkpoint snapshots when runtime numerical instability trips training
+    #[arg(long)]
+    no_auto_snapshot_on_failure: bool,
+
+    /// Optional loss-spike circuit breaker multiplier over moving average (0.0 disables spike tripping)
+    #[arg(long, default_value_t = 0.0)]
+    loss_spike_multiplier: f64,
+
     /// Merge a distributed checkpoint into a standalone local checkpoint.
     #[arg(long, value_name = "CKPT")]
     reshard_checkpoint: Option<PathBuf>,
@@ -252,7 +287,7 @@ struct Args {
     #[arg(long, value_name = "DIR")]
     reshard_output: Option<PathBuf>,
 
-    /// Network address of the remote Arch Linux NVIDIA worker (e.g. http://192.168.1.150:50051)
+    /// Network address of the remote Arch Linux NVIDIA worker (e.g. http://127.0.0.1:50051)
     #[arg(long, value_name = "ADDR")]
     arch_worker: Option<String>,
 
@@ -288,13 +323,26 @@ struct Args {
     top_p: f32,
 }
 
+impl Args {
+    fn effective_tokenizer_path(&self) -> Option<&std::path::Path> {
+        self.tokenizer_path
+            .as_deref()
+            .or(self.vocab_file.as_deref())
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
-    let mut args = Args::parse();
+    let matches = Args::command().get_matches();
+    let mut args = Args::from_arg_matches(&matches)?;
+    let cli_provided = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
     anyhow::ensure!(args.micro_batches > 0, "--micro-batches must be positive");
-    if args.compare_kernels && args.kernel_backend != "custom" {
-        anyhow::bail!("--compare-kernels requires --kernel-backend custom");
+    if args.kernel_backend == "existing" {
+        eprintln!(
+            "Note: --kernel-backend existing is deprecated; Zigma uses unified custom WGSL IR."
+        );
+        args.kernel_backend = "custom".into();
     }
     anyhow::ensure!(
         args.kernel_tile == 16 || args.kernel_tile == 32,
@@ -304,11 +352,10 @@ async fn main() -> anyhow::Result<()> {
         args.attention_tile == 16 || args.attention_tile == 32,
         "--attention-tile must be 16 or 32"
     );
-    if args.train && args.kernel_backend != "existing" {
-        anyhow::bail!(
-            "Custom forward kernels do not have autodiff backward support; use --training-backend"
-        );
-    }
+    anyhow::ensure!(
+        !cli_provided("attention_tile") || args.cubecl_probe,
+        "--attention-tile applies only to --cubecl-probe score probes"
+    );
     if args.warm_start.is_some() && args.resume.is_some() {
         anyhow::bail!("Choose --warm-start or --resume");
     }
@@ -345,7 +392,7 @@ async fn main() -> anyhow::Result<()> {
                 let hash_str = d
                     .sha256
                     .as_deref()
-                    .map(|h| format!("{}...", &h[..12]))
+                    .map(|h| format!("{}...", h.chars().take(12).collect::<String>()))
                     .unwrap_or_else(|| "-".into());
                 println!(
                     "{:<32} {:<20} {:>10} {:>14} {:<18}",
@@ -360,6 +407,59 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if args.train_tokenizer {
+        let corpus = args
+            .data
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--train-tokenizer requires --data FILE"))?;
+        let out = args.tokenizer_out.clone().unwrap_or_else(|| {
+            corpus
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("tokenizer.json")
+        });
+        println!(
+            "Training byte-level BPE tokenizer (vocab <= {}) on {}...",
+            args.tokenizer_vocab,
+            corpus.display()
+        );
+        let tok =
+            CorpusBpeTokenizer::train(corpus, args.tokenizer_vocab).map_err(anyhow::Error::msg)?;
+        tok.save(&out).map_err(anyhow::Error::msg)?;
+        println!(
+            "Saved tokenizer: {} (vocab_size = {})",
+            out.display(),
+            tok.vocab_size()
+        );
+        return Ok(());
+    }
+
+    if args.tokenize_data {
+        let corpus = args
+            .data
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--tokenize-data requires --data FILE"))?;
+        let tok_path = args
+            .effective_tokenizer_path()
+            .ok_or_else(|| anyhow::anyhow!("--tokenize-data requires --tokenizer-path FILE"))?;
+        let tok = CorpusBpeTokenizer::from_file(tok_path).map_err(anyhow::Error::msg)?;
+        let out = args
+            .tokenize_output
+            .clone()
+            .unwrap_or_else(|| zigma_core::training::corpus_bpe::tokenized_path_for(corpus));
+        println!("Tokenizing {} -> {}...", corpus.display(), out.display());
+        let report = tok
+            .tokenize_to_binary(corpus, &out)
+            .map_err(anyhow::Error::msg)?;
+        println!(
+            "Saved {}: {} tokens ({:.2} bytes/token)",
+            out.display(),
+            report.tokens,
+            report.bytes_per_token()
+        );
+        return Ok(());
+    }
+
     if let Some(ref input) = args.tokenize_dataset {
         let output = args.tokenize_output.clone().unwrap_or_else(|| {
             let parent = input.parent().unwrap_or_else(|| std::path::Path::new("."));
@@ -369,16 +469,27 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or("dataset");
             parent.join(format!("{stem}_train.bin"))
         });
+        let explicit_strategy = cli_provided("tokenizer").then_some(args.tokenizer.as_str());
+        let tokenizer = resolve_converter_tokenizer(
+            args.effective_tokenizer_path(),
+            explicit_strategy,
+            args.vocab_size,
+        )
+        .map_err(anyhow::Error::msg)?;
+        if let Some(explicit_vocab) = args.vocab_size {
+            anyhow::ensure!(
+                explicit_vocab >= tokenizer.vocab_size(),
+                "--vocab-size ({explicit_vocab}) is smaller than tokenizer '{}' vocabulary ({})",
+                tokenizer.identity(),
+                tokenizer.vocab_size()
+            );
+        }
         println!(
-            "Pre-tokenizing {} -> {}...",
+            "Pre-tokenizing {} -> {} using {} (vocab_size={})...",
             input.display(),
-            output.display()
-        );
-        let vocab_size = args.vocab_size.unwrap_or(50257);
-        let tokenizer = zigma_core::training::load_auto_tokenizer(
-            args.vocab_file.as_deref(),
-            None,
-            vocab_size,
+            output.display(),
+            tokenizer.identity(),
+            tokenizer.vocab_size()
         );
         use std::io::Write;
         let stats = zigma_core::training::dataset::DatasetManager::tokenize_to_bin(
@@ -396,8 +507,16 @@ async fn main() -> anyhow::Result<()> {
                 }
             },
         )?;
+        let skipped_note = if stats.skipped_lines > 0 {
+            format!(
+                ", skipped {} empty/unextractable JSONL lines",
+                stats.skipped_lines
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "\nDone! Wrote {} tokens ({} bytes) in {:.2}s ({:.0} tok/s).",
+            "\nDone! Wrote {} tokens ({} bytes) in {:.2}s ({:.0} tok/s{skipped_note}).",
             stats.total_tokens,
             stats.output_bytes,
             stats.duration_ms as f64 / 1000.0,
@@ -438,10 +557,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(ref input) = args.extract_jsonl {
         let output = args.extract_output.clone().unwrap_or_else(|| {
             let parent = input.parent().unwrap_or_else(|| std::path::Path::new("."));
-            let stem = input
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("data");
+            let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("data");
             parent.join(format!("{stem}_clean.txt"))
         });
         println!(
@@ -449,9 +565,8 @@ async fn main() -> anyhow::Result<()> {
             input.display(),
             output.display()
         );
-        let stats = zigma_core::training::dataset::DatasetManager::extract_jsonl_to_text(
-            input, &output,
-        )?;
+        let stats =
+            zigma_core::training::dataset::DatasetManager::extract_jsonl_to_text(input, &output)?;
         println!(
             "Done! Extracted {} records ({} bytes clean text, {} skipped).",
             stats.records_extracted, stats.output_bytes, stats.lines_skipped
@@ -460,15 +575,51 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if let Some(ref input) = args.validate_dataset {
-        let vocab_size = args.vocab_size.unwrap_or(50257);
+        let meta = BinaryDatasetMeta::load_for(input).map_err(anyhow::Error::msg)?;
+        let vocab_size = match (args.vocab_size, meta.as_ref()) {
+            (Some(explicit), Some(sidecar)) => {
+                anyhow::ensure!(
+                    explicit >= sidecar.vocab_size,
+                    "--vocab-size ({explicit}) is smaller than {} metadata vocab_size ({})",
+                    BinaryDatasetMeta::meta_path_for(input).display(),
+                    sidecar.vocab_size
+                );
+                if explicit > sidecar.vocab_size {
+                    eprintln!(
+                        "Note: validating {} against --vocab-size {explicit} (sidecar {} records vocab_size={}, tokenizer='{}').",
+                        input.display(),
+                        BinaryDatasetMeta::meta_path_for(input).display(),
+                        sidecar.vocab_size,
+                        sidecar.tokenizer_id
+                    );
+                }
+                explicit
+            }
+            (Some(explicit), None) => explicit,
+            (None, Some(sidecar)) => {
+                println!(
+                    "Detected dataset metadata sidecar ({}): tokenizer='{}', vocab_size={}",
+                    BinaryDatasetMeta::meta_path_for(input).display(),
+                    sidecar.tokenizer_id,
+                    sidecar.vocab_size
+                );
+                sidecar.vocab_size
+            }
+            (None, None) => {
+                anyhow::bail!(
+                    "Binary dataset {} has no metadata sidecar ({}); pass --vocab-size N explicitly",
+                    input.display(),
+                    BinaryDatasetMeta::meta_path_for(input).display()
+                );
+            }
+        };
         println!(
             "Validating binary dataset {} against vocab size {}...",
             input.display(),
             vocab_size
         );
-        let stats = zigma_core::training::dataset::DatasetManager::validate_binary(
-            input, vocab_size,
-        )?;
+        let stats =
+            zigma_core::training::dataset::DatasetManager::validate_binary(input, vocab_size)?;
         if stats.is_valid {
             println!(
                 "VALID! {} tokens, min_token_id={}, max_token_id={}, vocab_size={}",
@@ -616,26 +767,96 @@ async fn main() -> anyhow::Result<()> {
             .clone()
             .unwrap_or_else(|| PathBuf::from("./checkpoints"));
         let ckpt_path = match args.checkpoint {
-            Some(p) => p,
+            Some(ref p) => p.clone(),
             None => {
                 let mgr = CheckpointManager::new(&ckpt_dir)?;
-                let latest = mgr.latest()?.ok_or_else(|| {
+                let latest_dir = mgr.latest_dir()?.ok_or_else(|| {
                     anyhow::anyhow!("No checkpoints found in {}", ckpt_dir.display())
                 })?;
-                println!(
-                    "Auto-detected latest checkpoint: step {} (loss: {:.4})",
-                    latest.step, latest.loss
-                );
-                ckpt_dir.join(format!("step_{:08}", latest.step))
+                if let Ok(meta) = CheckpointManager::load_metadata(&latest_dir) {
+                    println!(
+                        "Auto-detected latest checkpoint: step {} (loss: {:.4})",
+                        meta.step, meta.loss
+                    );
+                }
+                latest_dir
             }
         };
 
         println!("Loading checkpoint snapshot from: {}", ckpt_path.display());
+        if ckpt_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+        {
+            println!(
+                "Sampling Strategy:      Temp={:.2}, Top-K={}, Top-P={:.2}, Max-Tokens={}",
+                args.temperature, args.top_k, args.top_p, args.max_new_tokens
+            );
+            println!("Prompt:                 \"{}\"", args.prompt);
+            println!(
+                "--------------------------------------------------------------------------------"
+            );
+            let params = zigma_core::inference::model_loader::SafetensorsLlmParams {
+                model_path: ckpt_path.clone(),
+                tokenizer_path: args.effective_tokenizer_path().map(PathBuf::from),
+                prompt: args.prompt.clone(),
+                system_prompt: None,
+                max_new_tokens: args.max_new_tokens,
+                temperature: args.temperature,
+                top_k: args.top_k,
+                top_p: args.top_p,
+                seed: args.seed,
+                stop_sequence: None,
+            };
+            use std::io::Write;
+            let outcome = zigma_core::inference::model_loader::run_safetensors_llm_generation(
+                &params,
+                |chunk| {
+                    print!("{chunk}");
+                    let _ = std::io::stdout().flush();
+                },
+            )
+            .map_err(anyhow::Error::msg)?;
+            println!(
+                "\n--------------------------------------------------------------------------------"
+            );
+            println!(
+                "[{} on {} | TTFT {:.1} ms ({:.0} tok/s prefill) | TPOT {:.2} ms/tok | {:.1} tok/s]",
+                outcome.model_label,
+                outcome.device_label,
+                outcome.ttft_ms,
+                outcome.prefill_tok_per_sec,
+                outcome.tpot_ms,
+                outcome.tok_per_sec
+            );
+            println!(
+                "================================================================================"
+            );
+            return Ok(());
+        }
+
         let ckpt = CheckpointManager::load(&ckpt_path)?;
         let mut model = TransformerLm::new(ckpt.config);
         model.load_weights(&ckpt.weights);
+        let ckpt_trainer = ckpt.resume.trainer.as_ref();
+        let explicit_strategy = cli_provided("tokenizer").then_some(args.tokenizer.as_str());
+        let tokenizer = resolve_inference_tokenizer(&InferenceTokenizerSpec {
+            explicit_path: args.effective_tokenizer_path(),
+            explicit_strategy,
+            checkpoint_path: Some(&ckpt_path),
+            model_vocab_size: model.config.vocab_size,
+            checkpoint_tokenizer_id: ckpt_trainer.and_then(|t| t.tokenizer_id.as_deref()),
+            checkpoint_tokenizer_sha256: ckpt_trainer.and_then(|t| t.tokenizer_sha256.as_deref()),
+        })
+        .map_err(anyhow::Error::msg)?;
 
         println!("Model Parameters:       {}", model.config.parameter_count());
+        println!(
+            "Tokenizer:              {} (vocab_size={})",
+            tokenizer.identity(),
+            tokenizer.vocab_size()
+        );
         println!(
             "Sampling Strategy:      Temp={:.2}, Top-K={}, Top-P={:.2}, Max-Tokens={}",
             args.temperature, args.top_k, args.top_p, args.max_new_tokens
@@ -647,8 +868,9 @@ async fn main() -> anyhow::Result<()> {
 
         if let Some(ref dir) = args.paged_weights_dir {
             anyhow::ensure!(
-                args.tokenizer == "byte",
-                "--paged-weights-dir currently supports --tokenizer byte"
+                tokenizer.kind() == "byte",
+                "--paged-weights-dir currently supports byte tokenization (resolved '{}')",
+                tokenizer.identity()
             );
             let manifest = dir.join("manifest.json");
             let store = if manifest.is_file() {
@@ -660,8 +882,9 @@ async fn main() -> anyhow::Result<()> {
                 );
                 model.materialize_paged_weights(dir, 64 * 1024 * 1024)?
             };
-            let tokenizer = ByteTokenizer;
-            let prompt_tokens = tokenizer.encode(&args.prompt);
+            let prompt_tokens = tokenizer
+                .encode_checked(&args.prompt)
+                .map_err(anyhow::Error::msg)?;
             let generated = TextGenerator::generate_tokens_paged(
                 &mut model,
                 &store,
@@ -684,8 +907,9 @@ async fn main() -> anyhow::Result<()> {
 
         if args.split_mode == SplitMode::Row {
             anyhow::ensure!(
-                args.tokenizer == "byte",
-                "row-parallel generation currently supports --tokenizer byte"
+                tokenizer.kind() == "byte",
+                "row-parallel generation currently supports byte tokenization (resolved '{}')",
+                tokenizer.identity()
             );
             let raw = args.tensor_split.clone().unwrap_or_else(|| vec![1.0, 1.0]);
             anyhow::ensure!(
@@ -702,8 +926,9 @@ async fn main() -> anyhow::Result<()> {
                 .into_iter()
                 .map(|fraction| fraction / total)
                 .collect::<Vec<_>>();
-            let tokenizer = ByteTokenizer;
-            let prompt_tokens = tokenizer.encode(&args.prompt);
+            let prompt_tokens = tokenizer
+                .encode_checked(&args.prompt)
+                .map_err(anyhow::Error::msg)?;
             let generated = TextGenerator::generate_tokens_row_parallel(
                 &model,
                 &fractions,
@@ -721,30 +946,42 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
 
-        // Probe for local GPU compute engine
-        let gpu_opt = match if args.main_gpu == 0 {
-            zigma_core::compute::WgpuEngine::new().await
+        // Probe for local GPU compute engine unless explicit CPU requested
+        let gpu_opt = if args.kernel_backend == "cpu" {
+            anyhow::ensure!(
+                !args.compare_kernels,
+                "--compare-kernels requires GPU execution (omit --kernel-backend cpu)"
+            );
+            println!("Execution Engine:       CPU SIMD + KV-Cache");
+            None
         } else {
-            zigma_core::compute::WgpuEngine::new_with_adapter_index(args.main_gpu).await
-        } {
-            Ok(mut engine) => {
-                engine.custom_kernels = args.kernel_backend == "custom";
-                engine.compare_kernels = args.compare_kernels;
-                println!(
-                    "Execution Engine:       Hardware GPU ({}, Backend: {}) + KV-Cache",
-                    engine.adapter_info.name, engine.adapter_info.backend
-                );
-                Some(engine)
-            }
-            Err(e) => {
-                if args.kernel_backend == "custom" {
-                    anyhow::bail!("Explicit custom inference requires a working GPU: {e}");
+            match if args.main_gpu == 0 {
+                zigma_core::compute::WgpuEngine::new().await
+            } else {
+                zigma_core::compute::WgpuEngine::new_with_adapter_index(args.main_gpu).await
+            } {
+                Ok(mut engine) => {
+                    engine.gemm_tile = args.kernel_tile;
+                    engine.compare_kernels = args.compare_kernels;
+                    println!(
+                        "Execution Engine:       Unified Custom WGSL ({}, Backend: {}, GEMM tile {}x{}) + KV-Cache",
+                        engine.adapter_info.name,
+                        engine.adapter_info.backend,
+                        engine.effective_gemm_tile(engine.gemm_tile),
+                        engine.effective_gemm_tile(engine.gemm_tile)
+                    );
+                    Some(engine)
                 }
-                println!(
-                    "Execution Engine:       CPU SIMD + KV-Cache (GPU fallback: {})",
-                    e
-                );
-                None
+                Err(e) => {
+                    if args.compare_kernels {
+                        anyhow::bail!("GPU parity verification requires a working GPU: {e}");
+                    }
+                    println!(
+                        "Execution Engine:       CPU SIMD + KV-Cache (GPU fallback: {})",
+                        e
+                    );
+                    None
+                }
             }
         };
 
@@ -760,167 +997,20 @@ async fn main() -> anyhow::Result<()> {
             top_p: args.top_p,
         };
 
-        let generated_text = if args.tokenizer == "bpe" || model.config.vocab_size == 50257 {
-            let bpe = BpeTokenizer::new_gpt2()?;
-            if let Some(ref gpu) = gpu_opt {
-                match generate_gpu_text(
-                    &generator,
-                    &args.prompt,
-                    &bpe,
-                    &gen_cfg,
-                    gpu,
-                    args.stream_generation,
-                )
-                .await
-                {
-                    Ok(t) => t,
-                    Err(e) => {
-                        if args.kernel_backend == "custom" {
-                            return Err(e.into());
-                        }
-                        eprintln!(
-                            "[GPU INFERENCE WARNING] GPU error: {}. Falling back to CPU KV-Cache.",
-                            e
-                        );
-                        generate_cpu_text(
-                            &generator,
-                            &args.prompt,
-                            &bpe,
-                            &gen_cfg,
-                            args.stream_generation,
-                        )
-                    }
-                }
-            } else {
-                generate_cpu_text(
-                    &generator,
-                    &args.prompt,
-                    &bpe,
-                    &gen_cfg,
-                    args.stream_generation,
-                )
-            }
-        } else if args.tokenizer == "char" {
-            let vocab_path = args
-                .vocab_file
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("data/shakespeare_vocab.json"));
-            if vocab_path.exists() {
-                let char_tok = CharTokenizer::from_file(&vocab_path)?;
-                if let Some(ref gpu) = gpu_opt {
-                    match generate_gpu_text(
-                        &generator,
-                        &args.prompt,
-                        &char_tok,
-                        &gen_cfg,
-                        gpu,
-                        args.stream_generation,
-                    )
-                    .await
-                    {
-                        Ok(t) => t,
-                        Err(e) => {
-                            if args.kernel_backend == "custom" {
-                                return Err(e.into());
-                            }
-                            eprintln!("[GPU INFERENCE WARNING] GPU error: {}. Falling back to CPU KV-Cache.", e);
-                            generate_cpu_text(
-                                &generator,
-                                &args.prompt,
-                                &char_tok,
-                                &gen_cfg,
-                                args.stream_generation,
-                            )
-                        }
-                    }
-                } else {
-                    generate_cpu_text(
-                        &generator,
-                        &args.prompt,
-                        &char_tok,
-                        &gen_cfg,
-                        args.stream_generation,
-                    )
-                }
-            } else {
-                let byte_tok = ByteTokenizer;
-                if let Some(ref gpu) = gpu_opt {
-                    match generate_gpu_text(
-                        &generator,
-                        &args.prompt,
-                        &byte_tok,
-                        &gen_cfg,
-                        gpu,
-                        args.stream_generation,
-                    )
-                    .await
-                    {
-                        Ok(t) => t,
-                        Err(e) => {
-                            if args.kernel_backend == "custom" {
-                                return Err(e.into());
-                            }
-                            eprintln!("[GPU INFERENCE WARNING] GPU error: {}. Falling back to CPU KV-Cache.", e);
-                            generate_cpu_text(
-                                &generator,
-                                &args.prompt,
-                                &byte_tok,
-                                &gen_cfg,
-                                args.stream_generation,
-                            )
-                        }
-                    }
-                } else {
-                    generate_cpu_text(
-                        &generator,
-                        &args.prompt,
-                        &byte_tok,
-                        &gen_cfg,
-                        args.stream_generation,
-                    )
-                }
-            }
-        } else {
-            let byte_tok = ByteTokenizer;
-            if let Some(ref gpu) = gpu_opt {
-                match generate_gpu_text(
-                    &generator,
-                    &args.prompt,
-                    &byte_tok,
-                    &gen_cfg,
-                    gpu,
-                    args.stream_generation,
-                )
-                .await
-                {
-                    Ok(t) => t,
-                    Err(e) => {
-                        if args.kernel_backend == "custom" {
-                            return Err(e.into());
-                        }
-                        eprintln!(
-                            "[GPU INFERENCE WARNING] GPU error: {}. Falling back to CPU KV-Cache.",
-                            e
-                        );
-                        generate_cpu_text(
-                            &generator,
-                            &args.prompt,
-                            &byte_tok,
-                            &gen_cfg,
-                            args.stream_generation,
-                        )
-                    }
-                }
-            } else {
-                generate_cpu_text(
-                    &generator,
-                    &args.prompt,
-                    &byte_tok,
-                    &gen_cfg,
-                    args.stream_generation,
-                )
-            }
-        };
+        let custom_req = args.compare_kernels;
+        let _ = tokenizer
+            .encode_checked(&args.prompt)
+            .map_err(anyhow::Error::msg)?;
+        let generated_text = run_generation_with_fallback(
+            &generator,
+            &args.prompt,
+            tokenizer.as_ref(),
+            &gen_cfg,
+            gpu_opt.as_ref(),
+            custom_req,
+            args.stream_generation,
+        )
+        .await?;
         println!("\nGenerated Output:\n{}", generated_text);
         println!(
             "================================================================================"
@@ -930,6 +1020,10 @@ async fn main() -> anyhow::Result<()> {
 
     if args.cubecl_probe {
         use zigma_core::compute::cubecl::{portable_kernels, wgsl};
+        println!(
+            "{}",
+            zigma_core::compute::zig_kernels::benchmark_zig_vs_scalar()
+        );
         let gpu = if args.main_gpu == 0 {
             zigma_core::compute::WgpuEngine::new().await?
         } else {
@@ -946,6 +1040,11 @@ async fn main() -> anyhow::Result<()> {
         let result = portable_kernels::fma(&gpu, &x, &a, &b).await?;
         ensure_close(
             &result,
+            &x.iter().map(|&v| v * 0.5 - 0.25).collect::<Vec<_>>(),
+        )?;
+        let vec4_result = portable_kernels::fma_vec4(&gpu, &x, &a, &b).await?;
+        ensure_close(
+            &vec4_result,
             &x.iter().map(|&v| v * 0.5 - 0.25).collect::<Vec<_>>(),
         )?;
         let left: Vec<_> = (0..15).map(|i| i as f32 / 7.0).collect();
@@ -1076,18 +1175,28 @@ async fn main() -> anyhow::Result<()> {
             "================================================================================"
         );
 
+        anyhow::ensure!(
+            args.grad_clip.is_finite() && args.grad_clip >= 0.0,
+            "--grad-clip must be finite and non-negative"
+        );
+        anyhow::ensure!(
+            args.loss_spike_multiplier.is_finite() && args.loss_spike_multiplier >= 0.0,
+            "--loss-spike-multiplier must be finite and non-negative"
+        );
+        let tokenizer_sha256 = args
+            .effective_tokenizer_path()
+            .map(|path| {
+                std::fs::read(path)
+                    .map(|bytes| format!("sha256:{:x}", Sha256::digest(bytes)))
+                    .map_err(|e| {
+                        anyhow::anyhow!("Failed to read tokenizer {}: {e}", path.display())
+                    })
+            })
+            .transpose()?;
         let ckpt_dir = args
             .checkpoint_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from("./checkpoints"));
-        let train_cfg = TrainerConfig {
-            backend: args.training_backend.clone(),
-            max_steps: args.steps,
-            checkpoint_interval_steps: args.checkpoint_interval,
-            seq_len: args.seq_len,
-            gradient_accumulation_steps: args.micro_batches,
-            ..Default::default()
-        };
         anyhow::ensure!(
             args.resume.is_none() || args.lora_patches.is_none(),
             "--lora-patches cannot be combined with exact --resume; use --warm-start"
@@ -1098,9 +1207,14 @@ async fn main() -> anyhow::Result<()> {
             .map(load_lora_patches)
             .transpose()?;
 
+        let mut loaded_resume = args
+            .resume
+            .as_ref()
+            .map(CheckpointManager::load)
+            .transpose()?;
+
         if args.data.is_none() {
-            if let Some(resume_path) = args.resume.as_ref() {
-                let checkpoint = CheckpointManager::load(resume_path)?;
+            if let Some(ref checkpoint) = loaded_resume {
                 if let Some(dataset_path) = checkpoint.resume.dataset_path.as_deref() {
                     let path = PathBuf::from(dataset_path);
                     anyhow::ensure!(
@@ -1114,27 +1228,377 @@ async fn main() -> anyhow::Result<()> {
             }
         }
 
-        // Determine vocabulary size
-        let vocab_size = if let Some(ref path) = args.resume {
-            let snapshot = CheckpointManager::load(path)?;
+        if let Some(ref snapshot) = loaded_resume {
+            if cli_provided("d_model") {
+                if let Some(d) = args.d_model {
+                    anyhow::ensure!(
+                        d == snapshot.config.d_model,
+                        "--d-model ({d}) conflicts with checkpoint d_model ({}); use --warm-start to change model architecture",
+                        snapshot.config.d_model
+                    );
+                }
+            }
+            if cli_provided("num_layers") {
+                if let Some(l) = args.num_layers {
+                    anyhow::ensure!(
+                        l == snapshot.config.num_layers,
+                        "--num-layers ({l}) conflicts with checkpoint num_layers ({}); use --warm-start to change model architecture",
+                        snapshot.config.num_layers
+                    );
+                }
+            }
+            if cli_provided("num_heads") {
+                if let Some(h) = args.num_heads {
+                    anyhow::ensure!(
+                        h == snapshot.config.num_heads,
+                        "--num-heads ({h}) conflicts with checkpoint num_heads ({}); use --warm-start to change model architecture",
+                        snapshot.config.num_heads
+                    );
+                }
+            }
+            if cli_provided("d_ff") {
+                if let Some(ff) = args.d_ff {
+                    anyhow::ensure!(
+                        ff == snapshot.config.d_ff,
+                        "--d-ff ({ff}) conflicts with checkpoint d_ff ({}); use --warm-start to change model architecture",
+                        snapshot.config.d_ff
+                    );
+                }
+            }
+            if cli_provided("vocab_size") {
+                if let Some(v) = args.vocab_size {
+                    anyhow::ensure!(
+                        v == snapshot.config.vocab_size,
+                        "--vocab-size ({v}) conflicts with checkpoint vocab_size ({}); use --warm-start to change vocabulary",
+                        snapshot.config.vocab_size
+                    );
+                }
+            }
+            if cli_provided("stage_split_layer") {
+                if let (Some(split), Some(worker)) =
+                    (args.stage_split_layer, snapshot.resume.worker.as_ref())
+                {
+                    anyhow::ensure!(
+                        split == worker.start_layer,
+                        "--stage-split-layer ({split}) conflicts with checkpoint worker split ({}); use --warm-start to change pipeline split",
+                        worker.start_layer
+                    );
+                }
+            }
+            if cli_provided("model_size") {
+                let preset_cfg = match args.model_size.to_lowercase().as_str() {
+                    "50m" => TransformerConfig::config_50m(snapshot.config.vocab_size),
+                    "15m" => TransformerConfig::config_15m_char(snapshot.config.vocab_size),
+                    "15m-bpe" => TransformerConfig::config_15m_bpe(),
+                    "default" => TransformerConfig {
+                        vocab_size: snapshot.config.vocab_size,
+                        ..Default::default()
+                    },
+                    _ => {
+                        let mut cfg = TransformerConfig::micro_config();
+                        cfg.vocab_size = snapshot.config.vocab_size;
+                        cfg
+                    }
+                };
+                anyhow::ensure!(
+                    preset_cfg.d_model == snapshot.config.d_model
+                        && preset_cfg.num_layers == snapshot.config.num_layers
+                        && preset_cfg.num_heads == snapshot.config.num_heads
+                        && preset_cfg.d_ff == snapshot.config.d_ff
+                        && preset_cfg.vocab_size == snapshot.config.vocab_size,
+                    "--model-size '{}' conflicts with checkpoint architecture; use --warm-start to change model architecture",
+                    args.model_size
+                );
+            }
+        }
+
+        let is_text_path =
+            |p: &std::path::Path| p.extension().and_then(|e| e.to_str()) != Some("bin");
+        let data_bin_meta = match args.data.as_deref() {
+            Some(path) if !is_text_path(path) => {
+                BinaryDatasetMeta::load_for(path).map_err(anyhow::Error::msg)?
+            }
+            _ => None,
+        };
+        let val_bin_meta = match args.val_data.as_deref() {
+            Some(path) if !is_text_path(path) => {
+                BinaryDatasetMeta::load_for(path).map_err(anyhow::Error::msg)?
+            }
+            _ => None,
+        };
+        if let (Some(train_meta), Some(val_meta)) = (data_bin_meta.as_ref(), val_bin_meta.as_ref())
+        {
             anyhow::ensure!(
-                args.vocab_size
-                    .is_none_or(|v| v == snapshot.config.vocab_size),
-                "Resume vocabulary differs from checkpoint"
+                train_meta.tokenizer_id == val_meta.tokenizer_id
+                    && train_meta.vocab_size == val_meta.vocab_size,
+                "Training dataset tokenizer ('{}', vocab={}) does not match validation dataset tokenizer ('{}', vocab={})",
+                train_meta.tokenizer_id,
+                train_meta.vocab_size,
+                val_meta.tokenizer_id,
+                val_meta.vocab_size
             );
+        }
+        let active_bin_meta = data_bin_meta.as_ref().or(val_bin_meta.as_ref());
+
+        let needs_text_tokenizer = args.data.as_deref().is_some_and(is_text_path)
+            || args.val_data.as_deref().is_some_and(is_text_path);
+        let explicit_tok_choice = cli_provided("tokenizer")
+            || args.effective_tokenizer_path().is_some()
+            || args.model_size == "15m-bpe";
+
+        let saved_trainer_ref = loaded_resume
+            .as_ref()
+            .and_then(|s| s.resume.trainer.as_ref());
+        let saved_tok_id = saved_trainer_ref.and_then(|t| t.tokenizer_id.as_deref());
+        let should_resolve_tokenizer = needs_text_tokenizer
+            || explicit_tok_choice
+            || saved_trainer_ref
+                .is_some_and(|t| t.tokenizer_id.is_some() || t.tokenizer_sha256.is_some())
+            || loaded_resume.as_ref().is_some_and(|s| {
+                s.config.vocab_size == 50257
+                    && args.effective_tokenizer_path().is_none()
+                    && !cli_provided("tokenizer")
+            });
+
+        let resolved_tokenizer = if should_resolve_tokenizer {
+            let inferred_strategy = if let Some(ref snapshot) = loaded_resume {
+                if !cli_provided("tokenizer") && args.effective_tokenizer_path().is_none() {
+                    if let Some(id) = saved_tok_id {
+                        if id.starts_with("hf:") {
+                            anyhow::bail!(
+                                "Checkpoint requires tokenizer '{id}'; pass matching --tokenizer-path / --vocab-file"
+                            );
+                        } else if id.starts_with("char:") {
+                            "char"
+                        } else if id.starts_with("gpt2-bpe:") {
+                            "bpe"
+                        } else if id.starts_with("byte:") {
+                            "byte"
+                        } else {
+                            args.tokenizer.as_str()
+                        }
+                    } else if saved_trainer_ref.is_none_or(|t| t.tokenizer_sha256.is_none())
+                        && snapshot.config.vocab_size == 50257
+                    {
+                        "bpe"
+                    } else {
+                        args.tokenizer.as_str()
+                    }
+                } else {
+                    args.tokenizer.as_str()
+                }
+            } else if !cli_provided("tokenizer")
+                && args.effective_tokenizer_path().is_none()
+                && args.model_size == "15m-bpe"
+            {
+                "bpe"
+            } else {
+                args.tokenizer.as_str()
+            };
+            Some(
+                resolve_training_tokenizer(
+                    inferred_strategy,
+                    args.effective_tokenizer_path(),
+                    cli_provided("tokenizer"),
+                )
+                .map_err(anyhow::Error::msg)?,
+            )
+        } else {
+            None
+        };
+
+        let defaults = TrainerConfig::default();
+        let saved_trainer = loaded_resume
+            .as_ref()
+            .and_then(|s| s.resume.trainer.as_ref());
+        let effective_backend = if loaded_resume.is_some() && !cli_provided("training_backend") {
+            saved_trainer
+                .map(|t| t.backend.clone())
+                .unwrap_or_else(|| args.training_backend.clone())
+        } else {
+            args.training_backend.clone()
+        };
+        let effective_seq_len = if loaded_resume.is_some() && !cli_provided("seq_len") {
+            saved_trainer.map(|t| t.seq_len).unwrap_or(args.seq_len)
+        } else {
+            args.seq_len
+        };
+        let effective_batch_size = if args.arch_worker.is_some() {
+            1
+        } else if loaded_resume.is_some() && !cli_provided("batch_size") {
+            saved_trainer
+                .map(|t| t.batch_size.max(1))
+                .unwrap_or_else(|| args.batch_size.max(1))
+        } else {
+            args.batch_size.max(1)
+        };
+        let effective_micro_batches = if loaded_resume.is_some() && !cli_provided("micro_batches") {
+            saved_trainer
+                .map(|t| t.gradient_accumulation_steps.max(1))
+                .unwrap_or_else(|| args.micro_batches.max(1))
+        } else {
+            args.micro_batches.max(1)
+        };
+        let effective_grad_clip = if loaded_resume.is_some() && !cli_provided("grad_clip") {
+            saved_trainer
+                .map(|t| t.grad_clip_norm)
+                .unwrap_or(args.grad_clip)
+        } else {
+            args.grad_clip
+        };
+        let effective_steps = if loaded_resume.is_some() && !cli_provided("steps") {
+            saved_trainer
+                .map(|t| t.max_steps)
+                .filter(|&s| s > 0)
+                .unwrap_or(args.steps)
+        } else {
+            args.steps
+        };
+        let effective_checkpoint_interval =
+            if loaded_resume.is_some() && !cli_provided("checkpoint_interval") {
+                saved_trainer
+                    .map(|t| t.checkpoint_interval_steps.max(1))
+                    .unwrap_or(args.checkpoint_interval)
+            } else {
+                args.checkpoint_interval
+            };
+        let effective_keep_checkpoints =
+            if loaded_resume.is_some() && !cli_provided("keep_checkpoints") {
+                saved_trainer
+                    .map(|t| t.keep_checkpoints)
+                    .unwrap_or(args.keep_checkpoints)
+            } else {
+                args.keep_checkpoints
+            };
+        let effective_loss_spike_multiplier =
+            if loaded_resume.is_some() && !cli_provided("loss_spike_multiplier") {
+                saved_trainer
+                    .map(|t| t.loss_spike_multiplier)
+                    .unwrap_or(args.loss_spike_multiplier)
+            } else {
+                args.loss_spike_multiplier
+            };
+        let effective_auto_snapshot = if args.no_auto_snapshot_on_failure {
+            false
+        } else if loaded_resume.is_some() {
+            saved_trainer
+                .map(|t| t.auto_snapshot_on_failure)
+                .unwrap_or(true)
+        } else {
+            true
+        };
+
+        let train_cfg = TrainerConfig {
+            backend: effective_backend,
+            learning_rate: saved_trainer
+                .map(|t| t.learning_rate)
+                .unwrap_or(defaults.learning_rate),
+            weight_decay: saved_trainer
+                .map(|t| t.weight_decay)
+                .unwrap_or(defaults.weight_decay),
+            beta1: saved_trainer.map(|t| t.beta1).unwrap_or(defaults.beta1),
+            beta2: saved_trainer.map(|t| t.beta2).unwrap_or(defaults.beta2),
+            eps: saved_trainer.map(|t| t.eps).unwrap_or(defaults.eps),
+            max_steps: effective_steps,
+            checkpoint_interval_steps: effective_checkpoint_interval,
+            seq_len: effective_seq_len,
+            gradient_accumulation_steps: effective_micro_batches,
+            batch_size: effective_batch_size,
+            grad_clip_norm: effective_grad_clip,
+            keep_checkpoints: effective_keep_checkpoints,
+            tokenizer_sha256,
+            tokenizer_id: resolved_tokenizer
+                .as_ref()
+                .map(|t| t.identity())
+                .or_else(|| active_bin_meta.map(|m| m.tokenizer_id.clone())),
+            auto_snapshot_on_failure: effective_auto_snapshot,
+            loss_spike_multiplier: effective_loss_spike_multiplier,
+        };
+
+        // Determine vocabulary size
+        let vocab_size = if let Some(ref snapshot) = loaded_resume {
+            if let Some(ref tok) = resolved_tokenizer {
+                anyhow::ensure!(
+                    tok.vocab_size() <= snapshot.config.vocab_size,
+                    "Selected tokenizer '{}' (vocab_size={}) exceeds checkpoint vocab_size ({})",
+                    tok.identity(),
+                    tok.vocab_size(),
+                    snapshot.config.vocab_size
+                );
+            }
+            if let Some(meta) = active_bin_meta {
+                anyhow::ensure!(
+                    meta.vocab_size <= snapshot.config.vocab_size,
+                    "Binary dataset tokenizer '{}' (vocab_size={}) exceeds checkpoint vocab_size ({})",
+                    meta.tokenizer_id,
+                    meta.vocab_size,
+                    snapshot.config.vocab_size
+                );
+                if let Some(saved_id) = saved_tok_id {
+                    anyhow::ensure!(
+                        saved_id == meta.tokenizer_id,
+                        "Binary dataset tokenizer '{}' conflicts with checkpoint tokenizer '{}'",
+                        meta.tokenizer_id,
+                        saved_id
+                    );
+                }
+            }
             snapshot.config.vocab_size
+        } else if let Some(meta) = active_bin_meta {
+            if let Some(ref tok) = resolved_tokenizer {
+                anyhow::ensure!(
+                    tok.identity() == meta.tokenizer_id,
+                    "Selected tokenizer '{}' conflicts with binary dataset metadata '{}' (vocab_size={})",
+                    tok.identity(),
+                    meta.tokenizer_id,
+                    meta.vocab_size
+                );
+            }
+            if let Some(explicit) = args.vocab_size {
+                anyhow::ensure!(
+                    explicit >= meta.vocab_size,
+                    "--vocab-size ({explicit}) is smaller than binary dataset metadata '{}' vocabulary ({})",
+                    meta.tokenizer_id,
+                    meta.vocab_size
+                );
+                if explicit > meta.vocab_size && meta.tokenizer_kind != "byte" {
+                    eprintln!(
+                        "Note: using binary dataset metadata vocabulary ({}) instead of --vocab-size ({explicit}).",
+                        meta.vocab_size
+                    );
+                    meta.vocab_size
+                } else {
+                    explicit
+                }
+            } else {
+                meta.vocab_size
+            }
+        } else if let Some(ref tok) = resolved_tokenizer {
+            if let Some(explicit) = args.vocab_size {
+                anyhow::ensure!(
+                    explicit >= tok.vocab_size(),
+                    "--vocab-size ({explicit}) is smaller than tokenizer '{}' vocabulary ({})",
+                    tok.identity(),
+                    tok.vocab_size()
+                );
+                if explicit > tok.vocab_size() && tok.kind() != "byte" {
+                    eprintln!(
+                        "Note: using tokenizer vocabulary ({}) instead of --vocab-size ({explicit}).",
+                        tok.vocab_size()
+                    );
+                    tok.vocab_size()
+                } else {
+                    explicit
+                }
+            } else {
+                tok.vocab_size()
+            }
         } else if let Some(v) = args.vocab_size {
             v
-        } else if args.tokenizer == "bpe" || args.model_size == "15m-bpe" {
-            50257
-        } else if let Some(ref vf) = args.vocab_file {
-            if let Ok(tok) = CharTokenizer::from_file(vf) {
-                tok.vocab_size()
-            } else {
-                256
-            }
-        } else if args.data.is_some() {
-            256
+        } else if args.data.is_some() || args.val_data.is_some() {
+            anyhow::bail!(
+                "Binary dataset lacks metadata sidecar (.bin.meta.json); pass --vocab-size N (or --tokenizer / --tokenizer-path) explicitly instead of guessing vocab_size=256"
+            );
         } else {
             1000
         };
@@ -1144,36 +1608,23 @@ async fn main() -> anyhow::Result<()> {
             let file_size_bytes = metadata.len();
             let file_size_mb = (file_size_bytes as f64) / 1_000_000.0;
             let file_size_mib = (file_size_bytes as f64) / (1024.0 * 1024.0);
-            let is_binary = data_path.extension().and_then(|e| e.to_str()) == Some("bin");
-            if is_binary {
-                println!(
-                    "Dataset Source:         BinaryTokenStream ({})",
-                    data_path.display()
-                );
-                println!(
-                    "Dataset Size:           {} bytes ({:.2} MB / {:.2} MiB)",
-                    file_size_bytes, file_size_mb, file_size_mib
-                );
-                println!(
-                    "Tokenization Scheme:    Pre-tokenized binary (vocab_size: {})",
-                    vocab_size
-                );
-                Box::new(BinaryTokenStream::open(data_path, vocab_size)?)
-            } else {
-                println!(
-                    "Dataset Source:         FileTokenStream ({})",
-                    data_path.display()
-                );
-                println!(
-                    "Dataset Size:           {} bytes ({:.2} MB / {:.2} MiB)",
-                    file_size_bytes, file_size_mb, file_size_mib
-                );
-                println!(
-                    "Tokenization Scheme:    Byte-level streaming (vocab_size: {})",
-                    vocab_size
-                );
-                Box::new(FileTokenStream::open(data_path, vocab_size)?)
+            let (source_label, mut scheme_label, stream) =
+                open_token_stream(data_path, resolved_tokenizer.as_ref(), vocab_size)?;
+            if let Some(ref meta) = data_bin_meta {
+                if resolved_tokenizer.is_none() {
+                    scheme_label = format!("Pre-tokenized binary [{}]", meta.tokenizer_id);
+                }
             }
+            println!(
+                "Dataset Source:         {source_label} ({})",
+                data_path.display()
+            );
+            println!(
+                "Dataset Size:           {} bytes ({:.2} MB / {:.2} MiB)",
+                file_size_bytes, file_size_mb, file_size_mib
+            );
+            println!("Tokenization Scheme:    {scheme_label} (vocab_size: {vocab_size})");
+            stream
         } else {
             println!(
                 "Dataset Source:         SyntheticTokenDataset (in-memory deterministic sequence)"
@@ -1192,19 +1643,55 @@ async fn main() -> anyhow::Result<()> {
         anyhow::ensure!(args.eval_steps > 0, "--eval-steps must be positive");
         let mut validation: Option<Box<dyn TokenStream>> =
             if let Some(val_path) = args.val_data.as_ref() {
-                let is_binary = val_path.extension().and_then(|e| e.to_str()) == Some("bin");
-                Some(if is_binary {
-                    Box::new(BinaryTokenStream::open(val_path, vocab_size)?) as Box<dyn TokenStream>
-                } else {
-                    Box::new(FileTokenStream::open(val_path, vocab_size)?) as Box<dyn TokenStream>
-                })
+                let (_, _, stream) =
+                    open_token_stream(val_path, resolved_tokenizer.as_ref(), vocab_size)?;
+                Some(stream)
             } else {
                 None
             };
 
-        let mut trainer = if let Some(ref resume_path) = args.resume {
-            println!("Resuming from checkpoint: {}", resume_path.display());
-            Trainer::resume_from(resume_path, train_cfg, &ckpt_dir)?
+        let mut trainer = if let Some(ckpt) = loaded_resume.take() {
+            println!(
+                "Resuming from checkpoint: {}",
+                args.resume
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            );
+            let policy = if args.allow_resume_overrides {
+                ResumeOverridePolicy::allow_all_safe()
+            } else {
+                ResumeOverridePolicy::exact()
+            };
+            let (restored, report) =
+                Trainer::resume_from_loaded_with_policy(ckpt, train_cfg, &ckpt_dir, policy)?;
+            println!(
+                "[ZIGMA RESUME] Restored step={} cursor={} | backend={} seq_len={} batch_size={} micro_batches={} grad_clip={} max_steps={}",
+                report.checkpoint_step,
+                report.dataset_cursor,
+                report.effective_config.backend,
+                report.effective_config.seq_len,
+                report.effective_config.batch_size,
+                report.effective_config.gradient_accumulation_steps,
+                report.effective_config.grad_clip_norm,
+                report.effective_config.max_steps
+            );
+            if !report.preserved_fields.is_empty() {
+                println!(
+                    "[ZIGMA RESUME] Preserved checkpoint fields: {}",
+                    report.preserved_fields.join(", ")
+                );
+            }
+            if !report.applied_overrides.is_empty() {
+                let summary = report
+                    .applied_overrides
+                    .iter()
+                    .map(|rec| format!("{}: {} -> {}", rec.field, rec.saved, rec.effective))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("[ZIGMA RESUME] Applied overrides: {summary}");
+            }
+            restored
         } else {
             let mut model_cfg = match args.model_size.to_lowercase().as_str() {
                 "50m" => TransformerConfig::config_50m(vocab_size),
@@ -1234,7 +1721,7 @@ async fn main() -> anyhow::Result<()> {
             if let Some(ff) = args.d_ff {
                 model_cfg.d_ff = ff;
             }
-            model_cfg.max_seq_len = args.seq_len;
+            model_cfg.max_seq_len = train_cfg.seq_len;
 
             println!(
                 "Initializing Transformer from scratch ({} parameters, {} layers, d_model {})...",
@@ -1246,8 +1733,17 @@ async fn main() -> anyhow::Result<()> {
             let mut model = TransformerLm::new_seeded(model_cfg, args.seed);
             if let Some(ref path) = args.warm_start {
                 let mut snapshot = CheckpointManager::load(path)?;
+                if let Some(ref tok) = resolved_tokenizer {
+                    anyhow::ensure!(
+                        tok.vocab_size() <= snapshot.config.vocab_size,
+                        "Selected tokenizer '{}' (vocab_size={}) exceeds warm-start checkpoint vocab_size ({})",
+                        tok.identity(),
+                        tok.vocab_size(),
+                        snapshot.config.vocab_size
+                    );
+                }
                 // RoPE has no learned position table to resize when extending context.
-                snapshot.config.max_seq_len = snapshot.config.max_seq_len.max(args.seq_len);
+                snapshot.config.max_seq_len = snapshot.config.max_seq_len.max(train_cfg.seq_len);
                 snapshot.config.validate().map_err(anyhow::Error::msg)?;
                 model = TransformerLm::new_seeded(snapshot.config, args.seed);
                 model.load_weights(&snapshot.weights);
@@ -1284,12 +1780,24 @@ async fn main() -> anyhow::Result<()> {
             }
         });
 
-        let tokens_per_step = args
+        let tokens_per_step = trainer
+            .config
             .batch_size
-            .saturating_mul(args.micro_batches)
+            .max(1)
+            .saturating_mul(trainer.config.gradient_accumulation_steps.max(1))
             .saturating_mul(trainer.config.seq_len) as u64;
-        let mut telemetry_sink =
-            CliTelemetrySink::start(&args, &ckpt_dir, trainer.config.max_steps, tokens_per_step);
+        if args.arch_worker.is_some() && args.batch_size > 1 {
+            println!(
+                "[ZIGMA NOTE] Distributed pipeline processes 1 sequence per micro-batch RPC; use --micro-batches for gradient accumulation."
+            );
+        }
+        let mut telemetry_sink = CliTelemetrySink::start(
+            &args,
+            &trainer.config.backend,
+            &ckpt_dir,
+            trainer.config.max_steps,
+            tokens_per_step,
+        );
 
         if let Some(ref arch_addr) = args.arch_worker {
             anyhow::ensure!(
@@ -1400,7 +1908,13 @@ async fn main() -> anyhow::Result<()> {
                 anyhow::bail!("Dataset differs from checkpoint");
             }
             trainer.dataset_identity = Some(identity);
+            if trainer.dataset_path.is_none() {
+                trainer.dataset_path = dataset.source_path().map(|p| p.display().to_string());
+            }
             let mut last_loss = trainer.last_loss;
+            let mut last_saved: Option<(usize, PathBuf)> = None;
+            let mut loss_history: VecDeque<f64> = VecDeque::with_capacity(20);
+            let dist_keep_checkpoints = trainer.config.keep_checkpoints;
             // Seek dataset if resuming
             if trainer.initial_dataset_cursor > 0 && dataset.cursor() == 0 {
                 dataset.seek(trainer.initial_dataset_cursor)?;
@@ -1408,13 +1922,14 @@ async fn main() -> anyhow::Result<()> {
 
             while trainer.step < trainer.config.max_steps {
                 let step_started = std::time::Instant::now();
+                let step_start_cursor = dataset.cursor();
                 if trainer.pause_flag.load(std::sync::atomic::Ordering::SeqCst) {
                     let ckpt_path = save_distributed(
                         &mut trainer,
                         &mut client,
-                        dataset.cursor(),
+                        step_start_cursor,
                         last_loss,
-                        args.keep_checkpoints,
+                        dist_keep_checkpoints,
                     )
                     .await?;
                     telemetry_sink.finish("Paused", "paused", trainer.step);
@@ -1443,149 +1958,421 @@ async fn main() -> anyhow::Result<()> {
                 // of queuing every forward and creating a full pipeline bubble.
                 let mut pending_micro_batches = std::collections::VecDeque::with_capacity(2);
                 let mut rpc_elapsed_ms = 0.0f64;
-                let mut boundary_bytes = 0usize;
+                let mut send_boundary_bytes = 0usize;
+                let mut recv_boundary_bytes = 0usize;
                 let hidden_dim = trainer.model.config.d_model;
-                for _ in 0..micro_batches {
-                    let (inputs, targets) = match dataset.next_batch(trainer.config.seq_len) {
-                        Some(b) => b,
-                        None => anyhow::bail!("Dataset exhausted or shorter than a sequence"),
-                    };
-                    zigma_core::training::autodiff::validate_batch(
+                let device = if trainer.config.backend == "wgpu" {
+                    zigma_core::burn::tensor::Device::wgpu(Default::default())
+                } else {
+                    zigma_core::burn::tensor::Device::flex()
+                };
+                let mut weights = trainer.model.export_weights();
+                let mut tripped_guard: Option<(FailureKind, String)> = None;
+                let mut loop_error: Option<anyhow::Error> = None;
+                {
+                    let graph = zigma_core::training::autodiff::DifferentiableModel::new_for_stage(
                         &trainer.model.config,
-                        &inputs,
-                        &targets,
-                    )
-                    .map_err(anyhow::Error::msg)?;
-                    let device = if trainer.config.backend == "wgpu" {
-                        zigma_core::burn::tensor::Device::wgpu(Default::default())
-                    } else {
-                        zigma_core::burn::tensor::Device::flex()
-                    };
-                    let graph = zigma_core::training::autodiff::DifferentiableModel::new(
-                        &trainer.model.config,
-                        &trainer.model.export_weights(),
+                        &weights,
                         device,
+                        0..dist_spec.stage_split_layer,
+                        true,
+                        false,
                     )
                     .map_err(anyhow::Error::msg)?;
-                    let hidden =
-                        graph.layers(graph.embeddings(&inputs), 0, dist_spec.stage_split_layer);
-                    let boundary = zigma_core::training::autodiff::values(hidden.clone())
-                        .map_err(anyhow::Error::msg)?;
-                    boundary_bytes =
-                        boundary_bytes.saturating_add(boundary.len() * std::mem::size_of::<f32>());
-                    // Send forward boundary activations without committing the
-                    // worker update. Cloned tonic channels let the next
-                    // coordinator forward pass overlap this RPC's transport
-                    // and worker execution.
-                    let mut rpc_client = client.clone();
-                    let rpc_step = trainer.step as u64;
-                    let input_len = inputs.len();
-                    let rpc_started = std::time::Instant::now();
-                    let rpc_handle = tokio::spawn(async move {
-                        rpc_client
-                            .step_pipeline(
-                                "zigma-training-session",
-                                rpc_step,
-                                input_len,
-                                hidden_dim,
-                                boundary,
-                                targets,
-                                false,
-                            )
-                            .await
-                    });
-                    pending_micro_batches.push_back((
-                        graph,
-                        hidden,
-                        input_len,
-                        rpc_started,
-                        rpc_handle,
-                    ));
-                    if pending_micro_batches.len() < 2 {
-                        continue;
+                    let current_step_idx = trainer.step;
+                    let mut consume_rpc =
+                        |hidden: zigma_core::burn::tensor::Tensor<2>,
+                         input_len: usize,
+                         rpc_res: Result<(f32, Vec<f32>, f64), DistributedError>|
+                         -> anyhow::Result<Option<(FailureKind, String)>> {
+                            match rpc_res {
+                                Ok((loss, grad_activations, elapsed_ms)) => {
+                                    rpc_elapsed_ms += elapsed_ms;
+                                    recv_boundary_bytes = recv_boundary_bytes.saturating_add(
+                                        grad_activations.len() * std::mem::size_of::<f32>(),
+                                    );
+                                    if grad_activations.len() != input_len * hidden_dim {
+                                        anyhow::bail!(
+                                        "Invalid worker response; restore the last complete checkpoint"
+                                    );
+                                    }
+                                    if !loss.is_finite() {
+                                        return Ok(Some((
+                                        FailureKind::NonFiniteLoss,
+                                        format!(
+                                            "Runtime guard tripped at step {}: worker returned non-finite loss ({loss})",
+                                            current_step_idx + 1
+                                        ),
+                                    )));
+                                    }
+                                    if !zigma_core::compute::zig_kernels::check_finite_f32(
+                                        &grad_activations,
+                                    ) {
+                                        return Ok(Some((
+                                        FailureKind::NonFiniteGradient,
+                                        format!(
+                                            "Runtime guard tripped at step {}: worker returned non-finite boundary gradient",
+                                            current_step_idx + 1
+                                        ),
+                                    )));
+                                    }
+                                    accumulated_loss += loss;
+                                    let upstream =
+                                        graph.tensor(&grad_activations, input_len, hidden_dim);
+                                    let gradients = graph
+                                        .gradients((hidden * upstream).sum())
+                                        .map_err(anyhow::Error::msg)?;
+                                    for (name, gradient) in gradients {
+                                        let entry = accumulated_gradients
+                                            .entry(name)
+                                            .or_insert_with(|| vec![0.0; gradient.len()]);
+                                        for (sum, value) in entry.iter_mut().zip(gradient) {
+                                            *sum += value;
+                                        }
+                                    }
+                                    Ok(None)
+                                }
+                                Err(DistributedError::NonFinite(msg)) => Ok(Some((
+                                    FailureKind::NonFiniteGradient,
+                                    format!(
+                                        "Runtime guard tripped at step {}: {msg}",
+                                        current_step_idx + 1
+                                    ),
+                                ))),
+                                Err(DistributedError::Status(status))
+                                    if status.message().starts_with("NON_FINITE:") =>
+                                {
+                                    let detail =
+                                        status.message().trim_start_matches("NON_FINITE:").trim();
+                                    Ok(Some((
+                                        FailureKind::NonFiniteGradient,
+                                        format!(
+                                            "Runtime guard tripped at step {}: {detail}",
+                                            current_step_idx + 1
+                                        ),
+                                    )))
+                                }
+                                Err(err) => Err(anyhow::Error::from(err)),
+                            }
+                        };
+
+                    for _ in 0..micro_batches {
+                        let (inputs, targets) = match dataset.next_batch(trainer.config.seq_len) {
+                            Ok(batch) => batch,
+                            Err(err) => {
+                                loop_error = Some(anyhow::Error::from(err));
+                                break;
+                            }
+                        };
+                        if let Err(err) =
+                            autodiff::validate_batch(&trainer.model.config, &inputs, &targets)
+                        {
+                            loop_error = Some(anyhow::Error::msg(err));
+                            break;
+                        }
+                        let hidden =
+                            graph.layers(graph.embeddings(&inputs), 0, dist_spec.stage_split_layer);
+                        let boundary = match autodiff::values(hidden.clone()) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                loop_error = Some(anyhow::Error::msg(err));
+                                break;
+                            }
+                        };
+                        send_boundary_bytes = send_boundary_bytes
+                            .saturating_add(boundary.len() * std::mem::size_of::<f32>());
+                        // Send forward boundary activations without committing the
+                        // worker update. Cloned tonic channels let the next
+                        // coordinator forward pass overlap this RPC's transport
+                        // and worker execution, while timing inside the spawned
+                        // task isolates RPC + worker latency from window overlap.
+                        let mut rpc_client = client.clone();
+                        let rpc_step = current_step_idx as u64;
+                        let input_len = inputs.len();
+                        let rpc_handle = tokio::spawn(async move {
+                            let rpc_started = std::time::Instant::now();
+                            let result = rpc_client
+                                .step_pipeline(
+                                    "zigma-training-session",
+                                    rpc_step,
+                                    input_len,
+                                    hidden_dim,
+                                    boundary,
+                                    targets,
+                                    false,
+                                )
+                                .await;
+                            let elapsed_ms = rpc_started.elapsed().as_secs_f64() * 1000.0;
+                            result.map(|(loss, grad_activations)| {
+                                (loss, grad_activations, elapsed_ms)
+                            })
+                        });
+                        pending_micro_batches.push_back((hidden, input_len, rpc_handle));
+                        if pending_micro_batches.len() < 2 {
+                            continue;
+                        }
+
+                        if let Some((hidden, input_len, rpc_handle)) =
+                            pending_micro_batches.pop_front()
+                        {
+                            match rpc_handle.await {
+                                Ok(res) => match consume_rpc(hidden, input_len, res) {
+                                    Ok(Some(trip)) => {
+                                        tripped_guard = Some(trip);
+                                        break;
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        loop_error = Some(err);
+                                        break;
+                                    }
+                                },
+                                Err(err) => {
+                                    loop_error =
+                                        Some(anyhow::anyhow!("worker RPC task failed: {err}"));
+                                    break;
+                                }
+                            }
+                        }
                     }
 
-                    let (graph, hidden, input_len, rpc_started, rpc_handle) = pending_micro_batches
-                        .pop_front()
-                        .expect("pipeline window contains a micro-batch");
-                    let (loss, grad_activations) = rpc_handle
-                        .await
-                        .map_err(|error| anyhow::anyhow!("worker RPC task failed: {error}"))??;
-                    rpc_elapsed_ms += rpc_started.elapsed().as_secs_f64() * 1000.0;
-                    accumulated_loss += loss;
-                    if grad_activations.len() != input_len * trainer.model.config.d_model
-                        || !loss.is_finite()
-                        || grad_activations.iter().any(|v| !v.is_finite())
+                    while let Some((hidden, input_len, rpc_handle)) =
+                        pending_micro_batches.pop_front()
                     {
+                        match rpc_handle.await {
+                            Ok(res) => {
+                                if tripped_guard.is_none() && loop_error.is_none() {
+                                    match consume_rpc(hidden, input_len, res) {
+                                        Ok(Some(trip)) => tripped_guard = Some(trip),
+                                        Ok(None) => {}
+                                        Err(err) => loop_error = Some(err),
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                if tripped_guard.is_none() && loop_error.is_none() {
+                                    loop_error =
+                                        Some(anyhow::anyhow!("worker RPC task failed: {err}"));
+                                }
+                            }
+                        }
+                    }
+                    drop(graph);
+                }
+
+                if let Some(err) = loop_error {
+                    let _ = client
+                        .discard_pipeline_gradients("zigma-training-session", trainer.step as u64)
+                        .await;
+                    telemetry_sink.finish("Aborted", "failed", trainer.step);
+                    let _ = client.terminate_session("zigma-training-session").await;
+                    return Err(err);
+                }
+
+                let candidate_loss = accumulated_loss / micro_batches as f32;
+                if tripped_guard.is_none() && !candidate_loss.is_finite() {
+                    tripped_guard = Some((
+                        FailureKind::NonFiniteLoss,
+                        format!(
+                            "Runtime guard tripped at step {}: non-finite accumulated loss ({candidate_loss})",
+                            trainer.step + 1
+                        ),
+                    ));
+                }
+                if tripped_guard.is_none()
+                    && trainer.config.loss_spike_multiplier > 0.0
+                    && trainer.config.loss_spike_multiplier.is_finite()
+                    && loss_history.len() >= 5
+                {
+                    let avg = loss_history.iter().sum::<f64>() / loss_history.len() as f64;
+                    if avg.is_finite()
+                        && avg > 0.0
+                        && f64::from(candidate_loss) > trainer.config.loss_spike_multiplier * avg
+                    {
+                        let reason = format!(
+                            "Runtime guard tripped at step {}: loss {candidate_loss:.4} exceeded {:.2}x moving avg ({avg:.4})",
+                            trainer.step + 1,
+                            trainer.config.loss_spike_multiplier
+                        );
+                        tripped_guard = Some((
+                            FailureKind::LossSpike {
+                                loss: candidate_loss,
+                                moving_avg: avg,
+                                multiplier: trainer.config.loss_spike_multiplier,
+                            },
+                            reason,
+                        ));
+                    }
+                }
+
+                if tripped_guard.is_none() {
+                    for gradient in accumulated_gradients.values_mut() {
+                        for value in gradient {
+                            *value /= micro_batches as f32;
+                        }
+                    }
+                    if !autodiff::check_gradients_finite(&accumulated_gradients) {
+                        tripped_guard = Some((
+                            FailureKind::NonFiniteGradient,
+                            format!(
+                                "Runtime guard tripped at step {}: non-finite coordinator gradient before commit",
+                                trainer.step + 1
+                            ),
+                        ));
+                    }
+                }
+
+                let mut prepared_clip: Option<(f64, f32)> = None;
+                if tripped_guard.is_none() {
+                    let prep = match client
+                        .prepare_pipeline_commit("zigma-training-session", trainer.step as u64)
+                        .await
+                    {
+                        Ok(prep) => prep,
+                        Err(err) => {
+                            let _ = client
+                                .discard_pipeline_gradients(
+                                    "zigma-training-session",
+                                    trainer.step as u64,
+                                )
+                                .await;
+                            telemetry_sink.finish("Aborted", "failed", trainer.step);
+                            let _ = client.terminate_session("zigma-training-session").await;
+                            return Err(anyhow::Error::from(err));
+                        }
+                    };
+                    if prep.pending_steps as usize != micro_batches {
+                        let _ = client
+                            .discard_pipeline_gradients(
+                                "zigma-training-session",
+                                trainer.step as u64,
+                            )
+                            .await;
+                        telemetry_sink.finish("Aborted", "failed", trainer.step);
+                        let _ = client.terminate_session("zigma-training-session").await;
                         anyhow::bail!(
-                            "Invalid worker response; restore the last complete checkpoint"
+                            "worker pending micro-batch count {} != expected {}",
+                            prep.pending_steps,
+                            micro_batches
                         );
                     }
-                    let upstream =
-                        graph.tensor(&grad_activations, input_len, trainer.model.config.d_model);
-                    let gradients = graph
-                        .gradients((hidden * upstream).sum())
-                        .map_err(anyhow::Error::msg)?;
-                    drop(graph);
-                    for (name, gradient) in gradients {
-                        let entry = accumulated_gradients
-                            .entry(name)
-                            .or_insert_with(|| vec![0.0; gradient.len()]);
-                        for (sum, value) in entry.iter_mut().zip(gradient) {
-                            *sum += value;
+                    if !prep.gradients_finite
+                        || !prep.grad_norm_sq.is_finite()
+                        || !prep.mean_loss.is_finite()
+                    {
+                        tripped_guard = Some((
+                            FailureKind::NonFiniteGradient,
+                            format!(
+                                "Runtime guard tripped at step {}: non-finite worker gradients before commit",
+                                trainer.step + 1
+                            ),
+                        ));
+                    } else {
+                        let stage1_norm_sq = autodiff::grad_norm_sq(&accumulated_gradients);
+                        let global_norm_sq = stage1_norm_sq + prep.grad_norm_sq;
+                        let global_norm = global_norm_sq.sqrt();
+                        let clip_scale = autodiff::compute_grad_clip_scale(
+                            global_norm,
+                            trainer.config.grad_clip_norm,
+                        );
+                        if !global_norm.is_finite() || !clip_scale.is_finite() || clip_scale <= 0.0
+                        {
+                            tripped_guard = Some((
+                                FailureKind::NonFiniteGradient,
+                                format!(
+                                    "Runtime guard tripped at step {}: non-finite global gradient norm ({global_norm})",
+                                    trainer.step + 1
+                                ),
+                            ));
+                        } else {
+                            prepared_clip = Some((global_norm, clip_scale));
                         }
                     }
                 }
-                while let Some((graph, hidden, input_len, rpc_started, rpc_handle)) =
-                    pending_micro_batches.pop_front()
-                {
-                    let (loss, grad_activations) = rpc_handle
-                        .await
-                        .map_err(|error| anyhow::anyhow!("worker RPC task failed: {error}"))??;
-                    rpc_elapsed_ms += rpc_started.elapsed().as_secs_f64() * 1000.0;
-                    accumulated_loss += loss;
-                    if grad_activations.len() != input_len * trainer.model.config.d_model
-                        || !loss.is_finite()
-                        || grad_activations.iter().any(|v| !v.is_finite())
-                    {
+
+                if let Some((_kind, reason)) = tripped_guard {
+                    let _ = client
+                        .discard_pipeline_gradients("zigma-training-session", trainer.step as u64)
+                        .await;
+                    let recovery_path = if !trainer.config.auto_snapshot_on_failure {
+                        None
+                    } else if !trainer.is_state_finite() {
+                        telemetry_sink.finish("Aborted", "failed", trainer.step);
+                        let _ = client.terminate_session("zigma-training-session").await;
                         anyhow::bail!(
-                            "Invalid worker response; restore the last complete checkpoint"
+                            "{reason}; refusing to save corrupt non-finite in-memory state"
                         );
-                    }
-                    let upstream =
-                        graph.tensor(&grad_activations, input_len, trainer.model.config.d_model);
-                    let gradients = graph
-                        .gradients((hidden * upstream).sum())
-                        .map_err(anyhow::Error::msg)?;
-                    drop(graph);
-                    for (name, gradient) in gradients {
-                        let entry = accumulated_gradients
-                            .entry(name)
-                            .or_insert_with(|| vec![0.0; gradient.len()]);
-                        for (sum, value) in entry.iter_mut().zip(gradient) {
-                            *sum += value;
+                    } else if let Some((_, saved_path)) =
+                        last_saved.as_ref().filter(|(saved_step, saved_path)| {
+                            *saved_step == trainer.step && saved_path.is_file()
+                        })
+                    {
+                        Some(saved_path.clone())
+                    } else {
+                        match save_distributed(
+                            &mut trainer,
+                            &mut client,
+                            step_start_cursor,
+                            last_loss,
+                            dist_keep_checkpoints,
+                        )
+                        .await
+                        {
+                            Ok(path) => Some(path),
+                            Err(save_err) => {
+                                telemetry_sink.finish("Aborted", "failed", trainer.step);
+                                let _ = client.terminate_session("zigma-training-session").await;
+                                anyhow::bail!(
+                                    "{reason}; failed to save recovery snapshot: {save_err}"
+                                );
+                            }
                         }
-                    }
+                    };
+                    telemetry_sink.finish_tripped(trainer.step, &reason, recovery_path.as_deref());
+                    println!(
+                        "[CIRCUIT BREAKER] {} | last_good_step: {} | recovery_checkpoint: {}",
+                        reason,
+                        trainer.step,
+                        recovery_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "disabled".into())
+                    );
+                    let _ = client.terminate_session("zigma-training-session").await;
+                    anyhow::bail!("{reason}");
+                }
+
+                let Some((gradient_norm, clip_scale)) = prepared_clip else {
+                    telemetry_sink.finish("Aborted", "failed", trainer.step);
+                    let _ = client.terminate_session("zigma-training-session").await;
+                    anyhow::bail!("missing prepared distributed clip state");
+                };
+                autodiff::scale_gradients(&mut accumulated_gradients, clip_scale);
+                if let Err(err) = autodiff::validate_adamw_inputs(
+                    &weights,
+                    &accumulated_gradients,
+                    &trainer.optimizer_m,
+                    &trainer.optimizer_v,
+                    &trainer.config,
+                ) {
+                    let _ = client
+                        .discard_pipeline_gradients("zigma-training-session", trainer.step as u64)
+                        .await;
+                    telemetry_sink.finish("Aborted", "failed", trainer.step);
+                    let _ = client.terminate_session("zigma-training-session").await;
+                    return Err(anyhow::Error::msg(err));
                 }
                 let commit = client
-                    .commit_pipeline_gradients("zigma-training-session", trainer.step as u64)
-                    .await?;
+                    .commit_pipeline_gradients_with_scale(
+                        "zigma-training-session",
+                        trainer.step as u64,
+                        trainer.config.learning_rate,
+                        clip_scale,
+                    )
+                    .await
+                    .inspect_err(|_| telemetry_sink.finish("Aborted", "failed", trainer.step))?;
                 anyhow::ensure!(commit.success, "worker refused accumulated gradient commit");
-                last_loss = accumulated_loss / micro_batches as f32;
-                trainer.last_loss = last_loss;
-                let gradient_norm = accumulated_gradients
-                    .values()
-                    .flat_map(|values| values.iter())
-                    .map(|value| f64::from(*value) * f64::from(*value))
-                    .sum::<f64>()
-                    .sqrt();
-                for gradient in accumulated_gradients.values_mut() {
-                    for value in gradient {
-                        *value /= micro_batches as f32;
-                    }
-                }
-                let mut weights = trainer.model.export_weights();
-                zigma_core::training::autodiff::adamw(
+                autodiff::adamw(
                     &mut weights,
                     &accumulated_gradients,
                     &mut trainer.optimizer_m,
@@ -1595,14 +2382,21 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .map_err(anyhow::Error::msg)?;
                 trainer.model.load_weights(&weights);
+                last_loss = candidate_loss;
+                trainer.last_loss = last_loss;
                 trainer.step += 1;
+                if loss_history.len() >= 20 {
+                    loss_history.pop_front();
+                }
+                loss_history.push_back(f64::from(last_loss));
                 let step_time = step_started.elapsed().as_secs_f64();
                 let tok_per_sec = if step_time > 0.0 {
                     (micro_batches * trainer.config.seq_len) as f64 / step_time
                 } else {
                     0.0
                 };
-                let boundary_kib = boundary_bytes as f64 / 1024.0;
+                let boundary_kib =
+                    send_boundary_bytes.saturating_add(recv_boundary_bytes) as f64 / 1024.0;
                 let rpc_ms = rpc_elapsed_ms / micro_batches.max(1) as f64;
                 let mut step_val_loss = None;
                 if args.eval_interval > 0 && trainer.step.is_multiple_of(args.eval_interval) {
@@ -1611,7 +2405,6 @@ async fn main() -> anyhow::Result<()> {
                             DistributedEvalSpec {
                                 model: &trainer.model,
                                 seq_len: trainer.config.seq_len,
-                                backend: &trainer.config.backend,
                                 stage_split_layer: dist_spec.stage_split_layer,
                                 step: trainer.step as u64,
                             },
@@ -1619,7 +2412,10 @@ async fn main() -> anyhow::Result<()> {
                             args.eval_steps,
                             &mut client,
                         )
-                        .await?;
+                        .await
+                        .inspect_err(|_| {
+                            telemetry_sink.finish("Aborted", "failed", trainer.step);
+                        })?;
                         trainer.validation_loss = Some(validation_loss);
                         step_val_loss = Some(validation_loss);
                         println!(
@@ -1670,21 +2466,26 @@ async fn main() -> anyhow::Result<()> {
                         &mut client,
                         dataset.cursor(),
                         last_loss,
-                        args.keep_checkpoints,
+                        dist_keep_checkpoints,
                     )
                     .await?;
                     println!("Checkpoint persisted: {}", path.display());
+                    last_saved = Some((trainer.step, path));
                 }
             }
 
-            save_distributed(
-                &mut trainer,
-                &mut client,
-                dataset.cursor(),
-                last_loss,
-                args.keep_checkpoints,
-            )
-            .await?;
+            if !last_saved.as_ref().is_some_and(|(saved_step, saved_path)| {
+                *saved_step == trainer.step && saved_path.is_file()
+            }) {
+                save_distributed(
+                    &mut trainer,
+                    &mut client,
+                    dataset.cursor(),
+                    last_loss,
+                    dist_keep_checkpoints,
+                )
+                .await?;
+            }
             client.terminate_session("zigma-training-session").await?;
             telemetry_sink.finish("Completed", "completed", trainer.step);
             println!("[ZIGMA] Distributed training completed successfully at step {} (final loss: {:.4})", trainer.step, last_loss);
@@ -1696,6 +2497,7 @@ async fn main() -> anyhow::Result<()> {
 
         println!("Execution Target:       Local Node (Accelerated Native)");
         println!("Starting training loop (Press Ctrl+C at any time to pause)...");
+        let local_max_steps = trainer.config.max_steps;
         let exit_status = trainer.train_with_validation_and_telemetry(
             &mut dataset,
             validation.as_deref_mut(),
@@ -1704,7 +2506,7 @@ async fn main() -> anyhow::Result<()> {
             |telemetry| {
                 telemetry_sink.record_step(StepTelemetryInput {
                     step: telemetry.step,
-                    max_steps: args.steps,
+                    max_steps: local_max_steps,
                     train_loss: telemetry.loss,
                     val_loss: telemetry.validation_loss,
                     tok_per_sec: telemetry.tokens_per_second,
@@ -1726,7 +2528,7 @@ async fn main() -> anyhow::Result<()> {
                     println!(
                         "[STEP {:05}/{}] loss: {:.4} | {:.1} tok/s | {:.1} ms | lr {:.3e} | grad {:.4}",
                         telemetry.step,
-                        args.steps,
+                        local_max_steps,
                         telemetry.loss,
                         telemetry.tokens_per_second,
                         telemetry.step_time_ms,
@@ -1773,6 +2575,24 @@ async fn main() -> anyhow::Result<()> {
                     "[ZIGMA] Resume with: zigma-cli --train --resume {}",
                     checkpoint_path.display()
                 );
+            }
+            TrainExitStatus::Tripped {
+                reason,
+                step,
+                recovery_checkpoint,
+                ..
+            } => {
+                telemetry_sink.finish_tripped(step, &reason, recovery_checkpoint.as_deref());
+                println!(
+                    "[CIRCUIT BREAKER] {} | last_good_step: {} | recovery_checkpoint: {}",
+                    reason,
+                    step,
+                    recovery_checkpoint
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "disabled".into())
+                );
+                anyhow::bail!("{reason}");
             }
             TrainExitStatus::Aborted(reason) => {
                 telemetry_sink.finish("Aborted", "failed", trainer.step);
@@ -1973,36 +2793,48 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if let Some(config_path) = args.config {
-        let mut cfg = Config::load(Some(config_path))?;
-        cfg.split_mode = args.split_mode;
-        if let Some(mode) = args.lora_apply_mode {
-            cfg.lora_apply_mode = Some(mode);
-        }
-        if let Some(ts) = args.tensor_split {
-            cfg.tensor_split = Some(ts);
-        }
-        cfg.main_gpu = args.main_gpu;
-        cfg.auto_fit = args.auto_fit;
-        if let Some(dir) = args.offload_dir {
-            cfg.offload_dir = Some(dir);
-        }
-
-        let scheduler = Scheduler::new(cfg).await?;
-        let grpc = GrpcServer {
-            scheduler: std::sync::Arc::new(scheduler),
-        };
-
-        tracing::info!("Binding Zigma generation service to [::1]:50051...");
-        Server::builder()
-            .add_service(zgeneration::generation_service_server::GenerationServiceServer::new(grpc))
-            .serve("[::1]:50051".parse()?)
-            .await?;
+        anyhow::bail!(
+            "Legacy generation-scheduler mode (--config {}) has been removed; use --train, --generate, or zigma-node --worker",
+            config_path.display()
+        );
     }
 
     Ok(())
 }
 
-fn generate_cpu_text<T: Tokenizer>(
+async fn run_generation_with_fallback<T: Tokenizer + ?Sized>(
+    generator: &TextGenerator<'_>,
+    prompt: &str,
+    tokenizer: &T,
+    config: &GenerationConfig,
+    gpu_opt: Option<&zigma_core::compute::WgpuEngine>,
+    custom_required: bool,
+    stream: bool,
+) -> anyhow::Result<String> {
+    if let Some(gpu) = gpu_opt {
+        match generate_gpu_text(generator, prompt, tokenizer, config, gpu, stream).await {
+            Ok(text) => Ok(text),
+            Err(e) => {
+                if custom_required {
+                    return Err(e.into());
+                }
+                eprintln!(
+                    "[GPU INFERENCE WARNING] GPU error: {}. Falling back to CPU KV-Cache.",
+                    e
+                );
+                Ok(generate_cpu_text(
+                    generator, prompt, tokenizer, config, stream,
+                ))
+            }
+        }
+    } else {
+        Ok(generate_cpu_text(
+            generator, prompt, tokenizer, config, stream,
+        ))
+    }
+}
+
+fn generate_cpu_text<T: Tokenizer + ?Sized>(
     generator: &TextGenerator<'_>,
     prompt: &str,
     tokenizer: &T,
@@ -2020,7 +2852,7 @@ fn generate_cpu_text<T: Tokenizer>(
     })
 }
 
-async fn generate_gpu_text<T: Tokenizer>(
+async fn generate_gpu_text<T: Tokenizer + ?Sized>(
     generator: &TextGenerator<'_>,
     prompt: &str,
     tokenizer: &T,
@@ -2085,7 +2917,7 @@ fn validate_plan_link_budget(
 ) -> anyhow::Result<()> {
     let topology = &plan.topology;
     if topology.min_bandwidth_gbps.is_finite() && topology.min_bandwidth_gbps > 0.0 {
-        let required_mbps = topology.min_bandwidth_gbps * 1_000.0;
+        let required_mbps = topology.min_bandwidth_gbps * 8_000.0;
         anyhow::ensure!(
             measured_throughput_mbps + 1e-9 >= required_mbps,
             "worker link throughput {:.1} Mb/s is below the execution plan requirement {:.1} Mb/s",
@@ -2130,9 +2962,51 @@ fn normalized_tensor_split(values: &[f64]) -> Option<Vec<f64>> {
 struct DistributedEvalSpec<'a> {
     model: &'a TransformerLm,
     seq_len: usize,
-    backend: &'a str,
     stage_split_layer: usize,
     step: u64,
+}
+
+fn open_token_stream(
+    path: &std::path::Path,
+    tokenizer: Option<&Arc<dyn Tokenizer>>,
+    vocab_size: usize,
+) -> anyhow::Result<(&'static str, String, Box<dyn TokenStream>)> {
+    let is_binary = path.extension().and_then(|e| e.to_str()) == Some("bin");
+    if is_binary {
+        let scheme = match tokenizer {
+            Some(tok) => format!("Pre-tokenized binary [{}]", tok.identity()),
+            None => "Pre-tokenized binary".to_string(),
+        };
+        Ok((
+            "BinaryTokenStream",
+            scheme,
+            Box::new(BinaryTokenStream::open(path, vocab_size)?),
+        ))
+    } else {
+        let tok = tokenizer.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Raw text dataset {} requires an active tokenizer",
+                path.display()
+            )
+        })?;
+        if tok.kind() == "byte" {
+            Ok((
+                "FileTokenStream",
+                format!("Byte-level streaming [{}]", tok.identity()),
+                Box::new(FileTokenStream::open(path, vocab_size)?),
+            ))
+        } else {
+            Ok((
+                "TokenizedTextStream",
+                format!("Streaming {} tokenizer [{}]", tok.kind(), tok.identity()),
+                Box::new(TokenizedTextStream::open(
+                    path,
+                    Arc::clone(tok),
+                    vocab_size,
+                )?),
+            ))
+        }
+    }
 }
 
 async fn evaluate_distributed(
@@ -2148,26 +3022,10 @@ async fn evaluate_distributed(
         for _ in 0..eval_steps {
             let (inputs, targets) = validation
                 .next_batch(spec.seq_len)
-                .ok_or_else(|| anyhow::anyhow!("validation dataset exhausted unexpectedly"))?;
+                .map_err(|e| anyhow::anyhow!("distributed validation stream error: {e}"))?;
             zigma_core::training::autodiff::validate_batch(&spec.model.config, &inputs, &targets)
                 .map_err(anyhow::Error::msg)?;
-            let device = if spec.backend == "wgpu" {
-                zigma_core::burn::tensor::Device::wgpu(Default::default())
-            } else {
-                zigma_core::burn::tensor::Device::flex()
-            };
-            let boundary = {
-                let graph = zigma_core::training::autodiff::DifferentiableModel::new(
-                    &spec.model.config,
-                    &spec.model.export_weights(),
-                    device.clone(),
-                )
-                .map_err(anyhow::Error::msg)?;
-                let hidden = graph.layers(graph.embeddings(&inputs), 0, spec.stage_split_layer);
-                zigma_core::training::autodiff::values(hidden).map_err(anyhow::Error::msg)?
-            };
-            let _ = device.sync();
-            device.memory_cleanup();
+            let boundary = spec.model.forward_stage1(&inputs, spec.stage_split_layer);
             let loss = client
                 .evaluate_pipeline(
                     "zigma-training-session",
@@ -2309,17 +3167,21 @@ struct CliTelemetrySink {
     run_id: String,
     tokens_per_step: u64,
     active: bool,
+    db_warned: bool,
 }
 
 impl CliTelemetrySink {
     fn start(
         args: &Args,
+        backend: &str,
         ckpt_dir: &std::path::Path,
         max_steps: usize,
         tokens_per_step: u64,
     ) -> Self {
         let argv: Vec<String> = std::env::args().collect();
-        let registry = match RunRegistryWriter::start(
+        let run_id = format!("run_{}_{}", std::process::id(), zigma_core::db::now_ms());
+        let registry = match RunRegistryWriter::start_with_run_id(
+            run_id.clone(),
             argv.clone(),
             ckpt_dir,
             args.from_plan.as_deref(),
@@ -2339,7 +3201,6 @@ impl CliTelemetrySink {
             }
         };
 
-        let run_id = format!("run_{}_{}", std::process::id(), zigma_core::db::now_ms());
         let db = match ZirconDb::open_default() {
             Ok(db) => {
                 let row = RunRow {
@@ -2348,7 +3209,7 @@ impl CliTelemetrySink {
                     source: "cli".into(),
                     status: "running".into(),
                     preset: args.model_size.clone(),
-                    backend: args.training_backend.clone(),
+                    backend: backend.to_string(),
                     split_mode: args.split_mode.to_string(),
                     worker_endpoint: args.arch_worker.clone(),
                     data_path: args
@@ -2386,6 +3247,7 @@ impl CliTelemetrySink {
             run_id,
             tokens_per_step,
             active: true,
+            db_warned: false,
         }
     }
 
@@ -2407,7 +3269,7 @@ impl CliTelemetrySink {
             });
         }
         if let Some(ref db) = self.db {
-            let _ = db.insert_metric(
+            if let Err(error) = db.insert_metric(
                 &self.run_id,
                 &MetricPoint {
                     step: input.step as u64,
@@ -2422,7 +3284,12 @@ impl CliTelemetrySink {
                     rpc_ms: input.rpc_ms,
                     vram_gib: 0.0,
                 },
-            );
+            ) {
+                if !self.db_warned {
+                    eprintln!("[ZIGMA WARN] Unable to persist step metric in SQLite: {error}");
+                    self.db_warned = true;
+                }
+            }
         }
     }
 
@@ -2432,6 +3299,21 @@ impl CliTelemetrySink {
         }
         if let Some(ref db) = self.db {
             let _ = db.update_run_status(&self.run_id, db_status);
+        }
+        self.active = false;
+    }
+
+    fn finish_tripped(
+        &mut self,
+        step: usize,
+        reason: &str,
+        recovery_checkpoint: Option<&std::path::Path>,
+    ) {
+        if let Some(ref mut reg) = self.registry {
+            let _ = reg.set_tripped(step, reason, recovery_checkpoint);
+        }
+        if let Some(ref db) = self.db {
+            let _ = db.update_run_status(&self.run_id, "failed");
         }
         self.active = false;
     }
@@ -2513,6 +3395,7 @@ mod tests {
         )
         .expect("plan");
         assert!(validate_plan_link_budget(&plan, 500.0, 2.0).is_err());
-        assert!(validate_plan_link_budget(&plan, 1_100.0, 1.0).is_ok());
+        assert!(validate_plan_link_budget(&plan, 7_900.0, 2.0).is_err());
+        assert!(validate_plan_link_budget(&plan, 8_100.0, 1.0).is_ok());
     }
 }

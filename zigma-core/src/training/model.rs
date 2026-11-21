@@ -142,14 +142,38 @@ impl TransformerConfig {
     }
 }
 
-/// 2D Matrix parameter tensor with values and tracked gradients.
+/// 2D Matrix parameter tensor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParamMatrix {
     pub rows: usize,
     pub cols: usize,
     pub data: Vec<f32>,
-    #[serde(skip)]
-    pub grad: Vec<f32>,
+}
+
+/// Computes `out = x * w` for row vector `x: [k]` and row-major `w: [k, n]`.
+#[inline]
+pub(crate) fn matmul_vec_row_major(x: &[f32], w: &[f32], k: usize, n: usize, out: &mut [f32]) {
+    crate::compute::zig_kernels::gemv_row_major_f32(x, w, k, n, out);
+}
+
+/// Accumulates `out[d] = sum_j scores[j] * v[j * d_model + head_offset + d]` contiguously across `d`.
+#[inline]
+fn accumulate_weighted_v(
+    scores: &[f32],
+    v: &[f32],
+    d_model: usize,
+    head_offset: usize,
+    head_dim: usize,
+    out: &mut [f32],
+) {
+    crate::compute::zig_kernels::accumulate_weighted_v_f32(
+        scores,
+        v,
+        d_model,
+        head_offset,
+        head_dim,
+        out,
+    );
 }
 
 impl ParamMatrix {
@@ -165,12 +189,7 @@ impl ParamMatrix {
             data.push(val);
         }
 
-        Self {
-            rows,
-            cols,
-            data,
-            grad: vec![0.0; size],
-        }
+        Self { rows, cols, data }
     }
 
     pub fn zeros(rows: usize, cols: usize) -> Self {
@@ -179,7 +198,6 @@ impl ParamMatrix {
             rows,
             cols,
             data: vec![0.0; size],
-            grad: vec![0.0; size],
         }
     }
 
@@ -189,12 +207,7 @@ impl ParamMatrix {
             rows,
             cols,
             data: vec![1.0; size],
-            grad: vec![0.0; size],
         }
-    }
-
-    pub fn zero_grad(&mut self) {
-        self.grad.fill(0.0);
     }
 }
 
@@ -218,17 +231,15 @@ impl RmsNorm {
     /// Forward pass normalizing vectors along the hidden dimension.
     pub fn forward(&self, x: &[f32], seq_len: usize) -> Vec<f32> {
         let mut out = vec![0.0; x.len()];
-        for s in 0..seq_len {
-            let offset = s * self.d_model;
-            let slice = &x[offset..offset + self.d_model];
-
-            let sum_sq: f32 = slice.iter().map(|&v| v * v).sum();
-            let rms = (sum_sq / (self.d_model as f32) + self.eps).sqrt();
-            let inv_rms = 1.0 / rms;
-
-            for d in 0..self.d_model {
-                out[offset + d] = slice[d] * inv_rms * self.gamma.data[d];
-            }
+        if seq_len > 0 && self.d_model > 0 {
+            crate::compute::zig_kernels::rmsnorm_f32(
+                x,
+                &self.gamma.data,
+                seq_len,
+                self.d_model,
+                self.eps,
+                &mut out,
+            );
         }
         out
     }
@@ -259,32 +270,26 @@ impl SwiGluMlp {
     /// Forward computation: (SiLU(x * w_gate) * (x * w_up)) * w_down
     pub fn forward(&self, x: &[f32], seq_len: usize) -> Vec<f32> {
         let mut out = vec![0.0; seq_len * self.d_model];
+        let mut gate = vec![0.0; self.d_ff];
+        let mut up = vec![0.0; self.d_ff];
+        let mut hidden = vec![0.0; self.d_ff];
 
         for s in 0..seq_len {
             let in_offset = s * self.d_model;
             let x_vec = &x[in_offset..in_offset + self.d_model];
 
-            let mut hidden = vec![0.0; self.d_ff];
-            for f in 0..self.d_ff {
-                let mut gate_val = 0.0;
-                let mut up_val = 0.0;
-                for d in 0..self.d_model {
-                    gate_val += x_vec[d] * self.w_gate.data[d * self.d_ff + f];
-                    up_val += x_vec[d] * self.w_up.data[d * self.d_ff + f];
-                }
-                // SiLU activation: x * sigmoid(x)
-                let silu = gate_val / (1.0 + (-gate_val).exp());
-                hidden[f] = silu * up_val;
-            }
+            matmul_vec_row_major(x_vec, &self.w_gate.data, self.d_model, self.d_ff, &mut gate);
+            matmul_vec_row_major(x_vec, &self.w_up.data, self.d_model, self.d_ff, &mut up);
+            crate::compute::zig_kernels::swiglu_f32(&gate, &up, &mut hidden);
 
             let out_offset = s * self.d_model;
-            for d in 0..self.d_model {
-                let mut acc = 0.0;
-                for f in 0..self.d_ff {
-                    acc += hidden[f] * self.w_down.data[f * self.d_model + d];
-                }
-                out[out_offset + d] = acc;
-            }
+            matmul_vec_row_major(
+                &hidden,
+                &self.w_down.data,
+                self.d_ff,
+                self.d_model,
+                &mut out[out_offset..out_offset + self.d_model],
+            );
         }
         out
     }
@@ -366,20 +371,27 @@ impl CausalAttention {
         for s in 0..seq_len {
             let offset = s * self.d_model;
             let in_slice = &x[offset..offset + self.d_model];
-            for out_d in 0..self.d_model {
-                let mut acc_q = 0.0;
-                let mut acc_k = 0.0;
-                let mut acc_v = 0.0;
-                for in_d in 0..self.d_model {
-                    let idx = in_d * self.d_model + out_d;
-                    acc_q += in_slice[in_d] * self.w_q.data[idx];
-                    acc_k += in_slice[in_d] * self.w_k.data[idx];
-                    acc_v += in_slice[in_d] * self.w_v.data[idx];
-                }
-                q[offset + out_d] = acc_q;
-                k[offset + out_d] = acc_k;
-                v[offset + out_d] = acc_v;
-            }
+            matmul_vec_row_major(
+                in_slice,
+                &self.w_q.data,
+                self.d_model,
+                self.d_model,
+                &mut q[offset..offset + self.d_model],
+            );
+            matmul_vec_row_major(
+                in_slice,
+                &self.w_k.data,
+                self.d_model,
+                self.d_model,
+                &mut k[offset..offset + self.d_model],
+            );
+            matmul_vec_row_major(
+                in_slice,
+                &self.w_v.data,
+                self.d_model,
+                self.d_model,
+                &mut v[offset..offset + self.d_model],
+            );
         }
 
         // Apply Rotary Position Embeddings (RoPE) to Q and K
@@ -388,6 +400,7 @@ impl CausalAttention {
 
         let scale = 1.0 / (self.head_dim as f32).sqrt();
         let mut attn_out = vec![0.0; seq_len * self.d_model];
+        let mut scores = vec![f32::NEG_INFINITY; seq_len];
 
         // Multi-head scaled dot-product attention
         for h in 0..self.num_heads {
@@ -397,7 +410,6 @@ impl CausalAttention {
                 let qi_offset = i * self.d_model + head_offset;
                 let qi = &q[qi_offset..qi_offset + self.head_dim];
 
-                let mut scores = vec![f32::NEG_INFINITY; seq_len];
                 let mut max_score = f32::NEG_INFINITY;
 
                 // Causal constraint: j <= i
@@ -429,14 +441,14 @@ impl CausalAttention {
 
                 // Weighted sum of V
                 let out_offset = i * self.d_model + head_offset;
-                for d in 0..self.head_dim {
-                    let mut acc = 0.0;
-                    for j in 0..=i {
-                        let vj_offset = j * self.d_model + head_offset;
-                        acc += scores[j] * v[vj_offset + d];
-                    }
-                    attn_out[out_offset + d] = acc;
-                }
+                accumulate_weighted_v(
+                    &scores[..=i],
+                    &v,
+                    self.d_model,
+                    head_offset,
+                    self.head_dim,
+                    &mut attn_out[out_offset..out_offset + self.head_dim],
+                );
             }
         }
 
@@ -444,13 +456,13 @@ impl CausalAttention {
         let mut final_out = vec![0.0; seq_len * self.d_model];
         for s in 0..seq_len {
             let offset = s * self.d_model;
-            for out_d in 0..self.d_model {
-                let mut acc = 0.0;
-                for in_d in 0..self.d_model {
-                    acc += attn_out[offset + in_d] * self.w_out.data[in_d * self.d_model + out_d];
-                }
-                final_out[offset + out_d] = acc;
-            }
+            matmul_vec_row_major(
+                &attn_out[offset..offset + self.d_model],
+                &self.w_out.data,
+                self.d_model,
+                self.d_model,
+                &mut final_out[offset..offset + self.d_model],
+            );
         }
 
         final_out
@@ -519,11 +531,14 @@ impl CausalAttention {
                     *score *= inv_sum;
                 }
                 let out_offset = i * self.d_model + head_offset;
-                for d in 0..self.head_dim {
-                    attn_out[out_offset + d] = (0..=i)
-                        .map(|j| scores[j] * v[j * self.d_model + head_offset + d])
-                        .sum();
-                }
+                accumulate_weighted_v(
+                    &scores[..=i],
+                    &v,
+                    self.d_model,
+                    head_offset,
+                    self.head_dim,
+                    &mut attn_out[out_offset..out_offset + self.head_dim],
+                );
             }
         }
         crate::compute::row_parallel_matmul(
@@ -537,24 +552,28 @@ impl CausalAttention {
     }
 
     fn apply_rope(&self, tensor: &mut [f32], seq_len: usize) {
+        let half = self.head_dim / 2;
+        let inv_freq: Vec<f32> = (0..half)
+            .map(|i| {
+                self.rope_theta
+                    .powf(-((2 * i) as f32) / (self.head_dim as f32))
+            })
+            .collect();
+        let mut cos_sin = Vec::with_capacity(half);
         for s in 0..seq_len {
             let pos = s as f32;
+            cos_sin.clear();
+            for &theta in &inv_freq {
+                let (sin, cos) = (pos * theta).sin_cos();
+                cos_sin.push((cos, sin));
+            }
             for h in 0..self.num_heads {
                 let head_offset = s * self.d_model + h * self.head_dim;
-                for i in 0..(self.head_dim / 2) {
-                    let theta = self
-                        .rope_theta
-                        .powf(-((2 * i) as f32) / (self.head_dim as f32));
-                    let angle = pos * theta;
-                    let cos = angle.cos();
-                    let sin = angle.sin();
-
+                for (i, &(cos, sin)) in cos_sin.iter().enumerate() {
                     let idx0 = head_offset + 2 * i;
-                    let idx1 = head_offset + 2 * i + 1;
-
+                    let idx1 = idx0 + 1;
                     let x0 = tensor[idx0];
                     let x1 = tensor[idx1];
-
                     tensor[idx0] = x0 * cos - x1 * sin;
                     tensor[idx1] = x0 * sin + x1 * cos;
                 }
@@ -564,23 +583,24 @@ impl CausalAttention {
 
     /// Applies Rotary Position Embeddings (RoPE) to a single token vector (1 x d_model) at a given position.
     pub fn apply_rope_single_pos(&self, tensor: &mut [f32], pos: usize) {
+        let half = self.head_dim / 2;
         let pos_f = pos as f32;
-        for h in 0..self.num_heads {
-            let head_offset = h * self.head_dim;
-            for i in 0..(self.head_dim / 2) {
+        let cos_sin: Vec<(f32, f32)> = (0..half)
+            .map(|i| {
                 let theta = self
                     .rope_theta
                     .powf(-((2 * i) as f32) / (self.head_dim as f32));
-                let angle = pos_f * theta;
-                let cos = angle.cos();
-                let sin = angle.sin();
-
+                let (sin, cos) = (pos_f * theta).sin_cos();
+                (cos, sin)
+            })
+            .collect();
+        for h in 0..self.num_heads {
+            let head_offset = h * self.head_dim;
+            for (i, &(cos, sin)) in cos_sin.iter().enumerate() {
                 let idx0 = head_offset + 2 * i;
-                let idx1 = head_offset + 2 * i + 1;
-
+                let idx1 = idx0 + 1;
                 let x0 = tensor[idx0];
                 let x1 = tensor[idx1];
-
                 tensor[idx0] = x0 * cos - x1 * sin;
                 tensor[idx1] = x0 * sin + x1 * cos;
             }
@@ -720,14 +740,14 @@ impl TransformerBlock {
                 }
 
                 let out_offset = i * d_model + head_offset;
-                for d in 0..self.attn.head_dim {
-                    let mut acc = 0.0;
-                    for j in 0..=i {
-                        let vj_offset = j * d_model + head_offset;
-                        acc += scores[j] * v[vj_offset + d];
-                    }
-                    attn_out[out_offset + d] = acc;
-                }
+                accumulate_weighted_v(
+                    &scores[..=i],
+                    &v,
+                    d_model,
+                    head_offset,
+                    self.attn.head_dim,
+                    &mut attn_out[out_offset..out_offset + self.attn.head_dim],
+                );
             }
         }
 
@@ -802,20 +822,9 @@ impl TransformerBlock {
         let mut k = vec![0.0; d_model];
         let mut v = vec![0.0; d_model];
 
-        for out_d in 0..d_model {
-            let mut acc_q = 0.0;
-            let mut acc_k = 0.0;
-            let mut acc_v = 0.0;
-            for in_d in 0..d_model {
-                let idx = in_d * d_model + out_d;
-                acc_q += norm1_out[in_d] * self.attn.w_q.data[idx];
-                acc_k += norm1_out[in_d] * self.attn.w_k.data[idx];
-                acc_v += norm1_out[in_d] * self.attn.w_v.data[idx];
-            }
-            q[out_d] = acc_q;
-            k[out_d] = acc_k;
-            v[out_d] = acc_v;
-        }
+        matmul_vec_row_major(&norm1_out, &self.attn.w_q.data, d_model, d_model, &mut q);
+        matmul_vec_row_major(&norm1_out, &self.attn.w_k.data, d_model, d_model, &mut k);
+        matmul_vec_row_major(&norm1_out, &self.attn.w_v.data, d_model, d_model, &mut v);
 
         // 3. Apply RoPE to current token Q and K
         self.attn.apply_rope_single_pos(&mut q, pos);
@@ -828,12 +837,12 @@ impl TransformerBlock {
         // 5. Scaled Dot-Product Attention against all cached tokens 0..cached_len
         let scale = 1.0 / (self.attn.head_dim as f32).sqrt();
         let mut attn_out = vec![0.0; d_model];
+        let mut scores = vec![f32::NEG_INFINITY; cached_len];
 
         for h in 0..self.attn.num_heads {
             let head_offset = h * self.attn.head_dim;
             let q_head = &q[head_offset..head_offset + self.attn.head_dim];
 
-            let mut scores = vec![f32::NEG_INFINITY; cached_len];
             let mut max_score = f32::NEG_INFINITY;
 
             for j in 0..cached_len {
@@ -861,25 +870,25 @@ impl TransformerBlock {
                 scores[j] *= inv_sum;
             }
 
-            for d in 0..self.attn.head_dim {
-                let mut acc = 0.0;
-                for j in 0..cached_len {
-                    let vj_offset = j * d_model + head_offset;
-                    acc += scores[j] * cache.v_cache[vj_offset + d];
-                }
-                attn_out[head_offset + d] = acc;
-            }
+            accumulate_weighted_v(
+                &scores[..cached_len],
+                &cache.v_cache,
+                d_model,
+                head_offset,
+                self.attn.head_dim,
+                &mut attn_out[head_offset..head_offset + self.attn.head_dim],
+            );
         }
 
         // 6. Output projection
         let mut final_attn = vec![0.0; d_model];
-        for out_d in 0..d_model {
-            let mut acc = 0.0;
-            for in_d in 0..d_model {
-                acc += attn_out[in_d] * self.attn.w_out.data[in_d * d_model + out_d];
-            }
-            final_attn[out_d] = acc;
-        }
+        matmul_vec_row_major(
+            &attn_out,
+            &self.attn.w_out.data,
+            d_model,
+            d_model,
+            &mut final_attn,
+        );
 
         // 7. Residual connection 1: x1 = x + final_attn
         let mut x1 = vec![0.0; d_model];
@@ -893,16 +902,8 @@ impl TransformerBlock {
         // 9. SwiGLU MLP
         let mut gate = vec![0.0; d_ff];
         let mut up = vec![0.0; d_ff];
-        for f in 0..d_ff {
-            let mut acc_g = 0.0;
-            let mut acc_u = 0.0;
-            for d in 0..d_model {
-                acc_g += norm2_out[d] * self.mlp.w_gate.data[d * d_ff + f];
-                acc_u += norm2_out[d] * self.mlp.w_up.data[d * d_ff + f];
-            }
-            gate[f] = acc_g;
-            up[f] = acc_u;
-        }
+        matmul_vec_row_major(&norm2_out, &self.mlp.w_gate.data, d_model, d_ff, &mut gate);
+        matmul_vec_row_major(&norm2_out, &self.mlp.w_up.data, d_model, d_ff, &mut up);
 
         let mut hidden = vec![0.0; d_ff];
         for f in 0..d_ff {
@@ -912,13 +913,7 @@ impl TransformerBlock {
         }
 
         let mut mlp_out = vec![0.0; d_model];
-        for d in 0..d_model {
-            let mut acc = 0.0;
-            for f in 0..d_ff {
-                acc += hidden[f] * self.mlp.w_down.data[f * d_model + d];
-            }
-            mlp_out[d] = acc;
-        }
+        matmul_vec_row_major(&hidden, &self.mlp.w_down.data, d_ff, d_model, &mut mlp_out);
 
         // 10. Residual connection 2: x2 = x1 + mlp_out
         let mut x2 = vec![0.0; d_model];
@@ -972,7 +967,7 @@ impl TransformerBlock {
             let head_offset = h * self.attn.head_dim;
             let q_head = &q[head_offset..head_offset + self.attn.head_dim];
 
-            if gpu.custom_kernels && gpu.compare_kernels {
+            if self.attn.head_dim <= 256 {
                 let mut k_head = Vec::with_capacity(cached_len * self.attn.head_dim);
                 let mut v_head = Vec::with_capacity(cached_len * self.attn.head_dim);
                 for j in 0..cached_len {
@@ -1062,14 +1057,14 @@ impl TransformerBlock {
                 scores[j] *= inv_sum;
             }
 
-            for d in 0..self.attn.head_dim {
-                let mut acc = 0.0;
-                for j in 0..cached_len {
-                    let vj_offset = j * d_model + head_offset;
-                    acc += scores[j] * cache.v_cache[vj_offset + d];
-                }
-                attn_out[head_offset + d] = acc;
-            }
+            accumulate_weighted_v(
+                &scores[..cached_len],
+                &cache.v_cache,
+                d_model,
+                head_offset,
+                self.attn.head_dim,
+                &mut attn_out[head_offset..head_offset + self.attn.head_dim],
+            );
         }
 
         // 6. Attention Out projection on GPU
@@ -1151,21 +1146,67 @@ impl TransformerLm {
         }
     }
 
+    fn new_zeros(config: TransformerConfig) -> Self {
+        let token_embeddings = ParamMatrix::zeros(config.vocab_size, config.d_model);
+        let mut layers = Vec::with_capacity(config.num_layers);
+        let head_dim = config.d_model / config.num_heads.max(1);
+        for _ in 0..config.num_layers {
+            layers.push(TransformerBlock {
+                norm1: RmsNorm::new(config.d_model, config.rms_norm_eps),
+                attn: CausalAttention {
+                    d_model: config.d_model,
+                    num_heads: config.num_heads,
+                    head_dim,
+                    w_q: ParamMatrix::zeros(config.d_model, config.d_model),
+                    w_k: ParamMatrix::zeros(config.d_model, config.d_model),
+                    w_v: ParamMatrix::zeros(config.d_model, config.d_model),
+                    w_out: ParamMatrix::zeros(config.d_model, config.d_model),
+                    rope_theta: config.rope_theta,
+                },
+                norm2: RmsNorm::new(config.d_model, config.rms_norm_eps),
+                mlp: SwiGluMlp {
+                    d_model: config.d_model,
+                    d_ff: config.d_ff,
+                    w_gate: ParamMatrix::zeros(config.d_model, config.d_ff),
+                    w_up: ParamMatrix::zeros(config.d_model, config.d_ff),
+                    w_down: ParamMatrix::zeros(config.d_ff, config.d_model),
+                },
+            });
+        }
+        let final_norm = RmsNorm::new(config.d_model, config.rms_norm_eps);
+        let lm_head = ParamMatrix::zeros(config.d_model, config.vocab_size);
+        Self {
+            config,
+            token_embeddings,
+            layers,
+            final_norm,
+            lm_head,
+        }
+    }
+
     pub fn new_seeded(config: TransformerConfig, seed: u64) -> Self {
         use rand::{Rng, SeedableRng};
-        let mut model = Self::new(config);
+        let mut model = Self::new_zeros(config);
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        let mut weights: Vec<_> = model.export_weights().into_iter().collect();
-        weights.sort_by(|a, b| a.0.cmp(&b.0));
         let scale = (2.0 / model.config.d_model as f32).sqrt();
-        for (name, data) in &mut weights {
-            if !name.ends_with("gamma") {
-                for v in data {
-                    *v = rng.gen_range(-scale..scale);
-                }
+        let mut entries: Vec<(String, &mut [f32])> = Vec::with_capacity(3 + model.layers.len() * 7);
+        entries.push(("token_embeddings".into(), &mut model.token_embeddings.data));
+        entries.push(("lm_head".into(), &mut model.lm_head.data));
+        for (i, layer) in model.layers.iter_mut().enumerate() {
+            entries.push((format!("layer_{i}.attn.w_q"), &mut layer.attn.w_q.data));
+            entries.push((format!("layer_{i}.attn.w_k"), &mut layer.attn.w_k.data));
+            entries.push((format!("layer_{i}.attn.w_v"), &mut layer.attn.w_v.data));
+            entries.push((format!("layer_{i}.attn.w_out"), &mut layer.attn.w_out.data));
+            entries.push((format!("layer_{i}.mlp.w_gate"), &mut layer.mlp.w_gate.data));
+            entries.push((format!("layer_{i}.mlp.w_up"), &mut layer.mlp.w_up.data));
+            entries.push((format!("layer_{i}.mlp.w_down"), &mut layer.mlp.w_down.data));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, data) in entries {
+            for v in data {
+                *v = rng.gen_range(-scale..scale);
             }
         }
-        model.load_weights(&weights.into_iter().collect());
         model
     }
 
@@ -1202,15 +1243,13 @@ impl TransformerLm {
         for s in 0..seq_len {
             let hidden_offset = s * self.config.d_model;
             let logits_offset = s * self.config.vocab_size;
-
-            for v in 0..self.config.vocab_size {
-                let mut dot = 0.0;
-                for d in 0..self.config.d_model {
-                    dot += normed[hidden_offset + d]
-                        * self.lm_head.data[d * self.config.vocab_size + v];
-                }
-                logits[logits_offset + v] = dot;
-            }
+            matmul_vec_row_major(
+                &normed[hidden_offset..hidden_offset + self.config.d_model],
+                &self.lm_head.data,
+                self.config.d_model,
+                self.config.vocab_size,
+                &mut logits[logits_offset..logits_offset + self.config.vocab_size],
+            );
         }
 
         logits
@@ -1297,14 +1336,13 @@ impl TransformerLm {
         for s in 0..seq_len {
             let hidden_offset = s * self.config.d_model;
             let logits_offset = s * self.config.vocab_size;
-            for v in 0..self.config.vocab_size {
-                let mut dot = 0.0;
-                for d in 0..self.config.d_model {
-                    dot += normed[hidden_offset + d]
-                        * self.lm_head.data[d * self.config.vocab_size + v];
-                }
-                logits[logits_offset + v] = dot;
-            }
+            matmul_vec_row_major(
+                &normed[hidden_offset..hidden_offset + self.config.d_model],
+                &self.lm_head.data,
+                self.config.d_model,
+                self.config.vocab_size,
+                &mut logits[logits_offset..logits_offset + self.config.vocab_size],
+            );
         }
         Ok(logits)
     }
@@ -1345,13 +1383,13 @@ impl TransformerLm {
         let normed = self.final_norm.forward(&hidden, 1);
 
         let mut logits = vec![0.0; self.config.vocab_size];
-        for v in 0..self.config.vocab_size {
-            let mut dot = 0.0;
-            for d in 0..self.config.d_model {
-                dot += normed[d] * self.lm_head.data[d * self.config.vocab_size + v];
-            }
-            logits[v] = dot;
-        }
+        matmul_vec_row_major(
+            &normed,
+            &self.lm_head.data,
+            self.config.d_model,
+            self.config.vocab_size,
+            &mut logits,
+        );
 
         logits
     }

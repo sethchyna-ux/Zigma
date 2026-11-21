@@ -178,7 +178,10 @@ fn learns_and_resumes_exactly() {
     assert_eq!(full.optimizer_m, resumed.optimizer_m);
     assert_eq!(full.optimizer_v, resumed.optimizer_v);
     assert_eq!(data.cursor(), resumed_data.cursor());
-    assert_eq!(data.next_batch(4), resumed_data.next_batch(4));
+    assert_eq!(
+        data.next_batch(4).unwrap(),
+        resumed_data.next_batch(4).unwrap()
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -234,4 +237,83 @@ fn batched_rope_and_attention_preserve_multiple_head_layouts() {
             values(graph.head(graph.layers(graph.embeddings(&tokens), 0, cfg.num_layers))).unwrap();
         near(&actual, &model.forward(&tokens), 5e-5);
     }
+}
+
+#[test]
+fn batched_forward_and_gradients_match_single_example_average() {
+    let cfg = config();
+    let model = TransformerLm::new_seeded(cfg.clone(), 11);
+    let weights = model.export_weights();
+    let seq_a = [1u32, 2, 3, 4];
+    let tgt_a = [2u32, 3, 4, 1];
+    let seq_b = [5u32, 3, 2, 6];
+    let tgt_b = [3u32, 2, 6, 5];
+
+    let graph_a = DifferentiableModel::new(&cfg, &weights, Device::flex()).unwrap();
+    let loss_a_t = graph_a.loss(
+        graph_a.head(graph_a.layers(graph_a.embeddings(&seq_a), 0, cfg.num_layers)),
+        &tgt_a,
+    );
+    let loss_a = values(loss_a_t.clone()).unwrap()[0];
+    let grads_a = graph_a.gradients(loss_a_t).unwrap();
+
+    let graph_b = DifferentiableModel::new(&cfg, &weights, Device::flex()).unwrap();
+    let loss_b_t = graph_b.loss(
+        graph_b.head(graph_b.layers(graph_b.embeddings(&seq_b), 0, cfg.num_layers)),
+        &tgt_b,
+    );
+    let loss_b = values(loss_b_t.clone()).unwrap()[0];
+    let grads_b = graph_b.gradients(loss_b_t).unwrap();
+
+    let expected_loss = (loss_a + loss_b) * 0.5;
+
+    let mut combined_tokens = Vec::from(seq_a);
+    combined_tokens.extend_from_slice(&seq_b);
+    let mut combined_targets = Vec::from(tgt_a);
+    combined_targets.extend_from_slice(&tgt_b);
+
+    let batched = DifferentiableModel::new(&cfg, &weights, Device::flex()).unwrap();
+    let batched_loss_t = batched.loss(
+        batched.head(batched.layers_batched(
+            batched.embeddings(&combined_tokens),
+            2,
+            seq_a.len(),
+            0,
+            cfg.num_layers,
+        )),
+        &combined_targets,
+    );
+    let batched_loss = values(batched_loss_t.clone()).unwrap()[0];
+    near(&[batched_loss], &[expected_loss], 2e-4);
+
+    let batched_grads = batched.gradients(batched_loss_t).unwrap();
+    assert_eq!(batched_grads.len(), grads_a.len());
+    for (name, actual_grad) in &batched_grads {
+        let expected_grad: Vec<f32> = grads_a[name]
+            .iter()
+            .zip(&grads_b[name])
+            .map(|(a, b)| (a + b) * 0.5)
+            .collect();
+        near(actual_grad, &expected_grad, 2e-4);
+    }
+
+    // Verify stage-filtered model matches stage-1 boundary activations and keeps only stage-1 grads.
+    let full = DifferentiableModel::new(&cfg, &weights, Device::flex()).unwrap();
+    let expected_boundary = values(full.layers(full.embeddings(&seq_a), 0, 1)).unwrap();
+
+    let stage1 =
+        DifferentiableModel::new_for_stage(&cfg, &weights, Device::flex(), 0..1, true, false)
+            .unwrap();
+    let stage1_boundary = stage1.layers(stage1.embeddings(&seq_a), 0, 1);
+    near(
+        &values(stage1_boundary.clone()).unwrap(),
+        &expected_boundary,
+        1e-5,
+    );
+    let stage1_grads = stage1.gradients(stage1_boundary.sum()).unwrap();
+    assert!(stage1_grads.contains_key("token_embeddings"));
+    assert!(stage1_grads.contains_key("layer_0.attn.w_q"));
+    assert!(!stage1_grads.contains_key("layer_1.attn.w_q"));
+    assert!(!stage1_grads.contains_key("final_norm.gamma"));
+    assert!(!stage1_grads.contains_key("lm_head"));
 }

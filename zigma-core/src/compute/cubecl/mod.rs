@@ -30,6 +30,7 @@ pub use pipeline::{
     CompiledKernel, CubeComputePipeline, CubeError, KernelCache, KernelCacheKey, LaunchConfig,
     LaunchReceipt,
 };
+pub use portable_kernels::KernelKey;
 pub use vectorization::AutoVectorizer;
 
 #[cfg(test)]

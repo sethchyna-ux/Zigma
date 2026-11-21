@@ -6,15 +6,45 @@ use zigma_core::compute::{
 fn compiles_all_portable_kernels_and_hashes_body() {
     for ir in [
         kernels::fma_ir(),
+        kernels::fma_vec4_ir(),
         kernels::gemm_ir(),
         kernels::reduction_ir(),
     ] {
         wgsl::compile(&ir).unwrap();
     }
+    let fma_src = wgsl::compile(&kernels::fma_ir())
+        .unwrap()
+        .source()
+        .to_owned();
+    assert!(fma_src.contains("nwg.x"));
+    assert!(fma_src.contains("wid.y"));
+    let vec4_src = wgsl::compile(&kernels::fma_vec4_ir())
+        .unwrap()
+        .source()
+        .to_owned();
+    assert!(vec4_src.contains("array<vec4<f32>>"));
+    assert!(vec4_src.contains("nwg.x"));
+    assert!(vec4_src.contains("wid.y"));
     let mut ir = kernels::fma_ir();
     let old = wgsl::compile(&ir).unwrap().hash().to_owned();
     ir.body.instructions.push(Instruction::Return);
     assert_ne!(old, wgsl::compile(&ir).unwrap().hash());
+}
+
+#[test]
+fn grid_1d_over_workgroups_respects_hardware_dimension_limits() {
+    for count in [0u32, 1, 65_535, 65_536, 1_000_000, 100_000_000] {
+        let [x, y, z] = kernels::grid_1d_over_workgroups(count);
+        assert_eq!(z, 1);
+        assert!((1..=65_535).contains(&x), "x={x} out of range for {count}");
+        assert!((1..=65_535).contains(&y), "y={y} out of range for {count}");
+        if count > 0 {
+            assert!(
+                u64::from(x) * u64::from(y) >= u64::from(count),
+                "{x} * {y} < {count}"
+            );
+        }
+    }
 }
 #[test]
 fn rejects_invalid_ir() {
@@ -53,6 +83,20 @@ fn rejects_use_before_definition_and_nonuniform_barriers() {
     b.sync_workgroup();
     assert!(wgsl::compile(&b.build()).is_err());
 }
+fn cpu_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; m * n];
+    for row in 0..m {
+        for col in 0..n {
+            let mut acc = 0.0f32;
+            for inner in 0..k {
+                acc += a[row * k + inner] * b[inner * n + col];
+            }
+            out[row * n + col] = acc;
+        }
+    }
+    out
+}
+
 fn near(actual: &[f32], reference: &[f32]) {
     assert_eq!(actual.len(), reference.len());
     for (&a, &b) in actual.iter().zip(reference) {
@@ -80,17 +124,108 @@ async fn hardware_kernels_and_inference_parity() {
             &x.iter().map(|v| v * 0.5 - 1.0).collect::<Vec<_>>(),
         );
         near(
+            &kernels::fma_vec4(&engine, &x, &a, &b).await.unwrap(),
+            &x.iter().map(|v| v * 0.5 - 1.0).collect::<Vec<_>>(),
+        );
+        near(
             &[kernels::sum(&engine, &x).await.unwrap()],
             &[x.iter().sum()],
         );
     }
-    for (m, k, n) in [(1, 1, 1), (3, 5, 7), (17, 19, 13), (32, 8, 16)] {
+    for (m, k, n) in [
+        (1, 1, 1),
+        (1, 64, 17),
+        (1, 128, 33),
+        (3, 5, 7),
+        (17, 19, 13),
+        (32, 8, 16),
+        (33, 35, 31),
+    ] {
         let a: Vec<_> = (0..m * k).map(|i| i as f32 / 111.0).collect();
         let b: Vec<_> = (0..k * n).map(|i| i as f32 / 117.0 - 1.0).collect();
-        let reference = engine.matmul(&a, &b, m, k, n).await.unwrap();
+        let reference = cpu_matmul(&a, &b, m, k, n);
         near(
             &kernels::gemm(&engine, &a, &b, m, k, n).await.unwrap(),
             &reference,
+        );
+        near(&engine.matmul(&a, &b, m, k, n).await.unwrap(), &reference);
+        near(
+            &kernels::gemm_tiled(&engine, &a, &b, m, k, n, 32, 32)
+                .await
+                .unwrap(),
+            &reference,
+        );
+    }
+    for (seq_len, head_dim) in [(4usize, 4usize), (19, 16)] {
+        let q: Vec<f32> = (0..seq_len * head_dim)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.03)
+            .collect();
+        let k: Vec<f32> = (0..seq_len * head_dim)
+            .map(|i| (11.0 - (i % 23) as f32) * 0.025)
+            .collect();
+        let v: Vec<f32> = (0..seq_len * head_dim)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.04)
+            .collect();
+
+        let mut score_ref = Vec::with_capacity(seq_len * seq_len);
+        for query in 0..seq_len {
+            for key in 0..seq_len {
+                score_ref.push(if key > query {
+                    0.0
+                } else {
+                    (0..head_dim)
+                        .map(|d| q[query * head_dim + d] * k[key * head_dim + d])
+                        .sum::<f32>()
+                        / (head_dim as f32).sqrt()
+                });
+            }
+        }
+        near(
+            &kernels::flash_attention_scores_tiled(&engine, &q, &k, seq_len, head_dim, 16)
+                .await
+                .unwrap(),
+            &score_ref,
+        );
+        let res32 =
+            kernels::flash_attention_scores_tiled(&engine, &q, &k, seq_len, head_dim, 32).await;
+        if engine.device.limits().max_compute_invocations_per_workgroup >= 1024 {
+            near(&res32.unwrap(), &score_ref);
+        } else {
+            assert!(
+                res32.is_err(),
+                "32x32 score probe must error cleanly on adapters limited below 1024 invocations"
+            );
+        }
+
+        let mut attn_ref = Vec::with_capacity(seq_len * head_dim);
+        for query in 0..seq_len {
+            let mut logits = Vec::with_capacity(query + 1);
+            for key in 0..=query {
+                let s = (0..head_dim)
+                    .map(|d| q[query * head_dim + d] * k[key * head_dim + d])
+                    .sum::<f32>()
+                    / (head_dim as f32).sqrt();
+                logits.push(s);
+            }
+            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let weights: Vec<f32> = logits.iter().map(|&x| (x - max_l).exp()).collect();
+            let denom: f32 = weights.iter().sum();
+            for col in 0..head_dim {
+                attn_ref.push(
+                    weights
+                        .iter()
+                        .enumerate()
+                        .map(|(key, &w)| w * v[key * head_dim + col])
+                        .sum::<f32>()
+                        / denom,
+                );
+            }
+        }
+        near(
+            &kernels::flash_attention(&engine, &q, &k, &v, seq_len, head_dim)
+                .await
+                .unwrap(),
+            &attn_ref,
         );
     }
     let cfg = zigma_core::training::TransformerConfig {
@@ -106,7 +241,6 @@ async fn hardware_kernels_and_inference_parity() {
     let model = zigma_core::training::TransformerLm::new_seeded(cfg, 7);
     let tokens = [1, 2, 3];
     let expected = model.forward(&tokens);
-    engine.custom_kernels = true;
     engine.compare_kernels = true;
     let hidden = model.forward_stage1_gpu(&tokens, 1, &engine).await.unwrap();
     let norm = engine
@@ -131,4 +265,47 @@ async fn hardware_kernels_and_inference_parity() {
         .execute(&engine, &[], &[1], [1, 1, 1])
         .await
         .is_err());
+
+    // Verify 2D workgroup linearization past 65,535 workgroups on real GPU hardware:
+    // fma threshold = 65535 * 64 = 4,194,240; fma_vec4 threshold = 65535 * 64 * 4 = 16,776,960.
+    let large_vec4_len = 17_000_000usize;
+    let large_fma_len = 4_300_000usize;
+    let large_x: Vec<f32> = (0..large_vec4_len)
+        .map(|i| (i % 1024) as f32 * 0.01 - 2.0)
+        .collect();
+    let large_a = vec![0.5f32; large_vec4_len];
+    let large_b = vec![-1.0f32; large_vec4_len];
+
+    let large_fma_out = kernels::fma(
+        &engine,
+        &large_x[..large_fma_len],
+        &large_a[..large_fma_len],
+        &large_b[..large_fma_len],
+    )
+    .await
+    .unwrap();
+    assert_eq!(large_fma_out.len(), large_fma_len);
+    for (idx, (&actual, &xv)) in large_fma_out
+        .iter()
+        .zip(&large_x[..large_fma_len])
+        .enumerate()
+    {
+        let expected = xv * 0.5 - 1.0;
+        assert!(
+            actual.is_finite() && (actual - expected).abs() < 1e-4 + 1e-3 * expected.abs(),
+            "large_fma mismatch at {idx}: {actual} != {expected}"
+        );
+    }
+
+    let large_vec4_out = kernels::fma_vec4(&engine, &large_x, &large_a, &large_b)
+        .await
+        .unwrap();
+    assert_eq!(large_vec4_out.len(), large_vec4_len);
+    for (idx, (&actual, &xv)) in large_vec4_out.iter().zip(&large_x).enumerate() {
+        let expected = xv * 0.5 - 1.0;
+        assert!(
+            actual.is_finite() && (actual - expected).abs() < 1e-4 + 1e-3 * expected.abs(),
+            "large_vec4 mismatch at {idx}: {actual} != {expected}"
+        );
+    }
 }

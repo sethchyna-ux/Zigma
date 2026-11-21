@@ -12,6 +12,8 @@ use thiserror::Error;
 pub enum PagedTensorError {
     #[error("page size must be a positive multiple of four bytes")]
     InvalidPageSize,
+    #[error("tensor '{0}' byte length {1} is not a multiple of 4")]
+    InvalidByteLength(String, usize),
     #[error("tensor '{0}' is not present in the page manifest")]
     MissingTensor(String),
     #[error("tensor '{name}' page {page} has invalid length {actual}, expected {expected}")]
@@ -160,7 +162,18 @@ impl PagedTensorStore {
         if format!("sha256:{:x}", hasher.finalize()) != manifest.sha256 {
             return Err(PagedTensorError::HashMismatch(name.into()));
         }
-        Ok(bytemuck::cast_slice::<u8, f32>(&bytes).to_vec())
+        if !bytes.len().is_multiple_of(4) {
+            return Err(PagedTensorError::InvalidByteLength(
+                name.into(),
+                bytes.len(),
+            ));
+        }
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect())
     }
 }
 

@@ -14,6 +14,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 &mut state.preflight_security_gate,
                 "Enable Pre-Flight Training Gate (scan dataset with SecretGuardrail + SHA-256 before launch)",
             )
+            .on_hover_text("Blocks training launch if API keys/secrets are detected or if dataset SHA-256 verification fails")
             .changed()
         {
             state.to_persisted().save();
@@ -111,10 +112,18 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         egui::Frame::group(left.style()).show(left, |ui| {
             ui.label(RichText::new("1. Text & Dataset Guardrails").small().strong());
             ui.horizontal_wrapped(|ui| {
-                if ui.button("🔍 Scan text").clicked() {
+                if ui
+                    .button("🔍 Scan text")
+                    .on_hover_text("Run SecretGuardrail regex/entropy scan on the scratchpad text above")
+                    .clicked()
+                {
                     bridge.send(BridgeCommand::ScanSecretText(state.security_input.clone()));
                 }
-                if ui.button("🛡 Redact PII").clicked() {
+                if ui
+                    .button("🛡 Redact PII")
+                    .on_hover_text("Mask emails, phones, SSNs, and credit cards with optional differential-privacy noise")
+                    .clicked()
+                {
                     let epsilon = state
                         .security_epsilon
                         .parse::<f64>()
@@ -127,7 +136,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         epsilon,
                     });
                 }
-                if ui.button("📂 Scan dataset file…").clicked() {
+                if ui
+                    .button("📂 Scan dataset file…")
+                    .on_hover_text("Pick any corpus file on disk to scan for leaked secrets or credentials")
+                    .clicked()
+                {
                     if let Some(path) = rfd::FileDialog::new()
                         .set_title("Choose dataset file to scan")
                         .pick_file()
@@ -136,7 +149,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     }
                 }
                 if !state.training.data.trim().is_empty()
-                    && ui.button("📄 Scan training data").clicked()
+                    && ui
+                        .button("📄 Scan training data")
+                        .on_hover_text("Run SecretGuardrail on the currently configured Training Studio dataset")
+                        .clicked()
                 {
                     bridge.send(BridgeCommand::ScanSecrets(PathBuf::from(
                         state.training.data.trim(),
@@ -268,8 +284,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                     ui.colored_label(verdict_color, &row.verdict);
                                     ui.label(RichText::new(&row.tenant).small());
                                     ui.label(RichText::new(format!("{:.2}", row.dp_epsilon)).small());
-                                    let short_target = if row.target_ref.len() > 28 {
-                                        format!("…{}", &row.target_ref[row.target_ref.len() - 27..])
+                                    let target_chars = row.target_ref.chars().count();
+                                    let short_target = if target_chars > 28 {
+                                        let suffix: String = row
+                                            .target_ref
+                                            .chars()
+                                            .skip(target_chars - 27)
+                                            .collect();
+                                        format!("…{suffix}")
                                     } else {
                                         row.target_ref.clone()
                                     };

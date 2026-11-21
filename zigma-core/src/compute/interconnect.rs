@@ -240,6 +240,18 @@ impl InterconnectTopology {
         self.all_pairs_p2p = self.links.values().all(|value| value.p2p_supported);
     }
 
+    /// Maximum one-way latency across all directed links, in microseconds.
+    pub fn max_latency_us(&self) -> f64 {
+        if self.links.is_empty() {
+            self.min_latency_us
+        } else {
+            self.links
+                .values()
+                .map(|value| value.latency_us)
+                .fold(0.0_f64, f64::max)
+        }
+    }
+
     /// Validates the topology against the target split mode, returning warnings if performance
     /// or synchronization barriers will incur severe penalty.
     pub fn validate_split_mode(&self, mode: SplitMode) -> Vec<TopologyWarning> {
@@ -263,9 +275,10 @@ impl InterconnectTopology {
                     });
                 }
 
-                if self.min_latency_us > InterconnectType::ROW_SPLIT_MAX_RECOMMENDED_LATENCY_US {
+                let worst_latency_us = self.max_latency_us();
+                if worst_latency_us > InterconnectType::ROW_SPLIT_MAX_RECOMMENDED_LATENCY_US {
                     warnings.push(TopologyWarning::RowSplitHighLatency {
-                        min_detected_us: self.min_latency_us as u32,
+                        min_detected_us: worst_latency_us as u32,
                         recommended_us: InterconnectType::ROW_SPLIT_MAX_RECOMMENDED_LATENCY_US
                             as u32,
                         message: "Per-matmul synchronization will amplify transport latency; prefer layer split unless the link is a low-latency accelerator fabric.".to_string(),

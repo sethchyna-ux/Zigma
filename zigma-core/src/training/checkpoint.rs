@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -20,6 +21,9 @@ pub enum CheckpointError {
 
     #[error("No valid checkpoint found in directory: {0}")]
     NotFound(String),
+
+    #[error("Resume configuration mismatch: {0}")]
+    ResumeConfigMismatch(String),
 }
 
 /// A complete, standalone training snapshot allowing instant pause and resume.
@@ -76,6 +80,280 @@ pub struct WorkerSnapshot {
     pub trainer: super::trainer::TrainerConfig,
 }
 
+/// Compact metadata extracted from a checkpoint without loading weight tensors.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointMetadata {
+    pub step: usize,
+    pub epoch: usize,
+    pub loss: f32,
+    #[serde(default)]
+    pub validation_loss: Option<f32>,
+    pub learning_rate: f64,
+    pub dataset_cursor: u64,
+    pub config: TransformerConfig,
+    pub timestamp_utc: String,
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub trainer: Option<super::trainer::TrainerConfig>,
+    #[serde(default)]
+    pub dataset_identity: Option<String>,
+    #[serde(default)]
+    pub dataset_path: Option<String>,
+    #[serde(default)]
+    pub worker_snapshot_hash: Option<String>,
+    #[serde(default)]
+    pub execution_plan_hash: Option<String>,
+    #[serde(default)]
+    pub has_worker: bool,
+    #[serde(default)]
+    pub tensors_file: Option<String>,
+    #[serde(default)]
+    pub tensors_sha256: Option<String>,
+}
+
+/// Borrowed view used to stream a checkpoint to disk without cloning tensor maps.
+pub struct BorrowedCheckpoint<'a> {
+    pub version: u32,
+    pub trainer: Option<&'a super::trainer::TrainerConfig>,
+    pub dataset_identity: Option<&'a str>,
+    pub dataset_path: Option<&'a str>,
+    pub worker_snapshot_hash: Option<&'a str>,
+    pub execution_plan_hash: Option<&'a str>,
+    pub worker: Option<&'a WorkerSnapshot>,
+    pub step: usize,
+    pub epoch: usize,
+    pub loss: f32,
+    pub validation_loss: Option<f32>,
+    pub learning_rate: f64,
+    pub dataset_cursor: u64,
+    pub config: &'a TransformerConfig,
+    pub weights: &'a HashMap<String, Vec<f32>>,
+    pub optimizer_m: &'a HashMap<String, Vec<f32>>,
+    pub optimizer_v: &'a HashMap<String, Vec<f32>>,
+    pub timestamp_utc: &'a str,
+}
+
+const ZCKP_MAGIC: &[u8; 8] = b"ZCKP0001";
+const COMPACT_METADATA_MAX_BYTES: u64 = 512 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
+pub(crate) enum SaveFailurePoint {
+    AfterWriteTempBin,
+    AfterRenameGenBin,
+    AfterSyncGenBinDir,
+    AfterWriteTempJson,
+    AfterRenameManifest,
+}
+
+fn is_safe_relative_tensor_name(rel: &str) -> bool {
+    !rel.is_empty() && !rel.contains('/') && !rel.contains('\\') && !rel.contains("..")
+}
+
+fn is_managed_tensor_filename(name: &str) -> bool {
+    name == "tensors.zbin" || (name.starts_with("tensors-") && name.ends_with(".zbin"))
+}
+
+fn is_managed_temp_filename(name: &str) -> bool {
+    (name.starts_with(".tensors-") || name.starts_with(".checkpoint-")) && name.ends_with(".tmp")
+}
+
+fn format_generation_tensors_name(tensors_sha256: &str, generation_id: &str) -> String {
+    let hex_part = tensors_sha256
+        .strip_prefix("sha256:")
+        .unwrap_or(tensors_sha256);
+    let hash_prefix: String = hex_part.chars().take(16).collect();
+    let gen_prefix: String = generation_id.chars().take(8).collect();
+    format!("tensors-{hash_prefix}-{gen_prefix}.zbin")
+}
+
+#[derive(Serialize)]
+struct CompactResumeState<'a> {
+    version: u32,
+    trainer: Option<&'a super::trainer::TrainerConfig>,
+    dataset_identity: Option<&'a str>,
+    dataset_path: Option<&'a str>,
+    worker_snapshot_hash: Option<&'a str>,
+    execution_plan_hash: Option<&'a str>,
+    worker: Option<()>,
+}
+
+#[derive(Serialize)]
+struct CompactCheckpointJson<'a> {
+    resume: CompactResumeState<'a>,
+    step: usize,
+    epoch: usize,
+    loss: f32,
+    validation_loss: Option<f32>,
+    learning_rate: f64,
+    dataset_cursor: u64,
+    config: &'a TransformerConfig,
+    has_worker: bool,
+    tensors_file: &'a str,
+    tensors_sha256: &'a str,
+    timestamp_utc: &'a str,
+}
+
+#[derive(Deserialize)]
+struct CheckpointDiskFormat {
+    #[serde(default)]
+    resume: ResumeState,
+    step: usize,
+    epoch: usize,
+    loss: f32,
+    #[serde(default)]
+    validation_loss: Option<f32>,
+    learning_rate: f64,
+    dataset_cursor: u64,
+    config: TransformerConfig,
+    #[serde(default)]
+    weights: HashMap<String, Vec<f32>>,
+    #[serde(default)]
+    optimizer_m: HashMap<String, Vec<f32>>,
+    #[serde(default)]
+    optimizer_v: HashMap<String, Vec<f32>>,
+    #[serde(default)]
+    has_worker: bool,
+    #[serde(default)]
+    tensors_file: Option<String>,
+    #[serde(default)]
+    tensors_sha256: Option<String>,
+    timestamp_utc: String,
+}
+
+struct HashingWriter<W: Write> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn flush_inner(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+
+    fn into_inner_and_digest(self) -> (W, String) {
+        let digest = format!("sha256:{:x}", self.hasher.finalize());
+        (self.inner, digest)
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn write_tensor_map<W: Write>(w: &mut W, map: &HashMap<String, Vec<f32>>) -> std::io::Result<()> {
+    let count = u32::try_from(map.len()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "tensor map exceeds u32")
+    })?;
+    w.write_all(&count.to_le_bytes())?;
+    let mut entries: Vec<(&String, &Vec<f32>)> = map.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, values) in entries {
+        let name_bytes = name.as_bytes();
+        let name_len = u32::try_from(name_bytes.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "tensor name too long")
+        })?;
+        w.write_all(&name_len.to_le_bytes())?;
+        w.write_all(name_bytes)?;
+        let elem_len = u64::try_from(values.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "tensor length overflow")
+        })?;
+        w.write_all(&elem_len.to_le_bytes())?;
+        #[cfg(target_endian = "little")]
+        {
+            w.write_all(bytemuck::cast_slice(values))?;
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for &value in values {
+                w.write_all(&value.to_le_bytes())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_bytes<'a>(
+    data: &'a [u8],
+    cursor: &mut usize,
+    len: usize,
+) -> Result<&'a [u8], CheckpointError> {
+    let end = cursor
+        .checked_add(len)
+        .filter(|&end| end <= data.len())
+        .ok_or_else(|| {
+            CheckpointError::CorruptedCheckpoint("truncated binary tensor payload".into())
+        })?;
+    let slice = &data[*cursor..end];
+    *cursor = end;
+    Ok(slice)
+}
+
+fn read_u32(data: &[u8], cursor: &mut usize) -> Result<u32, CheckpointError> {
+    let bytes = read_bytes(data, cursor, 4)?;
+    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_u64(data: &[u8], cursor: &mut usize) -> Result<u64, CheckpointError> {
+    let bytes = read_bytes(data, cursor, 8)?;
+    Ok(u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
+}
+
+fn read_tensor_map(
+    data: &[u8],
+    cursor: &mut usize,
+) -> Result<HashMap<String, Vec<f32>>, CheckpointError> {
+    let count = read_u32(data, cursor)? as usize;
+    let remaining_after_count = data.len().saturating_sub(*cursor);
+    if count > remaining_after_count / 12 + 1 {
+        return Err(CheckpointError::CorruptedCheckpoint(
+            "invalid tensor count in binary checkpoint".into(),
+        ));
+    }
+    let mut map = HashMap::with_capacity(count);
+    for _ in 0..count {
+        let name_len = read_u32(data, cursor)? as usize;
+        let name_bytes = read_bytes(data, cursor, name_len)?;
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|_| CheckpointError::CorruptedCheckpoint("invalid UTF-8 tensor name".into()))?
+            .to_string();
+        let elem_count_u64 = read_u64(data, cursor)?;
+        let elem_count = usize::try_from(elem_count_u64)
+            .ok()
+            .and_then(|elems| elems.checked_mul(4))
+            .ok_or_else(|| {
+                CheckpointError::CorruptedCheckpoint("tensor byte length overflow".into())
+            })?;
+        let raw = read_bytes(data, cursor, elem_count)?;
+        let values: Vec<f32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        map.insert(name, values);
+    }
+    Ok(map)
+}
+
 /// Checkpoint Manager handling automated disk persistence, listing, and state loading.
 pub struct CheckpointManager {
     base_dir: PathBuf,
@@ -90,25 +368,218 @@ impl CheckpointManager {
         Ok(Self { base_dir: path })
     }
 
-    /// Saves a training checkpoint to a designated step subdirectory using compact serialization.
+    /// Saves a training checkpoint to a designated step subdirectory using compact binary tensor storage.
     pub fn save(&self, ckpt: &TrainingCheckpoint) -> Result<PathBuf, CheckpointError> {
+        self.save_borrowed(&BorrowedCheckpoint {
+            version: ckpt.resume.version,
+            trainer: ckpt.resume.trainer.as_ref(),
+            dataset_identity: ckpt.resume.dataset_identity.as_deref(),
+            dataset_path: ckpt.resume.dataset_path.as_deref(),
+            worker_snapshot_hash: ckpt.resume.worker_snapshot_hash.as_deref(),
+            execution_plan_hash: ckpt.resume.execution_plan_hash.as_deref(),
+            worker: ckpt.resume.worker.as_ref(),
+            step: ckpt.step,
+            epoch: ckpt.epoch,
+            loss: ckpt.loss,
+            validation_loss: ckpt.validation_loss,
+            learning_rate: ckpt.learning_rate,
+            dataset_cursor: ckpt.dataset_cursor,
+            config: &ckpt.config,
+            weights: &ckpt.weights,
+            optimizer_m: &ckpt.optimizer_m,
+            optimizer_v: &ckpt.optimizer_v,
+            timestamp_utc: &ckpt.timestamp_utc,
+        })
+    }
+
+    /// Saves borrowed checkpoint state as an immutable binary tensor generation +
+    /// compact `checkpoint.json` without cloning tensor maps or overwriting live blobs
+    /// before manifest publication.
+    pub fn save_borrowed(&self, ckpt: &BorrowedCheckpoint<'_>) -> Result<PathBuf, CheckpointError> {
+        self.save_borrowed_internal(ckpt, &mut |_| Ok(()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_borrowed_with_hook<F>(
+        &self,
+        ckpt: &BorrowedCheckpoint<'_>,
+        mut hook: F,
+    ) -> Result<PathBuf, CheckpointError>
+    where
+        F: FnMut(SaveFailurePoint) -> Result<(), CheckpointError>,
+    {
+        self.save_borrowed_internal(ckpt, &mut hook)
+    }
+
+    fn save_borrowed_internal<F>(
+        &self,
+        ckpt: &BorrowedCheckpoint<'_>,
+        hook: &mut F,
+    ) -> Result<PathBuf, CheckpointError>
+    where
+        F: FnMut(SaveFailurePoint) -> Result<(), CheckpointError>,
+    {
         let ckpt_dir = self.base_dir.join(format!("step_{:08}", ckpt.step));
-        if !ckpt_dir.exists() {
+        let dir_existed = ckpt_dir.exists();
+        if !dir_existed {
             fs::create_dir_all(&ckpt_dir)?;
         }
 
         let ckpt_file = ckpt_dir.join("checkpoint.json");
-        let temp = ckpt_dir.join(format!(".checkpoint-{}.tmp", uuid::Uuid::new_v4()));
-        let file = File::create(&temp)?;
-        let mut writer = BufWriter::new(file);
-        serde_json::to_writer(&mut writer, ckpt)?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
-        fs::rename(&temp, &ckpt_file)?;
-        File::open(&ckpt_dir)?.sync_all()?;
-        File::open(&self.base_dir)?.sync_all()?;
+        let previous_tensors_file = if ckpt_file.is_file() {
+            Self::load_metadata(&ckpt_file)
+                .ok()
+                .and_then(|meta| meta.tensors_file)
+                .filter(|name| is_safe_relative_tensor_name(name))
+        } else {
+            None
+        };
 
-        Ok(ckpt_file)
+        let temp_bin = ckpt_dir.join(format!(".tensors-{}.tmp", uuid::Uuid::new_v4()));
+        let temp_json = ckpt_dir.join(format!(".checkpoint-{}.tmp", uuid::Uuid::new_v4()));
+        let mut gen_tensors_path: Option<PathBuf> = None;
+        let mut manifest_renamed = false;
+
+        let commit_result: Result<(PathBuf, String), CheckpointError> = (|| {
+            let bin_file = File::create(&temp_bin)?;
+            let mut hashing_writer = HashingWriter::new(BufWriter::new(bin_file));
+            hashing_writer.write_all(ZCKP_MAGIC)?;
+            write_tensor_map(&mut hashing_writer, ckpt.weights)?;
+            write_tensor_map(&mut hashing_writer, ckpt.optimizer_m)?;
+            write_tensor_map(&mut hashing_writer, ckpt.optimizer_v)?;
+            if let Some(worker) = ckpt.worker {
+                let encoded = super::distributed::encode_snapshot(worker)
+                    .map_err(CheckpointError::CorruptedCheckpoint)?;
+                let worker_len = u64::try_from(encoded.len()).map_err(|_| {
+                    CheckpointError::CorruptedCheckpoint("worker snapshot length overflow".into())
+                })?;
+                hashing_writer.write_all(&[1u8])?;
+                hashing_writer.write_all(&worker_len.to_le_bytes())?;
+                hashing_writer.write_all(&encoded)?;
+            } else {
+                hashing_writer.write_all(&[0u8])?;
+            }
+            hashing_writer.flush_inner()?;
+            let (buf_bin, tensors_sha256) = hashing_writer.into_inner_and_digest();
+            let bin_handle = buf_bin
+                .into_inner()
+                .map_err(std::io::IntoInnerError::into_error)?;
+            bin_handle.sync_all()?;
+            drop(bin_handle);
+
+            hook(SaveFailurePoint::AfterWriteTempBin)?;
+
+            let gen_id = uuid::Uuid::new_v4().simple().to_string();
+            let gen_tensors_name = format_generation_tensors_name(&tensors_sha256, &gen_id);
+            let target_gen_path = ckpt_dir.join(&gen_tensors_name);
+            fs::rename(&temp_bin, &target_gen_path)?;
+            gen_tensors_path = Some(target_gen_path);
+
+            hook(SaveFailurePoint::AfterRenameGenBin)?;
+
+            // Ensure the new immutable tensor generation is durable in directory entries
+            // before any manifest references it.
+            File::open(&ckpt_dir)?.sync_all()?;
+            if !dir_existed {
+                File::open(&self.base_dir)?.sync_all()?;
+            }
+
+            hook(SaveFailurePoint::AfterSyncGenBinDir)?;
+
+            let json_file = File::create(&temp_json)?;
+            let mut writer = BufWriter::new(json_file);
+            let compact = CompactCheckpointJson {
+                resume: CompactResumeState {
+                    version: ckpt.version,
+                    trainer: ckpt.trainer,
+                    dataset_identity: ckpt.dataset_identity,
+                    dataset_path: ckpt.dataset_path,
+                    worker_snapshot_hash: ckpt.worker_snapshot_hash,
+                    execution_plan_hash: ckpt.execution_plan_hash,
+                    worker: None,
+                },
+                step: ckpt.step,
+                epoch: ckpt.epoch,
+                loss: ckpt.loss,
+                validation_loss: ckpt.validation_loss,
+                learning_rate: ckpt.learning_rate,
+                dataset_cursor: ckpt.dataset_cursor,
+                config: ckpt.config,
+                has_worker: ckpt.worker.is_some(),
+                tensors_file: &gen_tensors_name,
+                tensors_sha256: &tensors_sha256,
+                timestamp_utc: ckpt.timestamp_utc,
+            };
+            serde_json::to_writer(&mut writer, &compact)?;
+            writer.flush()?;
+            let json_handle = writer
+                .into_inner()
+                .map_err(std::io::IntoInnerError::into_error)?;
+            json_handle.sync_all()?;
+            drop(json_handle);
+
+            hook(SaveFailurePoint::AfterWriteTempJson)?;
+
+            fs::rename(&temp_json, &ckpt_file)?;
+            manifest_renamed = true;
+            File::open(&ckpt_dir)?.sync_all()?;
+            File::open(&self.base_dir)?.sync_all()?;
+
+            hook(SaveFailurePoint::AfterRenameManifest)?;
+
+            Ok((ckpt_file.clone(), gen_tensors_name))
+        })();
+
+        let (published_path, gen_tensors_name) = match commit_result {
+            Ok(ok) => ok,
+            Err(err) => {
+                if !manifest_renamed {
+                    let _ = fs::remove_file(&temp_json);
+                    let _ = fs::remove_file(&temp_bin);
+                    if let Some(ref gen_path) = gen_tensors_path {
+                        let _ = fs::remove_file(gen_path);
+                    }
+                    if !dir_existed {
+                        let _ = fs::remove_dir(&ckpt_dir);
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        // Best-effort post-commit garbage collection of superseded tensor generations and stale temps.
+        let mut removed_any = false;
+        if let Some(prev) = previous_tensors_file {
+            if prev != gen_tensors_name
+                && is_safe_relative_tensor_name(&prev)
+                && fs::remove_file(ckpt_dir.join(&prev)).is_ok()
+            {
+                removed_any = true;
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&ckpt_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let stale_tensor = is_managed_tensor_filename(name) && name != gen_tensors_name;
+                let stale_temp = is_managed_temp_filename(name);
+                if (stale_tensor || stale_temp) && fs::remove_file(&path).is_ok() {
+                    removed_any = true;
+                }
+            }
+        }
+        if removed_any {
+            if let Ok(dir_handle) = File::open(&ckpt_dir) {
+                let _ = dir_handle.sync_all();
+            }
+        }
+
+        Ok(published_path)
     }
 
     /// Saves a checkpoint and prunes older snapshots while preserving recency and
@@ -119,6 +590,21 @@ impl CheckpointManager {
         keep_count: usize,
     ) -> Result<PathBuf, CheckpointError> {
         let saved_file = self.save(ckpt)?;
+
+        if keep_count > 0 {
+            self.prune(keep_count)?;
+        }
+
+        Ok(saved_file)
+    }
+
+    /// Saves borrowed checkpoint state and prunes older snapshots without cloning tensor maps.
+    pub fn save_borrowed_with_retention(
+        &self,
+        ckpt: &BorrowedCheckpoint<'_>,
+        keep_count: usize,
+    ) -> Result<PathBuf, CheckpointError> {
+        let saved_file = self.save_borrowed(ckpt)?;
 
         if keep_count > 0 {
             self.prune(keep_count)?;
@@ -145,9 +631,9 @@ impl CheckpointManager {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     if let Some(step_str) = name.strip_prefix("step_") {
                         if let Ok(step) = step_str.parse::<usize>() {
-                            let validation_loss = Self::load(&path)
+                            let validation_loss = Self::load_metadata(&path)
                                 .ok()
-                                .and_then(|checkpoint| checkpoint.validation_loss)
+                                .and_then(|metadata| metadata.validation_loss)
                                 .filter(|loss| loss.is_finite());
                             step_dirs.push((step, path, validation_loss));
                         }
@@ -181,25 +667,189 @@ impl CheckpointManager {
         Ok(deleted)
     }
 
-    /// Loads a training checkpoint from a file or directory path.
-    pub fn load<P: AsRef<Path>>(path: P) -> Result<TrainingCheckpoint, CheckpointError> {
-        let mut target_file = path.as_ref().to_path_buf();
-        if target_file.is_dir() {
-            target_file = target_file.join("checkpoint.json");
+    pub fn resolve_checkpoint_file(path: &Path) -> Result<PathBuf, CheckpointError> {
+        let mut target_file = path.to_path_buf();
+        if target_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zbin"))
+            || target_file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("tensors.zbin"))
+        {
+            target_file = target_file.with_file_name("checkpoint.json");
+        } else if target_file.is_dir() {
+            let direct = target_file.join("checkpoint.json");
+            if direct.is_file() {
+                target_file = direct;
+            } else if let Ok(entries) = fs::read_dir(&target_file) {
+                let mut steps: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir() && p.join("checkpoint.json").is_file())
+                    .collect();
+                steps.sort();
+                if let Some(latest) = steps.last() {
+                    target_file = latest.join("checkpoint.json");
+                } else {
+                    target_file = direct;
+                }
+            } else {
+                target_file = direct;
+            }
         }
-
         if !target_file.exists() {
             return Err(CheckpointError::NotFound(target_file.display().to_string()));
+        }
+        Ok(target_file)
+    }
+
+    /// Reads compact checkpoint metadata without loading weight or optimizer tensors.
+    pub fn load_metadata<P: AsRef<Path>>(path: P) -> Result<CheckpointMetadata, CheckpointError> {
+        let target_file = Self::resolve_checkpoint_file(path.as_ref())?;
+        let file_len = fs::metadata(&target_file)?.len();
+        if file_len > COMPACT_METADATA_MAX_BYTES {
+            let full = Self::load(target_file)?;
+            return Ok(CheckpointMetadata {
+                step: full.step,
+                epoch: full.epoch,
+                loss: full.loss,
+                validation_loss: full.validation_loss,
+                learning_rate: full.learning_rate,
+                dataset_cursor: full.dataset_cursor,
+                config: full.config,
+                timestamp_utc: full.timestamp_utc,
+                version: full.resume.version,
+                trainer: full.resume.trainer,
+                dataset_identity: full.resume.dataset_identity,
+                dataset_path: full.resume.dataset_path,
+                worker_snapshot_hash: full.resume.worker_snapshot_hash,
+                execution_plan_hash: full.resume.execution_plan_hash,
+                has_worker: full.resume.worker.is_some(),
+                tensors_file: None,
+                tensors_sha256: None,
+            });
         }
 
         let file = File::open(&target_file)?;
         let reader = BufReader::new(file);
-        let ckpt: TrainingCheckpoint = serde_json::from_reader(reader)?;
-        Ok(ckpt)
+        let disk: CheckpointDiskFormat = serde_json::from_reader(reader)?;
+        Ok(CheckpointMetadata {
+            step: disk.step,
+            epoch: disk.epoch,
+            loss: disk.loss,
+            validation_loss: disk.validation_loss,
+            learning_rate: disk.learning_rate,
+            dataset_cursor: disk.dataset_cursor,
+            config: disk.config,
+            timestamp_utc: disk.timestamp_utc,
+            version: disk.resume.version,
+            trainer: disk.resume.trainer,
+            dataset_identity: disk.resume.dataset_identity,
+            dataset_path: disk.resume.dataset_path,
+            worker_snapshot_hash: disk.resume.worker_snapshot_hash.clone(),
+            execution_plan_hash: disk.resume.execution_plan_hash,
+            has_worker: disk.has_worker
+                || disk.resume.worker.is_some()
+                || disk.resume.worker_snapshot_hash.is_some(),
+            tensors_file: disk.tensors_file,
+            tensors_sha256: disk.tensors_sha256,
+        })
     }
 
-    /// Finds and loads the latest training checkpoint in the base directory.
-    pub fn latest(&self) -> Result<Option<TrainingCheckpoint>, CheckpointError> {
+    /// Loads a training checkpoint from a file or directory path (supporting both binary `tensors.zbin` and legacy JSON).
+    pub fn load<P: AsRef<Path>>(path: P) -> Result<TrainingCheckpoint, CheckpointError> {
+        let target_file = Self::resolve_checkpoint_file(path.as_ref())?;
+        let file = File::open(&target_file)?;
+        let reader = BufReader::new(file);
+        let mut disk: CheckpointDiskFormat = serde_json::from_reader(reader)?;
+
+        if let Some(rel) = disk.tensors_file.as_deref() {
+            if rel.is_empty() || rel.contains('/') || rel.contains('\\') || rel.contains("..") {
+                return Err(CheckpointError::CorruptedCheckpoint(format!(
+                    "invalid tensor sidecar path '{rel}'"
+                )));
+            }
+            let ckpt_dir = target_file.parent().ok_or_else(|| {
+                CheckpointError::CorruptedCheckpoint(
+                    "checkpoint file has no parent directory".into(),
+                )
+            })?;
+            let tensors_path = ckpt_dir.join(rel);
+            let mut raw = Vec::new();
+            File::open(&tensors_path)
+                .map_err(|e| {
+                    CheckpointError::CorruptedCheckpoint(format!(
+                        "missing binary tensor file {}: {e}",
+                        tensors_path.display()
+                    ))
+                })?
+                .read_to_end(&mut raw)?;
+            let actual_hash = format!("sha256:{:x}", Sha256::digest(&raw));
+            if disk.tensors_sha256.as_deref() != Some(actual_hash.as_str()) {
+                return Err(CheckpointError::CorruptedCheckpoint(
+                    "Binary tensor payload SHA-256 mismatch".into(),
+                ));
+            }
+            if raw.len() < ZCKP_MAGIC.len() || &raw[..ZCKP_MAGIC.len()] != ZCKP_MAGIC {
+                return Err(CheckpointError::CorruptedCheckpoint(
+                    "Invalid binary checkpoint magic header".into(),
+                ));
+            }
+            let mut cursor = ZCKP_MAGIC.len();
+            disk.weights = read_tensor_map(&raw, &mut cursor)?;
+            disk.optimizer_m = read_tensor_map(&raw, &mut cursor)?;
+            disk.optimizer_v = read_tensor_map(&raw, &mut cursor)?;
+            let has_worker = *read_bytes(&raw, &mut cursor, 1)?.first().ok_or_else(|| {
+                CheckpointError::CorruptedCheckpoint("missing worker flag".into())
+            })?;
+            disk.resume.worker = match has_worker {
+                0 => None,
+                1 => {
+                    let worker_len =
+                        usize::try_from(read_u64(&raw, &mut cursor)?).map_err(|_| {
+                            CheckpointError::CorruptedCheckpoint(
+                                "worker snapshot length overflow".into(),
+                            )
+                        })?;
+                    let worker_bytes = read_bytes(&raw, &mut cursor, worker_len)?;
+                    Some(
+                        super::distributed::decode_snapshot(worker_bytes)
+                            .map_err(CheckpointError::CorruptedCheckpoint)?,
+                    )
+                }
+                other => {
+                    return Err(CheckpointError::CorruptedCheckpoint(format!(
+                        "invalid worker flag {other}"
+                    )))
+                }
+            };
+            if cursor != raw.len() {
+                return Err(CheckpointError::CorruptedCheckpoint(
+                    "unexpected trailing bytes in binary checkpoint".into(),
+                ));
+            }
+        }
+
+        Ok(TrainingCheckpoint {
+            resume: disk.resume,
+            step: disk.step,
+            epoch: disk.epoch,
+            loss: disk.loss,
+            validation_loss: disk.validation_loss,
+            learning_rate: disk.learning_rate,
+            dataset_cursor: disk.dataset_cursor,
+            config: disk.config,
+            weights: disk.weights,
+            optimizer_m: disk.optimizer_m,
+            optimizer_v: disk.optimizer_v,
+            timestamp_utc: disk.timestamp_utc,
+        })
+    }
+
+    /// Returns the path of the latest published checkpoint directory without reading tensor weights.
+    pub fn latest_dir(&self) -> Result<Option<PathBuf>, CheckpointError> {
         let entries = fs::read_dir(&self.base_dir)?;
         let mut step_dirs: Vec<(usize, PathBuf)> = Vec::new();
 
@@ -218,10 +868,13 @@ impl CheckpointManager {
         }
 
         step_dirs.sort_by_key(|(step, _)| *step);
+        Ok(step_dirs.pop().map(|(_, path)| path))
+    }
 
-        if let Some((_, latest_dir)) = step_dirs.last() {
-            let ckpt = Self::load(latest_dir)?;
-            Ok(Some(ckpt))
+    /// Finds and loads the latest training checkpoint in the base directory.
+    pub fn latest(&self) -> Result<Option<TrainingCheckpoint>, CheckpointError> {
+        if let Some(latest_dir) = self.latest_dir()? {
+            Ok(Some(Self::load(latest_dir)?))
         } else {
             Ok(None)
         }
@@ -373,6 +1026,417 @@ mod tests {
         assert!(remaining.iter().any(|path| path.ends_with("step_00000400")));
         assert!(remaining.iter().any(|path| path.ends_with("step_00000500")));
         assert!(!remaining.iter().any(|path| path.ends_with("step_00000100")));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn binary_checkpoint_writes_sidecar_and_loads_metadata_without_tensors() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_ckpt_bin_meta_{}", uuid::Uuid::new_v4()));
+        let manager = CheckpointManager::new(&temp_dir).expect("Create manager");
+        let cfg = TransformerConfig::micro_config();
+
+        let mut weights = HashMap::new();
+        weights.insert("token_embeddings".into(), vec![0.1, -0.2, 0.3, 0.4]);
+        let mut optimizer_m = HashMap::new();
+        optimizer_m.insert("token_embeddings".into(), vec![0.01, 0.02, 0.03, 0.04]);
+        let mut optimizer_v = HashMap::new();
+        optimizer_v.insert("token_embeddings".into(), vec![0.001, 0.002, 0.003, 0.004]);
+
+        let ckpt = TrainingCheckpoint {
+            resume: ResumeState::default(),
+            step: 75,
+            epoch: 3,
+            loss: 1.375,
+            validation_loss: Some(1.425),
+            learning_rate: 0.0005,
+            dataset_cursor: 4096,
+            config: cfg.clone(),
+            weights,
+            optimizer_m,
+            optimizer_v,
+            timestamp_utc: "2026-11-19T00:00:00Z".into(),
+        };
+
+        let saved_path = manager.save(&ckpt).expect("Save binary checkpoint");
+        let saved_dir = saved_path.parent().expect("checkpoint parent dir");
+        let meta = CheckpointManager::load_metadata(saved_dir).expect("Load metadata");
+        let tensors_name = meta
+            .tensors_file
+            .as_deref()
+            .expect("expected generation tensor sidecar name");
+        assert!(
+            is_managed_tensor_filename(tensors_name) && tensors_name != "tensors.zbin",
+            "expected unique immutable generation filename, got {tensors_name}"
+        );
+        let zbin_path = saved_dir.join(tensors_name);
+        assert!(zbin_path.is_file(), "expected tensor generation sidecar");
+        let zbin_bytes = fs::read(&zbin_path).expect("Read tensor sidecar");
+        assert!(zbin_bytes.starts_with(ZCKP_MAGIC));
+        assert!(zbin_bytes.len() > ZCKP_MAGIC.len());
+
+        let json_text = fs::read_to_string(&saved_path).expect("Read compact JSON");
+        assert!(
+            !json_text.contains("\"weights\""),
+            "compact checkpoint.json should not embed raw tensor arrays"
+        );
+
+        assert_eq!(meta.step, 75);
+        assert_eq!(meta.epoch, 3);
+        assert!((meta.loss - 1.375).abs() < 1e-6);
+        assert_eq!(meta.timestamp_utc, "2026-11-19T00:00:00Z");
+        assert_eq!(meta.config.vocab_size, cfg.vocab_size);
+        assert_eq!(meta.config.d_model, cfg.d_model);
+        assert!(!meta.has_worker);
+        assert!(meta
+            .tensors_sha256
+            .as_deref()
+            .is_some_and(|s| s.starts_with("sha256:")));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn binary_checkpoint_detects_corrupted_tensors_zbin_and_path_traversal() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_ckpt_corrupt_{}", uuid::Uuid::new_v4()));
+        let manager = CheckpointManager::new(&temp_dir).expect("Create manager");
+        let cfg = TransformerConfig::micro_config();
+
+        let mut weights = HashMap::new();
+        weights.insert("token_embeddings".into(), vec![1.0, 2.0, 3.0]);
+        let ckpt = TrainingCheckpoint {
+            resume: ResumeState::default(),
+            step: 10,
+            epoch: 1,
+            loss: 2.0,
+            validation_loss: None,
+            learning_rate: 0.001,
+            dataset_cursor: 12,
+            config: cfg.clone(),
+            weights,
+            optimizer_m: HashMap::new(),
+            optimizer_v: HashMap::new(),
+            timestamp_utc: "2026-11-19T00:00:00Z".into(),
+        };
+
+        let saved_path = manager.save(&ckpt).expect("Save checkpoint");
+        let saved_dir = saved_path.parent().expect("checkpoint parent dir");
+        let meta = CheckpointManager::load_metadata(saved_dir).expect("Load metadata");
+        let zbin_path = saved_dir.join(meta.tensors_file.expect("tensors_file"));
+        let mut raw = fs::read(&zbin_path).expect("Read tensor sidecar");
+        let last = raw.last_mut().expect("non-empty zbin");
+        *last ^= 0xff;
+        fs::write(&zbin_path, &raw).expect("Write corrupted zbin");
+
+        assert!(matches!(
+            CheckpointManager::load(saved_dir),
+            Err(CheckpointError::CorruptedCheckpoint(_))
+        ));
+
+        // Verify path traversal attempts in tensors_file are rejected.
+        let escape_dir = temp_dir.join("step_00000020");
+        fs::create_dir_all(&escape_dir).expect("Create escape checkpoint dir");
+        let traversal_json = serde_json::json!({
+            "resume": ResumeState::default(),
+            "step": 20,
+            "epoch": 1,
+            "loss": 1.5,
+            "validation_loss": null,
+            "learning_rate": 0.001,
+            "dataset_cursor": 0,
+            "config": cfg,
+            "has_worker": false,
+            "tensors_file": "../escape.zbin",
+            "tensors_sha256": "sha256:deadbeef",
+            "timestamp_utc": "2026-11-19T00:00:00Z",
+        });
+        fs::write(
+            escape_dir.join("checkpoint.json"),
+            serde_json::to_string_pretty(&traversal_json).expect("Serialize JSON"),
+        )
+        .expect("Write traversal checkpoint.json");
+
+        assert!(matches!(
+            CheckpointManager::load(&escape_dir),
+            Err(CheckpointError::CorruptedCheckpoint(_))
+        ));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn legacy_tensors_zbin_sidecar_still_loads_and_gets_replaced_atomically() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_ckpt_legacy_zbin_{}", uuid::Uuid::new_v4()));
+        let manager = CheckpointManager::new(&temp_dir).expect("Create manager");
+        let step_dir = temp_dir.join("step_00000010");
+        fs::create_dir_all(&step_dir).expect("Create step dir");
+        let cfg = TransformerConfig::micro_config();
+
+        let mut weights = HashMap::new();
+        weights.insert("token_embeddings".into(), vec![1.0, 2.0, 3.0]);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(ZCKP_MAGIC);
+        write_tensor_map(&mut raw, &weights).unwrap();
+        write_tensor_map(&mut raw, &HashMap::new()).unwrap();
+        write_tensor_map(&mut raw, &HashMap::new()).unwrap();
+        raw.push(0u8);
+        let sha = format!("sha256:{:x}", Sha256::digest(&raw));
+        fs::write(step_dir.join("tensors.zbin"), &raw).expect("Write legacy tensors.zbin");
+        let legacy_json = serde_json::json!({
+            "resume": ResumeState::default(),
+            "step": 10,
+            "epoch": 1,
+            "loss": 2.0,
+            "validation_loss": null,
+            "learning_rate": 0.001,
+            "dataset_cursor": 8,
+            "config": cfg.clone(),
+            "has_worker": false,
+            "tensors_file": "tensors.zbin",
+            "tensors_sha256": sha,
+            "timestamp_utc": "2026-11-19T00:00:00Z",
+        });
+        fs::write(
+            step_dir.join("checkpoint.json"),
+            serde_json::to_string_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let loaded =
+            CheckpointManager::load(&step_dir).expect("Load legacy tensors.zbin checkpoint");
+        assert_eq!(loaded.weights["token_embeddings"], vec![1.0, 2.0, 3.0]);
+
+        // Overwrite same step with new weights; legacy tensors.zbin should be GC'd post-commit.
+        let mut updated = loaded;
+        updated
+            .weights
+            .insert("token_embeddings".into(), vec![4.0, 5.0, 6.0]);
+        manager.save(&updated).expect("Overwrite legacy step");
+        assert!(!step_dir.join("tensors.zbin").exists());
+        let reloaded = CheckpointManager::load(&step_dir).expect("Load updated checkpoint");
+        assert_eq!(reloaded.weights["token_embeddings"], vec![4.0, 5.0, 6.0]);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn failure_injection_between_every_persistence_step_preserves_atomic_checkpoint() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_ckpt_atomic_inj_{}", uuid::Uuid::new_v4()));
+        let manager = CheckpointManager::new(&temp_dir).expect("Create manager");
+        let cfg = TransformerConfig::micro_config();
+
+        let make_borrowed = |val: f32| {
+            let mut weights = HashMap::new();
+            weights.insert("token_embeddings".to_string(), vec![val, val + 1.0]);
+            let mut m = HashMap::new();
+            m.insert("token_embeddings".to_string(), vec![val * 0.1, val * 0.2]);
+            let mut v = HashMap::new();
+            v.insert("token_embeddings".to_string(), vec![val * 0.01, val * 0.02]);
+            (weights, m, v)
+        };
+
+        // 1. Fresh directory failures before manifest rename must not publish a broken checkpoint.
+        let (w_fresh, m_fresh, v_fresh) = make_borrowed(1.0);
+        for point in [
+            SaveFailurePoint::AfterWriteTempBin,
+            SaveFailurePoint::AfterRenameGenBin,
+            SaveFailurePoint::AfterSyncGenBinDir,
+            SaveFailurePoint::AfterWriteTempJson,
+        ] {
+            let borrowed = BorrowedCheckpoint {
+                version: 2,
+                trainer: None,
+                dataset_identity: None,
+                dataset_path: None,
+                worker_snapshot_hash: None,
+                execution_plan_hash: None,
+                worker: None,
+                step: 5,
+                epoch: 0,
+                loss: 1.5,
+                validation_loss: None,
+                learning_rate: 1e-3,
+                dataset_cursor: 16,
+                config: &cfg,
+                weights: &w_fresh,
+                optimizer_m: &m_fresh,
+                optimizer_v: &v_fresh,
+                timestamp_utc: "2026-11-20T00:00:00Z",
+            };
+            let err = manager
+                .save_borrowed_with_hook(&borrowed, |p| {
+                    if p == point {
+                        Err(CheckpointError::IoError(std::io::Error::other(format!(
+                            "injected failure at {point:?}"
+                        ))))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .expect_err("expected injected failure");
+            assert!(err.to_string().contains("injected failure"));
+            assert!(manager.latest().expect("latest").is_none());
+            assert!(manager.list().expect("list").is_empty());
+        }
+
+        // 2. Publish baseline step 10 with W1.
+        let (w1, m1, v1) = make_borrowed(10.0);
+        let ckpt_w1 = BorrowedCheckpoint {
+            version: 2,
+            trainer: None,
+            dataset_identity: None,
+            dataset_path: None,
+            worker_snapshot_hash: None,
+            execution_plan_hash: None,
+            worker: None,
+            step: 10,
+            epoch: 1,
+            loss: 2.0,
+            validation_loss: None,
+            learning_rate: 1e-3,
+            dataset_cursor: 32,
+            config: &cfg,
+            weights: &w1,
+            optimizer_m: &m1,
+            optimizer_v: &v1,
+            timestamp_utc: "2026-11-20T00:00:01Z",
+        };
+        manager.save_borrowed(&ckpt_w1).expect("save baseline W1");
+        let w1_meta =
+            CheckpointManager::load_metadata(temp_dir.join("step_00000010")).expect("meta W1");
+        let w1_gen_file = w1_meta.tensors_file.expect("W1 tensors_file");
+
+        // 3. Inject failures at every pre-commit point while overwriting step 10 with W2.
+        //    W1 must remain intact, loadable, and hash-verified after every abort.
+        let (w2, m2, v2) = make_borrowed(20.0);
+        let ckpt_w2 = BorrowedCheckpoint {
+            loss: 1.0,
+            dataset_cursor: 64,
+            weights: &w2,
+            optimizer_m: &m2,
+            optimizer_v: &v2,
+            timestamp_utc: "2026-11-20T00:00:02Z",
+            ..ckpt_w1
+        };
+        for point in [
+            SaveFailurePoint::AfterWriteTempBin,
+            SaveFailurePoint::AfterRenameGenBin,
+            SaveFailurePoint::AfterSyncGenBinDir,
+            SaveFailurePoint::AfterWriteTempJson,
+        ] {
+            manager
+                .save_borrowed_with_hook(&ckpt_w2, |p| {
+                    if p == point {
+                        Err(CheckpointError::IoError(std::io::Error::other("crash")))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .expect_err("expected pre-commit failure");
+
+            let loaded =
+                CheckpointManager::load(temp_dir.join("step_00000010")).expect("W1 must survive");
+            assert_eq!(loaded.weights["token_embeddings"], vec![10.0, 11.0]);
+            assert!((loaded.loss - 2.0).abs() < 1e-6);
+            assert_eq!(loaded.dataset_cursor, 32);
+            let meta = CheckpointManager::load_metadata(temp_dir.join("step_00000010")).unwrap();
+            assert_eq!(meta.tensors_file.as_deref(), Some(w1_gen_file.as_str()));
+        }
+
+        // 4. Failure after manifest rename leaves W2 published and valid.
+        manager
+            .save_borrowed_with_hook(&ckpt_w2, |p| {
+                if p == SaveFailurePoint::AfterRenameManifest {
+                    Err(CheckpointError::IoError(std::io::Error::other(
+                        "crash post-commit",
+                    )))
+                } else {
+                    Ok(())
+                }
+            })
+            .expect_err("expected post-commit failure");
+        let loaded_w2 =
+            CheckpointManager::load(temp_dir.join("step_00000010")).expect("W2 must be committed");
+        assert_eq!(loaded_w2.weights["token_embeddings"], vec![20.0, 21.0]);
+        assert!((loaded_w2.loss - 1.0).abs() < 1e-6);
+        assert_eq!(loaded_w2.dataset_cursor, 64);
+
+        // 5. Subsequent clean save of step 10 GCs superseded generations.
+        let (w3, m3, v3) = make_borrowed(30.0);
+        let ckpt_w3 = BorrowedCheckpoint {
+            loss: 0.5,
+            dataset_cursor: 96,
+            weights: &w3,
+            optimizer_m: &m3,
+            optimizer_v: &v3,
+            timestamp_utc: "2026-11-20T00:00:03Z",
+            ..ckpt_w1
+        };
+        manager.save_borrowed(&ckpt_w3).expect("save clean W3");
+        let step_dir = temp_dir.join("step_00000010");
+        let zbin_files: Vec<String> = fs::read_dir(&step_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(String::from))
+            .filter(|n| n.ends_with(".zbin") || n.ends_with(".tmp"))
+            .collect();
+        assert_eq!(zbin_files.len(), 1);
+        let loaded_w3 = CheckpointManager::load(&step_dir).expect("load W3");
+        assert_eq!(loaded_w3.weights["token_embeddings"], vec![30.0, 31.0]);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn legacy_monolithic_json_checkpoint_still_loads() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_ckpt_legacy_{}", uuid::Uuid::new_v4()));
+        let legacy_dir = temp_dir.join("step_00000050");
+        fs::create_dir_all(&legacy_dir).expect("Create legacy dir");
+
+        let cfg = TransformerConfig::micro_config();
+        let mut weights = HashMap::new();
+        weights.insert("token_embeddings".into(), vec![0.25, -0.5, 0.75]);
+        let mut optimizer_m = HashMap::new();
+        optimizer_m.insert("token_embeddings".into(), vec![0.02, 0.04, 0.06]);
+        let mut optimizer_v = HashMap::new();
+        optimizer_v.insert("token_embeddings".into(), vec![0.002, 0.004, 0.006]);
+
+        let ckpt = TrainingCheckpoint {
+            resume: ResumeState::default(),
+            step: 50,
+            epoch: 2,
+            loss: 1.125,
+            validation_loss: Some(1.25),
+            learning_rate: 0.00025,
+            dataset_cursor: 2048,
+            config: cfg,
+            weights: weights.clone(),
+            optimizer_m: optimizer_m.clone(),
+            optimizer_v: optimizer_v.clone(),
+            timestamp_utc: "2026-11-10T12:34:56Z".into(),
+        };
+
+        let json = serde_json::to_string_pretty(&ckpt).expect("Serialize legacy checkpoint");
+        fs::write(legacy_dir.join("checkpoint.json"), json).expect("Write legacy JSON");
+
+        let loaded = CheckpointManager::load(&legacy_dir).expect("Load legacy checkpoint");
+        assert_eq!(loaded.step, 50);
+        assert_eq!(loaded.epoch, 2);
+        assert_eq!(loaded.dataset_cursor, 2048);
+        assert_eq!(loaded.weights, weights);
+        assert_eq!(loaded.optimizer_m, optimizer_m);
+        assert_eq!(loaded.optimizer_v, optimizer_v);
+
+        let meta = CheckpointManager::load_metadata(&legacy_dir).expect("Load legacy metadata");
+        assert_eq!(meta.step, 50);
+        assert!((meta.loss - 1.125).abs() < 1e-6);
+        assert_eq!(meta.timestamp_utc, "2026-11-10T12:34:56Z");
+        assert!(meta.tensors_file.is_none());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

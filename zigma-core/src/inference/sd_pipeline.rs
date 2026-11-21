@@ -69,14 +69,33 @@ pub fn select_worker_device() -> (Device, DType, &'static str) {
     (Device::Cpu, DType::F32, "Worker CPU (FP32)")
 }
 
-pub fn sd15_unet_config() -> candle_transformers::models::stable_diffusion::unet_2d::UNet2DConditionModelConfig {
-    use candle_transformers::models::stable_diffusion::unet_2d::{BlockConfig, UNet2DConditionModelConfig};
+pub fn sd15_unet_config(
+) -> candle_transformers::models::stable_diffusion::unet_2d::UNet2DConditionModelConfig {
+    use candle_transformers::models::stable_diffusion::unet_2d::{
+        BlockConfig, UNet2DConditionModelConfig,
+    };
     UNet2DConditionModelConfig {
         blocks: vec![
-            BlockConfig { out_channels: 320, use_cross_attn: Some(1), attention_head_dim: 8 },
-            BlockConfig { out_channels: 640, use_cross_attn: Some(1), attention_head_dim: 8 },
-            BlockConfig { out_channels: 1280, use_cross_attn: Some(1), attention_head_dim: 8 },
-            BlockConfig { out_channels: 1280, use_cross_attn: None, attention_head_dim: 8 },
+            BlockConfig {
+                out_channels: 320,
+                use_cross_attn: Some(1),
+                attention_head_dim: 8,
+            },
+            BlockConfig {
+                out_channels: 640,
+                use_cross_attn: Some(1),
+                attention_head_dim: 8,
+            },
+            BlockConfig {
+                out_channels: 1280,
+                use_cross_attn: Some(1),
+                attention_head_dim: 8,
+            },
+            BlockConfig {
+                out_channels: 1280,
+                use_cross_attn: None,
+                attention_head_dim: 8,
+            },
         ],
         center_input_sample: false,
         cross_attention_dim: 768,
@@ -100,9 +119,21 @@ pub fn sdxl_unet_config(
     };
     UNet2DConditionModelConfig {
         blocks: vec![
-            BlockConfig { out_channels: 320, use_cross_attn: None, attention_head_dim: 5 },
-            BlockConfig { out_channels: 640, use_cross_attn: Some(2), attention_head_dim: 10 },
-            BlockConfig { out_channels: 1280, use_cross_attn: Some(10), attention_head_dim: 20 },
+            BlockConfig {
+                out_channels: 320,
+                use_cross_attn: None,
+                attention_head_dim: 5,
+            },
+            BlockConfig {
+                out_channels: 640,
+                use_cross_attn: Some(2),
+                attention_head_dim: 10,
+            },
+            BlockConfig {
+                out_channels: 1280,
+                use_cross_attn: Some(10),
+                attention_head_dim: 20,
+            },
         ],
         center_input_sample: false,
         cross_attention_dim: 2048,
@@ -119,7 +150,9 @@ pub fn sdxl_unet_config(
 }
 
 fn remap_sdxl_unet_key(ldm_key: &str) -> String {
-    let k = ldm_key.strip_prefix("model.diffusion_model.").unwrap_or(ldm_key);
+    let k = ldm_key
+        .strip_prefix("model.diffusion_model.")
+        .unwrap_or(ldm_key);
 
     if let Some(rest) = k.strip_prefix("time_embed.0.") {
         return format!("time_embedding.linear_1.{rest}");
@@ -182,11 +215,15 @@ fn remap_sdxl_unet_key(ldm_key: &str) -> String {
                             ));
                         } else if sub_str == "1" {
                             if block_id == 2 {
-                                return format!("up_blocks.{block_id}.attentions.{layer_id}.{tail}");
+                                return format!(
+                                    "up_blocks.{block_id}.attentions.{layer_id}.{tail}"
+                                );
                             } else if layer_id == 2 {
                                 return format!("up_blocks.{block_id}.upsamplers.0.{tail}");
                             } else {
-                                return format!("up_blocks.{block_id}.attentions.{layer_id}.{tail}");
+                                return format!(
+                                    "up_blocks.{block_id}.attentions.{layer_id}.{tail}"
+                                );
                             }
                         } else if sub_str == "2" {
                             return format!("up_blocks.{block_id}.upsamplers.0.{tail}");
@@ -228,12 +265,25 @@ fn insert_sdxl_clip2_tensor(
             } else if let Some(out) = tail.strip_prefix("attn.out_proj.") {
                 map.insert(format!("{prefix}.self_attn.out_proj.{out}"), t);
             } else if tail == "attn.in_proj_weight" || tail == "attn.in_proj_bias" {
-                let suffix = if tail.ends_with("weight") { "weight" } else { "bias" };
+                let suffix = if tail.ends_with("weight") {
+                    "weight"
+                } else {
+                    "bias"
+                };
                 let chunks = t.chunk(3, 0).map_err(|e| e.to_string())?;
                 if chunks.len() == 3 {
-                    map.insert(format!("{prefix}.self_attn.q_proj.{suffix}"), chunks[0].clone());
-                    map.insert(format!("{prefix}.self_attn.k_proj.{suffix}"), chunks[1].clone());
-                    map.insert(format!("{prefix}.self_attn.v_proj.{suffix}"), chunks[2].clone());
+                    map.insert(
+                        format!("{prefix}.self_attn.q_proj.{suffix}"),
+                        chunks[0].clone(),
+                    );
+                    map.insert(
+                        format!("{prefix}.self_attn.k_proj.{suffix}"),
+                        chunks[1].clone(),
+                    );
+                    map.insert(
+                        format!("{prefix}.self_attn.v_proj.{suffix}"),
+                        chunks[2].clone(),
+                    );
                 }
             }
         }
@@ -280,12 +330,22 @@ pub fn load_unet_from_safetensors(
         }
     }
     if unet_map.is_empty() {
-        return Err(format!("No model.diffusion_model.* tensors in {}", model_path.display()));
+        return Err(format!(
+            "No model.diffusion_model.* tensors in {}",
+            model_path.display()
+        ));
     }
     if let Some(lora) = lora_path {
         if lora.is_file() {
             let mut empty_clip = HashMap::new();
-            let _ = apply_lora_to_maps(lora, lora_scale, &mut empty_clip, &mut unet_map, device, dtype)?;
+            let _ = apply_lora_to_maps(
+                lora,
+                lora_scale,
+                &mut empty_clip,
+                &mut unet_map,
+                device,
+                dtype,
+            )?;
         }
     }
     let vs_unet = VarBuilder::from_tensors(unet_map, dtype, device);
@@ -322,8 +382,8 @@ pub fn f32_le_bytes_to_tensor(
         return Err("Invalid f32 byte buffer length".into());
     }
     let mut floats = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
-        floats.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for chunk in bytes.as_chunks::<4>().0 {
+        floats.push(f32::from_le_bytes(*chunk));
     }
     Tensor::from_vec(floats, shape, device)
         .and_then(|t| t.to_dtype(dtype))
@@ -331,16 +391,20 @@ pub fn f32_le_bytes_to_tensor(
 }
 
 fn load_clip_tokenizer() -> Result<tokenizers::Tokenizer, String> {
-    let candidates = [
-        PathBuf::from("assets/clip_tokenizer"),
-        PathBuf::from("/Volumes/remove/Zigma/assets/clip_tokenizer"),
-        PathBuf::from("/Users/yocan/Zigma/assets/clip_tokenizer"),
-        PathBuf::from("/Volumes/remove/ComfyUI/comfy/sd1_tokenizer"),
-    ];
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::var_os("ZIGMA_CLIP_TOKENIZER_DIR") {
+        candidates.push(PathBuf::from(dir));
+    }
+    candidates.push(PathBuf::from("assets/clip_tokenizer"));
+    if let Some(ws) = std::env::var_os("ZIGMA_WORKSPACE_DIR") {
+        candidates.push(PathBuf::from(ws).join("assets/clip_tokenizer"));
+    }
     let dir = candidates
         .into_iter()
         .find(|d| d.join("vocab.json").is_file() && d.join("merges.txt").is_file())
-        .ok_or_else(|| "CLIP tokenizer vocab.json / merges.txt not found in assets/clip_tokenizer".to_string())?;
+        .ok_or_else(|| {
+            "CLIP tokenizer vocab.json / merges.txt not found in assets/clip_tokenizer".to_string()
+        })?;
 
     let bpe = BPE::from_file(
         &dir.join("vocab.json").to_string_lossy(),
@@ -350,9 +414,9 @@ fn load_clip_tokenizer() -> Result<tokenizers::Tokenizer, String> {
     .map_err(|e| format!("Failed to build CLIP BPE tokenizer: {e}"))?;
 
     let mut tok = tokenizers::Tokenizer::new(bpe);
-    tok.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::byte_level::ByteLevel::new(
-        false, true, false,
-    )));
+    tok.with_pre_tokenizer(Some(
+        tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, true, false),
+    ));
     tok.add_special_tokens(&[
         AddedToken::from("<|startoftext|>", true),
         AddedToken::from("<|endoftext|>", true),
@@ -397,33 +461,69 @@ fn encode_clip_prompt(
 }
 
 fn remap_vae_key(ldm_key: &str) -> String {
-    let mut k = ldm_key.strip_prefix("first_stage_model.").unwrap_or(ldm_key).to_string();
+    let mut k = ldm_key
+        .strip_prefix("first_stage_model.")
+        .unwrap_or(ldm_key)
+        .to_string();
     k = k.replace("encoder.norm_out.", "encoder.conv_norm_out.");
     k = k.replace("decoder.norm_out.", "decoder.conv_norm_out.");
     k = k.replace(".nin_shortcut.", ".conv_shortcut.");
 
     // Mid blocks
     for prefix in ["encoder.mid", "decoder.mid"] {
-        k = k.replace(&format!("{prefix}.block_1."), &format!("{prefix}_block.resnets.0."));
-        k = k.replace(&format!("{prefix}.block_2."), &format!("{prefix}_block.resnets.1."));
-        k = k.replace(&format!("{prefix}.attn_1.norm."), &format!("{prefix}_block.attentions.0.group_norm."));
-        k = k.replace(&format!("{prefix}.attn_1.q."), &format!("{prefix}_block.attentions.0.to_q."));
-        k = k.replace(&format!("{prefix}.attn_1.k."), &format!("{prefix}_block.attentions.0.to_k."));
-        k = k.replace(&format!("{prefix}.attn_1.v."), &format!("{prefix}_block.attentions.0.to_v."));
-        k = k.replace(&format!("{prefix}.attn_1.proj_out."), &format!("{prefix}_block.attentions.0.to_out.0."));
+        k = k.replace(
+            &format!("{prefix}.block_1."),
+            &format!("{prefix}_block.resnets.0."),
+        );
+        k = k.replace(
+            &format!("{prefix}.block_2."),
+            &format!("{prefix}_block.resnets.1."),
+        );
+        k = k.replace(
+            &format!("{prefix}.attn_1.norm."),
+            &format!("{prefix}_block.attentions.0.group_norm."),
+        );
+        k = k.replace(
+            &format!("{prefix}.attn_1.q."),
+            &format!("{prefix}_block.attentions.0.to_q."),
+        );
+        k = k.replace(
+            &format!("{prefix}.attn_1.k."),
+            &format!("{prefix}_block.attentions.0.to_k."),
+        );
+        k = k.replace(
+            &format!("{prefix}.attn_1.v."),
+            &format!("{prefix}_block.attentions.0.to_v."),
+        );
+        k = k.replace(
+            &format!("{prefix}.attn_1.proj_out."),
+            &format!("{prefix}_block.attentions.0.to_out.0."),
+        );
     }
 
     // Encoder down blocks
     for i in 0..4 {
-        k = k.replace(&format!("encoder.down.{i}.block."), &format!("encoder.down_blocks.{i}.resnets."));
-        k = k.replace(&format!("encoder.down.{i}.downsample."), &format!("encoder.down_blocks.{i}.downsamplers.0."));
+        k = k.replace(
+            &format!("encoder.down.{i}.block."),
+            &format!("encoder.down_blocks.{i}.resnets."),
+        );
+        k = k.replace(
+            &format!("encoder.down.{i}.downsample."),
+            &format!("encoder.down_blocks.{i}.downsamplers.0."),
+        );
     }
 
     // Decoder up blocks (LDM reverses order 3..0 -> Diffusers 0..3)
     for i in 0..4 {
         let rev = 3 - i;
-        k = k.replace(&format!("decoder.up.{i}.block."), &format!("decoder.up_blocks.{rev}.resnets."));
-        k = k.replace(&format!("decoder.up.{i}.upsample."), &format!("decoder.up_blocks.{rev}.upsamplers.0."));
+        k = k.replace(
+            &format!("decoder.up.{i}.block."),
+            &format!("decoder.up_blocks.{rev}.resnets."),
+        );
+        k = k.replace(
+            &format!("decoder.up.{i}.upsample."),
+            &format!("decoder.up_blocks.{rev}.upsamplers.0."),
+        );
     }
 
     k
@@ -439,7 +539,9 @@ fn remap_unet_inner(s: &str) -> String {
 }
 
 fn remap_unet_key(ldm_key: &str) -> String {
-    let k = ldm_key.strip_prefix("model.diffusion_model.").unwrap_or(ldm_key);
+    let k = ldm_key
+        .strip_prefix("model.diffusion_model.")
+        .unwrap_or(ldm_key);
 
     if let Some(rest) = k.strip_prefix("time_embed.0.") {
         return format!("time_embedding.linear_1.{rest}");
@@ -504,7 +606,9 @@ fn remap_unet_key(ldm_key: &str) -> String {
                             if block_id == 0 {
                                 return format!("up_blocks.{block_id}.upsamplers.0.{tail}");
                             } else {
-                                return format!("up_blocks.{block_id}.attentions.{layer_id}.{tail}");
+                                return format!(
+                                    "up_blocks.{block_id}.attentions.{layer_id}.{tail}"
+                                );
                             }
                         } else if sub_str == "2" {
                             return format!("up_blocks.{block_id}.upsamplers.0.{tail}");
@@ -644,7 +748,10 @@ fn latent_to_quick_preview(latent: &Tensor) -> Result<SdImageBuffer, String> {
         .and_then(|t| t.to_device(&Device::Cpu))
         .map_err(|e| e.to_string())?;
     let (_, lh, lw) = lat.dims3().map_err(|e| e.to_string())?;
-    let flat = lat.flatten_all().and_then(|t| t.to_vec1::<f32>()).map_err(|e| e.to_string())?;
+    let flat = lat
+        .flatten_all()
+        .and_then(|t| t.to_vec1::<f32>())
+        .map_err(|e| e.to_string())?;
     let plane = lh * lw;
 
     let mut rgba = Vec::with_capacity(lh * lw * 4);
@@ -656,9 +763,12 @@ fn latent_to_quick_preview(latent: &Tensor) -> Result<SdImageBuffer, String> {
             let c2 = flat[2 * plane + idx];
             let c3 = flat[3 * plane + idx];
 
-            let r = ((0.298 * c0 + 0.187 * c1 - 0.158 * c2 - 0.184 * c3) * 0.5 + 0.5).clamp(0.0, 1.0);
-            let g = ((0.207 * c0 + 0.286 * c1 + 0.189 * c2 - 0.271 * c3) * 0.5 + 0.5).clamp(0.0, 1.0);
-            let b = ((0.208 * c0 + 0.173 * c1 + 0.264 * c2 - 0.473 * c3) * 0.5 + 0.5).clamp(0.0, 1.0);
+            let r =
+                ((0.298 * c0 + 0.187 * c1 - 0.158 * c2 - 0.184 * c3) * 0.5 + 0.5).clamp(0.0, 1.0);
+            let g =
+                ((0.207 * c0 + 0.286 * c1 + 0.189 * c2 - 0.271 * c3) * 0.5 + 0.5).clamp(0.0, 1.0);
+            let b =
+                ((0.208 * c0 + 0.173 * c1 + 0.264 * c2 - 0.473 * c3) * 0.5 + 0.5).clamp(0.0, 1.0);
             rgba.push((r * 255.0) as u8);
             rgba.push((g * 255.0) as u8);
             rgba.push((b * 255.0) as u8);
@@ -683,7 +793,10 @@ fn tensor_to_rgba(img: &Tensor) -> Result<SdImageBuffer, String> {
     if c < 3 {
         return Err(format!("Expected 3 RGB channels from VAE, got {c}"));
     }
-    let data = img.flatten_all().and_then(|t| t.to_vec1::<f32>()).map_err(|e| e.to_string())?;
+    let data = img
+        .flatten_all()
+        .and_then(|t| t.to_vec1::<f32>())
+        .map_err(|e| e.to_string())?;
     let plane = h * w;
     let mut rgba = Vec::with_capacity(h * w * 4);
     for y in 0..h {
@@ -713,13 +826,22 @@ where
     F: FnMut(usize, usize, f64, Option<SdImageBuffer>),
 {
     if !params.model_path.is_file() {
-        return Err(format!("Model file not found: {}", params.model_path.display()));
+        return Err(format!(
+            "Model file not found: {}",
+            params.model_path.display()
+        ));
     }
     let (device, dtype, device_label) = select_candle_device();
 
     // Memory-map .safetensors and auto-detect SDXL vs SD 1.5
-    let mmap = unsafe { candle::safetensors::MmapedSafetensors::new(&params.model_path) }
-        .map_err(|e| format!("Failed to mmap safetensors {}: {e}", params.model_path.display()))?;
+    let mmap = unsafe { candle::safetensors::MmapedSafetensors::new(&params.model_path) }.map_err(
+        |e| {
+            format!(
+                "Failed to mmap safetensors {}: {e}",
+                params.model_path.display()
+            )
+        },
+    )?;
     let all_names: Vec<String> = mmap.tensors().into_iter().map(|(n, _)| n).collect();
     let is_sdxl = all_names
         .iter()
@@ -750,8 +872,12 @@ where
         }
     }
 
-    let has_unet = all_names.iter().any(|n| n.starts_with("model.diffusion_model."));
-    let has_vae = all_names.iter().any(|n| n.starts_with("first_stage_model."));
+    let has_unet = all_names
+        .iter()
+        .any(|n| n.starts_with("model.diffusion_model."));
+    let has_vae = all_names
+        .iter()
+        .any(|n| n.starts_with("first_stage_model."));
     if !has_unet || !has_vae || clip_map.is_empty() || (is_sdxl && clip2_map.is_empty()) {
         return Err(format!(
             "Checkpoint {} is missing LDM components (is_sdxl={}, clip1={}, clip2={}, vae={}, unet={}).",
@@ -778,7 +904,8 @@ where
     let clip_model = ClipTextTransformer::new(vs_clip, &sd_cfg.clip)
         .map_err(|e| format!("Failed to build CLIP transformer: {e}"))?;
     let mut pos_emb = encode_clip_prompt(&tokenizer, &clip_model, &params.prompt, &device)?;
-    let mut neg_emb = encode_clip_prompt(&tokenizer, &clip_model, &params.negative_prompt, &device)?;
+    let mut neg_emb =
+        encode_clip_prompt(&tokenizer, &clip_model, &params.negative_prompt, &device)?;
     drop(clip_model);
 
     if is_sdxl {
@@ -787,7 +914,8 @@ where
             let clip2_model = ClipTextTransformer::new(vs_clip2, clip2_cfg)
                 .map_err(|e| format!("Failed to build SDXL OpenCLIP-2: {e}"))?;
             let pos2 = encode_clip_prompt(&tokenizer, &clip2_model, &params.prompt, &device)?;
-            let neg2 = encode_clip_prompt(&tokenizer, &clip2_model, &params.negative_prompt, &device)?;
+            let neg2 =
+                encode_clip_prompt(&tokenizer, &clip2_model, &params.negative_prompt, &device)?;
             drop(clip2_model);
             pos_emb = Tensor::cat(&[&pos_emb, &pos2], candle::D::Minus1)
                 .map_err(|e| format!("SDXL CLIP concat error: {e}"))?;
@@ -795,8 +923,8 @@ where
                 .map_err(|e| format!("SDXL CLIP concat error: {e}"))?;
         }
     }
-    let text_embeddings = Tensor::cat(&[&neg_emb, &pos_emb], 0)
-        .map_err(|e| format!("CLIP concat error: {e}"))?;
+    let text_embeddings =
+        Tensor::cat(&[&neg_emb, &pos_emb], 0).map_err(|e| format!("CLIP concat error: {e}"))?;
 
     // 2. Stream UNet from mmap & Build
     let mut unet_map = HashMap::new();
@@ -826,7 +954,14 @@ where
     if let Some(ref lora) = params.lora_path {
         if lora.is_file() {
             let mut empty_clip = HashMap::new();
-            let _ = apply_lora_to_maps(lora, params.lora_scale, &mut empty_clip, &mut unet_map, &device, dtype)?;
+            let _ = apply_lora_to_maps(
+                lora,
+                params.lora_scale,
+                &mut empty_clip,
+                &mut unet_map,
+                &device,
+                dtype,
+            )?;
         }
     }
     let vs_unet = VarBuilder::from_tensors(unet_map, dtype, &device);
@@ -841,14 +976,19 @@ where
     // Optional Remote Worker CFG Split (SD 1.5: Unconditional branch on GTX 1070, Conditional on M4 Metal)
     let mut final_device_label = device_label.to_string();
     let rt = if !is_sdxl {
-        params
-            .worker_endpoint
-            .as_ref()
-            .and_then(|_| tokio::runtime::Builder::new_current_thread().enable_all().build().ok())
+        params.worker_endpoint.as_ref().and_then(|_| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()
+        })
     } else {
         None
     };
-    let mut remote_session: Option<(crate::training::distributed::DistributedCoordinatorClient, String)> = None;
+    let mut remote_session: Option<(
+        crate::training::distributed::DistributedCoordinatorClient,
+        String,
+    )> = None;
     if let (Some(ep), Some(runtime)) = (&params.worker_endpoint, &rt) {
         if let Ok(neg_bytes) = tensor_to_f32_le_bytes(&neg_emb) {
             let sid = format!("diff_{}", params.seed);
@@ -859,11 +999,18 @@ where
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
             let res: Result<_, String> = runtime.block_on(async {
-                let mut client = crate::training::distributed::DistributedCoordinatorClient::connect(ep.clone())
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let mut client =
+                    crate::training::distributed::DistributedCoordinatorClient::connect(ep.clone())
+                        .await
+                        .map_err(|e| e.to_string())?;
                 let resp = client
-                    .init_diffusion_worker(&sid, &model_str, &lora_str, params.lora_scale, neg_bytes)
+                    .init_diffusion_worker(
+                        &sid,
+                        &model_str,
+                        &lora_str,
+                        params.lora_scale,
+                        neg_bytes,
+                    )
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok((client, sid, resp))
@@ -919,70 +1066,65 @@ where
             return Err("Generation cancelled by user.".into());
         }
         let step_t0 = std::time::Instant::now();
-        let (noise_uncond, noise_text) = if let (Some((ref mut client, ref sid)), Some(runtime)) =
-            (&mut remote_session, &rt)
-        {
-            let scaled_single = scheduler
-                .scale_model_input(latents.clone(), t)
-                .map_err(|e| e.to_string())?;
-            let lat_bytes = tensor_to_f32_le_bytes(&scaled_single)?;
+        let (noise_uncond, noise_text) =
+            if let (Some((ref mut client, ref sid)), Some(runtime)) = (&mut remote_session, &rt) {
+                let scaled_single = scheduler
+                    .scale_model_input(latents.clone(), t)
+                    .map_err(|e| e.to_string())?;
+                let lat_bytes = tensor_to_f32_le_bytes(&scaled_single)?;
 
-            let (remote_res, local_res) = std::thread::scope(|s| {
-                let r_handle = s.spawn(|| {
-                    runtime.block_on(client.step_diffusion_unet(
-                        sid,
-                        t as f64,
-                        1,
-                        4,
-                        lh as u32,
-                        lw as u32,
-                        lat_bytes,
-                    ))
+                let (remote_res, local_res) = std::thread::scope(|s| {
+                    let r_handle = s.spawn(|| {
+                        runtime.block_on(client.step_diffusion_unet(
+                            sid, t as f64, 1, 4, lh as u32, lw as u32, lat_bytes,
+                        ))
+                    });
+                    let l_res = unet.forward(&scaled_single, t as f64, &pos_emb);
+                    let r_res = r_handle.join().unwrap_or_else(|_| {
+                        Err(crate::training::distributed::DistributedError::Worker(
+                            "remote thread panicked".into(),
+                        ))
+                    });
+                    (r_res, l_res)
                 });
-                let l_res = unet.forward(&scaled_single, t as f64, &pos_emb);
-                let r_res = r_handle
-                    .join()
-                    .unwrap_or_else(|_| Err(crate::training::distributed::DistributedError::Worker("remote thread panicked".into())));
-                (r_res, l_res)
-            });
 
-            match (remote_res, local_res) {
-                (Ok(resp), Ok(text_pred)) => {
-                    let uncond_pred = f32_le_bytes_to_tensor(
-                        &resp.noise_pred_f32,
-                        &[1, 4, lh, lw],
-                        &device,
-                        dtype,
-                    )?;
-                    (uncond_pred, text_pred)
+                match (remote_res, local_res) {
+                    (Ok(resp), Ok(text_pred)) => {
+                        let uncond_pred = f32_le_bytes_to_tensor(
+                            &resp.noise_pred_f32,
+                            &[1, 4, lh, lw],
+                            &device,
+                            dtype,
+                        )?;
+                        (uncond_pred, text_pred)
+                    }
+                    _ => {
+                        // Fallback to local batched CFG if worker dropped mid-run
+                        remote_session = None;
+                        let latent_model_input =
+                            Tensor::cat(&[&latents, &latents], 0).map_err(|e| e.to_string())?;
+                        let latent_model_input = scheduler
+                            .scale_model_input(latent_model_input, t)
+                            .map_err(|e| e.to_string())?;
+                        let noise_pred = unet
+                            .forward(&latent_model_input, t as f64, &text_embeddings)
+                            .map_err(|e| format!("UNet forward error at step {idx}: {e}"))?;
+                        let chunks = noise_pred.chunk(2, 0).map_err(|e| e.to_string())?;
+                        (chunks[0].clone(), chunks[1].clone())
+                    }
                 }
-                _ => {
-                    // Fallback to local batched CFG if worker dropped mid-run
-                    remote_session = None;
-                    let latent_model_input = Tensor::cat(&[&latents, &latents], 0)
-                        .map_err(|e| e.to_string())?;
-                    let latent_model_input = scheduler
-                        .scale_model_input(latent_model_input, t)
-                        .map_err(|e| e.to_string())?;
-                    let noise_pred = unet
-                        .forward(&latent_model_input, t as f64, &text_embeddings)
-                        .map_err(|e| format!("UNet forward error at step {idx}: {e}"))?;
-                    let chunks = noise_pred.chunk(2, 0).map_err(|e| e.to_string())?;
-                    (chunks[0].clone(), chunks[1].clone())
-                }
-            }
-        } else {
-            let latent_model_input = Tensor::cat(&[&latents, &latents], 0)
-                .map_err(|e| e.to_string())?;
-            let latent_model_input = scheduler
-                .scale_model_input(latent_model_input, t)
-                .map_err(|e| e.to_string())?;
-            let noise_pred = unet
-                .forward(&latent_model_input, t as f64, &text_embeddings)
-                .map_err(|e| format!("UNet forward error at step {idx}: {e}"))?;
-            let chunks = noise_pred.chunk(2, 0).map_err(|e| e.to_string())?;
-            (chunks[0].clone(), chunks[1].clone())
-        };
+            } else {
+                let latent_model_input =
+                    Tensor::cat(&[&latents, &latents], 0).map_err(|e| e.to_string())?;
+                let latent_model_input = scheduler
+                    .scale_model_input(latent_model_input, t)
+                    .map_err(|e| e.to_string())?;
+                let noise_pred = unet
+                    .forward(&latent_model_input, t as f64, &text_embeddings)
+                    .map_err(|e| format!("UNet forward error at step {idx}: {e}"))?;
+                let chunks = noise_pred.chunk(2, 0).map_err(|e| e.to_string())?;
+                (chunks[0].clone(), chunks[1].clone())
+            };
 
         let diff = (&noise_text - &noise_uncond).map_err(|e| e.to_string())?;
         let guided = (&noise_uncond + (diff * params.cfg_scale).map_err(|e| e.to_string())?)
@@ -1039,7 +1181,11 @@ where
     Ok(SdGenerationOutput {
         image,
         device_label: final_device_label,
-        architecture: if is_sdxl { "SDXL (Candle)".into() } else { "SD1.5 (Candle)".into() },
+        architecture: if is_sdxl {
+            "SDXL (Candle)".into()
+        } else {
+            "SD1.5 (Candle)".into()
+        },
     })
 }
 
@@ -1049,7 +1195,9 @@ mod tests {
 
     #[test]
     fn smoke_test_cyberrealistic_fp16_two_steps() {
-        let model_path = PathBuf::from("/Volumes/remove/CyberRealistic_FINAL_FP16.safetensors");
+        let Some(model_path) = std::env::var_os("ZIGMA_TEST_SD_MODEL").map(PathBuf::from) else {
+            return;
+        };
         if !model_path.is_file() {
             return;
         }

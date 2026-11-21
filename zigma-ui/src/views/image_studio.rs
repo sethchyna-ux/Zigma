@@ -115,7 +115,7 @@ impl Default for ProfileStore {
                     name: "⭐ SD 1.5 Fast Photoreal (512x512)".into(),
                     is_favorite: true,
                     pipeline_preset: "Fast 512x512".into(),
-                    model_path: "/Volumes/remove/CyberRealistic_FINAL_FP16.safetensors".into(),
+                    model_path: "models/sdxl_base_1.0.safetensors".into(),
                     lora_path: String::new(),
                     lora_scale: "0.85".into(),
                     lora_mode: "runtime".into(),
@@ -131,8 +131,11 @@ impl Default for ProfileStore {
                     auto_fit_enabled: true,
                     use_llm_expander: true,
                     llm_checkpoint: String::new(),
-                    prompt: "cinematic portrait, natural skin texture, 35mm film photography, 8k uhd".into(),
-                    negative_prompt: "blurry, low quality, deformed, watermark, oversaturated, artifacts".into(),
+                    prompt:
+                        "cinematic portrait, natural skin texture, 35mm film photography, 8k uhd"
+                            .into(),
+                    negative_prompt:
+                        "blurry, low quality, deformed, watermark, oversaturated, artifacts".into(),
                     nodes: default_comfy_graph_nodes(),
                     edges: default_comfy_graph_edges(),
                     canvas_pan: [0.0, 0.0],
@@ -167,8 +170,10 @@ impl Default for ProfileStore {
                     auto_fit_enabled: true,
                     use_llm_expander: true,
                     llm_checkpoint: String::new(),
-                    prompt: "anamorphic cinema shot, volumetric lighting, ultra-detailed, 8k".into(),
-                    negative_prompt: "blurry, low quality, deformed, watermark, oversaturated, artifacts".into(),
+                    prompt: "anamorphic cinema shot, volumetric lighting, ultra-detailed, 8k"
+                        .into(),
+                    negative_prompt:
+                        "blurry, low quality, deformed, watermark, oversaturated, artifacts".into(),
                     nodes: default_comfy_graph_nodes(),
                     edges: default_comfy_graph_edges(),
                     canvas_pan: [0.0, 0.0],
@@ -216,7 +221,7 @@ fn save_profile_store_to_disk(store: &ProfileStore) {
     }
 }
 
-fn capture_profile_from_state(
+pub fn capture_profile_from_state(
     state: &UiState,
     name: impl Into<String>,
     is_favorite: bool,
@@ -260,7 +265,7 @@ fn capture_profile_from_state(
     }
 }
 
-fn apply_profile_to_state(state: &mut UiState, p: &ImageStudioProfile) {
+pub fn apply_profile_to_state(state: &mut UiState, p: &ImageStudioProfile) {
     let s = &mut state.image_studio;
     s.pipeline_preset = p.pipeline_preset.clone();
     s.model_path = p.model_path.clone();
@@ -302,7 +307,15 @@ fn apply_profile_to_state(state: &mut UiState, p: &ImageStudioProfile) {
 
 fn scan_local_safetensors() -> Vec<String> {
     let mut found = Vec::new();
-    for dir in ["models", "/Volumes/remove", "checkpoints", "data"] {
+    let mut dirs: Vec<PathBuf> = vec![
+        PathBuf::from("models"),
+        PathBuf::from("checkpoints"),
+        PathBuf::from("data"),
+    ];
+    if let Some(extra) = std::env::var_os("ZIGMA_MODELS_DIR") {
+        dirs.insert(0, PathBuf::from(extra));
+    }
+    for dir in dirs {
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -669,10 +682,19 @@ pub fn remove_studio_node(state: &mut UiState, node_id: usize) {
 
 fn add_node_palette_items() -> [(&'static str, StudioNodeKind); 12] {
     [
-        ("📦 Load Safetensors Checkpoint", StudioNodeKind::CheckpointLoader),
+        (
+            "📦 Load Safetensors Checkpoint",
+            StudioNodeKind::CheckpointLoader,
+        ),
         ("🧩 LoRA Adapter Patcher", StudioNodeKind::LoraPatcher),
-        ("🎞 Motion Module (AnimateDiff / SVD)", StudioNodeKind::MotionModuleLoader),
-        ("✨ Zigma LLM Prompt Expander", StudioNodeKind::ZigmaLlmExpander),
+        (
+            "🎞 Motion Module (AnimateDiff / SVD)",
+            StudioNodeKind::MotionModuleLoader,
+        ),
+        (
+            "✨ Zigma LLM Prompt Expander",
+            StudioNodeKind::ZigmaLlmExpander,
+        ),
         ("🟢 CLIP Text Encode (+)", StudioNodeKind::ClipTextEncodePos),
         ("🔴 CLIP Text Encode (-)", StudioNodeKind::ClipTextEncodeNeg),
         ("🖼 Empty Latent Image", StudioNodeKind::EmptyLatentImage),
@@ -680,7 +702,10 @@ fn add_node_palette_items() -> [(&'static str, StudioNodeKind); 12] {
         ("⚡ KSampler (CubeCL/WGPU)", StudioNodeKind::KSampler),
         ("🎨 VAE Decode (Tiled FP32)", StudioNodeKind::VaeDecode),
         ("💾 Preview & SQLite Save", StudioNodeKind::SavePreviewImage),
-        ("🎥 Video Combine (GIF / MP4)", StudioNodeKind::VideoCombineSave),
+        (
+            "🎥 Video Combine (GIF / MP4)",
+            StudioNodeKind::VideoCombineSave,
+        ),
     ]
 }
 
@@ -725,7 +750,11 @@ pub fn draw(
             Color32::from_rgb(130, 140, 150)
         });
 
-        if ui.add_enabled(can_queue, queue_btn).clicked() {
+        if ui
+            .add_enabled(can_queue, queue_btn)
+            .on_hover_text("Execute the active node graph (runs batch items sequentially on Metal / GTX 1070)")
+            .clicked()
+        {
             queue_active_graph(state, bridge);
         }
 
@@ -737,7 +766,9 @@ pub fn draw(
                     for b in [1, 2, 4] {
                         ui.selectable_value(&mut store.batch_count, b, format!("{b}x Batch"));
                     }
-                });
+                })
+                .response
+                .on_hover_text("Number of sequential images/videos to render per Queue Prompt click");
         });
 
         let cancel_btn = egui::Button::new(
@@ -752,13 +783,18 @@ pub fn draw(
         });
         if ui
             .add_enabled(state.image_studio.is_generating, cancel_btn)
+            .on_hover_text("Signal the diffusion worker to cancel after the current denoising step")
             .clicked()
         {
             bridge.send(BridgeCommand::CancelImageWorkflow);
             state.image_studio.status_line = "Cancelling generation after current step...".into();
         }
 
-        if ui.button("🎲 Random Seed").clicked() {
+        if ui
+            .button("🎲 Random Seed")
+            .on_hover_text("Generate a fresh random 64-bit seed")
+            .clicked()
+        {
             let next_seed = (zigma_core::db::now_ms() as u64) ^ 0x5DEECE66D;
             state.image_studio.seed = (next_seed % 9_999_999_999).to_string();
         }
@@ -804,11 +840,19 @@ pub fn draw(
             }
         }
 
-        if ui.button("🔍 Fit Graph").clicked() {
+        if ui
+            .button("🔍 Fit Graph")
+            .on_hover_text("Auto-scale and center all nodes to fit the canvas")
+            .clicked()
+        {
             state.image_studio.needs_auto_fit = true;
         }
 
-        if ui.button("↺ Reset Graph").clicked() {
+        if ui
+            .button("↺ Reset Graph")
+            .on_hover_text("Restore the default Comfy-style node layout for the active T2I/T2V/I2V mode")
+            .clicked()
+        {
             if state.image_studio.workflow_mode == "t2i" {
                 state.image_studio.nodes = default_comfy_graph_nodes();
                 state.image_studio.edges = default_comfy_graph_edges();
@@ -909,11 +953,13 @@ pub fn draw(
                 );
             });
 
-        ui.checkbox(&mut state.image_studio.auto_fit_enabled, "Auto-Fit");
+        ui.checkbox(&mut state.image_studio.auto_fit_enabled, "Auto-Fit")
+            .on_hover_text("Automatically tier weights across Apple M4 Unified RAM and GTX 1070 VRAM");
         ui.checkbox(
             &mut state.image_studio.use_llm_expander,
             "Zigma LLM Expander",
-        );
+        )
+        .on_hover_text("Expand short prompts using a Zigma LLM checkpoint and learned style modifiers before CLIP encoding");
     });
 
     // --- ROW 2: PROFILE & FAVORITES BAR + WORKFLOW JSON IMPORT/EXPORT ---
@@ -1315,21 +1361,19 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
         gx += grid_step;
     }
 
-    let output_port_pos =
-        |nodes: &[StudioNode], node_id: usize, port_idx: usize| -> Option<Pos2> {
-            let n = nodes.iter().find(|n| n.id == node_id)?;
-            let x = rect.left() + pan.x + (n.pos[0] + n.size[0]) * zoom;
-            let y = rect.top() + pan.y + (n.pos[1] + 44.0 + (port_idx as f32 * 20.0)) * zoom;
-            Some(Pos2::new(x, y))
-        };
+    let output_port_pos = |nodes: &[StudioNode], node_id: usize, port_idx: usize| -> Option<Pos2> {
+        let n = nodes.iter().find(|n| n.id == node_id)?;
+        let x = rect.left() + pan.x + (n.pos[0] + n.size[0]) * zoom;
+        let y = rect.top() + pan.y + (n.pos[1] + 44.0 + (port_idx as f32 * 20.0)) * zoom;
+        Some(Pos2::new(x, y))
+    };
 
-    let input_port_pos =
-        |nodes: &[StudioNode], node_id: usize, port_idx: usize| -> Option<Pos2> {
-            let n = nodes.iter().find(|n| n.id == node_id)?;
-            let x = rect.left() + pan.x + n.pos[0] * zoom;
-            let y = rect.top() + pan.y + (n.pos[1] + 44.0 + (port_idx as f32 * 20.0)) * zoom;
-            Some(Pos2::new(x, y))
-        };
+    let input_port_pos = |nodes: &[StudioNode], node_id: usize, port_idx: usize| -> Option<Pos2> {
+        let n = nodes.iter().find(|n| n.id == node_id)?;
+        let x = rect.left() + pan.x + n.pos[0] * zoom;
+        let y = rect.top() + pan.y + (n.pos[1] + 44.0 + (port_idx as f32 * 20.0)) * zoom;
+        Some(Pos2::new(x, y))
+    };
 
     // 2. Draw Scaled Cubic Bezier Wires
     for edge in &state.image_studio.edges {
@@ -1374,6 +1418,16 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
             state.image_studio.nodes[idx].pos[0] += d.x;
             state.image_studio.nodes[idx].pos[1] += d.y;
         }
+
+        let hover_timing = node
+            .last_ms
+            .map(|ms| format!("\nLast run: {ms:.1} ms"))
+            .unwrap_or_default();
+        let hover_state = if is_bypassed { " (MUTED)" } else { "" };
+        node_resp.clone().on_hover_text(format!(
+            "{}{}\nPlacement: {}{}\nRight-click to Mute, Disconnect, Duplicate, or Delete",
+            node.title, hover_state, node.placement_badge, hover_timing
+        ));
 
         node_resp.context_menu(|ui| {
             ui.strong(&node.title);
@@ -1719,7 +1773,10 @@ fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut UiState) {
                                     ui.separator();
                                     for m in store.discovered_models.clone() {
                                         if ui
-                                            .selectable_label(state.image_studio.model_path == m, &m)
+                                            .selectable_label(
+                                                state.image_studio.model_path == m,
+                                                &m,
+                                            )
                                             .clicked()
                                         {
                                             state.image_studio.model_path = m;
@@ -2269,8 +2326,8 @@ fn draw_live_viewport_and_gallery(
                                 .small()
                                 .color(Color32::from_rgb(135, 195, 250)),
                             );
-                            let short_p = if row.prompt.len() > 38 {
-                                format!("{}…", &row.prompt[..38])
+                            let short_p = if row.prompt.chars().count() > 38 {
+                                format!("{}…", row.prompt.chars().take(38).collect::<String>())
                             } else {
                                 row.prompt.clone()
                             };
@@ -2352,8 +2409,7 @@ fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
                 .to_lowercase()
                 .contains(&tag.to_lowercase())
             {
-                effective_prompt =
-                    format!("{}, {}", effective_prompt.trim_end_matches(','), tag);
+                effective_prompt = format!("{}, {}", effective_prompt.trim_end_matches(','), tag);
             }
         }
     }

@@ -542,7 +542,9 @@ mod tests {
 
         let input: PlanningInput = serde_json::from_str(json).expect("deserialize PlanningInput");
         assert_eq!(input.adapters.len(), 1);
-        let plan = input.to_execution_plan().expect("convert to execution plan");
+        let plan = input
+            .to_execution_plan()
+            .expect("convert to execution plan");
         assert_eq!(plan.split_mode, SplitMode::Layer);
         assert_eq!(plan.memory_plan.devices.len(), 1);
     }

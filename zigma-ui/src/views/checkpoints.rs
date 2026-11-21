@@ -12,15 +12,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         .spacing([10.0, 6.0])
         .show(ui, |ui| {
             ui.label("Directory");
-            let dir_changed = ui
-                .add(
-                    TextEdit::singleline(&mut state.checkpoints_dir)
-                        .desired_width(340.0)
-                        .hint_text("./checkpoints"),
-                )
-                .changed();
+            let dir_resp = ui.add(
+                TextEdit::singleline(&mut state.checkpoints_dir)
+                    .desired_width(340.0)
+                    .hint_text("./checkpoints"),
+            );
+            let dir_committed =
+                dir_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Choose…").clicked() {
+                if ui
+                    .button("Choose…")
+                    .on_hover_text("Select the directory containing ZGS2 training checkpoints")
+                    .clicked()
+                {
                     if let Some(path) = rfd::FileDialog::new()
                         .set_title("Choose checkpoint directory")
                         .pick_folder()
@@ -51,11 +55,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                     });
                                 }
                             }
-                        });
+                        })
+                        .response
+                        .on_hover_text("Switch to a recently scanned checkpoint directory");
                 }
-                if ui.button("⟳ Scan").clicked() || dir_changed {
+                if ui
+                    .button("⟳ Scan")
+                    .on_hover_text("Scan the checkpoint directory for atomic ZGS2 checkpoints")
+                    .clicked()
+                    || dir_committed
+                {
                     let dir = PathBuf::from(state.checkpoints_dir.trim());
                     state.record_recent_checkpoint_dir(&state.checkpoints_dir.clone());
+                    state.to_persisted().save();
                     bridge.send(BridgeCommand::SetCheckpointWatchDir {
                         dir: dir.clone(),
                         auto_watch: state.auto_watch_checkpoints,
@@ -64,6 +76,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 }
                 if ui
                     .checkbox(&mut state.auto_watch_checkpoints, "Auto-watch directory")
+                    .on_hover_text(
+                        "Automatically refresh the checkpoint list as new steps are saved",
+                    )
                     .changed()
                 {
                     bridge.send(BridgeCommand::SetCheckpointWatchDir {
@@ -79,9 +94,16 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 TextEdit::singleline(&mut state.training.data)
                     .desired_width(340.0)
                     .hint_text("path/to/dataset.txt for SHA-256 verification gate"),
+            )
+            .on_hover_text(
+                "Dataset file used to verify exact SHA-256 identity before resuming a checkpoint",
             );
             ui.horizontal(|ui| {
-                if ui.button("Choose…").clicked() {
+                if ui
+                    .button("Choose…")
+                    .on_hover_text("Browse for the dataset file matching this checkpoint")
+                    .clicked()
+                {
                     if let Some(file) = rfd::FileDialog::new()
                         .set_title("Choose dataset file")
                         .pick_file()
@@ -89,7 +111,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         state.training.data = file.display().to_string();
                     }
                 }
-                if ui.button("🔑 Fingerprint").clicked() && !state.training.data.trim().is_empty()
+                if ui
+                    .button("🔑 Fingerprint")
+                    .on_hover_text(
+                        "Compute SHA-256 digest of the dataset for exact resume verification",
+                    )
+                    .clicked()
+                    && !state.training.data.trim().is_empty()
                 {
                     bridge.send(BridgeCommand::Fingerprint(PathBuf::from(
                         state.training.data.trim(),
@@ -235,7 +263,6 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 state.view = View::Inference;
                             }
                             if ui.small_button("🔐 Audit").clicked() {
-                                state.inference_checkpoint = checkpoint.path.display().to_string();
                                 bridge.send(BridgeCommand::InspectCheckpoint(
                                     checkpoint.path.clone(),
                                 ));
@@ -314,12 +341,18 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 .add_enabled(exact_enabled, egui::Button::new("Use exact resume"))
                 .clicked()
             {
-                state.training.resume = index.path.display().to_string();
-                state.training.warm_start.clear();
+                let p_str = index.path.display().to_string();
+                if !state.populate_from_checkpoint_path(&p_str, true) {
+                    state.training.resume = p_str;
+                    state.training.warm_start.clear();
+                }
             }
             if ui.button("Use warm start").clicked() {
-                state.training.warm_start = index.path.display().to_string();
-                state.training.resume.clear();
+                let p_str = index.path.display().to_string();
+                if !state.populate_from_checkpoint_path(&p_str, false) {
+                    state.training.warm_start = p_str;
+                    state.training.resume.clear();
+                }
             }
             if !topology_matches {
                 ui.colored_label(
@@ -423,18 +456,21 @@ fn short_hash(value: Option<&str>) -> String {
     value
         .map(|h| {
             let trimmed = h.strip_prefix("sha256:").unwrap_or(h);
-            trimmed[..trimmed.len().min(12)].to_string()
+            trimmed.chars().take(12).collect::<String>()
         })
         .unwrap_or_else(|| "none".into())
 }
 
 fn handoff_resume_in_studio(state: &mut UiState, checkpoint: &CheckpointInfo) {
-    state.training.distributed = checkpoint.has_worker;
-    if checkpoint.has_worker && state.training.worker.trim().is_empty() {
-        state.training.worker = state.worker_endpoint.clone();
+    let p_str = checkpoint.path.display().to_string();
+    if !state.populate_from_checkpoint_path(&p_str, true) {
+        state.training.distributed = checkpoint.has_worker;
+        if checkpoint.has_worker && state.training.worker.trim().is_empty() {
+            state.training.worker = state.worker_endpoint.clone();
+        }
+        state.training.resume = p_str;
+        state.training.warm_start.clear();
     }
-    state.training.resume = checkpoint.path.display().to_string();
-    state.training.warm_start.clear();
     state.view = View::Training;
 }
 

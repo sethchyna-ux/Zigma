@@ -5,6 +5,10 @@ edition = "2021"
 license = "Apache-2.0"
 publish = false
 
+[features]
+default = []
+cuda = ["zigma-core/cuda"]
+
 [dependencies]
 eframe = "0.29"
 egui_plot = "0.29"

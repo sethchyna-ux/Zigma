@@ -4,13 +4,14 @@ use crate::zgeneration::distributed_training_service_server::DistributedTraining
 pub use crate::zgeneration::distributed_training_service_server::DistributedTrainingServiceServer;
 use crate::zgeneration::{
     CheckpointChunk, CommitPipelineGradientsRequest, CommitPipelineGradientsResponse,
-    EvaluatePipelineRequest, EvaluatePipelineResponse, InitDiffusionWorkerRequest,
-    InitDiffusionWorkerResponse, InitSessionRequest, InitSessionResponse, PipelineStepRequest,
-    PipelineStepResponse, ProbeWorkerRequest, ProbeWorkerResponse, StepDiffusionUnetRequest,
-    StepDiffusionUnetResponse, StreamCheckpointRequest, TensorParallelMatmulRequest,
-    TensorParallelMatmulResponse, TerminateDiffusionWorkerRequest,
-    TerminateDiffusionWorkerResponse, TerminateSessionRequest, TerminateSessionResponse,
-    WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
+    DiscardPipelineGradientsRequest, DiscardPipelineGradientsResponse, EvaluatePipelineRequest,
+    EvaluatePipelineResponse, InitDiffusionWorkerRequest, InitDiffusionWorkerResponse,
+    InitSessionRequest, InitSessionResponse, PipelineStepRequest, PipelineStepResponse,
+    PreparePipelineCommitRequest, PreparePipelineCommitResponse, ProbeWorkerRequest,
+    ProbeWorkerResponse, StepDiffusionUnetRequest, StepDiffusionUnetResponse,
+    StreamCheckpointRequest, TensorParallelMatmulRequest, TensorParallelMatmulResponse,
+    TerminateDiffusionWorkerRequest, TerminateDiffusionWorkerResponse, TerminateSessionRequest,
+    TerminateSessionResponse, WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
 };
 use futures::Stream;
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,9 @@ pub enum DistributedError {
 
     #[error("Worker compute error: {0}")]
     Worker(String),
+
+    #[error("Non-finite worker training state: {0}")]
+    NonFinite(String),
 }
 
 /// Recognized hardware compute backend acceleration types.
@@ -175,6 +179,15 @@ pub struct DistributedStageWorker {
     pub pending_gradients: HashMap<String, Vec<f32>>,
     pub pending_loss: f32,
     pub pending_steps: usize,
+    pub pending_averaged: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PreparedPipelineGradients {
+    pub grad_norm_sq: f64,
+    pub gradients_finite: bool,
+    pub pending_steps: usize,
+    pub mean_loss: f32,
 }
 
 impl DistributedStageWorker {
@@ -219,6 +232,7 @@ impl DistributedStageWorker {
             pending_gradients: HashMap::new(),
             pending_loss: 0.0,
             pending_steps: 0,
+            pending_averaged: false,
         }
     }
 
@@ -332,6 +346,12 @@ impl DistributedStageWorker {
         seq_len: usize,
         commit_update: bool,
     ) -> Result<(f32, Vec<f32>), DistributedError> {
+        if self.pending_averaged {
+            return Err(DistributedError::Session(
+                "cannot accumulate micro-batches after prepare_pending_gradients until committed or discarded"
+                    .into(),
+            ));
+        }
         if seq_len == 0
             || seq_len > self.config.max_seq_len
             || activations.len() != seq_len * self.config.d_model
@@ -350,10 +370,13 @@ impl DistributedStageWorker {
         };
 
         let (loss_value, grad_activations, gradients) = {
-            let graph = crate::training::autodiff::DifferentiableModel::new(
+            let graph = crate::training::autodiff::DifferentiableModel::new_for_stage(
                 &self.config,
                 &self.export_weights(),
                 base_device.clone(),
+                self.stage_start_layer..self.stage_end_layer,
+                false,
+                true,
             )
             .map_err(DistributedError::Worker)?;
 
@@ -374,6 +397,20 @@ impl DistributedStageWorker {
                     .copied()
                     .ok_or_else(|| DistributedError::Worker("Missing scalar loss".into()))?
             };
+            if !loss_value.is_finite() {
+                drop(loss);
+                drop(input);
+                drop(graph);
+                let _ = base_device.sync();
+                base_device.memory_cleanup();
+                if let Some(ref wgpu_engine) = self.gpu {
+                    wgpu_engine.flush_and_reclaim();
+                }
+                self.discard_pending_gradients();
+                return Err(DistributedError::NonFinite(format!(
+                    "worker computed non-finite loss ({loss_value})"
+                )));
+            }
 
             let mut grads = loss.backward();
             let grad_activations = crate::training::autodiff::values(
@@ -405,6 +442,19 @@ impl DistributedStageWorker {
         base_device.memory_cleanup();
         if let Some(ref wgpu_engine) = self.gpu {
             wgpu_engine.flush_and_reclaim();
+        }
+
+        if !crate::compute::zig_kernels::check_finite_f32(&grad_activations) {
+            self.discard_pending_gradients();
+            return Err(DistributedError::NonFinite(
+                "worker computed non-finite boundary gradient".into(),
+            ));
+        }
+        if !crate::training::autodiff::check_gradients_finite(&gradients) {
+            self.discard_pending_gradients();
+            return Err(DistributedError::NonFinite(
+                "worker computed non-finite parameter gradients".into(),
+            ));
         }
 
         for (name, gradient) in gradients {
@@ -449,18 +499,19 @@ impl DistributedStageWorker {
             hidden = layer.forward(&hidden, seq_len);
         }
         let normalized = self.final_norm.forward(&hidden, seq_len);
+        let vocab = self.config.vocab_size;
+        let d_model = self.config.d_model;
+        let mut logits = vec![0.0f32; vocab];
         let mut loss = 0.0f32;
         for (row, &target) in target_tokens.iter().enumerate() {
-            let row_start = row * self.config.d_model;
-            let mut logits = vec![0.0f32; self.config.vocab_size];
-            for (vocab, logit) in logits.iter_mut().enumerate() {
-                *logit = (0..self.config.d_model)
-                    .map(|dim| {
-                        normalized[row_start + dim]
-                            * self.lm_head.data[dim * self.config.vocab_size + vocab]
-                    })
-                    .sum();
-            }
+            let row_start = row * d_model;
+            crate::training::model::matmul_vec_row_major(
+                &normalized[row_start..row_start + d_model],
+                &self.lm_head.data,
+                d_model,
+                vocab,
+                &mut logits,
+            );
             let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let normalizer = logits
                 .iter()
@@ -473,19 +524,90 @@ impl DistributedStageWorker {
         Ok(loss / seq_len as f32)
     }
 
+    /// Averages accumulated micro-batch gradients and returns this stage's squared L2
+    /// gradient norm and finiteness status without mutating weights or step counters.
+    pub fn prepare_pending_gradients(
+        &mut self,
+    ) -> Result<PreparedPipelineGradients, DistributedError> {
+        if self.pending_steps == 0 {
+            return Err(DistributedError::Worker(
+                "no pending micro-batch gradients to prepare".into(),
+            ));
+        }
+        let divisor = self.pending_steps as f32;
+        if !self.pending_averaged {
+            for gradient in self.pending_gradients.values_mut() {
+                for value in gradient {
+                    *value /= divisor;
+                }
+            }
+            self.pending_averaged = true;
+        }
+        let gradients_finite =
+            crate::training::autodiff::check_gradients_finite(&self.pending_gradients);
+        let grad_norm_sq = if gradients_finite {
+            crate::training::autodiff::grad_norm_sq(&self.pending_gradients)
+        } else {
+            f64::NAN
+        };
+        let mean_loss = self.pending_loss / divisor;
+        Ok(PreparedPipelineGradients {
+            grad_norm_sq,
+            gradients_finite,
+            pending_steps: self.pending_steps,
+            mean_loss,
+        })
+    }
+
+    /// Discards accumulated micro-batch gradients while leaving model weights,
+    /// optimizer moments, and step counter untouched.
+    pub fn discard_pending_gradients(&mut self) {
+        self.pending_gradients.clear();
+        self.pending_loss = 0.0;
+        self.pending_steps = 0;
+        self.pending_averaged = false;
+    }
+
     /// Commits all gradients accumulated by prior micro-batch RPCs as one
-    /// optimizer update. Keeping this separate lets the coordinator overlap
-    /// stage-1 forward work with worker RPCs safely.
+    /// optimizer update using stage-local gradient clipping.
     pub fn commit_pending_gradients(&mut self) -> Result<f32, DistributedError> {
+        self.commit_pending_gradients_with_scale(None)
+    }
+
+    /// Commits accumulated micro-batch gradients using an optional globally computed
+    /// gradient clipping scale factor (`None` preserves local stage clipping).
+    pub fn commit_pending_gradients_with_scale(
+        &mut self,
+        external_scale: Option<f32>,
+    ) -> Result<f32, DistributedError> {
         if self.pending_steps == 0 {
             return Err(DistributedError::Worker(
                 "no pending micro-batch gradients to commit".into(),
             ));
         }
         let divisor = self.pending_steps as f32;
-        for gradient in self.pending_gradients.values_mut() {
-            for value in gradient {
-                *value /= divisor;
+        if !self.pending_averaged {
+            for gradient in self.pending_gradients.values_mut() {
+                for value in gradient {
+                    *value /= divisor;
+                }
+            }
+            self.pending_averaged = true;
+        }
+        match external_scale {
+            Some(scale) => {
+                if !scale.is_finite() || scale <= 0.0 {
+                    return Err(DistributedError::Worker(format!(
+                        "invalid global gradient clip scale {scale}"
+                    )));
+                }
+                crate::training::autodiff::scale_gradients(&mut self.pending_gradients, scale);
+            }
+            None => {
+                crate::training::autodiff::clip_grad_norm(
+                    &mut self.pending_gradients,
+                    self.optimizer_config.grad_clip_norm,
+                );
             }
         }
         let mut weights = self.export_weights();
@@ -501,9 +623,7 @@ impl DistributedStageWorker {
         self.load_weights(&weights);
         self.step += 1;
         let loss = self.pending_loss / divisor;
-        self.pending_gradients.clear();
-        self.pending_loss = 0.0;
-        self.pending_steps = 0;
+        self.discard_pending_gradients();
         Ok(loss)
     }
 
@@ -531,9 +651,22 @@ impl DistributedStageWorker {
     }
 }
 
+pub const DEFAULT_GRPC_MAX_MESSAGE_BYTES: usize = 2000 * 1024 * 1024;
+pub const MAX_GRPC_MESSAGE_BYTES: usize = 2000 * 1024 * 1024;
+const MAX_WORKER_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CHECKPOINT_STREAM_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+
+pub fn configured_grpc_max_message_bytes() -> usize {
+    let mib = std::env::var("ZIGMA_RPC_MAX_MESSAGE_MIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_GRPC_MAX_MESSAGE_BYTES / (1024 * 1024));
+    mib.clamp(1, MAX_GRPC_MESSAGE_BYTES / (1024 * 1024)) * 1024 * 1024
+}
+
 pub enum DiffusionBackend {
     Candle {
-        unet: candle_transformers::models::stable_diffusion::unet_2d::UNet2DConditionModel,
+        unet: Box<candle_transformers::models::stable_diffusion::unet_2d::UNet2DConditionModel>,
         neg_emb: candle::Tensor,
         device: candle::Device,
         dtype: candle::DType,
@@ -562,7 +695,12 @@ impl Drop for DiffusionWorkerSession {
 }
 
 fn write_worker_frame<W: std::io::Write>(w: &mut W, payload: &[u8]) -> std::io::Result<()> {
-    let len = payload.len() as u32;
+    let len = u32::try_from(payload.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "worker frame payload exceeds u32 length",
+        )
+    })?;
     w.write_all(&len.to_le_bytes())?;
     w.write_all(payload)?;
     w.flush()
@@ -572,6 +710,12 @@ fn read_worker_frame<R: std::io::Read>(r: &mut R) -> std::io::Result<Vec<u8>> {
     let mut header = [0u8; 4];
     r.read_exact(&mut header)?;
     let len = u32::from_le_bytes(header) as usize;
+    if len > MAX_WORKER_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("worker frame length {len} exceeds maximum {MAX_WORKER_FRAME_BYTES}"),
+        ));
+    }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
     Ok(buf)
@@ -579,21 +723,25 @@ fn read_worker_frame<R: std::io::Read>(r: &mut R) -> std::io::Result<Vec<u8>> {
 
 fn try_spawn_cuda_unet_helper(
     model_path: &std::path::Path,
+    lora_path: Option<&std::path::Path>,
+    lora_scale: f32,
     neg_emb_f32: &[u8],
 ) -> Option<(DiffusionBackend, String)> {
-    let script = [
-        std::path::PathBuf::from("scripts/cuda_unet_worker.py"),
-        std::path::PathBuf::from("/home/chyna/Zigma/scripts/cuda_unet_worker.py"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())?;
+    let mut script_candidates = Vec::new();
+    if let Some(env_script) = std::env::var_os("ZIGMA_CUDA_HELPER_SCRIPT") {
+        script_candidates.push(std::path::PathBuf::from(env_script));
+    }
+    script_candidates.push(std::path::PathBuf::from("scripts/cuda_unet_worker.py"));
+    let script = script_candidates.into_iter().find(|p| p.is_file())?;
 
-    let python = [
-        std::path::PathBuf::from("/home/chyna/anaconda3/envs/pytorch_3.11/bin/python"),
-        std::path::PathBuf::from("python3"),
-    ]
-    .into_iter()
-    .find(|p| p.as_os_str() == "python3" || p.is_file())?;
+    let mut python_candidates = Vec::new();
+    if let Some(env_py) = std::env::var_os("ZIGMA_CUDA_PYTHON") {
+        python_candidates.push(std::path::PathBuf::from(env_py));
+    }
+    python_candidates.push(std::path::PathBuf::from("python3"));
+    let python = python_candidates
+        .into_iter()
+        .find(|p| p.as_os_str() == "python3" || p.is_file())?;
 
     let mut child = std::process::Command::new(python)
         .arg("-u")
@@ -606,9 +754,14 @@ fn try_spawn_cuda_unet_helper(
 
     let mut stdin = child.stdin.take()?;
     let mut stdout = child.stdout.take()?;
+    let lora_str = lora_path
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
 
     if write_worker_frame(&mut stdin, b"INIT").is_err()
         || write_worker_frame(&mut stdin, model_path.to_string_lossy().as_bytes()).is_err()
+        || write_worker_frame(&mut stdin, lora_str.as_bytes()).is_err()
+        || write_worker_frame(&mut stdin, &lora_scale.to_le_bytes()).is_err()
         || write_worker_frame(&mut stdin, neg_emb_f32).is_err()
     {
         let _ = child.kill();
@@ -634,6 +787,29 @@ fn try_spawn_cuda_unet_helper(
     ))
 }
 
+fn default_allowed_model_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![
+        std::path::PathBuf::from("models"),
+        std::path::PathBuf::from("checkpoints"),
+        std::path::PathBuf::from("data"),
+    ];
+    if let Some(raw) = std::env::var_os("ZIGMA_ALLOWED_MODEL_DIRS") {
+        dirs.extend(std::env::split_paths(&raw));
+    }
+    dirs
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
 /// Tonic gRPC service for distributed training compute workers.
 #[derive(Clone)]
 pub struct DistributedTrainingWorkerService {
@@ -641,6 +817,8 @@ pub struct DistributedTrainingWorkerService {
     pub worker: Arc<tokio::sync::Mutex<Option<DistributedStageWorker>>>,
     pub gpu: Option<Arc<crate::compute::WgpuEngine>>,
     pub diffusion_worker: Arc<tokio::sync::Mutex<Option<DiffusionWorkerSession>>>,
+    auth_token: Option<String>,
+    allowed_model_dirs: Vec<std::path::PathBuf>,
 }
 
 impl DistributedTrainingWorkerService {
@@ -650,12 +828,52 @@ impl DistributedTrainingWorkerService {
             worker: Arc::new(tokio::sync::Mutex::new(None)),
             gpu: None,
             diffusion_worker: Arc::new(tokio::sync::Mutex::new(None)),
+            auth_token: None,
+            allowed_model_dirs: default_allowed_model_dirs(),
         }
     }
 
     pub fn with_gpu(mut self, gpu: Option<Arc<crate::compute::WgpuEngine>>) -> Self {
         self.gpu = gpu;
         self
+    }
+
+    pub fn with_auth_token(mut self, token: Option<String>) -> Self {
+        self.auth_token = token.and_then(|t| {
+            let trimmed = t.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+        self
+    }
+
+    pub fn with_allowed_model_dirs(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
+        if !dirs.is_empty() {
+            self.allowed_model_dirs = dirs;
+        }
+        self
+    }
+
+    fn authorize<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        let Some(ref expected) = self.auth_token else {
+            return Ok(());
+        };
+        let header = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| Status::unauthenticated("missing or invalid bearer token"))?;
+        let presented = header
+            .strip_prefix("Bearer ")
+            .or_else(|| header.strip_prefix("bearer "))
+            .unwrap_or("");
+        if !constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+            return Err(Status::unauthenticated("missing or invalid bearer token"));
+        }
+        Ok(())
     }
 }
 
@@ -729,6 +947,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<ProbeWorkerRequest>,
     ) -> Result<Response<ProbeWorkerResponse>, Status> {
+        self.authorize(&request)?;
         let lock = self.worker.lock().await;
         let (backend, session_active, step) = lock
             .as_ref()
@@ -747,6 +966,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<InitSessionRequest>,
     ) -> Result<Response<InitSessionResponse>, Status> {
+        self.authorize(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
@@ -764,6 +984,152 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     "invalid session or layer partition",
                 ));
             }
+            if !req.training_backend.is_empty()
+                && !matches!(req.training_backend.as_str(), "cpu" | "wgpu")
+            {
+                return Err(Status::invalid_argument("unknown training backend"));
+            }
+            let allocated_layers = req.stage_end_layer.saturating_sub(req.stage_start_layer);
+            let backend = format!(
+                "Burn autodiff / {}",
+                if req.training_backend.is_empty() {
+                    "cpu"
+                } else {
+                    &req.training_backend
+                }
+            );
+
+            // Check if this is an incremental optimizer chunk upload for an already-initialized session
+            if !req.resume_snapshot_json.is_empty()
+                && req.initial_weights_bin.is_empty()
+                && req.initial_weights_json.is_empty()
+            {
+                let snapshot: super::checkpoint::WorkerSnapshot =
+                    decode_snapshot(&req.resume_snapshot_json)
+                        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                if snapshot.weights.is_empty()
+                    && (!snapshot.optimizer_m.is_empty()
+                        || !snapshot.optimizer_v.is_empty()
+                        || snapshot.step > 0)
+                {
+                    let mut lock = service.worker.lock().await;
+                    let Some(existing) = lock.as_mut() else {
+                        return Err(Status::failed_precondition(
+                            "Incremental optimizer snapshot sent without active worker session",
+                        ));
+                    };
+                    if snapshot.version != 2
+                        || existing.session_id != req.session_id
+                        || snapshot.config != existing.config
+                        || snapshot.start_layer != existing.stage_start_layer
+                        || snapshot.end_layer != existing.stage_end_layer
+                    {
+                        return Err(Status::invalid_argument("incompatible worker snapshot"));
+                    }
+                    let expected = existing.export_weights();
+                    for (name, vec) in &snapshot.optimizer_m {
+                        let Some(w) = expected.get(name) else {
+                            return Err(Status::invalid_argument(format!(
+                                "unknown optimizer_m parameter {name}"
+                            )));
+                        };
+                        if vec.len() != w.len() || vec.iter().any(|x| !x.is_finite()) {
+                            return Err(Status::invalid_argument(format!(
+                                "malformed optimizer_m parameter {name}"
+                            )));
+                        }
+                    }
+                    for (name, vec) in &snapshot.optimizer_v {
+                        let Some(w) = expected.get(name) else {
+                            return Err(Status::invalid_argument(format!(
+                                "unknown optimizer_v parameter {name}"
+                            )));
+                        };
+                        if vec.len() != w.len() || vec.iter().any(|x| !x.is_finite()) {
+                            return Err(Status::invalid_argument(format!(
+                                "malformed optimizer_v parameter {name}"
+                            )));
+                        }
+                    }
+                    existing.optimizer_m.extend(snapshot.optimizer_m);
+                    existing.optimizer_v.extend(snapshot.optimizer_v);
+                    if snapshot.step > 0 {
+                        if existing.optimizer_m.len() != expected.len()
+                            || existing.optimizer_v.len() != expected.len()
+                        {
+                            return Err(Status::invalid_argument(
+                                "incomplete worker optimizer snapshot",
+                            ));
+                        }
+                        existing.step = snapshot.step;
+                        if !req.optimizer_config_json.is_empty() {
+                            existing.optimizer_config =
+                                serde_json::from_str(&req.optimizer_config_json)
+                                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                        } else {
+                            existing.optimizer_config = snapshot.trainer;
+                        }
+                        if !existing.optimizer_config.learning_rate.is_finite()
+                            || existing.optimizer_config.learning_rate <= 0.0
+                            || !existing.optimizer_config.weight_decay.is_finite()
+                            || existing.optimizer_config.weight_decay < 0.0
+                            || !existing.optimizer_config.beta1.is_finite()
+                            || existing.optimizer_config.beta1 <= 0.0
+                            || existing.optimizer_config.beta1 >= 1.0
+                            || !existing.optimizer_config.beta2.is_finite()
+                            || existing.optimizer_config.beta2 <= 0.0
+                            || existing.optimizer_config.beta2 >= 1.0
+                            || !existing.optimizer_config.eps.is_finite()
+                            || existing.optimizer_config.eps <= 0.0
+                            || !existing.optimizer_config.grad_clip_norm.is_finite()
+                            || existing.optimizer_config.grad_clip_norm < 0.0
+                        {
+                            return Err(Status::invalid_argument(
+                                "invalid optimizer hyperparameters",
+                            ));
+                        }
+                    }
+                    return Ok(Response::new(InitSessionResponse {
+                        ready: true,
+                        backend,
+                        allocated_layers,
+                        message: format!(
+                            "Worker '{}' optimizer chunk loaded ({}/{} m, {}/{} v)",
+                            service.node_id,
+                            existing.optimizer_m.len(),
+                            expected.len(),
+                            existing.optimizer_v.len(),
+                            expected.len()
+                        ),
+                    }));
+                }
+            }
+
+            // 1. Evict any loaded Diffusion UNet / VAE session and drop old training worker FIRST
+            // so memory is reclaimed before allocating the new stage_worker.
+            {
+                let mut diff_lock = service.diffusion_worker.lock().await;
+                *diff_lock = None;
+            }
+            {
+                let mut lock = service.worker.lock().await;
+                let mut should_flush_wgpu = req.training_backend == "wgpu" || service.gpu.is_some();
+                if let Some(old_worker) = lock.take() {
+                    if old_worker.training_backend == "wgpu" {
+                        should_flush_wgpu = true;
+                    }
+                    if let Some(ref gpu) = old_worker.gpu {
+                        gpu.flush_and_reclaim();
+                    }
+                    drop(old_worker);
+                }
+                if should_flush_wgpu {
+                    let wgpu_dev = burn::tensor::Device::wgpu(Default::default());
+                    let _ = wgpu_dev.sync();
+                    wgpu_dev.memory_cleanup();
+                }
+            }
+
             let mut stage_worker = DistributedStageWorker::new(
                 req.session_id,
                 config,
@@ -778,9 +1144,6 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             } else {
                 req.training_backend.clone()
             };
-            if !matches!(stage_worker.training_backend.as_str(), "cpu" | "wgpu") {
-                return Err(Status::invalid_argument("unknown training backend"));
-            }
             if !req.optimizer_config_json.is_empty() {
                 stage_worker.optimizer_config = serde_json::from_str(&req.optimizer_config_json)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -816,10 +1179,11 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     }
                 }
                 stage_worker.optimizer_m = snapshot.optimizer_m;
-
                 stage_worker.optimizer_v = snapshot.optimizer_v;
                 stage_worker.step = snapshot.step;
-                stage_worker.optimizer_config = snapshot.trainer;
+                if req.optimizer_config_json.is_empty() {
+                    stage_worker.optimizer_config = snapshot.trainer;
+                }
             }
 
             if req.resume_snapshot_json.is_empty() && !req.initial_weights_bin.is_empty() {
@@ -834,63 +1198,28 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 stage_worker.load_weights(&weights);
             }
 
-            let mut validation = stage_worker.export_weights();
-            let zeros = validation
-                .iter()
-                .map(|(n, v)| (n.clone(), vec![0.0; v.len()]))
-                .collect();
-            let mut m = stage_worker.optimizer_m.clone();
-            let mut v = stage_worker.optimizer_v.clone();
-            crate::training::autodiff::DifferentiableModel::new(
-                &stage_worker.config,
-                &validation,
-                burn::tensor::Device::flex(),
-            )
-            .map_err(Status::invalid_argument)?;
-            crate::training::autodiff::adamw(
-                &mut validation,
-                &zeros,
-                &mut m,
-                &mut v,
-                &stage_worker.optimizer_config,
-                stage_worker.step,
-            )
-            .map_err(Status::invalid_argument)?;
-            let allocated_layers = req.stage_end_layer.saturating_sub(req.stage_start_layer);
-
-            // 1. Evict any loaded Diffusion UNet / VAE session from worker VRAM
+            if !stage_worker.optimizer_config.learning_rate.is_finite()
+                || stage_worker.optimizer_config.learning_rate <= 0.0
+                || !stage_worker.optimizer_config.weight_decay.is_finite()
+                || stage_worker.optimizer_config.weight_decay < 0.0
+                || !stage_worker.optimizer_config.beta1.is_finite()
+                || stage_worker.optimizer_config.beta1 <= 0.0
+                || stage_worker.optimizer_config.beta1 >= 1.0
+                || !stage_worker.optimizer_config.beta2.is_finite()
+                || stage_worker.optimizer_config.beta2 <= 0.0
+                || stage_worker.optimizer_config.beta2 >= 1.0
+                || !stage_worker.optimizer_config.eps.is_finite()
+                || stage_worker.optimizer_config.eps <= 0.0
+                || !stage_worker.optimizer_config.grad_clip_norm.is_finite()
+                || stage_worker.optimizer_config.grad_clip_norm < 0.0
             {
-                let mut diff_lock = service.diffusion_worker.lock().await;
-                *diff_lock = None;
+                return Err(Status::invalid_argument(
+                    "invalid optimizer hyperparameters",
+                ));
             }
-            // 2. Drop any previous training stage worker and reclaim WGPU memory before installing new session
-            let mut lock = service.worker.lock().await;
-            let mut should_flush_wgpu =
-                stage_worker.training_backend == "wgpu" || service.gpu.is_some();
-            if let Some(old_worker) = lock.take() {
-                if old_worker.training_backend == "wgpu" {
-                    should_flush_wgpu = true;
-                }
-                if let Some(ref gpu) = old_worker.gpu {
-                    gpu.flush_and_reclaim();
-                }
-                drop(old_worker);
-            }
-            if should_flush_wgpu {
-                let wgpu_dev = burn::tensor::Device::wgpu(Default::default());
-                let _ = wgpu_dev.sync();
-                wgpu_dev.memory_cleanup();
-            }
-            *lock = Some(stage_worker);
 
-            let backend = format!(
-                "Burn autodiff / {}",
-                if req.training_backend.is_empty() {
-                    "cpu"
-                } else {
-                    &req.training_backend
-                }
-            );
+            let mut lock = service.worker.lock().await;
+            *lock = Some(stage_worker);
 
             Ok(Response::new(InitSessionResponse {
                 ready: true,
@@ -909,6 +1238,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<PipelineStepRequest>,
     ) -> Result<Response<PipelineStepResponse>, Status> {
+        self.authorize(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
         let req = request.into_inner();
@@ -944,7 +1274,12 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 req.commit_update,
             )
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(|e| match e {
+                DistributedError::NonFinite(msg) => {
+                    Status::failed_precondition(format!("NON_FINITE: {msg}"))
+                }
+                other => Status::internal(other.to_string()),
+            })?;
 
         Ok(Response::new(PipelineStepResponse {
             loss,
@@ -959,6 +1294,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<EvaluatePipelineRequest>,
     ) -> Result<Response<EvaluatePipelineResponse>, Status> {
+        self.authorize(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
@@ -982,10 +1318,62 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         .await
     }
 
+    async fn prepare_pipeline_commit(
+        &self,
+        request: Request<PreparePipelineCommitRequest>,
+    ) -> Result<Response<PreparePipelineCommitResponse>, Status> {
+        self.authorize(&request)?;
+        let service = self.clone();
+        blocking_worker_rpc(async move {
+            let req = request.into_inner();
+            let mut lock = service.worker.lock().await;
+            let worker = lock.as_mut().ok_or_else(|| {
+                Status::failed_precondition("Distributed training session uninitialized on worker")
+            })?;
+            if req.session_id != worker.session_id || req.step != worker.step as u64 {
+                return Err(Status::failed_precondition("session/step mismatch"));
+            }
+            let prepared = worker
+                .prepare_pending_gradients()
+                .map_err(|error| Status::failed_precondition(error.to_string()))?;
+            Ok(Response::new(PreparePipelineCommitResponse {
+                grad_norm_sq: prepared.grad_norm_sq,
+                gradients_finite: prepared.gradients_finite,
+                pending_steps: prepared.pending_steps as u32,
+                mean_loss: prepared.mean_loss,
+            }))
+        })
+        .await
+    }
+
+    async fn discard_pipeline_gradients(
+        &self,
+        request: Request<DiscardPipelineGradientsRequest>,
+    ) -> Result<Response<DiscardPipelineGradientsResponse>, Status> {
+        self.authorize(&request)?;
+        let service = self.clone();
+        blocking_worker_rpc(async move {
+            let req = request.into_inner();
+            let mut lock = service.worker.lock().await;
+            let worker = lock.as_mut().ok_or_else(|| {
+                Status::failed_precondition("Distributed training session uninitialized on worker")
+            })?;
+            if req.session_id != worker.session_id || req.step != worker.step as u64 {
+                return Err(Status::failed_precondition("session/step mismatch"));
+            }
+            worker.discard_pending_gradients();
+            Ok(Response::new(DiscardPipelineGradientsResponse {
+                success: true,
+            }))
+        })
+        .await
+    }
+
     async fn commit_pipeline_gradients(
         &self,
         request: Request<CommitPipelineGradientsRequest>,
     ) -> Result<Response<CommitPipelineGradientsResponse>, Status> {
+        self.authorize(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
@@ -1000,8 +1388,9 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 worker.learning_rate = req.learning_rate;
                 worker.optimizer_config.learning_rate = req.learning_rate;
             }
+            let external_scale = req.use_external_grad_scale.then_some(req.grad_scale);
             let loss = worker
-                .commit_pending_gradients()
+                .commit_pending_gradients_with_scale(external_scale)
                 .map_err(|error| Status::failed_precondition(error.to_string()))?;
             Ok(Response::new(CommitPipelineGradientsResponse {
                 success: true,
@@ -1016,6 +1405,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<TensorParallelMatmulRequest>,
     ) -> Result<Response<TensorParallelMatmulResponse>, Status> {
+        self.authorize(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
@@ -1068,6 +1458,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<WorkerSaveCheckpointRequest>,
     ) -> Result<Response<WorkerSaveCheckpointResponse>, Status> {
+        self.authorize(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
@@ -1097,7 +1488,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     dataset_path: None,
                     worker_snapshot_hash: None,
                     execution_plan_hash: None,
-                    worker: Some(snapshot.clone()),
+                    worker: Some(snapshot),
                 },
                 step: worker.step,
                 epoch: 0,
@@ -1106,9 +1497,9 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 learning_rate: worker.optimizer_config.learning_rate,
                 dataset_cursor: 0,
                 config: worker.config.clone(),
-                weights: worker.export_weights(),
-                optimizer_m: worker.optimizer_m.clone(),
-                optimizer_v: worker.optimizer_v.clone(),
+                weights: HashMap::new(),
+                optimizer_m: HashMap::new(),
+                optimizer_v: HashMap::new(),
                 timestamp_utc: chrono::Utc::now().to_rfc3339(),
             };
             let path = manager
@@ -1130,6 +1521,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<StreamCheckpointRequest>,
     ) -> Result<Response<Self::StreamCheckpointChunkStream>, Status> {
+        self.authorize(&request)?;
         const CHUNK_BYTES: usize = 8 * 1024 * 1024;
         let service = self.clone();
         let bytes = blocking_worker_rpc(async move {
@@ -1147,25 +1539,26 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         })
         .await?;
         let total_size = bytes.len() as u64;
-        let chunks: Vec<Result<CheckpointChunk, Status>> = bytes
-            .chunks(CHUNK_BYTES)
-            .enumerate()
-            .map(move |(index, data)| {
-                Ok(CheckpointChunk {
-                    offset: (index * CHUNK_BYTES) as u64,
-                    data: data.to_vec(),
-                    eof: (index + 1) * CHUNK_BYTES >= total_size as usize,
-                    total_size,
-                })
+        let bytes = std::sync::Arc::new(bytes);
+        let chunk_count = bytes.len().div_ceil(CHUNK_BYTES).max(1);
+        let stream = futures::stream::iter((0..chunk_count).map(move |index| {
+            let start = (index * CHUNK_BYTES).min(bytes.len());
+            let end = ((index + 1) * CHUNK_BYTES).min(bytes.len());
+            Ok(CheckpointChunk {
+                offset: start as u64,
+                data: bytes[start..end].to_vec(),
+                eof: index + 1 == chunk_count,
+                total_size,
             })
-            .collect();
-        Ok(Response::new(Box::pin(futures::stream::iter(chunks))))
+        }));
+        Ok(Response::new(Box::pin(stream)))
     }
 
     async fn terminate_session(
         &self,
         request: Request<TerminateSessionRequest>,
     ) -> Result<Response<TerminateSessionResponse>, Status> {
+        self.authorize(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let mut lock = service.worker.lock().await;
@@ -1185,53 +1578,40 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<InitDiffusionWorkerRequest>,
     ) -> Result<Response<InitDiffusionWorkerResponse>, Status> {
+        self.authorize(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
-            let resolved_model = resolve_worker_safetensors_path(&req.model_path).ok_or_else(|| {
-                Status::not_found(format!(
-                    "Safetensors checkpoint '{}' not found on worker",
-                    req.model_path
-                ))
-            })?;
+            let resolved_model =
+                resolve_worker_safetensors_path(&req.model_path, &service.allowed_model_dirs)
+                    .ok_or_else(|| {
+                        Status::not_found(format!(
+                            "Safetensors checkpoint '{}' not found in allowed worker directories",
+                            req.model_path
+                        ))
+                    })?;
             let resolved_lora = if req.lora_path.trim().is_empty() {
                 None
             } else {
-                resolve_worker_safetensors_path(&req.lora_path)
+                Some(
+                    resolve_worker_safetensors_path(&req.lora_path, &service.allowed_model_dirs)
+                        .ok_or_else(|| {
+                            Status::not_found(format!(
+                                "Safetensors LoRA '{}' not found in allowed worker directories",
+                                req.lora_path
+                            ))
+                        })?,
+                )
             };
 
-            let (backend, device_label) = if resolved_lora.is_none() {
-                if let Some((cuda_backend, cuda_label)) =
-                    try_spawn_cuda_unet_helper(&resolved_model, &req.neg_emb_f32)
-                {
-                    (cuda_backend, cuda_label)
-                } else {
-                    let (device, dtype, label) = crate::inference::sd_pipeline::select_worker_device();
-                    let unet = crate::inference::sd_pipeline::load_unet_from_safetensors(
-                        &resolved_model,
-                        resolved_lora.as_deref(),
-                        req.lora_scale,
-                        &device,
-                        dtype,
-                    )
-                    .map_err(Status::internal)?;
-                    let neg_emb = crate::inference::sd_pipeline::f32_le_bytes_to_tensor(
-                        &req.neg_emb_f32,
-                        &[1, 77, 768],
-                        &device,
-                        dtype,
-                    )
-                    .map_err(Status::invalid_argument)?;
-                    (
-                        DiffusionBackend::Candle {
-                            unet,
-                            neg_emb,
-                            device,
-                            dtype,
-                        },
-                        label.to_string(),
-                    )
-                }
+            let (backend, device_label) = if let Some((cuda_backend, cuda_label)) =
+                try_spawn_cuda_unet_helper(
+                    &resolved_model,
+                    resolved_lora.as_deref(),
+                    req.lora_scale,
+                    &req.neg_emb_f32,
+                ) {
+                (cuda_backend, cuda_label)
             } else {
                 let (device, dtype, label) = crate::inference::sd_pipeline::select_worker_device();
                 let unet = crate::inference::sd_pipeline::load_unet_from_safetensors(
@@ -1251,7 +1631,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 .map_err(Status::invalid_argument)?;
                 (
                     DiffusionBackend::Candle {
-                        unet,
+                        unet: Box::new(unet),
                         neg_emb,
                         device,
                         dtype,
@@ -1280,6 +1660,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<StepDiffusionUnetRequest>,
     ) -> Result<Response<StepDiffusionUnetResponse>, Status> {
+        self.authorize(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let t0 = std::time::Instant::now();
@@ -1326,9 +1707,9 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     )
                     .map_err(Status::invalid_argument)?;
 
-                    let pred = unet
-                        .forward(&latent, req.timestep, neg_emb)
-                        .map_err(|e| Status::internal(format!("Worker UNet forward failed: {e}")))?;
+                    let pred = unet.forward(&latent, req.timestep, neg_emb).map_err(|e| {
+                        Status::internal(format!("Worker UNet forward failed: {e}"))
+                    })?;
                     crate::inference::sd_pipeline::tensor_to_f32_le_bytes(&pred)
                         .map_err(Status::internal)?
                 }
@@ -1346,6 +1727,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<TerminateDiffusionWorkerRequest>,
     ) -> Result<Response<TerminateDiffusionWorkerResponse>, Status> {
+        self.authorize(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let mut lock = service.diffusion_worker.lock().await;
@@ -1361,31 +1743,102 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
     }
 }
 
-fn resolve_worker_safetensors_path(raw: &str) -> Option<std::path::PathBuf> {
-    let p = std::path::PathBuf::from(raw.trim());
-    if p.is_file() {
-        return Some(p);
+fn has_safetensors_extension(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+}
+
+fn resolve_worker_safetensors_path(
+    raw: &str,
+    allowed_dirs: &[std::path::PathBuf],
+) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
     }
-    let file_name = p.file_name()?;
-    for dir in [".", "models", "checkpoints", "data", "../models", "../checkpoints"] {
-        let candidate = std::path::Path::new(dir).join(file_name);
-        if candidate.is_file() {
-            return Some(candidate);
+
+    let raw_path = std::path::Path::new(trimmed);
+    if raw_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+
+    let allowed_roots: Vec<std::path::PathBuf> = allowed_dirs
+        .iter()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok().filter(|p| p.is_dir()))
+        .collect();
+    if allowed_roots.is_empty() {
+        return None;
+    }
+
+    let validate_allowed = |candidate: &std::path::Path| -> Option<std::path::PathBuf> {
+        let canon = std::fs::canonicalize(candidate).ok()?;
+        if canon.is_file()
+            && has_safetensors_extension(&canon)
+            && allowed_roots.iter().any(|root| canon.starts_with(root))
+        {
+            Some(canon)
+        } else {
+            None
+        }
+    };
+
+    if raw_path.is_absolute() {
+        return validate_allowed(raw_path);
+    }
+
+    if raw_path.is_file() {
+        if let Some(accepted) = validate_allowed(raw_path) {
+            return Some(accepted);
+        }
+        return None;
+    }
+
+    for root in &allowed_roots {
+        if let Some(accepted) = validate_allowed(&root.join(raw_path)) {
+            return Some(accepted);
         }
     }
+
+    if raw_path.components().count() == 1 {
+        let file_name = raw_path.file_name()?;
+        if has_safetensors_extension(std::path::Path::new(file_name)) {
+            for root in &allowed_roots {
+                if let Some(accepted) = validate_allowed(&root.join(file_name)) {
+                    return Some(accepted);
+                }
+            }
+        }
+    }
+
     None
 }
 
-/// Client used by the Mac coordinator to manage remote worker execution over gRPC.
+/// Client used by the coordinator to manage remote worker execution over gRPC.
 #[derive(Clone)]
 pub struct DistributedCoordinatorClient {
     client: DistributedTrainingServiceClient<Channel>,
+    auth_token: Option<String>,
 }
 
 impl DistributedCoordinatorClient {
     pub async fn connect(addr: impl Into<String>) -> Result<Self, DistributedError> {
+        let token = std::env::var("ZIGMA_RPC_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        Self::connect_with_auth(addr, token).await
+    }
+
+    pub async fn connect_with_auth(
+        addr: impl Into<String>,
+        auth_token: Option<String>,
+    ) -> Result<Self, DistributedError> {
         let addr_str: String = addr.into();
-        let endpoint = Endpoint::from_shared(addr_str)
+        let is_https = addr_str.trim().to_ascii_lowercase().starts_with("https://");
+        let mut endpoint = Endpoint::from_shared(addr_str)
             .map_err(|e| DistributedError::Session(format!("Invalid endpoint URL: {}", e)))?
             .timeout(Duration::from_secs(300))
             .connect_timeout(Duration::from_secs(30))
@@ -1393,19 +1846,64 @@ impl DistributedCoordinatorClient {
             // not wait for an unrelated packet on the direct Ethernet link.
             .tcp_nodelay(true)
             .tcp_keepalive(Some(Duration::from_secs(10)))
+            .initial_stream_window_size(16 * 1024 * 1024)
+            .initial_connection_window_size(32 * 1024 * 1024)
             .http2_keep_alive_interval(Duration::from_secs(10))
             .keep_alive_timeout(Duration::from_secs(20))
             // Keep the HTTP/2 stream alive while the peer is busy in a long
             // GPU kernel or checkpoint operation.
             .keep_alive_while_idle(true);
+        if is_https {
+            let mut tls_cfg = tonic::transport::ClientTlsConfig::new();
+            if let Some(ca_path) = std::env::var_os("ZIGMA_TLS_CA_CERT")
+                .map(std::path::PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                let pem = std::fs::read(&ca_path).map_err(|e| {
+                    DistributedError::Session(format!(
+                        "Failed to read ZIGMA_TLS_CA_CERT {}: {e}",
+                        ca_path.display()
+                    ))
+                })?;
+                tls_cfg = tls_cfg.ca_certificate(tonic::transport::Certificate::from_pem(pem));
+            }
+            if let Ok(domain) = std::env::var("ZIGMA_TLS_DOMAIN") {
+                let trimmed = domain.trim();
+                if !trimmed.is_empty() {
+                    tls_cfg = tls_cfg.domain_name(trimmed.to_string());
+                }
+            }
+            endpoint = endpoint.tls_config(tls_cfg)?;
+        }
         let channel = endpoint.connect().await?;
+        let max_bytes = configured_grpc_max_message_bytes();
         let client = DistributedTrainingServiceClient::new(channel)
-            // Large optimizer snapshots for the 100M-class model are compact
-            // binary envelopes but can exceed 512 MiB. Keep a 1 GiB transport
-            // ceiling so checkpoints remain resumable without JSON expansion.
-            .max_decoding_message_size(1024 * 1024 * 1024)
-            .max_encoding_message_size(1024 * 1024 * 1024);
-        Ok(Self { client })
+            .max_decoding_message_size(max_bytes)
+            .max_encoding_message_size(max_bytes);
+        let normalized_token = auth_token.and_then(|t| {
+            let trimmed = t.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+        Ok(Self {
+            client,
+            auth_token: normalized_token,
+        })
+    }
+
+    fn authorized_request<T>(&self, payload: T) -> Result<Request<T>, DistributedError> {
+        let mut req = Request::new(payload);
+        if let Some(ref token) = self.auth_token {
+            let header: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
+                format!("Bearer {token}")
+                    .parse()
+                    .map_err(|_| DistributedError::Session("invalid RPC bearer token".into()))?;
+            req.metadata_mut().insert("authorization", header);
+        }
+        Ok(req)
     }
 
     pub async fn probe_worker(&mut self) -> Result<ProbeWorkerResponse, DistributedError> {
@@ -1418,13 +1916,10 @@ impl DistributedCoordinatorClient {
         &mut self,
         payload: &[u8],
     ) -> Result<ProbeWorkerResponse, DistributedError> {
-        Ok(self
-            .client
-            .probe_worker(Request::new(ProbeWorkerRequest {
-                payload: payload.to_vec(),
-            }))
-            .await?
-            .into_inner())
+        let req = self.authorized_request(ProbeWorkerRequest {
+            payload: payload.to_vec(),
+        })?;
+        Ok(self.client.probe_worker(req).await?.into_inner())
     }
 
     pub async fn init_session(
@@ -1467,12 +1962,128 @@ impl DistributedCoordinatorClient {
         optimizer: &super::trainer::TrainerConfig,
     ) -> Result<InitSessionResponse, DistributedError> {
         let config_json = serde_json::to_string(config)?;
+        let optimizer_config_json = serde_json::to_string(optimizer)?;
+
+        if let Some(snap) = snapshot {
+            let total_floats: usize = snap
+                .weights
+                .values()
+                .chain(snap.optimizer_m.values())
+                .chain(snap.optimizer_v.values())
+                .map(Vec::len)
+                .sum();
+            const CHUNK_THRESHOLD_FLOATS: usize = 16 * 1024 * 1024; // ~64 MiB
+            if total_floats > CHUNK_THRESHOLD_FLOATS {
+                // Phase 1: Initialize stage worker with model weights only (~345 MiB instead of >1 GiB)
+                let req_weights = self.authorized_request(InitSessionRequest {
+                    session_id: session_id.to_string(),
+                    config_json: config_json.clone(),
+                    stage_start_layer: stage_start_layer as u32,
+                    stage_end_layer: stage_end_layer as u32,
+                    learning_rate,
+                    weight_decay,
+                    initial_weights_json: String::new(),
+                    initial_weights_bin: pack_weights_bin(&snap.weights),
+                    resume_snapshot_json: Vec::new(),
+                    optimizer_config_json: optimizer_config_json.clone(),
+                    training_backend: optimizer.backend.clone(),
+                })?;
+                let mut last_resp = self
+                    .client
+                    .init_training_session(req_weights)
+                    .await?
+                    .into_inner();
+
+                // Phase 2: Stream optimizer_m and optimizer_v in <= 32 MiB chunks
+                const MAX_CHUNK_FLOATS: usize = 8 * 1024 * 1024; // ~32 MiB per RPC
+                let mut m_keys: Vec<&String> = snap.optimizer_m.keys().collect();
+                m_keys.sort();
+                let mut v_keys: Vec<&String> = snap.optimizer_v.keys().collect();
+                v_keys.sort();
+
+                type TensorMap = HashMap<String, Vec<f32>>;
+                let mut chunks: Vec<(TensorMap, TensorMap)> = Vec::new();
+                let mut cur_m = HashMap::new();
+                let mut cur_floats = 0usize;
+                for k in m_keys {
+                    if let Some(vec) = snap.optimizer_m.get(k) {
+                        if !cur_m.is_empty() && cur_floats + vec.len() > MAX_CHUNK_FLOATS {
+                            chunks.push((std::mem::take(&mut cur_m), HashMap::new()));
+                            cur_floats = 0;
+                        }
+                        cur_floats += vec.len();
+                        cur_m.insert(k.clone(), vec.clone());
+                    }
+                }
+                if !cur_m.is_empty() {
+                    chunks.push((cur_m, HashMap::new()));
+                }
+
+                let mut cur_v = HashMap::new();
+                cur_floats = 0;
+                for k in v_keys {
+                    if let Some(vec) = snap.optimizer_v.get(k) {
+                        if !cur_v.is_empty() && cur_floats + vec.len() > MAX_CHUNK_FLOATS {
+                            chunks.push((HashMap::new(), std::mem::take(&mut cur_v)));
+                            cur_floats = 0;
+                        }
+                        cur_floats += vec.len();
+                        cur_v.insert(k.clone(), vec.clone());
+                    }
+                }
+                if !cur_v.is_empty() {
+                    chunks.push((HashMap::new(), cur_v));
+                }
+
+                if chunks.is_empty() && snap.step > 0 {
+                    chunks.push((HashMap::new(), HashMap::new()));
+                }
+
+                let total_chunks = chunks.len();
+                for (idx, (m_part, v_part)) in chunks.into_iter().enumerate() {
+                    let is_final = idx + 1 == total_chunks;
+                    let part_snap = super::checkpoint::WorkerSnapshot {
+                        version: snap.version,
+                        step: if is_final { snap.step } else { 0 },
+                        start_layer: snap.start_layer,
+                        end_layer: snap.end_layer,
+                        config: snap.config.clone(),
+                        weights: HashMap::new(),
+                        optimizer_m: m_part,
+                        optimizer_v: v_part,
+                        trainer: snap.trainer.clone(),
+                    };
+                    let req_chunk = self.authorized_request(InitSessionRequest {
+                        session_id: session_id.to_string(),
+                        config_json: config_json.clone(),
+                        stage_start_layer: stage_start_layer as u32,
+                        stage_end_layer: stage_end_layer as u32,
+                        learning_rate,
+                        weight_decay,
+                        initial_weights_json: String::new(),
+                        initial_weights_bin: Vec::new(),
+                        resume_snapshot_json: encode_snapshot(&part_snap)
+                            .map_err(DistributedError::Session)?,
+                        optimizer_config_json: optimizer_config_json.clone(),
+                        training_backend: optimizer.backend.clone(),
+                    })?;
+                    last_resp = self
+                        .client
+                        .init_training_session(req_chunk)
+                        .await?
+                        .into_inner();
+                }
+
+                return Ok(last_resp);
+            }
+        }
+
         let initial_weights_bin = if snapshot.is_some() {
             Vec::new()
         } else {
             initial_weights.map(pack_weights_bin).unwrap_or_default()
         };
-        let req = InitSessionRequest {
+        let req = self.authorized_request(InitSessionRequest {
             session_id: session_id.to_string(),
             config_json,
             stage_start_layer: stage_start_layer as u32,
@@ -1486,9 +2097,9 @@ impl DistributedCoordinatorClient {
                 .transpose()
                 .map_err(DistributedError::Session)?
                 .unwrap_or_default(),
-            optimizer_config_json: serde_json::to_string(optimizer)?,
+            optimizer_config_json,
             training_backend: optimizer.backend.clone(),
-        };
+        })?;
         let resp = self.client.init_training_session(req).await?.into_inner();
         Ok(resp)
     }
@@ -1503,7 +2114,7 @@ impl DistributedCoordinatorClient {
         target_tokens: Vec<u32>,
         commit_update: bool,
     ) -> Result<(f32, Vec<f32>), DistributedError> {
-        let req = PipelineStepRequest {
+        let req = self.authorized_request(PipelineStepRequest {
             session_id: session_id.to_string(),
             step,
             seq_len: seq_len as u32,
@@ -1511,7 +2122,7 @@ impl DistributedCoordinatorClient {
             activations,
             target_tokens,
             commit_update,
-        };
+        })?;
         let resp = self.client.step_pipeline(req).await?.into_inner();
         Ok((resp.loss, resp.grad_activations))
     }
@@ -1531,21 +2142,18 @@ impl DistributedCoordinatorClient {
         input: Vec<f32>,
         weight_shard: Vec<f32>,
     ) -> Result<Vec<f32>, DistributedError> {
-        let response = self
-            .client
-            .tensor_parallel_matmul(TensorParallelMatmulRequest {
-                session_id: session_id.to_string(),
-                step,
-                m: m as u32,
-                k: k as u32,
-                n: n as u32,
-                row_start: row_start as u32,
-                row_end: row_end as u32,
-                input,
-                weight_shard,
-            })
-            .await?
-            .into_inner();
+        let req = self.authorized_request(TensorParallelMatmulRequest {
+            session_id: session_id.to_string(),
+            step,
+            m: m as u32,
+            k: k as u32,
+            n: n as u32,
+            row_start: row_start as u32,
+            row_end: row_end as u32,
+            input,
+            weight_shard,
+        })?;
+        let response = self.client.tensor_parallel_matmul(req).await?.into_inner();
         Ok(response.partial_output)
     }
 
@@ -1638,19 +2246,44 @@ impl DistributedCoordinatorClient {
         activations: Vec<f32>,
         target_tokens: Vec<u32>,
     ) -> Result<f32, DistributedError> {
-        let response = self
-            .client
-            .evaluate_pipeline(EvaluatePipelineRequest {
-                session_id: session_id.to_string(),
-                step,
-                seq_len: seq_len as u32,
-                hidden_dim: hidden_dim as u32,
-                activations,
-                target_tokens,
-            })
-            .await?
-            .into_inner();
+        let req = self.authorized_request(EvaluatePipelineRequest {
+            session_id: session_id.to_string(),
+            step,
+            seq_len: seq_len as u32,
+            hidden_dim: hidden_dim as u32,
+            activations,
+            target_tokens,
+        })?;
+        let response = self.client.evaluate_pipeline(req).await?.into_inner();
         Ok(response.loss)
+    }
+
+    pub async fn prepare_pipeline_commit(
+        &mut self,
+        session_id: &str,
+        step: u64,
+    ) -> Result<PreparePipelineCommitResponse, DistributedError> {
+        let req = self.authorized_request(PreparePipelineCommitRequest {
+            session_id: session_id.to_string(),
+            step,
+        })?;
+        Ok(self.client.prepare_pipeline_commit(req).await?.into_inner())
+    }
+
+    pub async fn discard_pipeline_gradients(
+        &mut self,
+        session_id: &str,
+        step: u64,
+    ) -> Result<DiscardPipelineGradientsResponse, DistributedError> {
+        let req = self.authorized_request(DiscardPipelineGradientsRequest {
+            session_id: session_id.to_string(),
+            step,
+        })?;
+        Ok(self
+            .client
+            .discard_pipeline_gradients(req)
+            .await?
+            .into_inner())
     }
 
     pub async fn commit_pipeline_gradients(
@@ -1658,7 +2291,8 @@ impl DistributedCoordinatorClient {
         session_id: &str,
         step: u64,
     ) -> Result<CommitPipelineGradientsResponse, DistributedError> {
-        self.commit_pipeline_gradients_with_lr(session_id, step, 0.0).await
+        self.commit_pipeline_gradients_with_lr(session_id, step, 0.0)
+            .await
     }
 
     pub async fn commit_pipeline_gradients_with_lr(
@@ -1667,13 +2301,37 @@ impl DistributedCoordinatorClient {
         step: u64,
         learning_rate: f64,
     ) -> Result<CommitPipelineGradientsResponse, DistributedError> {
+        let req = self.authorized_request(CommitPipelineGradientsRequest {
+            session_id: session_id.to_string(),
+            step,
+            learning_rate,
+            grad_scale: 1.0,
+            use_external_grad_scale: false,
+        })?;
         Ok(self
             .client
-            .commit_pipeline_gradients(CommitPipelineGradientsRequest {
-                session_id: session_id.to_string(),
-                step,
-                learning_rate,
-            })
+            .commit_pipeline_gradients(req)
+            .await?
+            .into_inner())
+    }
+
+    pub async fn commit_pipeline_gradients_with_scale(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        learning_rate: f64,
+        grad_scale: f32,
+    ) -> Result<CommitPipelineGradientsResponse, DistributedError> {
+        let req = self.authorized_request(CommitPipelineGradientsRequest {
+            session_id: session_id.to_string(),
+            step,
+            learning_rate,
+            grad_scale,
+            use_external_grad_scale: true,
+        })?;
+        Ok(self
+            .client
+            .commit_pipeline_gradients(req)
             .await?
             .into_inner())
     }
@@ -1695,12 +2353,12 @@ impl DistributedCoordinatorClient {
         checkpoint_dir: &str,
         keep_checkpoints: usize,
     ) -> Result<WorkerSaveCheckpointResponse, DistributedError> {
-        let req = WorkerSaveCheckpointRequest {
+        let req = self.authorized_request(WorkerSaveCheckpointRequest {
             session_id: session_id.to_string(),
             step,
             checkpoint_dir: checkpoint_dir.to_string(),
             keep_checkpoints: keep_checkpoints.min(u32::MAX as usize) as u32,
-        };
+        })?;
         let resp = self.client.save_checkpoint(req).await?.into_inner();
         Ok(resp)
     }
@@ -1712,10 +2370,10 @@ impl DistributedCoordinatorClient {
         session_id: &str,
         step: u64,
     ) -> Result<Vec<u8>, DistributedError> {
-        let request = StreamCheckpointRequest {
+        let request = self.authorized_request(StreamCheckpointRequest {
             session_id: session_id.to_string(),
             step,
-        };
+        })?;
         let mut stream = self
             .client
             .stream_checkpoint_chunk(request)
@@ -1725,6 +2383,12 @@ impl DistributedCoordinatorClient {
         let mut expected_offset = 0_u64;
         let mut total_size = None;
         while let Some(chunk) = stream.message().await? {
+            if chunk.total_size > MAX_CHECKPOINT_STREAM_BYTES {
+                return Err(DistributedError::Session(format!(
+                    "checkpoint stream size {} exceeds limit {}",
+                    chunk.total_size, MAX_CHECKPOINT_STREAM_BYTES
+                )));
+            }
             if chunk.offset != expected_offset {
                 return Err(DistributedError::Session(format!(
                     "checkpoint stream offset mismatch: expected {}, got {}",
@@ -1739,9 +2403,14 @@ impl DistributedCoordinatorClient {
                 }
             } else {
                 total_size = Some(chunk.total_size);
-                snapshot.reserve(chunk.total_size as usize);
+                snapshot.reserve(chunk.total_size.min(64 * 1024 * 1024) as usize);
             }
-            expected_offset += chunk.data.len() as u64;
+            expected_offset = expected_offset
+                .checked_add(chunk.data.len() as u64)
+                .filter(|&off| off <= MAX_CHECKPOINT_STREAM_BYTES)
+                .ok_or_else(|| {
+                    DistributedError::Session("checkpoint stream exceeded size limit".into())
+                })?;
             snapshot.extend_from_slice(&chunk.data);
             if chunk.eof && expected_offset != chunk.total_size {
                 return Err(DistributedError::Session(
@@ -1758,9 +2427,9 @@ impl DistributedCoordinatorClient {
     }
 
     pub async fn terminate_session(&mut self, session_id: &str) -> Result<bool, DistributedError> {
-        let req = TerminateSessionRequest {
+        let req = self.authorized_request(TerminateSessionRequest {
             session_id: session_id.to_string(),
-        };
+        })?;
         let resp = self.client.terminate_session(req).await?.into_inner();
         Ok(resp.success)
     }
@@ -1773,17 +2442,14 @@ impl DistributedCoordinatorClient {
         lora_scale: f32,
         neg_emb_f32: Vec<u8>,
     ) -> Result<InitDiffusionWorkerResponse, DistributedError> {
-        let resp = self
-            .client
-            .init_diffusion_worker(InitDiffusionWorkerRequest {
-                session_id: session_id.to_string(),
-                model_path: model_path.to_string(),
-                lora_path: lora_path.to_string(),
-                lora_scale,
-                neg_emb_f32,
-            })
-            .await?
-            .into_inner();
+        let req = self.authorized_request(InitDiffusionWorkerRequest {
+            session_id: session_id.to_string(),
+            model_path: model_path.to_string(),
+            lora_path: lora_path.to_string(),
+            lora_scale,
+            neg_emb_f32,
+        })?;
+        let resp = self.client.init_diffusion_worker(req).await?.into_inner();
         Ok(resp)
     }
 
@@ -1797,19 +2463,16 @@ impl DistributedCoordinatorClient {
         width: u32,
         latent_f32: Vec<u8>,
     ) -> Result<StepDiffusionUnetResponse, DistributedError> {
-        let resp = self
-            .client
-            .step_diffusion_unet(StepDiffusionUnetRequest {
-                session_id: session_id.to_string(),
-                timestep,
-                batch,
-                channels,
-                height,
-                width,
-                latent_f32,
-            })
-            .await?
-            .into_inner();
+        let req = self.authorized_request(StepDiffusionUnetRequest {
+            session_id: session_id.to_string(),
+            timestep,
+            batch,
+            channels,
+            height,
+            width,
+            latent_f32,
+        })?;
+        let resp = self.client.step_diffusion_unet(req).await?.into_inner();
         Ok(resp)
     }
 
@@ -1817,11 +2480,12 @@ impl DistributedCoordinatorClient {
         &mut self,
         session_id: &str,
     ) -> Result<bool, DistributedError> {
+        let req = self.authorized_request(TerminateDiffusionWorkerRequest {
+            session_id: session_id.to_string(),
+        })?;
         let resp = self
             .client
-            .terminate_diffusion_worker(TerminateDiffusionWorkerRequest {
-                session_id: session_id.to_string(),
-            })
+            .terminate_diffusion_worker(req)
             .await?
             .into_inner();
         Ok(resp.ok)
@@ -1927,27 +2591,13 @@ async fn blocking_worker_rpc<T: Send + 'static>(
 /// cutting boundary payload from 4096.0 KiB to 2048.0 KiB with zero allocation overhead.
 #[inline]
 pub fn pack_f32_to_bf16_bytes(src: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(src.len() * 2);
-    for &val in src {
-        // Round-to-nearest-even bf16 truncation
-        let bits = val.to_bits();
-        let rounding_bias = 0x0000_7FFF + ((bits >> 16) & 1);
-        let bf16_bits = ((bits.wrapping_add(rounding_bias)) >> 16) as u16;
-        out.extend_from_slice(&bf16_bits.to_le_bytes());
-    }
-    out
+    crate::compute::zig_kernels::pack_bf16_bytes(src)
 }
 
 /// Unpacks bf16 (u16) bytes back into f32 tensor slice on the receiving node.
 #[inline]
 pub fn unpack_bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
-    let (chunks, _) = bytes.as_chunks::<2>();
-    let mut out = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        let bf16_bits = u16::from_le_bytes(*chunk) as u32;
-        out.push(f32::from_bits(bf16_bits << 16));
-    }
-    out
+    crate::compute::zig_kernels::unpack_bf16_bytes(bytes)
 }
 
 #[cfg(test)]
@@ -2190,7 +2840,15 @@ mod tests {
 
     #[test]
     fn test_bf16_boundary_quantization_roundtrip() {
-        let original = vec![0.0f32, 1.0, -1.0, 0.5, std::f32::consts::PI, -0.0078125, 42.0];
+        let original = vec![
+            0.0f32,
+            1.0,
+            -1.0,
+            0.5,
+            std::f32::consts::PI,
+            -0.0078125,
+            42.0,
+        ];
         let packed = pack_f32_to_bf16_bytes(&original);
         assert_eq!(packed.len(), original.len() * 2);
         let unpacked = unpack_bf16_bytes_to_f32(&packed);
@@ -2198,7 +2856,132 @@ mod tests {
         for (&orig, &unp) in original.iter().zip(unpacked.iter()) {
             let diff = (orig - unp).abs();
             // bf16 has 8 bits of significand (relative precision ~ 1/256 ≈ 0.0039)
-            assert!(diff < 0.05 * orig.abs().max(1.0), "orig={orig}, unp={unp}, diff={diff}");
+            assert!(
+                diff < 0.05 * orig.abs().max(1.0),
+                "orig={orig}, unp={unp}, diff={diff}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn worker_bearer_auth_rejects_unauthenticated_and_accepts_valid_token() {
+        use tonic::transport::Server;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("Bind ephemeral port");
+        let local_addr = listener.local_addr().expect("Get local addr");
+        drop(listener);
+
+        let endpoint = format!("http://{local_addr}");
+        let service = DistributedTrainingWorkerService::new("auth-test-node")
+            .with_auth_token(Some("secret-token".into()));
+
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(DistributedTrainingServiceServer::new(service))
+                .serve(local_addr)
+                .await;
+        });
+
+        let mut unauth_client = None;
+        for _ in 0..20 {
+            tokio::time::sleep(tokio::time::Duration::from_millis(25)).await;
+            if let Ok(c) = DistributedCoordinatorClient::connect_with_auth(&endpoint, None).await {
+                unauth_client = Some(c);
+                break;
+            }
+        }
+        let mut unauth_client = unauth_client.expect("connect unauth client");
+        let err = unauth_client.probe_worker().await.unwrap_err();
+        assert!(
+            matches!(err, DistributedError::Status(status) if status.code() == tonic::Code::Unauthenticated),
+            "expected Unauthenticated without token"
+        );
+
+        let mut wrong_client =
+            DistributedCoordinatorClient::connect_with_auth(&endpoint, Some("wrong-token".into()))
+                .await
+                .expect("connect wrong-token client");
+        let err = wrong_client.probe_worker().await.unwrap_err();
+        assert!(
+            matches!(err, DistributedError::Status(status) if status.code() == tonic::Code::Unauthenticated),
+            "expected Unauthenticated on wrong token"
+        );
+
+        let mut valid_client =
+            DistributedCoordinatorClient::connect_with_auth(&endpoint, Some("secret-token".into()))
+                .await
+                .expect("connect valid-token client");
+        let ok = valid_client
+            .probe_worker()
+            .await
+            .expect("authenticated probe succeeds");
+        assert_eq!(ok.node_id, "auth-test-node");
+    }
+
+    #[test]
+    fn resolve_worker_safetensors_path_enforces_allowlist_and_extension() {
+        let root = std::env::temp_dir().join(format!("zigma-allowlist-{}", uuid::Uuid::new_v4()));
+        let allowed_dir = root.join("models");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let valid_file = allowed_dir.join("valid.safetensors");
+        let wrong_ext = allowed_dir.join("notes.txt");
+        let outside_file = outside_dir.join("escape.safetensors");
+        std::fs::write(&valid_file, b"ok").unwrap();
+        std::fs::write(&wrong_ext, b"no").unwrap();
+        std::fs::write(&outside_file, b"no").unwrap();
+
+        let allowlist = vec![allowed_dir.clone()];
+        assert!(resolve_worker_safetensors_path("/etc/passwd", &allowlist).is_none());
+        assert!(
+            resolve_worker_safetensors_path("../outside/escape.safetensors", &allowlist).is_none()
+        );
+        assert!(
+            resolve_worker_safetensors_path(outside_file.to_str().unwrap(), &allowlist).is_none()
+        );
+        assert!(resolve_worker_safetensors_path("notes.txt", &allowlist).is_none());
+        assert!(resolve_worker_safetensors_path(wrong_ext.to_str().unwrap(), &allowlist).is_none());
+
+        let expected = std::fs::canonicalize(&valid_file).unwrap();
+        assert_eq!(
+            resolve_worker_safetensors_path("valid.safetensors", &allowlist),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            resolve_worker_safetensors_path(valid_file.to_str().unwrap(), &allowlist),
+            Some(expected)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_worker_frame_rejects_oversized_frame_without_allocating() {
+        let oversized_len = (128u32 * 1024 * 1024).to_le_bytes();
+        let mut cursor = std::io::Cursor::new(&oversized_len);
+        let err = read_worker_frame(&mut cursor).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn bf16_roundtrip_preserves_nan_and_infinity() {
+        let snan = f32::from_bits(0x7F80_0001);
+        let qnan = f32::NAN;
+        let vals = [qnan, snan, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, 1.5];
+        let packed = pack_f32_to_bf16_bytes(&vals);
+        let unpacked = unpack_bf16_bytes_to_f32(&packed);
+        assert!(unpacked[0].is_nan(), "qNaN must stay NaN");
+        assert!(
+            unpacked[1].is_nan(),
+            "sNaN must stay NaN, got {}",
+            unpacked[1]
+        );
+        assert!(unpacked[2].is_infinite() && unpacked[2].is_sign_positive());
+        assert!(unpacked[3].is_infinite() && unpacked[3].is_sign_negative());
+        assert_eq!(unpacked[4], 0.0);
+        assert!(unpacked[5] == 0.0 && unpacked[5].is_sign_negative());
+        assert!((unpacked[6] - 1.5).abs() < 1e-3);
     }
 }

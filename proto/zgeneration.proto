@@ -16,6 +16,8 @@ service DistributedTrainingService {
   rpc InitTrainingSession (InitSessionRequest) returns (InitSessionResponse);
   rpc StepPipeline (PipelineStepRequest) returns (PipelineStepResponse);
   rpc EvaluatePipeline (EvaluatePipelineRequest) returns (EvaluatePipelineResponse);
+  rpc PreparePipelineCommit (PreparePipelineCommitRequest) returns (PreparePipelineCommitResponse);
+  rpc DiscardPipelineGradients (DiscardPipelineGradientsRequest) returns (DiscardPipelineGradientsResponse);
   rpc CommitPipelineGradients (CommitPipelineGradientsRequest) returns (CommitPipelineGradientsResponse);
   rpc TensorParallelMatmul (TensorParallelMatmulRequest) returns (TensorParallelMatmulResponse);
   rpc SaveCheckpoint (WorkerSaveCheckpointRequest) returns (WorkerSaveCheckpointResponse);
@@ -122,11 +124,34 @@ message EvaluatePipelineResponse {
   float loss = 1;
 }
 
+message PreparePipelineCommitRequest {
+  string session_id = 1;
+  uint64 step = 2;
+}
+
+message PreparePipelineCommitResponse {
+  double grad_norm_sq = 1;
+  bool gradients_finite = 2;
+  uint32 pending_steps = 3;
+  float mean_loss = 4;
+}
+
+message DiscardPipelineGradientsRequest {
+  string session_id = 1;
+  uint64 step = 2;
+}
+
+message DiscardPipelineGradientsResponse {
+  bool success = 1;
+}
+
 message CommitPipelineGradientsRequest {
   string session_id = 1;
   uint64 step = 2;
   // Scheduled learning rate for this update. Zero keeps the session's peak rate.
   double learning_rate = 3;
+  float grad_scale = 4;
+  bool use_external_grad_scale = 5;
 }
 
 message CommitPipelineGradientsResponse {

@@ -38,10 +38,7 @@ fn ensure_default_paths(state: &mut UiState, d: &DatasetMetadata, force: bool) {
             .to_string();
     }
     if force || state.dataset_split_val_path.trim().is_empty() {
-        state.dataset_split_val_path = parent
-            .join(format!("{stem}_val.txt"))
-            .display()
-            .to_string();
+        state.dataset_split_val_path = parent.join(format!("{stem}_val.txt")).display().to_string();
     }
     if force || state.dataset_jsonl_output_path.trim().is_empty() {
         state.dataset_jsonl_output_path = parent
@@ -72,7 +69,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             )
             .changed();
 
-        if ui.button("📂 Choose…").clicked() {
+        if ui
+            .button("📂 Choose…")
+            .on_hover_text(
+                "Pick the root folder to scan for .bin, .txt, .jsonl, and tokenizer files",
+            )
+            .clicked()
+        {
             if let Some(path) = rfd::FileDialog::new()
                 .set_title("Choose dataset directory")
                 .pick_folder()
@@ -82,7 +85,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 bridge.send(BridgeCommand::ScanDatasets(path));
             }
         }
-        if ui.button("⟳ Scan").clicked() || dir_changed {
+        if ui
+            .button("⟳ Scan")
+            .on_hover_text("Rescan the datasets directory and refresh token/size estimates")
+            .clicked()
+            || dir_changed
+        {
             let dir = PathBuf::from(state.datasets_dir.trim());
             state.to_persisted().save();
             bridge.send(BridgeCommand::ScanDatasets(dir));
@@ -247,8 +255,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             ui.label(detail);
 
                             if let Some(ref hash) = d.sha256 {
-                                let short = if hash.len() > 16 {
-                                    format!("{}…{}", &hash[..8], &hash[hash.len() - 6..])
+                                let char_len = hash.chars().count();
+                                let short = if char_len > 16 {
+                                    let prefix: String = hash.chars().take(8).collect();
+                                    let suffix: String = hash.chars().skip(char_len - 6).collect();
+                                    format!("{prefix}…{suffix}")
                                 } else {
                                     hash.clone()
                                 };
@@ -324,12 +335,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             });
             ui.add_space(4.0);
 
-            let tab_id = egui::Id::new("dataset_active_subtab");
-            let mut current_tab = match ui.ctx().data(|d| d.get_temp::<usize>(tab_id)) {
-                Some(1) => DatasetTab::Tokenize,
-                Some(2) => DatasetTab::Split,
-                Some(3) => DatasetTab::ExtractJsonl,
-                Some(4) => DatasetTab::Validate,
+            let mut current_tab = match state.dataset_active_tab {
+                1 => DatasetTab::Tokenize,
+                2 => DatasetTab::Split,
+                3 => DatasetTab::ExtractJsonl,
+                4 => DatasetTab::Validate,
                 _ => DatasetTab::Overview,
             };
 
@@ -337,44 +347,48 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .selectable_label(current_tab == DatasetTab::Overview, "📄 Overview & Preview")
+                    .on_hover_text("Inspect file metadata, SHA-256 fingerprint, and text preview")
                     .clicked()
                 {
                     current_tab = DatasetTab::Overview;
                 }
                 if ui
                     .selectable_label(current_tab == DatasetTab::Tokenize, "⚡ Tokenize to .bin")
+                    .on_hover_text("Pre-tokenize text corpus into fast little-endian u16 .bin streams or build BPE-8192")
                     .clicked()
                 {
                     current_tab = DatasetTab::Tokenize;
                 }
                 if ui
                     .selectable_label(current_tab == DatasetTab::Split, "✂ Split Train/Val")
+                    .on_hover_text("Split a corpus into deterministic train and validation partitions")
                     .clicked()
                 {
                     current_tab = DatasetTab::Split;
                 }
                 if ui
                     .selectable_label(current_tab == DatasetTab::ExtractJsonl, "📜 JSONL Extractor")
+                    .on_hover_text("Extract prompt/response or text fields from JSON Lines into clean corpus text")
                     .clicked()
                 {
                     current_tab = DatasetTab::ExtractJsonl;
                 }
                 if ui
                     .selectable_label(current_tab == DatasetTab::Validate, "✓ Binary Validator")
+                    .on_hover_text("Verify u16 byte alignment and check all token IDs against vocab size")
                     .clicked()
                 {
                     current_tab = DatasetTab::Validate;
                 }
             });
 
-            let tab_idx = match current_tab {
+            state.dataset_active_tab = match current_tab {
                 DatasetTab::Overview => 0,
                 DatasetTab::Tokenize => 1,
                 DatasetTab::Split => 2,
                 DatasetTab::ExtractJsonl => 3,
                 DatasetTab::Validate => 4,
             };
-            ui.ctx().data_mut(|d| d.insert_temp(tab_id, tab_idx));
 
             ui.separator();
 
@@ -432,9 +446,8 @@ fn draw_overview_tab(
                     ui.monospace(hash);
                     if ui.button("Use as Verification Fingerprint").clicked() {
                         state.dataset_fingerprint = hash.clone();
-                        state.dataset_status_msg = Some(
-                            "Updated state.dataset_fingerprint for exact resume gate.".into(),
-                        );
+                        state.dataset_status_msg =
+                            Some("Updated state.dataset_fingerprint for exact resume gate.".into());
                     }
                 });
             } else {
@@ -456,8 +469,10 @@ fn draw_overview_tab(
             if let Some(ref hash) = dataset.sha256 {
                 state.dataset_fingerprint = hash.clone();
             }
-            state.dataset_status_msg =
-                Some(format!("Set '{}' as Active Training Data.", dataset.file_name));
+            state.dataset_status_msg = Some(format!(
+                "Set '{}' as Active Training Data.",
+                dataset.file_name
+            ));
         }
         if ui.button("Set as Active Validation Data").clicked() {
             state.training.val_data = path_str;
@@ -522,7 +537,9 @@ fn draw_tokenize_tab(
                 ui.add(
                     TextEdit::singleline(&mut state.dataset_tokenizer_path)
                         .desired_width(340.0)
-                        .hint_text("Leave blank to auto-train/load BPE or Byte fallback"),
+                        .hint_text(
+                            "Optional for 50257 (GPT-2) or 256 (byte); required for custom vocab",
+                        ),
                 );
                 if ui.button("Choose…").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
@@ -593,7 +610,7 @@ fn draw_tokenize_tab(
         if ui
             .button("🚀 Build BPE-8192 (tokenizer.json + train.bin + val.bin)")
             .on_hover_text(
-                "Trains an 8,192-vocab BPE tokenizer on train_clean.txt and writes tokenizer.json, train.bin, and val.bin",
+                "Trains an 8,192-vocab BPE tokenizer on the selected corpus (or train_clean.txt) and writes tokenizer.json, train.bin, and val.bin",
             )
             .clicked()
         {
@@ -603,14 +620,20 @@ fn draw_tokenize_tab(
                 .unwrap_or(&dataset.path)
                 .to_path_buf();
             let bpe_dir = if base_dir.join("train_clean.txt").is_file() {
-                base_dir
+                base_dir.clone()
             } else if base_dir.join("bpe8k/train_clean.txt").is_file() {
                 base_dir.join("bpe8k")
+            } else if dataset.format == DatasetFormat::RawText {
+                base_dir.clone()
             } else {
-                PathBuf::from("/Users/yocan/Zigma/data/bpe8k")
+                PathBuf::from("data/bpe8k")
             };
 
-            let train_txt = bpe_dir.join("train_clean.txt");
+            let train_txt = if bpe_dir.join("train_clean.txt").is_file() {
+                bpe_dir.join("train_clean.txt")
+            } else {
+                dataset.path.clone()
+            };
             let val_txt = bpe_dir.join("val_clean.txt");
             let tok_json = bpe_dir.join("tokenizer.json");
             let train_bin = bpe_dir.join("train.bin");
@@ -621,25 +644,18 @@ fn draw_tokenize_tab(
             state.dataset_bin_output_path = train_bin.display().to_string();
             state.dataset_busy = true;
             state.dataset_status_msg = Some(format!(
-                "Building 8,192 BPE train.bin & val.bin in {}...",
+                "Training 8,192 BPE tokenizer & building bins in {}...",
                 bpe_dir.display()
             ));
 
-            let tok_arg = tok_json.is_file().then(|| tok_json.clone());
-            bridge.send(BridgeCommand::TokenizeDataset {
-                input: train_txt,
-                output: train_bin,
-                tokenizer_path: tok_arg.clone(),
+            bridge.send(BridgeCommand::BuildBpe8kDataset {
+                train_input: train_txt,
+                train_output: train_bin,
+                val_input: Some(val_txt),
+                val_output: Some(val_bin),
+                tokenizer_path: tok_json,
                 vocab_size: 8192,
             });
-            if val_txt.is_file() {
-                bridge.send(BridgeCommand::TokenizeDataset {
-                    input: val_txt,
-                    output: val_bin,
-                    tokenizer_path: tok_arg,
-                    vocab_size: 8192,
-                });
-            }
         }
     });
 }
@@ -703,7 +719,11 @@ fn draw_split_tab(
                 ui.end_row();
 
                 ui.label("Train Ratio:");
-                let mut ratio = state.dataset_split_ratio.trim().parse::<f32>().unwrap_or(0.95);
+                let mut ratio = state
+                    .dataset_split_ratio
+                    .trim()
+                    .parse::<f32>()
+                    .unwrap_or(0.95);
                 if ui
                     .add(egui::Slider::new(&mut ratio, 0.50..=0.99).text("Train %"))
                     .changed()
@@ -724,7 +744,11 @@ fn draw_split_tab(
         {
             let input = dataset.path.clone();
             let destination = PathBuf::from(state.dataset_split_dest_dir.trim());
-            let ratio = state.dataset_split_ratio.trim().parse::<f64>().unwrap_or(0.95);
+            let ratio = state
+                .dataset_split_ratio
+                .trim()
+                .parse::<f64>()
+                .unwrap_or(0.95);
 
             state.dataset_busy = true;
             state.dataset_status_msg = Some(format!(
@@ -762,7 +786,11 @@ fn draw_split_tab(
                 ui.end_row();
 
                 ui.label("Train Ratio:");
-                let mut ratio = state.dataset_split_ratio.trim().parse::<f32>().unwrap_or(0.95);
+                let mut ratio = state
+                    .dataset_split_ratio
+                    .trim()
+                    .parse::<f32>()
+                    .unwrap_or(0.95);
                 if ui
                     .add(egui::Slider::new(&mut ratio, 0.50..=0.99).text("Train %"))
                     .changed()
@@ -784,7 +812,11 @@ fn draw_split_tab(
             let input = dataset.path.clone();
             let train_output = PathBuf::from(state.dataset_split_train_path.trim());
             let val_output = PathBuf::from(state.dataset_split_val_path.trim());
-            let ratio = state.dataset_split_ratio.trim().parse::<f64>().unwrap_or(0.95);
+            let ratio = state
+                .dataset_split_ratio
+                .trim()
+                .parse::<f64>()
+                .unwrap_or(0.95);
 
             state.dataset_busy = true;
             state.dataset_status_msg = Some(format!(
@@ -837,8 +869,10 @@ fn draw_extract_tab(
         let output = PathBuf::from(state.dataset_jsonl_output_path.trim());
 
         state.dataset_busy = true;
-        state.dataset_status_msg =
-            Some(format!("Extracting clean text from '{}'...", dataset.file_name));
+        state.dataset_status_msg = Some(format!(
+            "Extracting clean text from '{}'...",
+            dataset.file_name
+        ));
 
         bridge.send(BridgeCommand::ExtractJsonl { input, output });
     }
@@ -896,7 +930,7 @@ fn format_number(val: u64) -> String {
     for (i, &c) in chars.iter().enumerate() {
         out.push(c);
         let rem = len - 1 - i;
-        if rem > 0 && rem % 3 == 0 {
+        if rem > 0 && rem.is_multiple_of(3) {
             out.push(',');
         }
     }

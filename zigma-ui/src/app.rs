@@ -1,22 +1,28 @@
 use crate::bridge::{Bridge, BridgeCommand, UiEvent};
+use crate::profiles::{draw_global_profile_bar, AppProfileStore};
 use crate::state::{DiscoveredRun, PersistedWorkspaceState, UiState, View};
 use crate::views;
 use eframe::egui;
 use std::path::PathBuf;
 
-pub struct ZirconApp {
+pub struct ZigmaApp {
     pub state: UiState,
     pub bridge: Bridge,
+    pub profile_store: AppProfileStore,
     pub selected_discovered_run_idx: usize,
     pub logo_texture: Option<egui::TextureHandle>,
     pub studio_preview_texture: Option<egui::TextureHandle>,
 }
 
-impl ZirconApp {
+impl ZigmaApp {
     pub fn new() -> Self {
         let bridge = Bridge::new();
         let mut state = UiState::default();
         state.apply_persisted(PersistedWorkspaceState::load());
+        let profile_store = AppProfileStore::load();
+        if let Some(ref last) = profile_store.last_used {
+            last.apply_to_state(&mut state, &bridge);
+        }
         state.probe_in_flight = true;
         bridge.send(BridgeCommand::ProbeHardware);
         bridge.send(BridgeCommand::ProbeNode(state.worker_endpoint.clone()));
@@ -33,6 +39,7 @@ impl ZirconApp {
         Self {
             state,
             bridge,
+            profile_store,
             selected_discovered_run_idx: 0,
             logo_texture: None,
             studio_preview_texture: None,
@@ -158,7 +165,7 @@ impl ZirconApp {
                                 format!(
                                     "step {} acknowledged · ZGS2 {}",
                                     checkpoint.step,
-                                    &hash[..hash.len().min(16)]
+                                    hash.chars().take(16).collect::<String>()
                                 )
                             })
                         })
@@ -198,6 +205,17 @@ impl ZirconApp {
                         "Dataset fingerprint calculated; select a checkpoint to verify.".into();
                 }
                 UiEvent::TrainingLine(value) => {
+                    if let Some(breaker_msg) = value.trim_start().strip_prefix("[CIRCUIT BREAKER]")
+                    {
+                        let msg = breaker_msg.trim().to_string();
+                        self.state.circuit_breaker_triggered = Some(msg.clone());
+                        self.state.last_error = Some(msg);
+                        let ckpt_dir = self.state.checkpoints_dir.trim();
+                        if !ckpt_dir.is_empty() {
+                            self.bridge
+                                .send(BridgeCommand::ScanCheckpoints(PathBuf::from(ckpt_dir)));
+                        }
+                    }
                     if let Some((step, loss)) = parse_loss(&value) {
                         self.state.current_step = step;
                         if let Some(msg) = self.state.check_circuit_breaker(step, loss) {
@@ -335,7 +353,7 @@ impl ZirconApp {
                     self.state.image_studio.video_playing =
                         !self.state.image_studio.video_frames_png.is_empty();
                     self.studio_preview_texture = None;
-                    self.state.image_studio.history.insert(0, row);
+                    self.state.image_studio.history.insert(0, *row);
                 }
                 UiEvent::ImageHistoryLoaded(rows) => {
                     self.state.image_studio.history = rows;
@@ -444,13 +462,14 @@ struct SyncedStep {
     vram_bytes: u64,
 }
 
-impl Drop for ZirconApp {
+impl Drop for ZigmaApp {
     fn drop(&mut self) {
         self.state.to_persisted().save();
+        self.profile_store.save_last_used(&self.state);
     }
 }
 
-impl eframe::App for ZirconApp {
+impl eframe::App for ZigmaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_events();
 
@@ -532,7 +551,7 @@ impl eframe::App for ZirconApp {
                 || self.state.worker_status.contains("failed");
 
             ui.horizontal_wrapped(|ui| {
-                ui.heading("Zigma UI");
+                ui.heading("Zigma");
                 ui.separator();
                 let adapter_color = if adapter_ok {
                     egui::Color32::from_rgb(46, 204, 113)
@@ -543,7 +562,11 @@ impl eframe::App for ZirconApp {
                 };
                 status_dot(ui, adapter_color, false);
                 ui.label(format!("Adapter: {}", self.state.hardware));
-                if ui.button("Refresh hardware").clicked() {
+                if ui
+                    .button("Refresh hardware")
+                    .on_hover_text("Re-probe local Metal/Vulkan GPU adapters and compute capabilities")
+                    .clicked()
+                {
                     self.state.probe_in_flight = true;
                     self.bridge.send(BridgeCommand::ProbeHardware);
                 }
@@ -563,6 +586,8 @@ impl eframe::App for ZirconApp {
                         egui::TextEdit::singleline(&mut self.state.worker_endpoint)
                             .desired_width(185.0),
                     )
+                    .on_hover_text("Remote gRPC worker endpoint (e.g. http://10.77.0.2:50052)")
+                    .on_hover_text("Remote gRPC worker endpoint (e.g. http://127.0.0.1:50051)")
                     .changed()
                 {
                     self.state.to_persisted().save();
@@ -588,9 +613,15 @@ impl eframe::App for ZirconApp {
                                     self.bridge.send(BridgeCommand::ProbeNode(saved_ep));
                                 }
                             }
-                        });
+                        })
+                        .response
+                        .on_hover_text("Pick a recently probed worker IP/port");
                 }
-                if ui.button("Probe node").clicked() {
+                if ui
+                    .button("Probe node")
+                    .on_hover_text("Check TCP/gRPC connectivity and active session status on the remote worker")
+                    .clicked()
+                {
                     let ep = self.state.worker_endpoint.trim().to_string();
                     self.state.record_recent_worker_endpoint(&ep);
                     self.state.to_persisted().save();
@@ -670,9 +701,19 @@ impl eframe::App for ZirconApp {
                                 run.plan_path.as_deref().unwrap_or("none")
                             ));
                             ui.small(format!("Control sock: {}", run.control_sock));
+                            if let Some(ref reason) = run.failure_reason {
+                                ui.small(format!("Failure: {reason}"));
+                            }
+                            if let Some(ref recovery) = run.recovery_checkpoint {
+                                ui.small(format!("Recovery: {recovery}"));
+                            }
                         });
                     }
-                    if ui.button("Attach / Sync").clicked() {
+                    if ui
+                        .button("Attach / Sync")
+                        .on_hover_text("Attach to the selected CLI training run and stream live telemetry")
+                        .clicked()
+                    {
                         if let Some(run) = self
                             .state
                             .discovered_cli_runs
@@ -684,13 +725,39 @@ impl eframe::App for ZirconApp {
                     }
                 }
 
-                if self.state.attached_process.is_some() && ui.button("Detach").clicked() {
+                if self.state.attached_process.is_some()
+                    && ui
+                        .button("Detach")
+                        .on_hover_text("Detach UI telemetry stream from the external CLI process")
+                        .clicked()
+                {
                     self.bridge.send(BridgeCommand::DetachExternalRun);
                 }
 
-                ui.checkbox(&mut self.state.attach_read_only, "Read-Only attach");
-                if ui.button("Scan runs").clicked() {
+                ui.checkbox(&mut self.state.attach_read_only, "Read-Only attach")
+                    .on_hover_text("When checked, prevents the UI from sending SIGINT/pause signals to attached CLI runs");
+                if ui
+                    .button("Scan runs")
+                    .on_hover_text("Scan .zigma/runs for active or exited zigma-cli training processes")
+                    .clicked()
+                {
                     self.bridge.send(BridgeCommand::ScanExternalRuns);
+                }
+                if ui
+                    .button("🧹 Flush Stale")
+                    .on_hover_text("Flush exited/stale CLI run records from SQLite and .zigma/runs")
+                    .clicked()
+                {
+                    self.bridge.send(BridgeCommand::FlushStaleRuns);
+                }
+                if ui
+                    .button("🛑 Kill CLI")
+                    .on_hover_text("Force-terminate any running zigma-cli training processes and detach")
+                    .clicked()
+                {
+                    self.state.training_running = false;
+                    self.state.attached_process = None;
+                    self.bridge.send(BridgeCommand::KillAllCliRuns);
                 }
                 ui.small(if is_active {
                     "Repaint: 100 ms (active)"
@@ -698,6 +765,8 @@ impl eframe::App for ZirconApp {
                     "Repaint: 1000 ms (idle)"
                 });
             });
+            ui.separator();
+            draw_global_profile_bar(ui, &mut self.state, &self.bridge, &mut self.profile_store);
         });
 
         egui::SidePanel::left("navigation")
@@ -710,17 +779,24 @@ impl eframe::App for ZirconApp {
                     ui.separator();
                 }
                 ui.heading("Surfaces");
-                ui.selectable_value(&mut self.state.view, View::Training, "Training studio");
-                ui.selectable_value(&mut self.state.view, View::Checkpoints, "Checkpoints");
-                ui.selectable_value(&mut self.state.view, View::Datasets, "Datasets & Corpus");
-                ui.selectable_value(&mut self.state.view, View::Inference, "Inference / WGSL");
+                ui.selectable_value(&mut self.state.view, View::Training, "Training studio")
+                    .on_hover_text("Configure and run local or distributed Transformer training");
+                ui.selectable_value(&mut self.state.view, View::Checkpoints, "Checkpoints")
+                    .on_hover_text("Inspect, verify, compare, and resume atomic ZGS2 checkpoints");
+                ui.selectable_value(&mut self.state.view, View::Datasets, "Datasets & Corpus")
+                    .on_hover_text("Scan corpora, pre-tokenize to .bin, split train/val, extract JSONL, and validate");
+                ui.selectable_value(&mut self.state.view, View::Inference, "Inference / WGSL")
+                    .on_hover_text("Run text generation, A/B model arena, and custom WGSL kernel benchmarks");
                 ui.selectable_value(
                     &mut self.state.view,
                     View::ImageStudio,
                     "Image studio (Nodes)",
-                );
-                ui.selectable_value(&mut self.state.view, View::Planner, "Compute planner");
-                ui.selectable_value(&mut self.state.view, View::Security, "Security center");
+                )
+                .on_hover_text("Node-graph diffusion & video studio (T2I, T2V, I2V) with Candle/Metal & GTX 1070 split");
+                ui.selectable_value(&mut self.state.view, View::Planner, "Compute planner")
+                    .on_hover_text("Model memory placement, layer/row splitting, and LoRA VRAM budgeting");
+                ui.selectable_value(&mut self.state.view, View::Security, "Security center")
+                    .on_hover_text("SecretGuardrail, PII DP redaction, HMAC audit verification, and envelope checks");
                 ui.separator();
                 ui.label("All operations run through background bridge workers.");
                 if let Some(ref attached) = self.state.attached_process {
@@ -766,6 +842,7 @@ impl eframe::App for ZirconApp {
                     } else {
                         "▼ Hide"
                     })
+                    .on_hover_text("Collapse or expand the bottom Terminal & CLI Sync drawer")
                     .clicked()
                 {
                     is_collapsed = !is_collapsed;
@@ -785,12 +862,14 @@ impl eframe::App for ZirconApp {
                     &mut self.state.bottom_drawer_tab,
                     crate::state::BottomDrawerTab::Terminal,
                     term_tab_label,
-                );
+                )
+                .on_hover_text("Integrated interactive shell & engine console");
                 ui.selectable_value(
                     &mut self.state.bottom_drawer_tab,
                     crate::state::BottomDrawerTab::CliSync,
                     egui::RichText::new("📋 CLI Sync & Generator").strong(),
-                );
+                )
+                .on_hover_text("Copy equivalent zigma-cli command or paste CLI flags to hydrate the UI");
             });
 
             if !is_collapsed {
@@ -809,7 +888,7 @@ impl eframe::App for ZirconApp {
                             if ui.button("Save workspace defaults").clicked() {
                                 self.state.to_persisted().save();
                                 self.state.cli_parse_status =
-                                    Some("Saved workspace settings to .zigma/zircon_ui_state.json".into());
+                                    Some("Saved workspace settings to .zigma/zigma_ui_state.json".into());
                             }
                         });
                         ui.monospace(command);
@@ -1026,7 +1105,7 @@ mod tests {
     #[test]
     fn command_drawer_honors_explicit_topology_toggle() {
         let mut state = UiState::default();
-        state.training.worker = "http://10.77.0.2:50052".into();
+        state.training.worker = "http://127.0.0.1:50052".into();
         state.training.vocab_size = "50257".into();
         state.training.split_mode = "row".into();
         state.training.execution_plan = "./plan.json".into();
@@ -1038,7 +1117,7 @@ mod tests {
         assert!(!command_line(&state).contains("--arch-worker"));
         state.training.distributed = true;
         assert!(command_line(&state).contains("--tensor-split 1,1"));
-        assert!(command_line(&state).contains("--arch-worker http://10.77.0.2:50052"));
+        assert!(command_line(&state).contains("--arch-worker http://127.0.0.1:50052"));
 
         state.training.split_mode = "layer".into();
         state.training.stage_split_layer = "3".into();

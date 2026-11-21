@@ -10,35 +10,28 @@ default = []
 cuda = ["candle/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 
 [dependencies]
+zigma-governance = { path = "../zigma-governance" }
+zigma-db = { path = "../zigma-db" }
 tokio = { version = "1", features = ["full"] }
 wgpu = "30"
 bytemuck = "1"
-tonic = { version = "0.11", features = ["transport"] }
+tonic = { version = "0.11", features = ["transport", "tls"] }
 prost = "0.12"
 # Hybrid ML stack – Burn provides high‑level model handling, Candle gives raw tensor ops.
 burn = { version = "0.22", features = ["flex", "wgpu", "autodiff"] }
-burn-autodiff = "0.22"
-burn-wgpu = "0.22"
 candle = { package = "candle-core", version = "0.11" }
 candle-nn = "0.11"
 candle-transformers = "0.11"
-# Safetensors support for loading .safetensors checkpoints
-safetensors = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"
 tracing = "0.1"
 clap = { version = "4", features = ["derive"] }
-regex = "1.13"
 anyhow = "1"
-toml = "0.8"
 uuid = { version = "1", features = ["v4", "serde"] }
 sha2 = "0.10"
 futures = "0.3"
 zigma-cubecl-macros = { path = "../zigma-cubecl-macros" }
-zeroize = { version = "1.9.1", features = ["derive"] }
-aes-gcm = "0.10"
-hmac = "0.12"
 rand = "0.8"
 tiktoken-rs = "0.12.1"
 tokenizers = { version = "0.22", default-features = false }
@@ -46,7 +39,6 @@ tokenizers = { version = "0.22", default-features = false }
 naga = { version = "30", features = ["wgsl-in"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 libc = "0.2"
-rusqlite = { version = "0.43", features = ["bundled"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 candle = { package = "candle-core", version = "0.11", features = ["metal"] }

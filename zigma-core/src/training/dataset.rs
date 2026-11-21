@@ -1,9 +1,68 @@
+use crate::training::tokenizer::Tokenizer;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
-use sha2::{Digest, Sha256};
-use crate::training::tokenizer::Tokenizer;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum DatasetError {
+    #[error("invalid dataset sequence length {seq_len} (must be > 0)")]
+    InvalidSeqLen { seq_len: usize },
+
+    #[error("insufficient dataset data in {path}: have {available} {unit}, require at least {required} for seq_len={seq_len}")]
+    InsufficientData {
+        path: String,
+        available: u64,
+        required: u64,
+        seq_len: usize,
+        unit: &'static str,
+    },
+
+    #[error(
+        "token ID {token_id} at byte offset {offset} in {path} exceeds vocab_size {vocab_size}"
+    )]
+    TokenOutOfRange {
+        path: String,
+        offset: u64,
+        token_id: u32,
+        vocab_size: usize,
+    },
+
+    #[error("misaligned binary token stream {path}: {detail}")]
+    MisalignedBinary { path: String, detail: String },
+
+    #[error("invalid UTF-8 sequence in {path} at byte offset {offset}: {detail}")]
+    InvalidUtf8 {
+        path: String,
+        offset: u64,
+        detail: String,
+    },
+
+    #[error("tokenizer '{tokenizer_id}' failed on {path}: {detail}")]
+    TokenizerFailure {
+        path: String,
+        tokenizer_id: String,
+        detail: String,
+    },
+
+    #[error("invalid stream cursor {cursor} for {path}: {detail}")]
+    InvalidCursor {
+        path: String,
+        cursor: u64,
+        detail: String,
+    },
+
+    #[error("dataset I/O error for {path}: {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+}
 
 /// Seekable, cursor-tracked token dataset stream.
 pub trait TokenStream {
@@ -18,10 +77,10 @@ pub trait TokenStream {
     fn cursor(&self) -> u64;
 
     /// Seeks the stream to a saved checkpoint cursor.
-    fn seek(&mut self, cursor: u64) -> Result<(), std::io::Error>;
+    fn seek(&mut self, cursor: u64) -> Result<(), DatasetError>;
 
     /// Fetches the next training batch: (inputs [seq_len], targets [seq_len]).
-    fn next_batch(&mut self, seq_len: usize) -> Option<(Vec<u32>, Vec<u32>)>;
+    fn next_batch(&mut self, seq_len: usize) -> Result<(Vec<u32>, Vec<u32>), DatasetError>;
 }
 
 /// In-memory synthetic token stream with predictable arithmetic patterns.
@@ -58,20 +117,33 @@ impl TokenStream for SyntheticTokenDataset {
         self.cursor as u64
     }
 
-    fn seek(&mut self, cursor: u64) -> Result<(), std::io::Error> {
+    fn seek(&mut self, cursor: u64) -> Result<(), DatasetError> {
         if cursor as usize > self.tokens.len() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Cursor exceeds dataset",
-            ));
+            return Err(DatasetError::InvalidCursor {
+                path: "<synthetic>".into(),
+                cursor,
+                detail: format!(
+                    "cursor exceeds synthetic dataset length {}",
+                    self.tokens.len()
+                ),
+            });
         }
         self.cursor = cursor as usize;
         Ok(())
     }
 
-    fn next_batch(&mut self, seq_len: usize) -> Option<(Vec<u32>, Vec<u32>)> {
-        if seq_len == 0 || seq_len + 1 > self.tokens.len() {
-            return None;
+    fn next_batch(&mut self, seq_len: usize) -> Result<(Vec<u32>, Vec<u32>), DatasetError> {
+        if seq_len == 0 {
+            return Err(DatasetError::InvalidSeqLen { seq_len });
+        }
+        if seq_len + 1 > self.tokens.len() {
+            return Err(DatasetError::InsufficientData {
+                path: "<synthetic>".into(),
+                available: self.tokens.len() as u64,
+                required: (seq_len + 1) as u64,
+                seq_len,
+                unit: "tokens",
+            });
         }
         if self.cursor + seq_len + 1 > self.tokens.len() {
             // Loop dataset
@@ -83,34 +155,59 @@ impl TokenStream for SyntheticTokenDataset {
         let targets = slice[1..seq_len + 1].to_vec();
 
         self.cursor += seq_len;
-        Some((inputs, targets))
+        Ok((inputs, targets))
     }
 }
 
-/// File-backed streaming token stream.
+/// File-backed byte-level streaming token stream.
 pub struct FileTokenStream {
     file: std::fs::File,
-    #[allow(dead_code)]
     file_path: PathBuf,
+    file_sha256: String,
     cursor: u64,
     vocab_size: usize,
 }
 
 impl FileTokenStream {
-    pub fn open<P: AsRef<Path>>(path: P, vocab_size: usize) -> Result<Self, std::io::Error> {
-        let file = std::fs::File::open(&path)?;
+    pub fn open<P: AsRef<Path>>(path: P, vocab_size: usize) -> Result<Self, DatasetError> {
+        let file_path = path.as_ref().to_path_buf();
+        let path_str = file_path.display().to_string();
+        let mut file = std::fs::File::open(&file_path).map_err(|source| DatasetError::Io {
+            path: path_str.clone(),
+            source,
+        })?;
+        let file_sha256 = hash_open_file(&mut file, &path_str)?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|source| DatasetError::Io {
+                path: path_str,
+                source,
+            })?;
         Ok(Self {
             file,
-            file_path: path.as_ref().to_path_buf(),
+            file_path,
+            file_sha256,
             cursor: 0,
             vocab_size,
         })
     }
 }
 
+fn read_full_or_eof(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
 impl TokenStream for FileTokenStream {
     fn identity(&self) -> String {
-        file_identity(&self.file_path)
+        self.file_sha256.clone()
     }
     fn cursor(&self) -> u64 {
         self.cursor
@@ -120,56 +217,159 @@ impl TokenStream for FileTokenStream {
         std::fs::canonicalize(&self.file_path).ok()
     }
 
-    fn seek(&mut self, cursor: u64) -> Result<(), std::io::Error> {
-        self.file.seek(SeekFrom::Start(cursor))?;
+    fn seek(&mut self, cursor: u64) -> Result<(), DatasetError> {
+        let path_str = self.file_path.display().to_string();
+        let len = self
+            .file
+            .metadata()
+            .map_err(|source| DatasetError::Io {
+                path: path_str.clone(),
+                source,
+            })?
+            .len();
+        if cursor > len {
+            return Err(DatasetError::InvalidCursor {
+                path: path_str,
+                cursor,
+                detail: format!("cursor exceeds file length {len}"),
+            });
+        }
+        self.file
+            .seek(SeekFrom::Start(cursor))
+            .map_err(|source| DatasetError::Io {
+                path: path_str,
+                source,
+            })?;
         self.cursor = cursor;
         Ok(())
     }
 
-    fn next_batch(&mut self, seq_len: usize) -> Option<(Vec<u32>, Vec<u32>)> {
+    fn next_batch(&mut self, seq_len: usize) -> Result<(Vec<u32>, Vec<u32>), DatasetError> {
+        if seq_len == 0 {
+            return Err(DatasetError::InvalidSeqLen { seq_len });
+        }
+        let path_str = self.file_path.display().to_string();
+        let file_len = self
+            .file
+            .metadata()
+            .map_err(|source| DatasetError::Io {
+                path: path_str.clone(),
+                source,
+            })?
+            .len();
+        let required_bytes = (seq_len + 1) as u64;
+        if file_len < required_bytes {
+            return Err(DatasetError::InsufficientData {
+                path: path_str,
+                available: file_len,
+                required: required_bytes,
+                seq_len,
+                unit: "bytes",
+            });
+        }
+
+        let saved_cursor = self.cursor;
         let mut bytes = vec![0u8; seq_len + 1];
-        if seq_len == 0 || self.file.metadata().ok()?.len() < (seq_len + 1) as u64 {
-            return None;
+        for attempt in 0..2 {
+            let batch_start = if attempt == 0 { saved_cursor } else { 0 };
+            let bytes_read = read_full_or_eof(&mut self.file, &mut bytes).map_err(|source| {
+                DatasetError::Io {
+                    path: path_str.clone(),
+                    source,
+                }
+            })?;
+            if bytes_read == seq_len + 1 {
+                for (idx, &b) in bytes.iter().enumerate() {
+                    let tok = b as u32;
+                    if tok as usize >= self.vocab_size {
+                        let _ = self.file.seek(SeekFrom::Start(saved_cursor));
+                        return Err(DatasetError::TokenOutOfRange {
+                            path: path_str,
+                            offset: batch_start + idx as u64,
+                            token_id: tok,
+                            vocab_size: self.vocab_size,
+                        });
+                    }
+                }
+                self.file
+                    .seek(SeekFrom::Current(-1))
+                    .map_err(|source| DatasetError::Io {
+                        path: path_str.clone(),
+                        source,
+                    })?;
+                self.cursor = self
+                    .file
+                    .stream_position()
+                    .map_err(|source| DatasetError::Io {
+                        path: path_str,
+                        source,
+                    })?;
+
+                let tokens: Vec<u32> = bytes.iter().map(|&b| b as u32).collect();
+                let inputs = tokens[..seq_len].to_vec();
+                let targets = tokens[1..seq_len + 1].to_vec();
+                return Ok((inputs, targets));
+            }
+            if attempt == 0 {
+                self.file
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|source| DatasetError::Io {
+                        path: path_str.clone(),
+                        source,
+                    })?;
+                self.cursor = 0;
+            }
         }
-        let bytes_read = self.file.read(&mut bytes).ok()?;
-        if bytes_read < seq_len + 1 {
-            // Rewind to beginning on EOF
-            self.file.seek(SeekFrom::Start(0)).ok()?;
-            self.cursor = 0;
-            return self.next_batch(seq_len);
-        }
-
-        self.file.seek(SeekFrom::Current(-1)).ok()?;
-        self.cursor = self.file.stream_position().ok()?;
-
-        // Byte-level tokenization mapping bytes into vocab range
-        let tokens: Vec<u32> = bytes.iter().map(|&b| b as u32).collect();
-
-        if tokens.iter().any(|&t| t as usize >= self.vocab_size) {
-            return None;
-        }
-        let inputs = tokens[..seq_len].to_vec();
-        let targets = tokens[1..seq_len + 1].to_vec();
-
-        Some((inputs, targets))
+        Err(DatasetError::InsufficientData {
+            path: path_str,
+            available: file_len,
+            required: required_bytes,
+            seq_len,
+            unit: "bytes",
+        })
     }
 }
 
 /// Binary streaming token stream for pre-tokenized `u16` token caches (e.g. `train.bin`).
 pub struct BinaryTokenStream {
     file: std::fs::File,
-    #[allow(dead_code)]
     file_path: PathBuf,
+    file_sha256: String,
     cursor: u64,
     vocab_size: usize,
 }
 
 impl BinaryTokenStream {
-    pub fn open<P: AsRef<Path>>(path: P, vocab_size: usize) -> Result<Self, std::io::Error> {
-        let file = std::fs::File::open(&path)?;
+    pub fn open<P: AsRef<Path>>(path: P, vocab_size: usize) -> Result<Self, DatasetError> {
+        let file_path = path.as_ref().to_path_buf();
+        let path_str = file_path.display().to_string();
+        let mut file = std::fs::File::open(&file_path).map_err(|source| DatasetError::Io {
+            path: path_str.clone(),
+            source,
+        })?;
+        let len = file
+            .metadata()
+            .map_err(|source| DatasetError::Io {
+                path: path_str.clone(),
+                source,
+            })?
+            .len();
+        if len % 2 != 0 {
+            return Err(DatasetError::MisalignedBinary {
+                path: path_str,
+                detail: format!("byte length {len} is not a multiple of 2 (u16 little-endian)"),
+            });
+        }
+        let file_sha256 = hash_open_file(&mut file, &path_str)?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|source| DatasetError::Io {
+                path: path_str,
+                source,
+            })?;
         Ok(Self {
             file,
-            file_path: path.as_ref().to_path_buf(),
+            file_path,
+            file_sha256,
             cursor: 0,
             vocab_size,
         })
@@ -178,7 +378,7 @@ impl BinaryTokenStream {
 
 impl TokenStream for BinaryTokenStream {
     fn identity(&self) -> String {
-        file_identity(&self.file_path)
+        self.file_sha256.clone()
     }
     fn cursor(&self) -> u64 {
         self.cursor
@@ -188,44 +388,404 @@ impl TokenStream for BinaryTokenStream {
         std::fs::canonicalize(&self.file_path).ok()
     }
 
-    fn seek(&mut self, cursor: u64) -> Result<(), std::io::Error> {
+    fn seek(&mut self, cursor: u64) -> Result<(), DatasetError> {
+        let path_str = self.file_path.display().to_string();
+        if !cursor.is_multiple_of(2) {
+            return Err(DatasetError::InvalidCursor {
+                path: path_str,
+                cursor,
+                detail: "binary stream byte cursor must be a multiple of 2".into(),
+            });
+        }
+        let len = self
+            .file
+            .metadata()
+            .map_err(|source| DatasetError::Io {
+                path: path_str.clone(),
+                source,
+            })?
+            .len();
+        if cursor > len {
+            return Err(DatasetError::InvalidCursor {
+                path: path_str,
+                cursor,
+                detail: format!("cursor exceeds binary file length {len}"),
+            });
+        }
         // Cursor in bytes: tokens * 2
-        self.file.seek(SeekFrom::Start(cursor))?;
+        self.file
+            .seek(SeekFrom::Start(cursor))
+            .map_err(|source| DatasetError::Io {
+                path: path_str,
+                source,
+            })?;
         self.cursor = cursor;
         Ok(())
     }
 
-    fn next_batch(&mut self, seq_len: usize) -> Option<(Vec<u32>, Vec<u32>)> {
-        let byte_count = (seq_len + 1) * 2;
+    fn next_batch(&mut self, seq_len: usize) -> Result<(Vec<u32>, Vec<u32>), DatasetError> {
+        if seq_len == 0 {
+            return Err(DatasetError::InvalidSeqLen { seq_len });
+        }
+        let path_str = self.file_path.display().to_string();
+        let byte_count = (seq_len + 1)
+            .checked_mul(2)
+            .ok_or(DatasetError::InvalidSeqLen { seq_len })?;
+        let file_len = self
+            .file
+            .metadata()
+            .map_err(|source| DatasetError::Io {
+                path: path_str.clone(),
+                source,
+            })?
+            .len();
+        if file_len % 2 != 0 {
+            return Err(DatasetError::MisalignedBinary {
+                path: path_str,
+                detail: format!(
+                    "byte length {file_len} is not a multiple of 2 (u16 little-endian)"
+                ),
+            });
+        }
+        if file_len < byte_count as u64 {
+            return Err(DatasetError::InsufficientData {
+                path: path_str,
+                available: file_len,
+                required: byte_count as u64,
+                seq_len,
+                unit: "bytes",
+            });
+        }
+        let saved_cursor = self.cursor;
         let mut raw_bytes = vec![0u8; byte_count];
-        if seq_len == 0 || self.file.metadata().ok()?.len() < byte_count as u64 {
-            return None;
-        }
-        let bytes_read = self.file.read(&mut raw_bytes).ok()?;
-        if bytes_read < byte_count {
-            // Rewind to beginning on EOF
-            self.file.seek(SeekFrom::Start(0)).ok()?;
-            self.cursor = 0;
-            return self.next_batch(seq_len);
-        }
+        for attempt in 0..2 {
+            let batch_start = if attempt == 0 { saved_cursor } else { 0 };
+            let bytes_read =
+                read_full_or_eof(&mut self.file, &mut raw_bytes).map_err(|source| {
+                    DatasetError::Io {
+                        path: path_str.clone(),
+                        source,
+                    }
+                })?;
+            if bytes_read == byte_count {
+                let mut tokens = Vec::with_capacity(seq_len + 1);
+                for (idx, chunk) in raw_bytes.as_chunks::<2>().0.iter().enumerate() {
+                    let tok = u16::from_le_bytes([chunk[0], chunk[1]]) as u32;
+                    if tok as usize >= self.vocab_size {
+                        let _ = self.file.seek(SeekFrom::Start(saved_cursor));
+                        return Err(DatasetError::TokenOutOfRange {
+                            path: path_str,
+                            offset: batch_start + (idx as u64) * 2,
+                            token_id: tok,
+                            vocab_size: self.vocab_size,
+                        });
+                    }
+                    tokens.push(tok);
+                }
 
-        self.file.seek(SeekFrom::Current(-2)).ok()?;
-        self.cursor = self.file.stream_position().ok()?;
+                self.file
+                    .seek(SeekFrom::Current(-2))
+                    .map_err(|source| DatasetError::Io {
+                        path: path_str.clone(),
+                        source,
+                    })?;
+                self.cursor = self
+                    .file
+                    .stream_position()
+                    .map_err(|source| DatasetError::Io {
+                        path: path_str,
+                        source,
+                    })?;
 
-        let mut tokens = Vec::with_capacity(seq_len + 1);
-        for chunk in raw_bytes.as_chunks::<2>().0 {
-            let tok = u16::from_le_bytes([chunk[0], chunk[1]]) as u32;
-            if tok as usize >= self.vocab_size {
-                return None;
+                let inputs = tokens[..seq_len].to_vec();
+                let targets = tokens[1..seq_len + 1].to_vec();
+
+                return Ok((inputs, targets));
             }
-            tokens.push(tok);
+            if bytes_read % 2 != 0 {
+                return Err(DatasetError::MisalignedBinary {
+                    path: path_str,
+                    detail: format!("read {bytes_read} trailing bytes at offset {batch_start}"),
+                });
+            }
+            if attempt == 0 {
+                // Rewind to beginning on EOF
+                self.file
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|source| DatasetError::Io {
+                        path: path_str.clone(),
+                        source,
+                    })?;
+                self.cursor = 0;
+            }
+        }
+        Err(DatasetError::InsufficientData {
+            path: path_str,
+            available: file_len,
+            required: byte_count as u64,
+            seq_len,
+            unit: "bytes",
+        })
+    }
+}
+
+/// Streaming raw-text dataset that deterministically tokenizes UTF-8 text chunks
+/// using the selected [`Tokenizer`] (e.g. GPT-2 BPE, HuggingFace BPE, or CharTokenizer).
+pub struct TokenizedTextStream {
+    file: std::fs::File,
+    file_path: PathBuf,
+    file_sha256: String,
+    tokenizer: Arc<dyn Tokenizer>,
+    vocab_size: usize,
+    cursor: u64,
+    byte_offset: u64,
+    carry: Vec<u8>,
+    buffer: VecDeque<u32>,
+    eof_reached: bool,
+}
+
+impl TokenizedTextStream {
+    const CHUNK_BYTES: usize = 1024 * 1024;
+
+    pub fn open<P: AsRef<Path>>(
+        path: P,
+        tokenizer: Arc<dyn Tokenizer>,
+        vocab_size: usize,
+    ) -> Result<Self, DatasetError> {
+        let file_path = path.as_ref().to_path_buf();
+        let path_str = file_path.display().to_string();
+        let mut file = std::fs::File::open(&file_path).map_err(|source| DatasetError::Io {
+            path: path_str.clone(),
+            source,
+        })?;
+        let file_sha256 = hash_open_file(&mut file, &path_str)?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|source| DatasetError::Io {
+                path: path_str,
+                source,
+            })?;
+        Ok(Self {
+            file,
+            file_path,
+            file_sha256,
+            tokenizer,
+            vocab_size,
+            cursor: 0,
+            byte_offset: 0,
+            carry: Vec::new(),
+            buffer: VecDeque::new(),
+            eof_reached: false,
+        })
+    }
+
+    fn reset_to_start(&mut self) -> Result<(), DatasetError> {
+        let path_str = self.file_path.display().to_string();
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|source| DatasetError::Io {
+                path: path_str,
+                source,
+            })?;
+        self.cursor = 0;
+        self.byte_offset = 0;
+        self.carry.clear();
+        self.buffer.clear();
+        self.eof_reached = false;
+        Ok(())
+    }
+
+    fn encode_slice_into_buffer(
+        &mut self,
+        slice_len: usize,
+        chunk_offset: u64,
+    ) -> Result<(), DatasetError> {
+        let path_str = self.file_path.display().to_string();
+        let text = std::str::from_utf8(&self.carry[..slice_len]).map_err(|err| {
+            DatasetError::InvalidUtf8 {
+                path: path_str.clone(),
+                offset: chunk_offset + err.valid_up_to() as u64,
+                detail: err.to_string(),
+            }
+        })?;
+        let ids = self.tokenizer.encode_checked(text).map_err(|detail| {
+            DatasetError::TokenizerFailure {
+                path: path_str.clone(),
+                tokenizer_id: self.tokenizer.identity(),
+                detail,
+            }
+        })?;
+        for tok in ids {
+            if tok as usize >= self.vocab_size {
+                return Err(DatasetError::TokenOutOfRange {
+                    path: path_str,
+                    offset: chunk_offset,
+                    token_id: tok,
+                    vocab_size: self.vocab_size,
+                });
+            }
+            self.buffer.push_back(tok);
+        }
+        Ok(())
+    }
+
+    fn fill_next_chunk(&mut self) -> Result<(), DatasetError> {
+        if self.eof_reached {
+            return Ok(());
+        }
+        let path_str = self.file_path.display().to_string();
+        let mut read_buf = vec![0u8; Self::CHUNK_BYTES];
+        loop {
+            let n = match self.file.read(&mut read_buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(source) => {
+                    return Err(DatasetError::Io {
+                        path: path_str,
+                        source,
+                    })
+                }
+            };
+            if n == 0 {
+                if !self.carry.is_empty() {
+                    let len = self.carry.len();
+                    let chunk_offset = self.byte_offset;
+                    self.encode_slice_into_buffer(len, chunk_offset)?;
+                    self.byte_offset += len as u64;
+                    self.carry.clear();
+                }
+                self.eof_reached = true;
+                return Ok(());
+            }
+
+            self.carry.extend_from_slice(&read_buf[..n]);
+            let valid_end = match std::str::from_utf8(&self.carry) {
+                Ok(_) => self.carry.len(),
+                Err(err) if err.error_len().is_none() => err.valid_up_to(),
+                Err(err) => {
+                    return Err(DatasetError::InvalidUtf8 {
+                        path: path_str,
+                        offset: self.byte_offset + err.valid_up_to() as u64,
+                        detail: err.to_string(),
+                    });
+                }
+            };
+            if valid_end == 0 {
+                continue;
+            }
+            let split = self.carry[..valid_end]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map(|pos| pos + 1)
+                .filter(|&pos| pos > 0)
+                .unwrap_or(valid_end);
+            let chunk_offset = self.byte_offset;
+            self.encode_slice_into_buffer(split, chunk_offset)?;
+            self.carry.drain(..split);
+            self.byte_offset += split as u64;
+            if !self.buffer.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl TokenStream for TokenizedTextStream {
+    fn identity(&self) -> String {
+        format!("{}|tok:{}", self.file_sha256, self.tokenizer.identity())
+    }
+
+    fn source_path(&self) -> Option<PathBuf> {
+        std::fs::canonicalize(&self.file_path).ok()
+    }
+
+    fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    fn seek(&mut self, cursor: u64) -> Result<(), DatasetError> {
+        self.reset_to_start()?;
+        let mut remaining = cursor;
+        while remaining > 0 {
+            if self.buffer.is_empty() {
+                if self.eof_reached {
+                    let available = cursor - remaining;
+                    return Err(DatasetError::InvalidCursor {
+                        path: self.file_path.display().to_string(),
+                        cursor,
+                        detail: format!(
+                            "token cursor {cursor} exceeds tokenized corpus length ({available} tokens)"
+                        ),
+                    });
+                }
+                self.fill_next_chunk()?;
+                continue;
+            }
+            let drop_count = (remaining as usize).min(self.buffer.len());
+            self.buffer.drain(..drop_count);
+            remaining -= drop_count as u64;
+        }
+        self.cursor = cursor;
+        Ok(())
+    }
+
+    fn next_batch(&mut self, seq_len: usize) -> Result<(Vec<u32>, Vec<u32>), DatasetError> {
+        if seq_len == 0 {
+            return Err(DatasetError::InvalidSeqLen { seq_len });
+        }
+        let path_str = self.file_path.display().to_string();
+        while self.buffer.len() < seq_len + 1 && !self.eof_reached {
+            self.fill_next_chunk()?;
+        }
+        if self.buffer.len() < seq_len + 1 {
+            if self.cursor == 0 {
+                return Err(DatasetError::InsufficientData {
+                    path: path_str,
+                    available: self.buffer.len() as u64,
+                    required: (seq_len + 1) as u64,
+                    seq_len,
+                    unit: "tokens",
+                });
+            }
+            self.reset_to_start()?;
+            while self.buffer.len() < seq_len + 1 && !self.eof_reached {
+                self.fill_next_chunk()?;
+            }
+            if self.buffer.len() < seq_len + 1 {
+                return Err(DatasetError::InsufficientData {
+                    path: path_str,
+                    available: self.buffer.len() as u64,
+                    required: (seq_len + 1) as u64,
+                    seq_len,
+                    unit: "tokens",
+                });
+            }
         }
 
-        let inputs = tokens[..seq_len].to_vec();
-        let targets = tokens[1..seq_len + 1].to_vec();
-
-        Some((inputs, targets))
+        let inputs: Vec<u32> = self.buffer.iter().take(seq_len).copied().collect();
+        let targets: Vec<u32> = self.buffer.iter().skip(1).take(seq_len).copied().collect();
+        self.buffer.drain(..seq_len);
+        self.cursor += seq_len as u64;
+        Ok((inputs, targets))
     }
+}
+
+fn hash_open_file(file: &mut std::fs::File, path_str: &str) -> Result<String, DatasetError> {
+    let mut hasher = Sha256::new();
+    let mut chunk = [0u8; 65536];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(source) => {
+                return Err(DatasetError::Io {
+                    path: path_str.to_string(),
+                    source,
+                })
+            }
+        }
+    }
+    Ok(format!("sha256:{:x}", hasher.finalize()))
 }
 
 impl<T: TokenStream + ?Sized> TokenStream for Box<T> {
@@ -240,31 +800,27 @@ impl<T: TokenStream + ?Sized> TokenStream for Box<T> {
         (**self).cursor()
     }
 
-    fn seek(&mut self, cursor: u64) -> Result<(), std::io::Error> {
+    fn seek(&mut self, cursor: u64) -> Result<(), DatasetError> {
         (**self).seek(cursor)
     }
 
-    fn next_batch(&mut self, seq_len: usize) -> Option<(Vec<u32>, Vec<u32>)> {
+    fn next_batch(&mut self, seq_len: usize) -> Result<(Vec<u32>, Vec<u32>), DatasetError> {
         (**self).next_batch(seq_len)
     }
 }
 
+/// Computes the SHA-256 hex digest (`sha256:<hex>`) of `path`, surfacing I/O failures.
+pub fn try_file_identity(path: &Path) -> Result<String, DatasetError> {
+    let path_str = path.display().to_string();
+    let mut file = std::fs::File::open(path).map_err(|source| DatasetError::Io {
+        path: path_str.clone(),
+        source,
+    })?;
+    hash_open_file(&mut file, &path_str)
+}
+
 pub fn file_identity(path: &Path) -> String {
-    use sha2::{Digest, Sha256};
-    let Ok(file) = std::fs::File::open(path) else {
-        return format!("unreadable:{}", path.display());
-    };
-    let mut reader = std::io::BufReader::new(file);
-    let mut hash = Sha256::new();
-    let mut chunk = [0u8; 65536];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => hash.update(&chunk[..n]),
-            Err(_) => return "unreadable".into(),
-        }
-    }
-    format!("sha256:{:x}", hash.finalize())
+    try_file_identity(path).unwrap_or_else(|_| format!("unreadable:{}", path.display()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +869,80 @@ pub struct TokenizeStats {
     pub output_bytes: u64,
     pub duration_ms: u64,
     pub tok_per_sec: f64,
+    #[serde(default)]
+    pub skipped_lines: usize,
+}
+
+/// Sidecar manifest written alongside `.bin` token datasets (`<name>.bin.meta.json`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BinaryDatasetMeta {
+    pub version: u32,
+    pub vocab_size: usize,
+    pub tokenizer_id: String,
+    pub tokenizer_kind: String,
+    pub token_count: u64,
+    pub bin_sha256: String,
+}
+
+impl BinaryDatasetMeta {
+    pub fn meta_path_for(bin_path: &Path) -> PathBuf {
+        let mut os = bin_path.as_os_str().to_os_string();
+        os.push(".meta.json");
+        PathBuf::from(os)
+    }
+
+    pub fn write_atomic(bin_path: &Path, meta: &Self) -> Result<PathBuf, std::io::Error> {
+        let meta_path = Self::meta_path_for(bin_path);
+        let parent = meta_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let file_name = meta_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("dataset.bin.meta.json");
+        let temp_path = parent.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+        let bytes = serde_json::to_vec_pretty(meta)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let write_res: std::io::Result<()> = (|| {
+            let mut f = std::fs::File::create(&temp_path)?;
+            f.write_all(&bytes)?;
+            f.write_all(b"\n")?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&temp_path, &meta_path) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(meta_path)
+    }
+
+    pub fn load_for(bin_path: &Path) -> Result<Option<Self>, DatasetError> {
+        let meta_path = Self::meta_path_for(bin_path);
+        if !meta_path.exists() {
+            return Ok(None);
+        }
+        let path_str = meta_path.display().to_string();
+        let bytes = std::fs::read(&meta_path).map_err(|source| DatasetError::Io {
+            path: path_str.clone(),
+            source,
+        })?;
+        let meta: Self =
+            serde_json::from_slice(&bytes).map_err(|e| DatasetError::MisalignedBinary {
+                path: path_str,
+                detail: format!("invalid binary dataset metadata sidecar: {e}"),
+            })?;
+        Ok(Some(meta))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -374,7 +1004,11 @@ impl DatasetManager {
             if path.is_file() {
                 if let Ok(meta) = Self::inspect_file(&path, false) {
                     let name = meta.file_name.to_lowercase();
-                    if !name.starts_with('.') && !name.ends_with(".rs") && !name.ends_with(".py") && !name.ends_with(".sh") {
+                    if !name.starts_with('.')
+                        && !name.ends_with(".rs")
+                        && !name.ends_with(".py")
+                        && !name.ends_with(".sh")
+                    {
                         results.push(meta);
                     }
                 }
@@ -388,7 +1022,10 @@ impl DatasetManager {
                             if sub_path.is_file() {
                                 if let Ok(meta) = Self::inspect_file(&sub_path, false) {
                                     let name = meta.file_name.to_lowercase();
-                                    if !name.starts_with('.') && !name.ends_with(".rs") && !name.ends_with(".py") {
+                                    if !name.starts_with('.')
+                                        && !name.ends_with(".rs")
+                                        && !name.ends_with(".py")
+                                    {
                                         results.push(meta);
                                     }
                                 }
@@ -419,12 +1056,23 @@ impl DatasetManager {
     }
 
     /// Inspects a single file and extracts format, token counts, snippet, and optional SHA256.
-    pub fn inspect_file<P: AsRef<Path>>(path: P, compute_sha256: bool) -> Result<DatasetMetadata, std::io::Error> {
+    pub fn inspect_file<P: AsRef<Path>>(
+        path: P,
+        compute_sha256: bool,
+    ) -> Result<DatasetMetadata, std::io::Error> {
         let p = path.as_ref();
         let metadata = std::fs::metadata(p)?;
         let size_bytes = metadata.len();
-        let file_name = p.file_name().and_then(|n| n.to_str()).unwrap_or("unknown").to_string();
-        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        let file_name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
 
         let format = match ext.as_str() {
             "bin" => DatasetFormat::PretokenizedBin,
@@ -451,15 +1099,20 @@ impl DatasetManager {
             DatasetFormat::PretokenizedBin => {
                 if size_bytes % 2 != 0 {
                     is_valid = false;
-                    error_message = Some("Binary dataset byte length is not a multiple of 2 (u16 little-endian)".into());
+                    error_message = Some(
+                        "Binary dataset byte length is not a multiple of 2 (u16 little-endian)"
+                            .into(),
+                    );
                 }
                 token_count_estimate = size_bytes / 2;
                 if let Ok(mut f) = std::fs::File::open(p) {
                     let mut buf = [0u8; 32];
                     if let Ok(n) = f.read(&mut buf) {
                         let sample: Vec<String> = buf[..n]
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]).to_string())
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_le_bytes(*c).to_string())
                             .collect();
                         preview_snippet = format!("[u16 Tokens]: {}", sample.join(", "));
                     }
@@ -515,7 +1168,7 @@ impl DatasetManager {
         }
 
         let sha256 = if compute_sha256 || size_bytes <= 10 * 1024 * 1024 {
-            Some(file_identity(p))
+            try_file_identity(p).ok()
         } else {
             None
         };
@@ -534,7 +1187,8 @@ impl DatasetManager {
         })
     }
 
-    /// Pre-tokenizes a raw text or JSONL dataset into a compact little-endian u16 binary dataset (.bin).
+    /// Pre-tokenizes a raw text or JSONL dataset into a compact little-endian u16 binary dataset (.bin)
+    /// atomically via a temporary file + sidecar `.bin.meta.json`.
     pub fn tokenize_to_bin<P1: AsRef<Path>, P2: AsRef<Path>, F>(
         input_path: P1,
         output_bin_path: P2,
@@ -545,53 +1199,137 @@ impl DatasetManager {
         F: FnMut(usize, usize),
     {
         let start = Instant::now();
-        let in_file = std::fs::File::open(input_path.as_ref())?;
+        let in_ref = input_path.as_ref();
+        let out_ref = output_bin_path.as_ref();
+        let is_jsonl = in_ref
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+
+        let in_file = std::fs::File::open(in_ref)?;
         let total_bytes = in_file.metadata()?.len() as usize;
         let mut reader = BufReader::with_capacity(128 * 1024, in_file);
 
-        let out_file = std::fs::File::create(output_bin_path.as_ref())?;
-        let mut writer = BufWriter::with_capacity(512 * 1024, out_file);
+        let out_parent = out_ref
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(out_parent)?;
+        let out_name = out_ref
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("dataset.bin");
+        let temp_path = out_parent.join(format!(".{out_name}.{}.tmp", uuid::Uuid::new_v4()));
 
-        let mut line = String::new();
-        let mut bytes_read = 0usize;
-        let mut total_tokens = 0usize;
-        let mut last_reported = 0usize;
+        let write_result: Result<(usize, usize, usize, String), std::io::Error> = (|| {
+            let out_file = std::fs::File::create(&temp_path)?;
+            let mut writer = BufWriter::with_capacity(512 * 1024, out_file);
+            let mut bin_hasher = Sha256::new();
 
-        loop {
-            line.clear();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 {
-                break;
-            }
-            bytes_read += n;
+            let mut line = String::new();
+            let mut bytes_read = 0usize;
+            let mut total_tokens = 0usize;
+            let mut skipped_lines = 0usize;
+            let mut last_reported = 0usize;
 
-            let text_to_encode = if input_path.as_ref().extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                extract_text_from_json_line(&line).unwrap_or_else(|| line.clone())
-            } else {
-                line.clone()
-            };
-
-            let tokens = tokenizer.encode(&text_to_encode);
-            for tok in tokens {
-                if tok > 65535 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("Token ID {tok} exceeds u16 range (max 65535) for binary stream"),
-                    ));
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line)?;
+                if n == 0 {
+                    break;
                 }
-                let bytes = (tok as u16).to_le_bytes();
-                writer.write_all(&bytes)?;
-                total_tokens += 1;
+                bytes_read += n;
+
+                let text_to_encode = if is_jsonl {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    match extract_text_from_json_line(&line) {
+                        Some(clean) => format!("{clean}\n\n"),
+                        None => {
+                            skipped_lines += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    line.clone()
+                };
+
+                let tokens = tokenizer.encode_checked(&text_to_encode).map_err(|err| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("Tokenizer failed during binary conversion: {err}"),
+                    )
+                })?;
+                for tok in tokens {
+                    if tok > 65535 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "Token ID {tok} exceeds u16 range (max 65535) for binary stream"
+                            ),
+                        ));
+                    }
+                    let bytes = (tok as u16).to_le_bytes();
+                    writer.write_all(&bytes)?;
+                    bin_hasher.update(bytes);
+                    total_tokens += 1;
+                }
+
+                if bytes_read.saturating_sub(last_reported) >= 1024 * 1024 {
+                    progress(bytes_read, total_bytes);
+                    last_reported = bytes_read;
+                }
             }
 
-            if bytes_read.saturating_sub(last_reported) >= 1024 * 1024 {
-                progress(bytes_read, total_bytes);
-                last_reported = bytes_read;
+            if is_jsonl && total_tokens == 0 && skipped_lines > 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "JSONL conversion produced zero tokens ({skipped_lines} unextractable lines in {})",
+                        in_ref.display()
+                    ),
+                ));
             }
+
+            writer.flush()?;
+            let handle = writer
+                .into_inner()
+                .map_err(std::io::IntoInnerError::into_error)?;
+            handle.sync_all()?;
+            progress(total_bytes, total_bytes);
+            Ok((
+                total_tokens,
+                bytes_read,
+                skipped_lines,
+                format!("sha256:{:x}", bin_hasher.finalize()),
+            ))
+        })();
+
+        let (total_tokens, bytes_read, skipped_lines, bin_sha256) = match write_result {
+            Ok(ok) => ok,
+            Err(err) => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = std::fs::rename(&temp_path, out_ref) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err);
         }
-
-        writer.flush()?;
-        progress(total_bytes, total_bytes);
+        if let Ok(dir) = std::fs::File::open(out_parent) {
+            let _ = dir.sync_all();
+        }
+        let meta = BinaryDatasetMeta {
+            version: 1,
+            vocab_size: tokenizer.vocab_size(),
+            tokenizer_id: tokenizer.identity(),
+            tokenizer_kind: tokenizer.kind().to_string(),
+            token_count: total_tokens as u64,
+            bin_sha256,
+        };
+        BinaryDatasetMeta::write_atomic(out_ref, &meta)?;
 
         let elapsed = start.elapsed();
         let duration_ms = elapsed.as_millis().max(1) as u64;
@@ -603,66 +1341,198 @@ impl DatasetManager {
             output_bytes: (total_tokens * 2) as u64,
             duration_ms,
             tok_per_sec,
+            skipped_lines,
         })
     }
 
-    /// Splits a text or JSONL dataset into train and validation sets with a given train ratio.
+    /// Splits a text or JSONL dataset into disjoint, deduplicated train and validation sets.
     pub fn split_corpus<P1: AsRef<Path>, P2: AsRef<Path>, P3: AsRef<Path>>(
         input_path: P1,
         train_path: P2,
         val_path: P3,
         train_ratio: f64,
     ) -> Result<SplitStats, std::io::Error> {
-        let in_file = std::fs::File::open(input_path)?;
-        let mut reader = BufReader::with_capacity(128 * 1024, in_file);
+        let in_ref = input_path.as_ref();
+        let train_ref = train_path.as_ref();
+        let val_ref = val_path.as_ref();
 
-        let train_file = std::fs::File::create(train_path)?;
-        let mut train_writer = BufWriter::with_capacity(256 * 1024, train_file);
+        let is_jsonl = in_ref
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
 
-        let val_file = std::fs::File::create(val_path)?;
-        let mut val_writer = BufWriter::with_capacity(64 * 1024, val_file);
+        let has_paragraph_breaks = if is_jsonl {
+            false
+        } else {
+            let probe_file = std::fs::File::open(in_ref)?;
+            let mut probe_reader = BufReader::with_capacity(64 * 1024, probe_file);
+            let mut line = String::new();
+            let mut saw_text = false;
+            let mut saw_blank_after_text = false;
+            let mut found = false;
+            loop {
+                line.clear();
+                if probe_reader.read_line(&mut line)? == 0 {
+                    break;
+                }
+                if line.trim().is_empty() {
+                    if saw_text {
+                        saw_blank_after_text = true;
+                    }
+                } else if saw_blank_after_text {
+                    found = true;
+                    break;
+                } else {
+                    saw_text = true;
+                }
+            }
+            found
+        };
 
-        let mut line = String::new();
-        let mut counter = 0usize;
-        let mut train_records = 0usize;
-        let mut val_records = 0usize;
-        let mut train_bytes = 0u64;
-        let mut val_bytes = 0u64;
+        let train_parent = train_ref
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let val_parent = val_ref
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(train_parent)?;
+        std::fs::create_dir_all(val_parent)?;
+
+        let uid = uuid::Uuid::new_v4();
+        let temp_train = train_parent.join(format!(
+            ".{}.{uid}.tmp",
+            train_ref
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("train.txt")
+        ));
+        let temp_val = val_parent.join(format!(
+            ".{}.{uid}.tmp",
+            val_ref
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("val.txt")
+        ));
 
         let val_ratio = (1.0 - train_ratio).clamp(0.01, 0.50);
-        let val_threshold = (val_ratio * 100.0) as usize;
+        let val_threshold = (val_ratio * 100.0).round() as u32;
 
-        loop {
-            line.clear();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 {
-                break;
-            }
-            if line.trim().is_empty() {
-                continue;
-            }
-            counter += 1;
-            let bucket = (counter * 37 + 13) % 100;
-            if bucket < val_threshold {
-                val_writer.write_all(line.as_bytes())?;
-                val_records += 1;
-                val_bytes += n as u64;
+        let split_res: Result<SplitStats, std::io::Error> = (|| {
+            let in_file = std::fs::File::open(in_ref)?;
+            let mut reader = BufReader::with_capacity(128 * 1024, in_file);
+
+            let train_file = std::fs::File::create(&temp_train)?;
+            let mut train_writer = BufWriter::with_capacity(256 * 1024, train_file);
+
+            let val_file = std::fs::File::create(&temp_val)?;
+            let mut val_writer = BufWriter::with_capacity(64 * 1024, val_file);
+
+            let mut seen: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+            let mut train_records = 0usize;
+            let mut val_records = 0usize;
+            let mut train_bytes = 0u64;
+            let mut val_bytes = 0u64;
+
+            let sep_out = if has_paragraph_breaks { "\n\n" } else { "\n" };
+
+            let mut route_record = |raw_record: &str| -> Result<(), std::io::Error> {
+                let canonical = raw_record.trim();
+                if canonical.is_empty() {
+                    return Ok(());
+                }
+                let digest: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
+                if !seen.insert(digest) {
+                    return Ok(());
+                }
+                let bucket = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 100;
+                let suffix = sep_out.as_bytes();
+                let body = canonical.as_bytes();
+                if bucket < val_threshold {
+                    val_writer.write_all(body)?;
+                    val_writer.write_all(suffix)?;
+                    val_records += 1;
+                    val_bytes += (body.len() + suffix.len()) as u64;
+                } else {
+                    train_writer.write_all(body)?;
+                    train_writer.write_all(suffix)?;
+                    train_records += 1;
+                    train_bytes += (body.len() + suffix.len()) as u64;
+                }
+                Ok(())
+            };
+
+            let mut line = String::new();
+            if has_paragraph_breaks {
+                let mut current_para = String::new();
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line)?;
+                    if n == 0 {
+                        if !current_para.trim().is_empty() {
+                            route_record(&current_para)?;
+                        }
+                        break;
+                    }
+                    if line.trim().is_empty() {
+                        if !current_para.trim().is_empty() {
+                            route_record(&current_para)?;
+                            current_para.clear();
+                        }
+                    } else {
+                        current_para.push_str(&line);
+                    }
+                }
             } else {
-                train_writer.write_all(line.as_bytes())?;
-                train_records += 1;
-                train_bytes += n as u64;
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line)?;
+                    if n == 0 {
+                        break;
+                    }
+                    route_record(&line)?;
+                }
             }
+
+            train_writer.flush()?;
+            val_writer.flush()?;
+            train_writer
+                .into_inner()
+                .map_err(std::io::IntoInnerError::into_error)?
+                .sync_all()?;
+            val_writer
+                .into_inner()
+                .map_err(std::io::IntoInnerError::into_error)?
+                .sync_all()?;
+
+            Ok(SplitStats {
+                train_records,
+                val_records,
+                train_bytes,
+                val_bytes,
+            })
+        })();
+
+        let stats = match split_res {
+            Ok(stats) => stats,
+            Err(err) => {
+                let _ = std::fs::remove_file(&temp_train);
+                let _ = std::fs::remove_file(&temp_val);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = std::fs::rename(&temp_train, train_ref) {
+            let _ = std::fs::remove_file(&temp_train);
+            let _ = std::fs::remove_file(&temp_val);
+            return Err(err);
         }
-
-        train_writer.flush()?;
-        val_writer.flush()?;
-
-        Ok(SplitStats {
-            train_records,
-            val_records,
-            train_bytes,
-            val_bytes,
-        })
+        if let Err(err) = std::fs::rename(&temp_val, val_ref) {
+            let _ = std::fs::remove_file(&temp_val);
+            return Err(err);
+        }
+        Ok(stats)
     }
 
     /// Creates disjoint, content-hashed paragraph splits with deduplication and manifest.json.
@@ -680,7 +1550,10 @@ impl DatasetManager {
         let source_sha256 = format!("{:x}", hasher.finalize());
 
         let text = std::str::from_utf8(&raw_bytes).map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("UTF-8 decode error: {e}"))
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("UTF-8 decode error: {e}"),
+            )
         })?;
 
         let mut train: Vec<&str> = Vec::new();
@@ -689,7 +1562,7 @@ impl DatasetManager {
         let mut total_seen = 0usize;
 
         let val_ratio = val_ratio.clamp(0.01, 0.50);
-        let val_threshold = (val_ratio * 100.0) as u32;
+        let val_threshold = (val_ratio * 100.0).round() as u32;
 
         for paragraph in text.split("\n\n") {
             let p_trim = paragraph.trim();
@@ -760,7 +1633,10 @@ impl DatasetManager {
         });
 
         let manifest_path = dest.join("manifest.json");
-        std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap_or_default())?;
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+        )?;
 
         Ok(ParagraphSplitStats {
             source_sha256,
@@ -833,39 +1709,72 @@ impl DatasetManager {
                 max_token: 0,
                 vocab_size,
                 is_valid: false,
-                error: Some(format!("Invalid binary file size ({len} bytes): odd byte count")),
+                error: Some(format!(
+                    "Invalid binary file size ({len} bytes): odd byte count"
+                )),
             });
         }
 
         let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut buf = [0u8; 8192];
+        let mut carry: Option<u8> = None;
         let mut total_tokens = 0usize;
         let mut min_token = u16::MAX;
         let mut max_token = 0u16;
 
+        let mut push_pair = |b0: u8, b1: u8| -> Option<BinValidationStats> {
+            let tok = u16::from_le_bytes([b0, b1]);
+            if tok as usize >= vocab_size {
+                return Some(BinValidationStats {
+                    total_tokens,
+                    min_token,
+                    max_token,
+                    vocab_size,
+                    is_valid: false,
+                    error: Some(format!(
+                        "Token ID {tok} at index {total_tokens} exceeds vocab size {vocab_size}"
+                    )),
+                });
+            }
+            min_token = min_token.min(tok);
+            max_token = max_token.max(tok);
+            total_tokens += 1;
+            None
+        };
+
         loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            for chunk in buf[..n].chunks_exact(2) {
-                let tok = u16::from_le_bytes([chunk[0], chunk[1]]);
-                if tok as usize >= vocab_size {
-                    return Ok(BinValidationStats {
-                        total_tokens,
-                        min_token,
-                        max_token,
-                        vocab_size,
-                        is_valid: false,
-                        error: Some(format!(
-                            "Token ID {tok} at index {total_tokens} exceeds vocab size {vocab_size}"
-                        )),
-                    });
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            let mut slice = &buf[..n];
+            if let Some(prev) = carry.take() {
+                if let Some(err_stats) = push_pair(prev, slice[0]) {
+                    return Ok(err_stats);
                 }
-                min_token = min_token.min(tok);
-                max_token = max_token.max(tok);
-                total_tokens += 1;
+                slice = &slice[1..];
             }
+            let (chunks, remainder) = slice.as_chunks::<2>();
+            for &chunk in chunks {
+                if let Some(err_stats) = push_pair(chunk[0], chunk[1]) {
+                    return Ok(err_stats);
+                }
+            }
+            if let Some(&rem) = remainder.first() {
+                carry = Some(rem);
+            }
+        }
+        if carry.is_some() {
+            return Ok(BinValidationStats {
+                total_tokens,
+                min_token: if total_tokens > 0 { min_token } else { 0 },
+                max_token,
+                vocab_size,
+                is_valid: false,
+                error: Some("Invalid binary file size: trailing odd byte at EOF".into()),
+            });
         }
 
         Ok(BinValidationStats {
@@ -889,7 +1798,11 @@ pub fn extract_text_from_json_line(line: &str) -> Option<String> {
         }
         if let (Some(inst), Some(out)) = (obj.get("instruction"), obj.get("output")) {
             if let (Some(is), Some(os)) = (inst.as_str(), out.as_str()) {
-                return Some(format!("### Instruction:\n{}\n\n### Response:\n{}", is.trim(), os.trim()));
+                return Some(format!(
+                    "### Instruction:\n{}\n\n### Response:\n{}",
+                    is.trim(),
+                    os.trim()
+                ));
             }
         }
         for key in &["text", "content", "response", "caption", "body"] {
@@ -1066,9 +1979,308 @@ mod tests {
 
         // Test scan_directory
         let scanned = DatasetManager::scan_directory(&temp_dir);
-        assert!(scanned.iter().any(|d| d.format == DatasetFormat::PretokenizedBin));
+        assert!(scanned
+            .iter()
+            .any(|d| d.format == DatasetFormat::PretokenizedBin));
         assert!(scanned.iter().any(|d| d.format == DatasetFormat::RawText));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn typed_dataset_errors_preserve_exact_failure_causes() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_dataset_err_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        // 1. Misaligned binary file (odd byte count)
+        let odd_bin = temp_dir.join("odd.bin");
+        std::fs::write(&odd_bin, [1u8, 2, 3]).unwrap();
+        assert!(matches!(
+            BinaryTokenStream::open(&odd_bin, 256),
+            Err(DatasetError::MisalignedBinary { .. })
+        ));
+
+        // 2. Out-of-range binary token ID with exact byte offset
+        let oov_bin = temp_dir.join("oov.bin");
+        let mut oov_bytes = Vec::new();
+        for tok in [1u16, 2, 999, 4] {
+            oov_bytes.extend_from_slice(&tok.to_le_bytes());
+        }
+        std::fs::write(&oov_bin, oov_bytes).unwrap();
+        let mut bin_stream = BinaryTokenStream::open(&oov_bin, 100).unwrap();
+        match bin_stream.next_batch(3) {
+            Err(DatasetError::TokenOutOfRange {
+                token_id: 999,
+                offset: 4,
+                vocab_size: 100,
+                ..
+            }) => {}
+            other => panic!("Expected TokenOutOfRange at offset 4, got {other:?}"),
+        }
+        assert_eq!(bin_stream.cursor(), 0, "cursor must not advance on error");
+
+        // 3. Odd binary seek cursor
+        assert!(matches!(
+            bin_stream.seek(3),
+            Err(DatasetError::InvalidCursor { cursor: 3, .. })
+        ));
+
+        // 4. Short file -> InsufficientData
+        let short_txt = temp_dir.join("short.txt");
+        std::fs::write(&short_txt, "hi").unwrap();
+        let mut short_stream = FileTokenStream::open(&short_txt, 256).unwrap();
+        assert!(matches!(
+            short_stream.next_batch(8),
+            Err(DatasetError::InsufficientData { .. })
+        ));
+
+        // 5. Invalid UTF-8 in TokenizedTextStream -> InvalidUtf8
+        let bad_utf8 = temp_dir.join("bad.txt");
+        std::fs::write(&bad_utf8, [b'a', b'b', 0xFF, 0xFE, b'c']).unwrap();
+        let tok: Arc<dyn Tokenizer> = Arc::new(crate::training::tokenizer::ByteTokenizer);
+        let mut tok_stream = TokenizedTextStream::open(&bad_utf8, tok, 256).unwrap();
+        assert!(matches!(
+            tok_stream.next_batch(2),
+            Err(DatasetError::InvalidUtf8 { offset: 2, .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn tokenized_text_stream_applies_bpe_and_char_and_resumes_unicode_exactly() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_tok_stream_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let corpus_path = temp_dir.join("unicode.txt");
+        let text = "Hello Zigma engine! λ -> 日本語 🦊.\n".repeat(40);
+        std::fs::write(&corpus_path, &text).unwrap();
+
+        // GPT-2 BPE stream
+        let bpe: Arc<dyn Tokenizer> =
+            Arc::new(crate::training::tokenizer::BpeTokenizer::new_gpt2().unwrap());
+        let expected_ids = bpe.encode_checked(&text).unwrap();
+        assert!(
+            expected_ids.len() < text.len(),
+            "BPE must compress text instead of mapping raw bytes 1:1"
+        );
+
+        let mut bpe_stream =
+            TokenizedTextStream::open(&corpus_path, Arc::clone(&bpe), bpe.vocab_size()).unwrap();
+        let (in1, tgt1) = bpe_stream.next_batch(12).unwrap();
+        assert_eq!(in1, expected_ids[..12]);
+        assert_eq!(tgt1, expected_ids[1..13]);
+        assert_eq!(bpe_stream.cursor(), 12);
+        let (in2, tgt2) = bpe_stream.next_batch(12).unwrap();
+        assert_eq!(in2, expected_ids[12..24]);
+        assert_eq!(tgt2, expected_ids[13..25]);
+
+        // Exact seek/resume parity
+        let mut resumed_stream =
+            TokenizedTextStream::open(&corpus_path, Arc::clone(&bpe), bpe.vocab_size()).unwrap();
+        resumed_stream.seek(12).unwrap();
+        let (resumed_in2, resumed_tgt2) = resumed_stream.next_batch(12).unwrap();
+        assert_eq!(resumed_in2, in2);
+        assert_eq!(resumed_tgt2, tgt2);
+
+        // Invalid cursor beyond total tokens
+        assert!(matches!(
+            resumed_stream.seek(1_000_000),
+            Err(DatasetError::InvalidCursor { .. })
+        ));
+
+        // CharTokenizer stream + identity differentiation
+        let mut unique_chars: Vec<char> = text.chars().collect();
+        unique_chars.sort_unstable();
+        unique_chars.dedup();
+        let char_tok: Arc<dyn Tokenizer> = Arc::new(
+            crate::training::tokenizer::CharTokenizer::from_chars(&unique_chars),
+        );
+        let char_stream =
+            TokenizedTextStream::open(&corpus_path, Arc::clone(&char_tok), char_tok.vocab_size())
+                .unwrap();
+        assert_ne!(bpe_stream.identity(), char_stream.identity());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn tokenize_to_bin_writes_meta_sidecar_and_is_atomic_on_oov_failure() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_bin_atomic_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let src_ok = temp_dir.join("ok.txt");
+        let bin_path = temp_dir.join("dataset.bin");
+        let tok = crate::training::tokenizer::CharTokenizer::from_chars(&['a', 'b', 'c', '\n']);
+        std::fs::write(&src_ok, "ab\nbc\n").unwrap();
+
+        let stats = DatasetManager::tokenize_to_bin(&src_ok, &bin_path, &tok, |_, _| {}).unwrap();
+        let meta = BinaryDatasetMeta::load_for(&bin_path)
+            .unwrap()
+            .expect("sidecar metadata should exist");
+        assert_eq!(meta.vocab_size, tok.vocab_size());
+        assert_eq!(meta.tokenizer_id, tok.identity());
+        assert_eq!(meta.tokenizer_kind, tok.kind());
+        assert_eq!(meta.token_count, stats.total_tokens as u64);
+
+        let orig_bytes = std::fs::read(&bin_path).unwrap();
+
+        // Attempt overwrite with an out-of-vocabulary character '!' on the second line:
+        // must fail via encode_checked and preserve the existing intact bin file.
+        let src_bad = temp_dir.join("bad.txt");
+        std::fs::write(&src_bad, "ab\nc!\n").unwrap();
+        let err = DatasetManager::tokenize_to_bin(&src_bad, &bin_path, &tok, |_, _| {})
+            .expect_err("OOV character must abort tokenize_to_bin");
+        assert!(err.to_string().contains("'!'"));
+        assert_eq!(std::fs::read(&bin_path).unwrap(), orig_bytes);
+
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&temp_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "unexpected temporary files left behind: {leftover_tmps:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn tokenize_to_bin_jsonl_skips_unextractable_adds_boundaries_and_fails_on_all_empty() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_jsonl_strict_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let tok = crate::training::tokenizer::ByteTokenizer;
+        let jsonl_path = temp_dir.join("mixed.jsonl");
+        let bin_path = temp_dir.join("mixed.bin");
+        std::fs::write(
+            &jsonl_path,
+            "{\"text\":\"alpha\"}\n{\"id\":\"meta-only\",\"rejected\":\"bad\"}\n{\"text\":\"beta\"}\n",
+        )
+        .unwrap();
+
+        let stats =
+            DatasetManager::tokenize_to_bin(&jsonl_path, &bin_path, &tok, |_, _| {}).unwrap();
+        assert_eq!(stats.skipped_lines, 1);
+
+        let raw = std::fs::read(&bin_path).unwrap();
+        assert_eq!(raw.len() % 2, 0);
+        let ids: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .collect();
+        let expected: Vec<u16> = b"alpha\n\nbeta\n\n".iter().map(|&b| u16::from(b)).collect();
+        assert_eq!(ids, expected);
+
+        // File whose lines have no extractable text must fail instead of falling back to raw JSON
+        let empty_jsonl = temp_dir.join("unextractable.jsonl");
+        let empty_bin = temp_dir.join("unextractable.bin");
+        std::fs::write(&empty_jsonl, "{\"id\":\"only\"}\n{\"rejected\":\"bad\"}\n").unwrap();
+        let err = DatasetManager::tokenize_to_bin(&empty_jsonl, &empty_bin, &tok, |_, _| {})
+            .expect_err("all-unextractable jsonl should fail");
+        assert!(err.to_string().contains("zero tokens"));
+        assert!(!empty_bin.exists());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn split_corpus_rounds_validation_ratio_deduplicates_and_keeps_paragraphs_intact() {
+        use sha2::{Digest, Sha256};
+        use std::collections::HashSet;
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_split_round_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        // Find a multi-line paragraph whose SHA-256 prefix u32 % 100 == 9.
+        // Under truncating `(1.0 - 0.90) * 100.0` (= 9.999999999999998 -> 9),
+        // bucket 9 was misclassified into training instead of 10% validation.
+        let mut bucket9_para = None;
+        for i in 0..2000usize {
+            let candidate = format!("Paragraph {i} alpha\nParagraph {i} beta");
+            let digest = Sha256::digest(candidate.as_bytes());
+            let bucket = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 100;
+            if bucket == 9 {
+                bucket9_para = Some(candidate);
+                break;
+            }
+        }
+        let bucket9_para = bucket9_para.expect("should locate a bucket-9 paragraph");
+
+        let mut train_para = None;
+        for i in 0..2000usize {
+            let candidate = format!("TrainPara {i} line1\nTrainPara {i} line2");
+            let digest = Sha256::digest(candidate.as_bytes());
+            let bucket = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 100;
+            if bucket >= 50 {
+                train_para = Some(candidate);
+                break;
+            }
+        }
+        let train_para = train_para.expect("should locate a train-bucket paragraph");
+
+        let corpus = format!("{bucket9_para}\n\n{bucket9_para}\n\n{train_para}\n");
+        let src = temp_dir.join("corpus.txt");
+        let train_out = temp_dir.join("train.txt");
+        let val_out = temp_dir.join("val.txt");
+        std::fs::write(&src, &corpus).unwrap();
+
+        let stats = DatasetManager::split_corpus(&src, &train_out, &val_out, 0.90).unwrap();
+        assert_eq!(stats.train_records, 1);
+        assert_eq!(stats.val_records, 1);
+
+        let train_text = std::fs::read_to_string(&train_out).unwrap();
+        let val_text = std::fs::read_to_string(&val_out).unwrap();
+        assert!(val_text.contains(&bucket9_para));
+        assert!(train_text.contains(&train_para));
+
+        let train_lines: HashSet<&str> = train_text.lines().filter(|l| !l.is_empty()).collect();
+        let val_lines: HashSet<&str> = val_text.lines().filter(|l| !l.is_empty()).collect();
+        assert!(train_lines.is_disjoint(&val_lines));
+
+        let para_out_dir = temp_dir.join("para_dir");
+        let para_stats =
+            DatasetManager::split_corpus_paragraphs(&src, &para_out_dir, 0.10).unwrap();
+        assert_eq!(para_stats.unique_paragraphs, 2);
+        assert_eq!(para_stats.duplicate_paragraphs, 1);
+        assert_eq!(para_stats.val_paragraphs, 1);
+        assert_eq!(para_stats.train_paragraphs, 1);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn file_identity_and_stream_open_propagate_io_errors_and_avoid_collision() {
+        let missing_a =
+            std::env::temp_dir().join(format!("missing_a_{}.txt", uuid::Uuid::new_v4()));
+        let missing_b =
+            std::env::temp_dir().join(format!("missing_b_{}.bin", uuid::Uuid::new_v4()));
+
+        assert!(matches!(
+            try_file_identity(&missing_a),
+            Err(DatasetError::Io { .. })
+        ));
+        let id_a = file_identity(&missing_a);
+        let id_b = file_identity(&missing_b);
+        assert!(id_a.starts_with("unreadable:"));
+        assert_ne!(id_a, id_b);
+
+        assert!(matches!(
+            FileTokenStream::open(&missing_a, 256),
+            Err(DatasetError::Io { .. })
+        ));
+        assert!(matches!(
+            BinaryTokenStream::open(&missing_b, 256),
+            Err(DatasetError::Io { .. })
+        ));
     }
 }

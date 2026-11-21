@@ -62,12 +62,16 @@ pub fn row_parallel_matmul(
     // deterministic while preserving the exact distributed math.
     for (start, end) in ranges {
         for row in 0..m {
-            for col in 0..n {
-                let mut partial = 0.0f32;
-                for inner in start..end {
-                    partial += input[row * k + inner] * weight[inner * n + col];
+            let out_row = &mut output[row * n..(row + 1) * n];
+            for inner in start..end {
+                let a = input[row * k + inner];
+                if a == 0.0 {
+                    continue;
                 }
-                output[row * n + col] += partial;
+                let w_row = &weight[inner * n..(inner + 1) * n];
+                for (o, &w) in out_row.iter_mut().zip(w_row) {
+                    *o += a * w;
+                }
             }
         }
     }

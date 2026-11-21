@@ -1,4 +1,4 @@
-use crate::compute::{WgpuComputeError, WgpuEngine};
+use crate::compute::{GpuModelSession, WgpuComputeError, WgpuEngine};
 use crate::training::kv_cache::ModelKvCache;
 use crate::training::model::TransformerLm;
 use crate::training::tokenizer::Tokenizer;
@@ -47,7 +47,7 @@ impl<'a> TextGenerator<'a> {
     }
 
     /// Generates next tokens given an initial input prompt string using a specified Tokenizer implementation.
-    pub fn generate_with_tokenizer<T: Tokenizer>(
+    pub fn generate_with_tokenizer<T: Tokenizer + ?Sized>(
         &self,
         prompt: &str,
         tokenizer: &T,
@@ -112,7 +112,7 @@ impl<'a> TextGenerator<'a> {
     }
 
     /// Generates next tokens using an active KV-cache on the CPU.
-    pub fn generate_with_tokenizer_kv<T: Tokenizer>(
+    pub fn generate_with_tokenizer_kv<T: Tokenizer + ?Sized>(
         &self,
         prompt: &str,
         tokenizer: &T,
@@ -127,7 +127,7 @@ impl<'a> TextGenerator<'a> {
     /// token. The callback is deliberately synchronous so callers can stream
     /// decoded chunks without introducing a runtime dependency into the core
     /// generator.
-    pub fn generate_with_tokenizer_kv_streaming<T: Tokenizer, F: FnMut(u32)>(
+    pub fn generate_with_tokenizer_kv_streaming<T: Tokenizer + ?Sized, F: FnMut(u32)>(
         &self,
         prompt: &str,
         tokenizer: &T,
@@ -140,7 +140,7 @@ impl<'a> TextGenerator<'a> {
     }
 
     /// Generates next tokens using hardware GPU acceleration (WgpuEngine) and an active KV-cache.
-    pub async fn generate_with_tokenizer_kv_gpu<T: Tokenizer>(
+    pub async fn generate_with_tokenizer_kv_gpu<T: Tokenizer + ?Sized>(
         &self,
         prompt: &str,
         tokenizer: &T,
@@ -155,7 +155,7 @@ impl<'a> TextGenerator<'a> {
     }
 
     /// GPU KV-cache generation with a callback after each sampled token.
-    pub async fn generate_with_tokenizer_kv_gpu_streaming<T: Tokenizer, F: FnMut(u32)>(
+    pub async fn generate_with_tokenizer_kv_gpu_streaming<T: Tokenizer + ?Sized, F: FnMut(u32)>(
         &self,
         prompt: &str,
         tokenizer: &T,
@@ -187,6 +187,7 @@ impl<'a> TextGenerator<'a> {
         if tokens.is_empty() {
             tokens.push(0);
         }
+        let prefill_len = tokens.len();
 
         let mut cache = ModelKvCache::new(
             self.model.config.num_layers,
@@ -206,8 +207,10 @@ impl<'a> TextGenerator<'a> {
             tokens.push(next_tok);
             on_token(next_tok);
 
-            let pos = prompt_tokens.len() + step;
-            last_logits = self.model.forward_one_token(next_tok, pos, &mut cache);
+            if step + 1 < config.max_new_tokens {
+                let pos = prefill_len + step;
+                last_logits = self.model.forward_one_token(next_tok, pos, &mut cache);
+            }
         }
 
         tokens
@@ -224,6 +227,34 @@ impl<'a> TextGenerator<'a> {
             .await
     }
 
+    /// GPU KV-cache generation primitive using a persistent `GpuModelSession`
+    /// (batched prefill in 1 submission + single-encoder decode per token).
+    pub async fn generate_tokens_session_streaming<F: FnMut(u32)>(
+        &self,
+        prompt_tokens: &[u32],
+        config: &GenerationConfig,
+        session: &mut GpuModelSession,
+        mut on_token: F,
+    ) -> Result<Vec<u32>, WgpuComputeError> {
+        let mut tokens = prompt_tokens.to_vec();
+        if tokens.is_empty() {
+            tokens.push(0);
+        }
+
+        let mut last_logits = session.prefill(&tokens).await?;
+        for step in 0..config.max_new_tokens {
+            let next_tok = Self::sample_next_token(&last_logits, config);
+            tokens.push(next_tok);
+            on_token(next_tok);
+
+            if step + 1 < config.max_new_tokens {
+                last_logits = session.decode_token(next_tok).await?;
+            }
+        }
+
+        Ok(tokens)
+    }
+
     /// GPU KV-cache generation primitive with a callback for each sampled token.
     pub async fn generate_tokens_kv_gpu_streaming<F: FnMut(u32)>(
         &self,
@@ -232,10 +263,33 @@ impl<'a> TextGenerator<'a> {
         gpu: &WgpuEngine,
         mut on_token: F,
     ) -> Result<Vec<u32>, WgpuComputeError> {
+        let head_dim = self.model.config.d_model / self.model.config.num_heads.max(1);
+        if !gpu.compare_kernels && head_dim <= 256 && head_dim.is_multiple_of(2) {
+            match GpuModelSession::from_engine(gpu, self.model, gpu.gemm_tile) {
+                Ok(mut session) => {
+                    return self
+                        .generate_tokens_session_streaming(
+                            prompt_tokens,
+                            config,
+                            &mut session,
+                            on_token,
+                        )
+                        .await;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Persistent GpuModelSession initialization failed; falling back to per-token GPU KV-cache path"
+                    );
+                }
+            }
+        }
+
         let mut tokens = prompt_tokens.to_vec();
         if tokens.is_empty() {
             tokens.push(0);
         }
+        let prefill_len = tokens.len();
 
         let mut cache = ModelKvCache::new(
             self.model.config.num_layers,
@@ -258,11 +312,13 @@ impl<'a> TextGenerator<'a> {
             tokens.push(next_tok);
             on_token(next_tok);
 
-            let pos = prompt_tokens.len() + step;
-            last_logits = self
-                .model
-                .forward_one_token_gpu(next_tok, pos, &mut cache, gpu)
-                .await?;
+            if step + 1 < config.max_new_tokens {
+                let pos = prefill_len + step;
+                last_logits = self
+                    .model
+                    .forward_one_token_gpu(next_tok, pos, &mut cache, gpu)
+                    .await?;
+            }
         }
 
         Ok(tokens)
@@ -490,10 +546,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_kv_cache_gpu_generation_if_available() {
+    #[ignore = "requires a hardware WGPU adapter; run explicitly on Metal/Vulkan CI"]
+    async fn test_kv_cache_gpu_generation_matches_cpu() {
         let mut model_cfg = TransformerConfig::micro_config();
         model_cfg.vocab_size = 256;
-        let model = TransformerLm::new(model_cfg);
+        let model = TransformerLm::new_seeded(model_cfg, 17);
 
         let generator = TextGenerator::new(&model);
         let gen_cfg = GenerationConfig {
@@ -502,14 +559,32 @@ mod tests {
             ..Default::default()
         };
 
-        if let Ok(mut gpu) = WgpuEngine::new().await {
-            gpu.custom_kernels = true;
-            gpu.compare_kernels = true;
-            let gpu_tokens = generator
-                .generate_tokens_kv_gpu(&[65, 66], &gen_cfg, &gpu)
-                .await;
-            assert!(gpu_tokens.is_ok());
-            assert_eq!(gpu_tokens.unwrap().len(), 2 + 10);
-        }
+        let mut gpu = WgpuEngine::new()
+            .await
+            .expect("hardware WGPU adapter required");
+        gpu.compare_kernels = true;
+        let cpu_tokens = generator.generate_tokens_kv(&[65, 66], &gen_cfg);
+        let gpu_tokens = generator
+            .generate_tokens_kv_gpu(&[65, 66], &gen_cfg, &gpu)
+            .await
+            .expect("GPU KV-cache generation failed");
+        assert_eq!(gpu_tokens, cpu_tokens);
+    }
+
+    #[test]
+    fn test_empty_prompt_kv_matches_full_recomputation_without_duplicate_pos_zero() {
+        let mut model_cfg = TransformerConfig::micro_config();
+        model_cfg.vocab_size = 64;
+        let model = TransformerLm::new_seeded(model_cfg, 11);
+        let generator = TextGenerator::new(&model);
+        let gen_cfg = GenerationConfig {
+            max_new_tokens: 4,
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let full = generator.generate_tokens(&[], &gen_cfg);
+        let kv = generator.generate_tokens_kv(&[], &gen_cfg);
+        assert_eq!(kv, full);
+        assert_eq!(kv.len(), 5);
     }
 }

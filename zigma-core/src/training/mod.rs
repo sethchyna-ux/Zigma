@@ -1,5 +1,6 @@
 pub mod autodiff;
 pub mod checkpoint;
+pub mod corpus_bpe;
 pub mod dataset;
 pub mod distributed;
 pub mod generator;
@@ -9,17 +10,21 @@ pub mod run_registry;
 pub mod tokenizer;
 pub mod trainer;
 
-pub use checkpoint::{CheckpointManager, TrainingCheckpoint};
+pub use checkpoint::{
+    BorrowedCheckpoint, CheckpointManager, CheckpointMetadata, TrainingCheckpoint,
+};
+pub use corpus_bpe::{CorpusBpeTokenizer, TokenizeReport, MAX_BINARY_VOCAB};
 pub use dataset::{
-    file_identity, BinValidationStats, BinaryTokenStream, DatasetFormat, DatasetManager,
-    DatasetMetadata, ExtractStats, FileTokenStream, ParagraphSplitStats, SplitStats,
-    SyntheticTokenDataset, TokenStream, TokenizeStats,
+    file_identity, try_file_identity, BinValidationStats, BinaryDatasetMeta, BinaryTokenStream,
+    DatasetError, DatasetFormat, DatasetManager, DatasetMetadata, ExtractStats, FileTokenStream,
+    ParagraphSplitStats, SplitStats, SyntheticTokenDataset, TokenStream, TokenizeStats,
+    TokenizedTextStream,
 };
 pub use distributed::{
-    pack_f32_to_bf16_bytes, unpack_bf16_bytes_to_f32, DistributedCoordinatorClient,
-    DistributedError, DistributedStageWorker, DistributedTrainingServiceServer,
-    DistributedTrainingSpec, DistributedTrainingWorkerService, NodeHardwareProfile,
-    TrainingNodeRole,
+    configured_grpc_max_message_bytes, pack_f32_to_bf16_bytes, unpack_bf16_bytes_to_f32,
+    DistributedCoordinatorClient, DistributedError, DistributedStageWorker,
+    DistributedTrainingServiceServer, DistributedTrainingSpec, DistributedTrainingWorkerService,
+    NodeHardwareProfile, TrainingNodeRole, DEFAULT_GRPC_MAX_MESSAGE_BYTES, MAX_GRPC_MESSAGE_BYTES,
 };
 pub use generator::{GenerationConfig, TextGenerator};
 pub use kv_cache::{LayerKvCache, ModelKvCache};
@@ -29,6 +34,11 @@ pub use run_registry::{
     TelemetryRecord,
 };
 pub use tokenizer::{
-    load_auto_tokenizer, BpeTokenizer, ByteTokenizer, CharTokenizer, HfTokenizer, Tokenizer,
+    load_auto_tokenizer, resolve_converter_tokenizer, resolve_inference_tokenizer,
+    resolve_training_tokenizer, BpeTokenizer, ByteTokenizer, CharTokenizer, HfTokenizer,
+    InferenceTokenizerSpec, Tokenizer,
 };
-pub use trainer::{TrainExitStatus, Trainer, TrainerConfig, TrainingTelemetry};
+pub use trainer::{
+    ConfigOverrideRecord, FailureKind, ResumeOverridePolicy, ResumeReport, TrainExitStatus,
+    Trainer, TrainerConfig, TrainingTelemetry,
+};

@@ -6,12 +6,7 @@ pub fn draw_compact_drawer(ui: &mut egui::Ui, state: &mut UiState, bridge: &Brid
     draw_terminal_surface(ui, state, bridge, true);
 }
 
-fn draw_terminal_surface(
-    ui: &mut egui::Ui,
-    state: &mut UiState,
-    bridge: &Bridge,
-    compact: bool,
-) {
+fn draw_terminal_surface(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge, compact: bool) {
     // --- TOP TOOLBAR ---
     ui.horizontal_wrapped(|ui| {
         // Status indicator
@@ -19,7 +14,10 @@ fn draw_terminal_surface(
             ui.colored_label(Color32::from_rgb(255, 170, 0), "● RUNNING");
             ui.spinner();
             if ui
-                .button(RichText::new("⏹ Stop / SIGINT (Ctrl+C)").color(Color32::from_rgb(255, 100, 100)))
+                .button(
+                    RichText::new("⏹ Stop / SIGINT (Ctrl+C)")
+                        .color(Color32::from_rgb(255, 100, 100)),
+                )
                 .clicked()
             {
                 bridge.send(BridgeCommand::InterruptTerminalProcess);
@@ -31,17 +29,27 @@ fn draw_terminal_surface(
         ui.separator();
         ui.label(RichText::new("CWD:").strong());
         let cwd_str = state.terminal_cwd.display().to_string();
-        ui.monospace(if cwd_str.len() > 36 && compact {
-            format!("…{}", &cwd_str[cwd_str.len().saturating_sub(34)..])
+        let cwd_chars = cwd_str.chars().count();
+        ui.monospace(if cwd_chars > 36 && compact {
+            let suffix: String = cwd_str.chars().skip(cwd_chars.saturating_sub(34)).collect();
+            format!("…{suffix}")
         } else {
             cwd_str.clone()
         });
 
-        if ui.small_button("📋 Copy").clicked() {
+        if ui
+            .small_button("📋 Copy")
+            .on_hover_text("Copy current working directory path")
+            .clicked()
+        {
             ui.ctx().copy_text(cwd_str);
         }
 
-        if ui.small_button("📂 Browse…").clicked() {
+        if ui
+            .small_button("📂 Browse…")
+            .on_hover_text("Change terminal working directory")
+            .clicked()
+        {
             if let Some(folder) = rfd::FileDialog::new()
                 .set_title("Choose Terminal Working Directory")
                 .pick_folder()
@@ -55,41 +63,71 @@ fn draw_terminal_surface(
         }
 
         ui.separator();
-        if ui.button("⌫ Clear").clicked() {
+        if ui
+            .button("⌫ Clear")
+            .on_hover_text("Clear terminal scrollback buffer")
+            .clicked()
+        {
             state.terminal_lines.clear();
         }
 
-        ui.checkbox(&mut state.terminal_auto_scroll, "Auto-scroll");
+        ui.checkbox(&mut state.terminal_auto_scroll, "Auto-scroll")
+            .on_hover_text("Automatically scroll to the newest output line");
 
         // Preset command chips
         ui.separator();
         ui.label(RichText::new("Presets:").weak().size(11.0));
 
-        if ui.small_button("⚡ WGSL Probe").clicked() {
+        if ui
+            .small_button("⚡ WGSL Probe")
+            .on_hover_text(
+                "Run zigma-cli --cubecl-probe --dump-wgsl to verify custom WGSL compute kernels",
+            )
+            .clicked()
+        {
             execute_command(
                 "./target/release/zigma-cli --cubecl-probe --dump-wgsl".into(),
                 state,
                 bridge,
             );
         }
-        if ui.small_button("🗄 Scan Datasets").clicked() {
+        if ui
+            .small_button("🗄 Scan Datasets")
+            .on_hover_text("Run zigma-cli --scan-datasets data/ from the shell")
+            .clicked()
+        {
             execute_command(
                 "./target/release/zigma-cli --scan-datasets data/".into(),
                 state,
                 bridge,
             );
         }
-        if ui.small_button("🖥 Remote Worker").clicked() {
+        if ui
+            .small_button("🖥 Remote Worker")
+            .on_hover_text(
+                "Check remote GPU status (nvidia-smi) via ZIGMA_WORKER_SSH or configured SSH host",
+            )
+            .clicked()
+        {
+            let target = std::env::var("ZIGMA_WORKER_SSH").unwrap_or_else(|_| "worker".into());
             execute_command(
-                "ssh -o BatchMode=yes chyna@10.77.0.2 'nvidia-smi'".into(),
+                format!("ssh -o BatchMode=yes {target} 'nvidia-smi'"),
                 state,
                 bridge,
             );
         }
-        if ui.small_button("🔬 Core Tests").clicked() {
+        if ui
+            .small_button("🔬 Core Tests")
+            .on_hover_text("Run cargo test -p zigma-core")
+            .clicked()
+        {
             execute_command("cargo test -p zigma-core".into(), state, bridge);
         }
-        if ui.small_button("🌿 Git Status").clicked() {
+        if ui
+            .small_button("🌿 Git Status")
+            .on_hover_text("Run git status -s in the workspace")
+            .clicked()
+        {
             execute_command("git status -s".into(), state, bridge);
         }
     });
@@ -108,7 +146,11 @@ fn draw_terminal_surface(
             let max_height = if compact { 180.0 } else { f32::INFINITY };
 
             let scroll = ScrollArea::vertical()
-                .id_salt(if compact { "terminal_compact_scroll" } else { "terminal_full_scroll" })
+                .id_salt(if compact {
+                    "terminal_compact_scroll"
+                } else {
+                    "terminal_full_scroll"
+                })
                 .auto_shrink([false, false])
                 .max_height(max_height)
                 .stick_to_bottom(state.terminal_auto_scroll);
@@ -131,7 +173,11 @@ fn draw_terminal_surface(
 
     // --- INTERACTIVE COMMAND INPUT ROW ---
     ui.horizontal(|ui| {
-        let prompt_symbol = if state.terminal_is_running { "… " } else { "❯ " };
+        let prompt_symbol = if state.terminal_is_running {
+            "… "
+        } else {
+            "❯ "
+        };
         ui.label(
             RichText::new(prompt_symbol)
                 .strong()

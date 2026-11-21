@@ -42,7 +42,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 "row".into(),
                                 "Tensor / row",
                             );
-                        });
+                        })
+                        .response
+                        .on_hover_text("Partition model across coordinator and worker by transformer layers or tensor rows");
                     ui.end_row();
 
                     if state.planner_split_mode == "layer" {
@@ -69,7 +71,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         ui.label("Partition");
                         ui.label(
                             RichText::new(format!(
-                                "Coord L0..L{} ({}) ⇄ Worker L{}..L{} ({})",
+                                "Coord L0..L{} ({}) <-> Worker L{}..L{} ({})",
                                 split_val.saturating_sub(1),
                                 split_val,
                                 split_val,
@@ -136,7 +138,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("2. Cluster VRAM & Interconnect").strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("⟳ Pull from probed hardware").clicked() {
+                    if ui
+                        .small_button("⟳ Pull from probed hardware")
+                        .on_hover_text("Populate coordinator VRAM and adapter info from the latest hardware probe")
+                        .clicked()
+                    {
                         pull_from_probed_hardware(state);
                     }
                 });

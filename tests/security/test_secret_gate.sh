@@ -1,98 +1,81 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Test Suite: Day-Zero Automated Secret Scanning Gate Verification
-# Proves that scripts/security/scan-secrets.sh blocks on secret detection
+# Exercises scripts/security/scan-secrets.sh in an isolated temp git repo.
 # ==============================================================================
 
 set -euo pipefail
 
-REPO_ROOT="$(git rev-parse --show-toplevel)"
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd))"
 SCANNER="${REPO_ROOT}/scripts/security/scan-secrets.sh"
 TEMP_TEST_DIR=$(mktemp -d)
 trap 'rm -rf "$TEMP_TEST_DIR"' EXIT
 
-echo "[Test] Verifying automated secret scanning hook failure on token detection..."
+ISOLATED_REPO="${TEMP_TEST_DIR}/repo"
+mkdir -p "$ISOLATED_REPO"
+git -C "$ISOLATED_REPO" init -q
+git -C "$ISOLATED_REPO" config user.email "security-test@zigma.local"
+git -C "$ISOLATED_REPO" config user.name "Zigma Security Gate Test"
 
-# 1. Test clean file pass
-CLEAN_FILE="${TEMP_TEST_DIR}/clean.rs"
+echo "[Test] Verifying automated secret scanning gate inside isolated repo..."
+
+# 1. Clean staged file must pass --staged and --all
+CLEAN_FILE="${ISOLATED_REPO}/clean.rs"
 echo "pub fn calculate_tokens(input: &str) -> usize { input.len() }" > "$CLEAN_FILE"
-
-# 2. Test AWS key detection (dynamic assembly to avoid static scanner false positives)
-AWS_FILE="${TEMP_TEST_DIR}/leak_aws.rs"
-printf 'const AWS_KEY: &str = "%s%s";\n' "AKIA" "1234567890ABCDEF" > "$AWS_FILE"
-
-# 3. Test GitHub token detection
-GH_FILE="${TEMP_TEST_DIR}/leak_github.rs"
-printf 'let token = "%s%s";\n' "ghp_" "1234567890abcdefghijklmnopqrstuvwxyz" > "$GH_FILE"
-
-# 4. Test OpenAI key detection
-OPENAI_FILE="${TEMP_TEST_DIR}/leak_openai.rs"
-printf 'let api_key = "%s%s";\n' "sk-" "1234567890abcdefghijklmnopqrstuvwxyz1234" > "$OPENAI_FILE"
-
-# 5. Test Anthropic key detection
-ANTHROPIC_FILE="${TEMP_TEST_DIR}/leak_anthropic.rs"
-printf 'let key = "%s%s";\n' "sk-ant-" "api03-123456789012345678901234567890123456" > "$ANTHROPIC_FILE"
-
-# 6. Test Private Key detection
-KEY_FILE="${TEMP_TEST_DIR}/id_rsa"
-printf '%s%s\n' "-----BEGIN RSA" " PRIVATE KEY-----" > "$KEY_FILE"
-
-# Verify repository is clean under scanner --all
-echo "[Test] Scanning clean repository with scan-secrets.sh --all..."
-if ! bash "$SCANNER" --all > /dev/null; then
-    echo "[Test ERROR] Repository failed clean secret scan!"
+git -C "$ISOLATED_REPO" add clean.rs
+if ! (cd "$ISOLATED_REPO" && bash "$SCANNER" --staged >/dev/null); then
+    echo "[Test ERROR] Clean staged file unexpectedly blocked!"
     exit 1
 fi
-echo "[Test PASS] Clean repository scan verified."
+if ! (cd "$ISOLATED_REPO" && bash "$SCANNER" --all >/dev/null); then
+    echo "[Test ERROR] Clean repository failed scan-secrets.sh --all!"
+    exit 1
+fi
+echo "[Test PASS] Clean staged & --all scans verified."
 
-# Verify pattern matching in scanner for all secret classes
-echo "[Test] Verifying pattern detection against simulated secret fixtures..."
-for pattern in \
-    '(AKIA|ASIA)[0-9A-Z]{16}' \
-    'ghp_[A-Za-z0-9]{36}' \
-    'sk-[A-Za-z0-9_-]{20,64}' \
-    'sk-ant-[A-Za-z0-9_-]{20,80}' \
-    '-----BEGIN (?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED)? ?PRIVATE KEY-----'; do
-    if grep -E -q -e "$pattern" "$AWS_FILE" "$GH_FILE" "$OPENAI_FILE" "$ANTHROPIC_FILE" "$KEY_FILE"; then
-        echo "[Test PASS] Pattern '${pattern}' successfully detected credential."
-    else
-        echo "[Test ERROR] Pattern '${pattern}' failed to detect credential!"
+assert_staged_blocked() {
+    local rel_path="$1"
+    local label="$2"
+    git -C "$ISOLATED_REPO" add -f "$rel_path"
+    if (cd "$ISOLATED_REPO" && bash "$SCANNER" --staged >/dev/null 2>&1); then
+        echo "[Test ERROR] scan-secrets.sh --staged failed to block ${label}!"
         exit 1
     fi
-done
+    echo "[Test PASS] scan-secrets.sh --staged blocked ${label}."
+    git -C "$ISOLATED_REPO" reset -q HEAD -- "$rel_path"
+    rm -f "${ISOLATED_REPO}/${rel_path}"
+}
 
-# 7. Test simulated staged secret commit blocking
-echo "[Test] Simulating staged secret commit to verify pre-commit blocking gate..."
-STAGED_LEAK_FILE="${REPO_ROOT}/.test_leak_staged_sim.txt"
-printf '%s%s\n' "AKIA" "9999999999TESTKEY" > "$STAGED_LEAK_FILE"
-git add "$STAGED_LEAK_FILE"
+# 2. AWS Access Key
+printf 'const AWS_KEY: &str = "%s%s";\n' "AKIA" "1234567890ABCDEF" > "${ISOLATED_REPO}/leak_aws.rs"
+assert_staged_blocked "leak_aws.rs" "AWS access key"
 
-if bash "$SCANNER" --staged > /dev/null 2>&1; then
-    git reset HEAD "$STAGED_LEAK_FILE" > /dev/null 2>&1
-    rm -f "$STAGED_LEAK_FILE"
-    echo "[Test ERROR] scan-secrets.sh --staged failed to block staged credential!"
-    exit 1
-else
-    echo "[Test PASS] scan-secrets.sh --staged successfully blocked staged credential."
-fi
-git reset HEAD "$STAGED_LEAK_FILE" > /dev/null 2>&1
-rm -f "$STAGED_LEAK_FILE"
+# 3. GitHub token
+printf 'let token = "%s%s";\n' "ghp_" "1234567890abcdefghijklmnopqrstuvwxyz" > "${ISOLATED_REPO}/leak_github.rs"
+assert_staged_blocked "leak_github.rs" "GitHub token"
 
-# 8. Test simulated forbidden file commit blocking (.env)
-echo "[Test] Simulating staged forbidden file (.env) to verify pre-commit blocking gate..."
-STAGED_ENV_FILE="${REPO_ROOT}/.env"
-echo "SECRET_VAR=value" > "$STAGED_ENV_FILE"
-git add -f "$STAGED_ENV_FILE"
+# 4. OpenAI key
+printf 'let api_key = "%s%s";\n' "sk-" "1234567890abcdefghijklmnopqrstuvwxyz1234" > "${ISOLATED_REPO}/leak_openai.rs"
+assert_staged_blocked "leak_openai.rs" "OpenAI key"
 
-if bash "$SCANNER" --staged > /dev/null 2>&1; then
-    git reset HEAD "$STAGED_ENV_FILE" > /dev/null 2>&1
-    rm -f "$STAGED_ENV_FILE"
-    echo "[Test ERROR] scan-secrets.sh --staged failed to block forbidden .env file!"
-    exit 1
-else
-    echo "[Test PASS] scan-secrets.sh --staged successfully blocked forbidden .env file."
-fi
-git reset HEAD "$STAGED_ENV_FILE" > /dev/null 2>&1
-rm -f "$STAGED_ENV_FILE"
+# 5. Anthropic key
+printf 'let key = "%s%s";\n' "sk-ant-" "api03-123456789012345678901234567890123456" > "${ISOLATED_REPO}/leak_anthropic.rs"
+assert_staged_blocked "leak_anthropic.rs" "Anthropic key"
+
+# 6. PEM private key
+printf '%s%s\n' "-----BEGIN RSA" " PRIVATE KEY-----" > "${ISOLATED_REPO}/leak_key.txt"
+assert_staged_blocked "leak_key.txt" "PEM private key"
+
+# 7. DB URL containing 's' in username and password (catches POSIX ERE bracket bug)
+printf 'DATABASE_URL="%s%s"\n' "postgres://user:pass123" "@db.example.com/app" > "${ISOLATED_REPO}/leak_db.txt"
+assert_staged_blocked "leak_db.txt" "Database URL with 's' credentials"
+
+# 8. Case-insensitive generic credential assignment
+printf '%s="%s%s"\n' "API_KEY" "abcdEFGH12345678" "901234567890" > "${ISOLATED_REPO}/leak_ci.txt"
+assert_staged_blocked "leak_ci.txt" "Case-insensitive API_KEY assignment"
+
+# 9. Forbidden .env file in isolated repo (never touching workspace REPO_ROOT/.env)
+echo "SECRET_VAR=value" > "${ISOLATED_REPO}/.env"
+assert_staged_blocked ".env" "forbidden .env file"
 
 echo "[Test PASS] Day-Zero secret scanning gate verification successful: all gates fully operational."

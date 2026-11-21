@@ -19,6 +19,10 @@ pub struct ActiveRunManifest {
     pub status: String,
     pub max_steps: usize,
     pub current_step: usize,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+    #[serde(default)]
+    pub recovery_checkpoint: Option<String>,
 }
 
 /// Structured per-step telemetry appended as JSON lines to `<pid>_<run_id>.metrics.jsonl`.
@@ -62,8 +66,30 @@ impl RunRegistryWriter {
         plan_path: Option<&Path>,
         max_steps: usize,
     ) -> io::Result<Self> {
-        Self::start_in(
+        let pid = std::process::id();
+        let started_at_unix_ms = unix_timestamp_ms();
+        let run_id = format!("run_{pid}_{started_at_unix_ms}");
+        Self::start_in_with_run_id(
             Self::default_run_dir(),
+            run_id,
+            argv,
+            checkpoint_dir,
+            plan_path,
+            max_steps,
+        )
+    }
+
+    /// Starts a new run registry entry using the default run directory and an explicit run ID.
+    pub fn start_with_run_id(
+        run_id: String,
+        argv: Vec<String>,
+        checkpoint_dir: &Path,
+        plan_path: Option<&Path>,
+        max_steps: usize,
+    ) -> io::Result<Self> {
+        Self::start_in_with_run_id(
+            Self::default_run_dir(),
+            run_id,
             argv,
             checkpoint_dir,
             plan_path,
@@ -79,13 +105,27 @@ impl RunRegistryWriter {
         plan_path: Option<&Path>,
         max_steps: usize,
     ) -> io::Result<Self> {
+        let pid = std::process::id();
+        let started_at_unix_ms = unix_timestamp_ms();
+        let run_id = format!("run_{pid}_{started_at_unix_ms}");
+        Self::start_in_with_run_id(run_dir, run_id, argv, checkpoint_dir, plan_path, max_steps)
+    }
+
+    /// Starts a new run registry entry in the specified directory with a caller-supplied run ID
+    /// so JSON manifests and SQLite ledgers share one canonical identifier.
+    pub fn start_in_with_run_id(
+        run_dir: impl AsRef<Path>,
+        run_id: String,
+        argv: Vec<String>,
+        checkpoint_dir: &Path,
+        plan_path: Option<&Path>,
+        max_steps: usize,
+    ) -> io::Result<Self> {
         let dir = run_dir.as_ref();
         fs::create_dir_all(dir)?;
 
         let pid = std::process::id();
         let started_at_unix_ms = unix_timestamp_ms();
-        let started_secs = started_at_unix_ms / 1000;
-        let run_id = format!("run_{started_secs}");
         let base_name = format!("{pid}_{run_id}");
 
         let manifest_path = dir.join(format!("{base_name}.json"));
@@ -109,6 +149,8 @@ impl RunRegistryWriter {
             status: "Running".to_string(),
             max_steps,
             current_step: 0,
+            failure_reason: None,
+            recovery_checkpoint: None,
         };
 
         write_manifest_atomic(&manifest_path, &manifest)?;
@@ -120,6 +162,10 @@ impl RunRegistryWriter {
             manifest,
             last_manifest_step: 0,
         })
+    }
+
+    pub fn run_id(&self) -> &str {
+        &self.manifest.run_id
     }
 
     /// Returns the path to the run manifest JSON file.
@@ -154,6 +200,23 @@ impl RunRegistryWriter {
         self.manifest.status = status.to_string();
         self.manifest.current_step = step;
         self.last_manifest_step = step;
+        write_manifest_atomic(&self.manifest_path, &self.manifest)
+    }
+
+    /// Marks the run as tripped by a runtime numerical guard, recording failure cause and
+    /// optional recovery checkpoint path atomically.
+    pub fn set_tripped(
+        &mut self,
+        step: usize,
+        reason: &str,
+        recovery_checkpoint: Option<&Path>,
+    ) -> io::Result<()> {
+        self.manifest.status = "Tripped".to_string();
+        self.manifest.current_step = step;
+        self.last_manifest_step = step;
+        self.manifest.failure_reason = Some(reason.to_string());
+        self.manifest.recovery_checkpoint =
+            recovery_checkpoint.map(|path| path.display().to_string());
         write_manifest_atomic(&self.manifest_path, &self.manifest)
     }
 }
@@ -346,6 +409,8 @@ mod tests {
             status: "Running".into(),
             max_steps: 100,
             current_step: 42,
+            failure_reason: None,
+            recovery_checkpoint: None,
         };
         super::write_manifest_atomic(&manifest_path, &manifest).expect("write manifest");
 
@@ -353,6 +418,45 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert!(!found[0].2);
         assert_eq!(found[0].1.status, "Stale");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_run_id_and_tripped_state_persist_through_discovery() {
+        let dir = temp_run_dir("tripped");
+        let ckpt_dir = dir.join("checkpoints");
+        let recovery = ckpt_dir.join("step_00000004/checkpoint.json");
+        let run_id = "run_unified_42_9999".to_string();
+        let mut writer = RunRegistryWriter::start_in_with_run_id(
+            &dir,
+            run_id.clone(),
+            vec!["zigma-cli".into(), "--train".into()],
+            &ckpt_dir,
+            None,
+            25,
+        )
+        .expect("start writer with explicit run id");
+        assert_eq!(writer.run_id(), run_id);
+
+        writer
+            .set_tripped(4, "non-finite gradient detected", Some(&recovery))
+            .expect("record tripped status");
+
+        let found = discover_runs(std::slice::from_ref(&dir));
+        assert_eq!(found.len(), 1);
+        let (_, manifest, _) = &found[0];
+        assert_eq!(manifest.run_id, run_id);
+        assert_eq!(manifest.status, "Tripped");
+        assert_eq!(manifest.current_step, 4);
+        assert_eq!(
+            manifest.failure_reason.as_deref(),
+            Some("non-finite gradient detected")
+        );
+        assert_eq!(
+            manifest.recovery_checkpoint.as_deref(),
+            Some(recovery.display().to_string().as_str())
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,6 +1,7 @@
 pub mod auto_fit;
 pub mod buffer_accounting;
 pub mod cubecl;
+pub mod gpu_session;
 pub mod interconnect;
 pub mod lora;
 pub mod paged_tensor;
@@ -9,7 +10,9 @@ pub mod runtime_offload;
 pub mod split_mode;
 pub mod tensor_parallel;
 pub mod wgpu_engine;
+pub mod zig_kernels;
 
+pub use gpu_session::GpuModelSession;
 pub use wgpu_engine::{GpuAdapterSummary, WgpuComputeError, WgpuEngine};
 
 pub use auto_fit::{

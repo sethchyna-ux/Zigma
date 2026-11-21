@@ -16,32 +16,59 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 .desired_width(280.0)
                 .hint_text("checkpoints/step_00100/checkpoint.json"),
         );
-        if ui.button("Choose…").clicked() {
+        if ui
+            .button("Choose…")
+            .on_hover_text("Pick a ZGS2 checkpoint.json, tensors.zbin, or Cora .safetensors model for inference")
+            .clicked()
+        {
             if let Some(path) = rfd::FileDialog::new()
-                .set_title("Choose inference checkpoint")
+                .set_title("Choose inference checkpoint or .safetensors LLM")
                 .pick_file()
             {
-                let path_str = path.display().to_string();
-                state.inference_checkpoint = path_str;
+                let resolved = if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zbin"))
+                {
+                    path.with_file_name("checkpoint.json")
+                } else {
+                    path.clone()
+                };
+                state.inference_checkpoint = resolved.display().to_string();
                 // Auto-detect tokenizer.json in checkpoint directory or parents
                 if state.inference_tokenizer_path.trim().is_empty() {
-                    if let Some(dir) = path.parent() {
-                        let c1 = dir.join("tokenizer.json");
-                        let c2 = dir.parent().map(|p| p.join("tokenizer.json"));
-                        let c3 = dir
-                            .parent()
-                            .and_then(|p| p.parent())
-                            .map(|p| p.join("tokenizer.json"));
-                        if c1.is_file() {
-                            state.inference_tokenizer_path = c1.display().to_string();
-                        } else if let Some(c) = c2.filter(|p| p.is_file()) {
-                            state.inference_tokenizer_path = c.display().to_string();
-                        } else if let Some(c) = c3.filter(|p| p.is_file()) {
-                            state.inference_tokenizer_path = c.display().to_string();
+                    if let Some(dir) = resolved.parent() {
+                        for cand in [
+                            dir.join("cora_qwen_tokenizer.json"),
+                            dir.join("tokenizer.json"),
+                            dir.parent()
+                                .map(|p| p.join("tokenizer.json"))
+                                .unwrap_or_default(),
+                        ] {
+                            if cand.is_file() {
+                                state.inference_tokenizer_path = cand.display().to_string();
+                                break;
+                            }
                         }
                     }
                 }
             }
+        }
+        if ui
+            .button("🟣 Load Cora Qwen 3B")
+            .on_hover_text("Load models/cora_qwen.safetensors (Qwen2.5-3B + Cora Unified LoRA on Apple Metal FP16)")
+            .clicked()
+        {
+            state.inference_checkpoint = "models/cora_qwen.safetensors".into();
+            state.inference_tokenizer_path = "models/cora_qwen_tokenizer.json".into();
+        }
+        if ui
+            .button("⚡ Load Cora 13M DPO")
+            .on_hover_text("Load models/cora_dpo_13m_modern.safetensors (NanoLLM Cora 13M DPO)")
+            .clicked()
+        {
+            state.inference_checkpoint = "models/cora_dpo_13m_modern.safetensors".into();
+            state.inference_tokenizer_path.clear();
         }
 
         ui.add_space(8.0);
@@ -51,7 +78,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 .desired_width(200.0)
                 .hint_text("optional tokenizer.json / auto"),
         );
-        if ui.button("Browse…").clicked() {
+        if ui
+            .button("Browse…")
+            .on_hover_text("Pick a tokenizer.json or vocab file (optional; auto-detected if omitted)")
+            .clicked()
+        {
             if let Some(path) = rfd::FileDialog::new()
                 .set_title("Choose tokenizer.json")
                 .pick_file()
@@ -64,15 +95,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         ui.label(RichText::new("Kernel Backend:").strong());
         egui::ComboBox::from_id_salt("inference-kernel-backend")
             .selected_text(match state.inference_kernel_backend.as_str() {
-                "standard" => "⚙ Burn WGPU Standard",
-                _ => "⚡ Custom WGSL (Tiled + M=1 GEMV)",
+                "cpu" => "🖥 CPU Reference (KV-Cache)",
+                _ => "⚡ Zigma Custom WGSL (Unified GPU)",
             })
             .show_ui(ui, |ui| {
                 if ui
                     .selectable_value(
                         &mut state.inference_kernel_backend,
                         "custom".into(),
-                        "⚡ Custom WGSL (Tiled + M=1 GEMV Decode)",
+                        "⚡ Zigma Custom WGSL (Unified GPU)",
                     )
                     .clicked()
                 {
@@ -81,14 +112,16 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 if ui
                     .selectable_value(
                         &mut state.inference_kernel_backend,
-                        "standard".into(),
-                        "⚙ Burn WGPU Standard",
+                        "cpu".into(),
+                        "🖥 CPU Reference (KV-Cache)",
                     )
                     .clicked()
                 {
                     state.inference_custom = false;
                 }
-            });
+            })
+            .response
+            .on_hover_text("Run unified custom Naga-validated WGSL IR kernels on GPU or CPU reference KV-cache");
 
         let cb = ui.checkbox(
             &mut state.inference_compare_kernels,
@@ -125,20 +158,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 state.inference_kernel_tile, state.inference_kernel_tile
             ))
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut state.inference_kernel_tile, "16".into(), "16 x 16 (Default)");
+                ui.selectable_value(
+                    &mut state.inference_kernel_tile,
+                    "16".into(),
+                    "16 x 16 (Default)",
+                );
                 ui.selectable_value(&mut state.inference_kernel_tile, "32".into(), "32 x 32");
-            });
-
-        ui.separator();
-        ui.label("Attention tile");
-        egui::ComboBox::from_id_salt("inference-attention-tile")
-            .selected_text(format!(
-                "{}x{}",
-                state.inference_attention_tile, state.inference_attention_tile
-            ))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut state.inference_attention_tile, "16".into(), "16 x 16");
-                ui.selectable_value(&mut state.inference_attention_tile, "32".into(), "32 x 32");
             });
 
         ui.separator();
@@ -165,6 +190,20 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             0.01,
             Some(2),
             None,
+        );
+
+        ui.separator();
+        ui.checkbox(&mut state.inference_stop_on_double_newline, "Stop on")
+            .on_hover_text(
+                "Halt streaming generation immediately once the stop sequence is emitted",
+            );
+        ui.add(
+            TextEdit::singleline(&mut state.inference_stop_sequence)
+                .desired_width(68.0)
+                .hint_text(r"\n\n"),
+        )
+        .on_hover_text(
+            r"Custom stop sequence (supports \n, \r, \t escapes; default \n\n for captions)",
         );
     });
 
@@ -213,6 +252,20 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 state.inference_output.clear();
                 state.inference_token_heatmap.clear();
                 state.inference_running = true;
+                let stop_sequence = if state.inference_stop_on_double_newline {
+                    let raw = if state.inference_stop_sequence.is_empty() {
+                        r"\n\n"
+                    } else {
+                        state.inference_stop_sequence.as_str()
+                    };
+                    Some(
+                        raw.replace(r"\n", "\n")
+                            .replace(r"\r", "\r")
+                            .replace(r"\t", "\t"),
+                    )
+                } else {
+                    None
+                };
                 bridge.send(BridgeCommand::Generate(GenerationLaunch {
                     checkpoint: PathBuf::from(state.inference_checkpoint.trim()),
                     tokenizer_path: if !state.inference_tokenizer_path.trim().is_empty() {
@@ -224,19 +277,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     },
                     prompt: state.inference_prompt.clone(),
                     tokens,
-                    custom: state.inference_kernel_backend == "custom" || state.inference_custom,
+                    custom: state.inference_kernel_backend != "cpu",
                     compare_kernels: state.inference_compare_kernels,
                     kernel_tile: state.inference_kernel_tile.parse().unwrap_or(16),
-                    attention_tile: state
-                        .inference_attention_tile
-                        .parse()
-                        .ok()
-                        .filter(|tile| matches!(tile, 16 | 32))
-                        .unwrap_or(16),
                     temperature,
                     top_k,
                     top_p,
                     seed,
+                    stop_sequence,
                 }));
             }
         }
@@ -270,13 +318,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     .selected_text(if state.arena_mode == "checkpoint_a_vs_b" {
                         "Checkpoint A vs Checkpoint B"
                     } else {
-                        "WGSL Tile 16x16 vs 32x32 / Custom Kernel"
+                        "WGSL GEMM Tile 16x16 vs 32x32"
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
                             &mut state.arena_mode,
                             "tile_16_vs_32".into(),
-                            "WGSL Tile 16x16 vs 32x32 / Custom Kernel",
+                            "WGSL GEMM Tile 16x16 vs 32x32",
                         );
                         ui.selectable_value(
                             &mut state.arena_mode,
@@ -395,60 +443,69 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
     if state.inference_show_shader_viewer {
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            let shader_code = match state.inference_selected_shader.as_str() {
-                "gemv_decode_64" => {
-                    let ir = zigma_core::compute::cubecl::portable_kernels::gemv_ir();
-                    zigma_core::compute::cubecl::wgsl::compile(&ir)
-                        .map(|c| c.source().to_string())
-                        .unwrap_or_else(|e| format!("Compilation error: {e}"))
-                }
-                "gemm_tiled_16" => {
-                    let (src, _) = zigma_core::compute::cubecl::portable_kernels::build_tiled_gemm_wgsl(16);
-                    src
-                }
-                "gemm_tiled_32" => {
-                    let (src, _) = zigma_core::compute::cubecl::portable_kernels::build_tiled_gemm_wgsl(32);
-                    src
-                }
-                "reduction" => {
-                    let ir = zigma_core::compute::cubecl::portable_kernels::reduction_ir();
-                    zigma_core::compute::cubecl::wgsl::compile(&ir)
-                        .map(|c| c.source().to_string())
-                        .unwrap_or_else(|e| format!("Compilation error: {e}"))
-                }
-                _ => {
-                    let ir = zigma_core::compute::cubecl::portable_kernels::fma_ir();
-                    zigma_core::compute::cubecl::wgsl::compile(&ir)
-                        .map(|c| c.source().to_string())
-                        .unwrap_or_else(|e| format!("Compilation error: {e}"))
-                }
-            };
+            let shader_code = cached_shader_source(&state.inference_selected_shader);
 
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Shader Kernel:").strong());
                 egui::ComboBox::from_id_salt("inference-shader-select")
                     .selected_text(match state.inference_selected_shader.as_str() {
-                        "gemv_decode_64" => "gemv_decode_64 (M=1 Autoregressive Decode)",
-                        "gemm_tiled_16" => "gemm_tiled_16x16 (Shared Memory Tiled)",
-                        "gemm_tiled_32" => "gemm_tiled_32x32 (Shared Memory Tiled)",
+                        "gemv_transposed" => "gemv_transposed_64 (Coalesced M=1 Decode)",
+                        "gemv_decode_64" => "gemv_decode_64 (Row-Major M=1 Decode)",
+                        "gemm_tiled_16" => "gemm_tiled_16x16 (Transposed Shared Tile)",
+                        "gemm_tiled_32" => "gemm_tiled_32x32 (Transposed Shared Tile)",
+                        "rmsnorm" => "rmsnorm_64 (Parallel Tree Reduction)",
+                        "flash_attention_multihead" => "flash_attention_multihead (Online Softmax)",
+                        "rope_kv_append" => "rope_kv_append (Fused RoPE + GPU KV)",
+                        "swiglu" => "swiglu_inplace (SiLU * Up)",
+                        "embed_lookup" => "embed_lookup (Token Gather)",
                         "reduction" => "reduction_tree (Parallel Tree Sum)",
                         _ => "fma_scalar (Elementwise FMA)",
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
                             &mut state.inference_selected_shader,
+                            "gemv_transposed".into(),
+                            "gemv_transposed_64 (Coalesced M=1 Decode)",
+                        );
+                        ui.selectable_value(
+                            &mut state.inference_selected_shader,
                             "gemv_decode_64".into(),
-                            "gemv_decode_64 (M=1 Autoregressive Decode)",
+                            "gemv_decode_64 (Row-Major M=1 Decode)",
                         );
                         ui.selectable_value(
                             &mut state.inference_selected_shader,
                             "gemm_tiled_16".into(),
-                            "gemm_tiled_16x16 (Shared Memory Tiled)",
+                            "gemm_tiled_16x16 (Transposed Shared Tile)",
                         );
                         ui.selectable_value(
                             &mut state.inference_selected_shader,
                             "gemm_tiled_32".into(),
-                            "gemm_tiled_32x32 (Shared Memory Tiled)",
+                            "gemm_tiled_32x32 (Transposed Shared Tile)",
+                        );
+                        ui.selectable_value(
+                            &mut state.inference_selected_shader,
+                            "rmsnorm".into(),
+                            "rmsnorm_64 (Parallel Tree Reduction)",
+                        );
+                        ui.selectable_value(
+                            &mut state.inference_selected_shader,
+                            "flash_attention_multihead".into(),
+                            "flash_attention_multihead (Online Softmax)",
+                        );
+                        ui.selectable_value(
+                            &mut state.inference_selected_shader,
+                            "rope_kv_append".into(),
+                            "rope_kv_append (Fused RoPE + GPU KV)",
+                        );
+                        ui.selectable_value(
+                            &mut state.inference_selected_shader,
+                            "swiglu".into(),
+                            "swiglu_inplace (SiLU * Up)",
+                        );
+                        ui.selectable_value(
+                            &mut state.inference_selected_shader,
+                            "embed_lookup".into(),
+                            "embed_lookup (Token Gather)",
                         );
                         ui.selectable_value(
                             &mut state.inference_selected_shader,
@@ -545,7 +602,7 @@ fn render_token_heatmap(ui: &mut egui::Ui, tokens: &[TokenSampleTelemetry]) {
                 .text
                 .replace(['\n', '\r'], "↵")
                 .replace('\t', "⇥")
-                .replace(' ', "␣");
+                .replace(' ', "·");
             let display_text = if display_text.is_empty() {
                 format!("<{}>", tok.token_id)
             } else {
@@ -578,4 +635,40 @@ fn confidence_color(prob: f32) -> egui::Color32 {
     } else {
         egui::Color32::from_rgb(245, 130, 120)
     }
+}
+
+fn cached_shader_source(selection: &str) -> String {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use zigma_core::compute::cubecl::{portable_kernels, wgsl, KernelKey};
+
+    static SHADER_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let cache = SHADER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(src) = guard.get(selection) {
+            return src.clone();
+        }
+    }
+
+    let key = match selection {
+        "gemv_transposed" => KernelKey::GemvTransposed,
+        "gemv_decode_64" => KernelKey::GemvRowMajor,
+        "gemm_tiled_16" => KernelKey::GemmTiledTransposed(16),
+        "gemm_tiled_32" => KernelKey::GemmTiledTransposed(32),
+        "rmsnorm" => KernelKey::RmsNorm,
+        "flash_attention_multihead" => KernelKey::FlashAttentionMultiHead(64),
+        "rope_kv_append" => KernelKey::RopeKvAppend,
+        "swiglu" => KernelKey::SwiGlu,
+        "embed_lookup" => KernelKey::EmbedLookup,
+        "reduction" => KernelKey::Reduction,
+        _ => KernelKey::Fma,
+    };
+    let rendered = wgsl::compile(&portable_kernels::build_ir_for_key(key))
+        .map(|compiled| compiled.source().to_string())
+        .unwrap_or_else(|e| format!("Compilation error: {e}"));
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(selection.to_string(), rendered.clone());
+    }
+    rendered
 }

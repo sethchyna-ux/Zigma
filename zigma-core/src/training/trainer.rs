@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -24,6 +24,20 @@ pub struct TrainerConfig {
     pub seq_len: usize,
     #[serde(default = "default_gradient_accumulation_steps")]
     pub gradient_accumulation_steps: usize,
+    #[serde(default = "default_batch_size")]
+    pub batch_size: usize,
+    #[serde(default)]
+    pub grad_clip_norm: f64,
+    #[serde(default = "default_keep_checkpoints")]
+    pub keep_checkpoints: usize,
+    #[serde(default)]
+    pub tokenizer_sha256: Option<String>,
+    #[serde(default)]
+    pub tokenizer_id: Option<String>,
+    #[serde(default = "default_auto_snapshot_on_failure")]
+    pub auto_snapshot_on_failure: bool,
+    #[serde(default)]
+    pub loss_spike_multiplier: f64,
 }
 
 fn default_backend() -> String {
@@ -32,6 +46,18 @@ fn default_backend() -> String {
 
 fn default_gradient_accumulation_steps() -> usize {
     1
+}
+
+fn default_batch_size() -> usize {
+    1
+}
+
+fn default_keep_checkpoints() -> usize {
+    3
+}
+
+fn default_auto_snapshot_on_failure() -> bool {
+    true
 }
 
 impl Default for TrainerConfig {
@@ -47,8 +73,80 @@ impl Default for TrainerConfig {
             checkpoint_interval_steps: 100,
             seq_len: 64,
             gradient_accumulation_steps: 1,
+            batch_size: default_batch_size(),
+            grad_clip_norm: 0.0,
+            keep_checkpoints: default_keep_checkpoints(),
+            tokenizer_sha256: None,
+            tokenizer_id: None,
+            auto_snapshot_on_failure: default_auto_snapshot_on_failure(),
+            loss_spike_multiplier: 0.0,
         }
     }
+}
+
+/// Controls which saved checkpoint parameters may be overridden on exact resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeOverridePolicy {
+    pub allow_backend_change: bool,
+    pub allow_batch_geometry_change: bool,
+    pub allow_seq_len_change: bool,
+    pub allow_optimizer_hparam_change: bool,
+}
+
+impl ResumeOverridePolicy {
+    pub fn exact() -> Self {
+        Self {
+            allow_backend_change: true,
+            allow_batch_geometry_change: false,
+            allow_seq_len_change: false,
+            allow_optimizer_hparam_change: false,
+        }
+    }
+
+    pub fn allow_all_safe() -> Self {
+        Self {
+            allow_backend_change: true,
+            allow_batch_geometry_change: true,
+            allow_seq_len_change: true,
+            allow_optimizer_hparam_change: true,
+        }
+    }
+}
+
+impl Default for ResumeOverridePolicy {
+    fn default() -> Self {
+        Self::exact()
+    }
+}
+
+/// Single configuration field updated under an explicit resume override policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigOverrideRecord {
+    pub field: &'static str,
+    pub saved: String,
+    pub effective: String,
+}
+
+/// Effective-configuration audit report produced when resuming from a checkpoint.
+#[derive(Debug, Clone)]
+pub struct ResumeReport {
+    pub checkpoint_step: usize,
+    pub dataset_cursor: u64,
+    pub effective_config: TrainerConfig,
+    pub preserved_fields: Vec<&'static str>,
+    pub applied_overrides: Vec<ConfigOverrideRecord>,
+}
+
+/// Classification of a runtime-detected numerical instability or loss spike.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FailureKind {
+    NonFiniteLoss,
+    NonFiniteGradient,
+    LossSpike {
+        loss: f32,
+        moving_avg: f64,
+        multiplier: f64,
+    },
 }
 
 /// Status emitted when the training loop concludes or halts.
@@ -62,6 +160,13 @@ pub enum TrainExitStatus {
         checkpoint_path: PathBuf,
         step: usize,
         loss: f32,
+    },
+    Tripped {
+        kind: FailureKind,
+        reason: String,
+        step: usize,
+        last_good_loss: f32,
+        recovery_checkpoint: Option<PathBuf>,
     },
     Aborted(String),
 }
@@ -132,13 +237,56 @@ impl Trainer {
         })
     }
 
-    /// Creates a trainer initialized from a previously saved checkpoint.
+    /// Creates a trainer initialized from a previously saved checkpoint using the exact resume policy.
     pub fn resume_from<P: AsRef<Path>>(
         checkpoint_path: P,
         config: TrainerConfig,
         checkpoint_dir: P,
     ) -> Result<Self, CheckpointError> {
+        let (trainer, _) = Self::resume_from_with_policy(
+            checkpoint_path,
+            config,
+            checkpoint_dir,
+            ResumeOverridePolicy::exact(),
+        )?;
+        Ok(trainer)
+    }
+
+    /// Creates a trainer initialized from a previously saved checkpoint under an explicit override policy,
+    /// returning both the restored trainer and an effective-configuration report.
+    pub fn resume_from_with_policy<P: AsRef<Path>>(
+        checkpoint_path: P,
+        config: TrainerConfig,
+        checkpoint_dir: P,
+        policy: ResumeOverridePolicy,
+    ) -> Result<(Self, ResumeReport), CheckpointError> {
         let ckpt = CheckpointManager::load(checkpoint_path)?;
+        Self::resume_from_loaded_with_policy(ckpt, config, checkpoint_dir, policy)
+    }
+
+    /// Creates a trainer initialized from an already-loaded checkpoint snapshot using the exact resume policy.
+    pub fn resume_from_loaded<P: AsRef<Path>>(
+        ckpt: TrainingCheckpoint,
+        config: TrainerConfig,
+        checkpoint_dir: P,
+    ) -> Result<Self, CheckpointError> {
+        let (trainer, _) = Self::resume_from_loaded_with_policy(
+            ckpt,
+            config,
+            checkpoint_dir,
+            ResumeOverridePolicy::exact(),
+        )?;
+        Ok(trainer)
+    }
+
+    /// Creates a trainer initialized from an already-loaded checkpoint snapshot under an explicit
+    /// override policy, returning the restored trainer and an effective-configuration report.
+    pub fn resume_from_loaded_with_policy<P: AsRef<Path>>(
+        ckpt: TrainingCheckpoint,
+        config: TrainerConfig,
+        checkpoint_dir: P,
+        policy: ResumeOverridePolicy,
+    ) -> Result<(Self, ResumeReport), CheckpointError> {
         if ckpt.resume.version != 2 {
             return Err(CheckpointError::CorruptedCheckpoint(
                 "Legacy checkpoint supports inference or weights-only warm start, not exact resume"
@@ -148,10 +296,322 @@ impl Trainer {
         let mut restored = ckpt.resume.trainer.clone().ok_or_else(|| {
             CheckpointError::CorruptedCheckpoint("Missing optimizer configuration".into())
         })?;
+
+        if config.max_steps < ckpt.step {
+            return Err(CheckpointError::ResumeConfigMismatch(format!(
+                "requested max_steps ({}) is less than checkpoint step ({})",
+                config.max_steps, ckpt.step
+            )));
+        }
+        if config.checkpoint_interval_steps == 0 {
+            return Err(CheckpointError::ResumeConfigMismatch(
+                "checkpoint_interval_steps must be positive".into(),
+            ));
+        }
+        if !config.loss_spike_multiplier.is_finite() || config.loss_spike_multiplier < 0.0 {
+            return Err(CheckpointError::ResumeConfigMismatch(format!(
+                "loss_spike_multiplier ({}) must be finite and non-negative",
+                config.loss_spike_multiplier
+            )));
+        }
+
+        // Bidirectional tokenizer compatibility check before training continues.
+        match (&restored.tokenizer_sha256, &config.tokenizer_sha256) {
+            (Some(saved), Some(req)) if saved != req => {
+                return Err(CheckpointError::ResumeConfigMismatch(
+                    "Resume tokenizer artifact differs from checkpoint (provide matching --tokenizer-path)"
+                        .into(),
+                ));
+            }
+            (Some(_), None) => {
+                return Err(CheckpointError::ResumeConfigMismatch(
+                    "Checkpoint was trained with an explicit tokenizer artifact (--tokenizer-path); pass the matching --tokenizer-path"
+                        .into(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(CheckpointError::ResumeConfigMismatch(
+                    "Checkpoint was not trained with an explicit tokenizer artifact; omit --tokenizer-path or use --warm-start"
+                        .into(),
+                ));
+            }
+            _ => {}
+        }
+        match (&restored.tokenizer_id, &config.tokenizer_id) {
+            (Some(saved), Some(req)) if saved != req => {
+                return Err(CheckpointError::ResumeConfigMismatch(format!(
+                    "Resume tokenizer identity '{req}' differs from checkpoint tokenizer '{saved}'"
+                )));
+            }
+            (Some(saved), None) => {
+                return Err(CheckpointError::ResumeConfigMismatch(format!(
+                    "Checkpoint requires tokenizer '{saved}'; provide matching --tokenizer / --tokenizer-path"
+                )));
+            }
+            (None, Some(req)) if restored.tokenizer_sha256.is_none() => {
+                if ckpt.config.vocab_size == 50257 && !req.starts_with("gpt2-bpe:") {
+                    return Err(CheckpointError::ResumeConfigMismatch(format!(
+                        "Legacy 50257-vocab checkpoint expects GPT-2 BPE tokenizer, got '{req}'"
+                    )));
+                }
+                if ckpt.config.vocab_size == 256 && !req.starts_with("byte:") {
+                    return Err(CheckpointError::ResumeConfigMismatch(format!(
+                        "Legacy 256-vocab checkpoint expects byte tokenizer, got '{req}'"
+                    )));
+                }
+                restored.tokenizer_id = Some(req.clone());
+            }
+            (None, Some(req)) => {
+                restored.tokenizer_id = Some(req.clone());
+            }
+            (Some(_), Some(_)) | (None, None) => {}
+        }
+
+        let mut mismatches: Vec<String> = Vec::new();
+        let mut preserved_fields: Vec<&'static str> = Vec::new();
+        let mut applied_overrides: Vec<ConfigOverrideRecord> = Vec::new();
+
+        // Operational controls (always overridable on resume).
         restored.max_steps = config.max_steps;
         restored.checkpoint_interval_steps = config.checkpoint_interval_steps;
-        restored.backend = config.backend;
-        restored.gradient_accumulation_steps = config.gradient_accumulation_steps;
+        restored.keep_checkpoints = config.keep_checkpoints;
+        restored.auto_snapshot_on_failure = config.auto_snapshot_on_failure;
+        restored.loss_spike_multiplier = config.loss_spike_multiplier;
+
+        // 1. Execution backend
+        if config.backend != restored.backend {
+            if !policy.allow_backend_change {
+                mismatches.push(format!(
+                    "backend: saved='{}', requested='{}'",
+                    restored.backend, config.backend
+                ));
+            } else if !matches!(config.backend.as_str(), "cpu" | "wgpu") {
+                mismatches.push(format!("backend: unknown backend '{}'", config.backend));
+            } else {
+                applied_overrides.push(ConfigOverrideRecord {
+                    field: "backend",
+                    saved: restored.backend.clone(),
+                    effective: config.backend.clone(),
+                });
+                restored.backend = config.backend.clone();
+            }
+        } else {
+            preserved_fields.push("backend");
+        }
+
+        // 2. Batch geometry (batch_size, gradient_accumulation_steps)
+        let saved_bs = restored.batch_size.max(1);
+        let req_bs = config.batch_size.max(1);
+        if req_bs != saved_bs {
+            if !policy.allow_batch_geometry_change {
+                mismatches.push(format!("batch_size: saved={saved_bs}, requested={req_bs}"));
+            } else {
+                applied_overrides.push(ConfigOverrideRecord {
+                    field: "batch_size",
+                    saved: saved_bs.to_string(),
+                    effective: req_bs.to_string(),
+                });
+                restored.batch_size = req_bs;
+            }
+        } else {
+            restored.batch_size = saved_bs;
+            preserved_fields.push("batch_size");
+        }
+
+        let saved_acc = restored.gradient_accumulation_steps.max(1);
+        let req_acc = config.gradient_accumulation_steps.max(1);
+        if req_acc != saved_acc {
+            if !policy.allow_batch_geometry_change {
+                mismatches.push(format!(
+                    "gradient_accumulation_steps: saved={saved_acc}, requested={req_acc}"
+                ));
+            } else {
+                applied_overrides.push(ConfigOverrideRecord {
+                    field: "gradient_accumulation_steps",
+                    saved: saved_acc.to_string(),
+                    effective: req_acc.to_string(),
+                });
+                restored.gradient_accumulation_steps = req_acc;
+            }
+        } else {
+            restored.gradient_accumulation_steps = saved_acc;
+            preserved_fields.push("gradient_accumulation_steps");
+        }
+
+        // 3. Sequence length
+        if config.seq_len != restored.seq_len {
+            if !policy.allow_seq_len_change {
+                mismatches.push(format!(
+                    "seq_len: saved={}, requested={}",
+                    restored.seq_len, config.seq_len
+                ));
+            } else if config.seq_len == 0 || config.seq_len > ckpt.config.max_seq_len {
+                mismatches.push(format!(
+                    "seq_len: requested={} outside model range 1..={}",
+                    config.seq_len, ckpt.config.max_seq_len
+                ));
+            } else {
+                applied_overrides.push(ConfigOverrideRecord {
+                    field: "seq_len",
+                    saved: restored.seq_len.to_string(),
+                    effective: config.seq_len.to_string(),
+                });
+                restored.seq_len = config.seq_len;
+            }
+        } else {
+            preserved_fields.push("seq_len");
+        }
+
+        // 4. Optimizer hyperparameters (grad_clip_norm, learning_rate, weight_decay, beta1, beta2, eps)
+        let floats_differ = |a: f64, b: f64| -> bool {
+            a.is_nan() != b.is_nan() || (a.is_finite() && b.is_finite() && (a - b).abs() > 1e-12)
+        };
+
+        if floats_differ(config.grad_clip_norm, restored.grad_clip_norm) {
+            if !policy.allow_optimizer_hparam_change {
+                mismatches.push(format!(
+                    "grad_clip_norm: saved={}, requested={}",
+                    restored.grad_clip_norm, config.grad_clip_norm
+                ));
+            } else if !config.grad_clip_norm.is_finite() || config.grad_clip_norm < 0.0 {
+                mismatches.push(format!(
+                    "grad_clip_norm: requested={} must be finite and non-negative",
+                    config.grad_clip_norm
+                ));
+            } else {
+                applied_overrides.push(ConfigOverrideRecord {
+                    field: "grad_clip_norm",
+                    saved: restored.grad_clip_norm.to_string(),
+                    effective: config.grad_clip_norm.to_string(),
+                });
+                restored.grad_clip_norm = config.grad_clip_norm;
+            }
+        } else {
+            preserved_fields.push("grad_clip_norm");
+        }
+
+        if floats_differ(config.learning_rate, restored.learning_rate) {
+            if !policy.allow_optimizer_hparam_change {
+                mismatches.push(format!(
+                    "learning_rate: saved={}, requested={}",
+                    restored.learning_rate, config.learning_rate
+                ));
+            } else if !config.learning_rate.is_finite() || config.learning_rate <= 0.0 {
+                mismatches.push(format!(
+                    "learning_rate: requested={} must be finite and positive",
+                    config.learning_rate
+                ));
+            } else {
+                applied_overrides.push(ConfigOverrideRecord {
+                    field: "learning_rate",
+                    saved: restored.learning_rate.to_string(),
+                    effective: config.learning_rate.to_string(),
+                });
+                restored.learning_rate = config.learning_rate;
+            }
+        } else {
+            preserved_fields.push("learning_rate");
+        }
+
+        if floats_differ(config.weight_decay, restored.weight_decay) {
+            if !policy.allow_optimizer_hparam_change {
+                mismatches.push(format!(
+                    "weight_decay: saved={}, requested={}",
+                    restored.weight_decay, config.weight_decay
+                ));
+            } else if !config.weight_decay.is_finite() || config.weight_decay < 0.0 {
+                mismatches.push(format!(
+                    "weight_decay: requested={} must be finite and non-negative",
+                    config.weight_decay
+                ));
+            } else {
+                applied_overrides.push(ConfigOverrideRecord {
+                    field: "weight_decay",
+                    saved: restored.weight_decay.to_string(),
+                    effective: config.weight_decay.to_string(),
+                });
+                restored.weight_decay = config.weight_decay;
+            }
+        } else {
+            preserved_fields.push("weight_decay");
+        }
+
+        if floats_differ(config.beta1, restored.beta1) {
+            if !policy.allow_optimizer_hparam_change {
+                mismatches.push(format!(
+                    "beta1: saved={}, requested={}",
+                    restored.beta1, config.beta1
+                ));
+            } else if !config.beta1.is_finite() || !(0.0..1.0).contains(&config.beta1) {
+                mismatches.push(format!(
+                    "beta1: requested={} must lie in (0, 1)",
+                    config.beta1
+                ));
+            } else {
+                applied_overrides.push(ConfigOverrideRecord {
+                    field: "beta1",
+                    saved: restored.beta1.to_string(),
+                    effective: config.beta1.to_string(),
+                });
+                restored.beta1 = config.beta1;
+            }
+        } else {
+            preserved_fields.push("beta1");
+        }
+
+        if floats_differ(config.beta2, restored.beta2) {
+            if !policy.allow_optimizer_hparam_change {
+                mismatches.push(format!(
+                    "beta2: saved={}, requested={}",
+                    restored.beta2, config.beta2
+                ));
+            } else if !config.beta2.is_finite() || !(0.0..1.0).contains(&config.beta2) {
+                mismatches.push(format!(
+                    "beta2: requested={} must lie in (0, 1)",
+                    config.beta2
+                ));
+            } else {
+                applied_overrides.push(ConfigOverrideRecord {
+                    field: "beta2",
+                    saved: restored.beta2.to_string(),
+                    effective: config.beta2.to_string(),
+                });
+                restored.beta2 = config.beta2;
+            }
+        } else {
+            preserved_fields.push("beta2");
+        }
+
+        if floats_differ(config.eps, restored.eps) {
+            if !policy.allow_optimizer_hparam_change {
+                mismatches.push(format!(
+                    "eps: saved={}, requested={}",
+                    restored.eps, config.eps
+                ));
+            } else if !config.eps.is_finite() || config.eps <= 0.0 {
+                mismatches.push(format!(
+                    "eps: requested={} must be finite and positive",
+                    config.eps
+                ));
+            } else {
+                applied_overrides.push(ConfigOverrideRecord {
+                    field: "eps",
+                    saved: restored.eps.to_string(),
+                    effective: config.eps.to_string(),
+                });
+                restored.eps = config.eps;
+            }
+        } else {
+            preserved_fields.push("eps");
+        }
+
+        if !mismatches.is_empty() {
+            return Err(CheckpointError::ResumeConfigMismatch(format!(
+                "{} (pass --allow-resume-overrides or --warm-start)",
+                mismatches.join("; ")
+            )));
+        }
+
         let config = restored;
         if let Some(worker) = &ckpt.resume.worker {
             if worker.version != 2 || worker.step != ckpt.step || worker.config != ckpt.config {
@@ -214,7 +674,15 @@ impl Trainer {
         let checkpoint_manager = CheckpointManager::new(checkpoint_dir)?;
         let pause_flag = Arc::new(AtomicBool::new(false));
 
-        Ok(Self {
+        let report = ResumeReport {
+            checkpoint_step: ckpt.step,
+            dataset_cursor: ckpt.dataset_cursor,
+            effective_config: config.clone(),
+            preserved_fields,
+            applied_overrides,
+        };
+
+        let trainer = Self {
             model,
             config,
             dataset_identity: ckpt.resume.dataset_identity,
@@ -230,8 +698,9 @@ impl Trainer {
             optimizer_v: ckpt.optimizer_v,
             checkpoint_manager,
             pause_flag,
-            validation_loss: None,
-        })
+            validation_loss: ckpt.validation_loss,
+        };
+        Ok((trainer, report))
     }
 
     /// Triggers an asynchronous pause signal. The trainer will finish its active step,
@@ -317,11 +786,15 @@ impl Trainer {
             }
         }
 
+        let mut last_saved: Option<(usize, PathBuf)> = None;
+        let mut loss_history: VecDeque<f64> = VecDeque::with_capacity(20);
+
         while self.step < self.config.max_steps {
             let step_started = Instant::now();
+            let step_start_cursor = dataset.cursor();
             // Check if pause signal was received
             if self.pause_flag.load(Ordering::SeqCst) {
-                let ckpt_path = self.save_state(dataset.cursor(), last_loss);
+                let ckpt_path = self.save_state(step_start_cursor, last_loss);
                 return match ckpt_path {
                     Ok(path) => TrainExitStatus::Paused {
                         checkpoint_path: path,
@@ -335,85 +808,172 @@ impl Trainer {
             }
 
             let accumulation_steps = self.config.gradient_accumulation_steps.max(1);
+            let batch_size = self.config.batch_size.max(1);
             let mut accumulated_gradients = HashMap::new();
             let mut accumulated_loss = 0.0f32;
-            for _ in 0..accumulation_steps {
-                let (inputs, targets) = match dataset.next_batch(self.config.seq_len) {
-                    Some(batch) => batch,
-                    None => {
-                        return TrainExitStatus::Aborted(
-                            "Dataset stream exhausted unexpectedly".into(),
-                        )
+            let device = match self.config.backend.as_str() {
+                "cpu" => burn::tensor::Device::flex(),
+                "wgpu" => burn::tensor::Device::wgpu(Default::default()),
+                _ => return TrainExitStatus::Aborted("Unknown training backend".into()),
+            };
+            let mut weights = self.model.export_weights();
+            let mut tripped_non_finite: Option<(FailureKind, String)> = None;
+            {
+                let graph = match crate::training::autodiff::DifferentiableModel::new(
+                    &self.model.config,
+                    &weights,
+                    device.clone(),
+                ) {
+                    Ok(g) => g,
+                    Err(e) => return TrainExitStatus::Aborted(e),
+                };
+                for _ in 0..accumulation_steps {
+                    let mut batch_inputs = Vec::with_capacity(batch_size * self.config.seq_len);
+                    let mut batch_targets = Vec::with_capacity(batch_size * self.config.seq_len);
+                    for _ in 0..batch_size {
+                        let (inputs, targets) = match dataset.next_batch(self.config.seq_len) {
+                            Ok(batch) => batch,
+                            Err(e) => return TrainExitStatus::Aborted(e.to_string()),
+                        };
+                        if let Err(e) = crate::training::autodiff::validate_batch(
+                            &self.model.config,
+                            &inputs,
+                            &targets,
+                        ) {
+                            return TrainExitStatus::Aborted(e);
+                        }
+                        batch_inputs.extend_from_slice(&inputs);
+                        batch_targets.extend_from_slice(&targets);
                     }
-                };
-                if let Err(e) =
-                    crate::training::autodiff::validate_batch(&self.model.config, &inputs, &targets)
-                {
-                    return TrainExitStatus::Aborted(e);
-                }
-                let device = match self.config.backend.as_str() {
-                    "cpu" => burn::tensor::Device::flex(),
-                    "wgpu" => burn::tensor::Device::wgpu(Default::default()),
-                    _ => return TrainExitStatus::Aborted("Unknown training backend".into()),
-                };
-                let (loss_value, gradients) = {
-                    let graph = match crate::training::autodiff::DifferentiableModel::new(
-                        &self.model.config,
-                        &self.model.export_weights(),
-                        device.clone(),
-                    ) {
-                        Ok(g) => g,
-                        Err(e) => return TrainExitStatus::Aborted(e),
-                    };
-                    let hidden =
-                        graph.layers(graph.embeddings(&inputs), 0, self.model.config.num_layers);
-                    let loss = graph.loss(graph.head(hidden), &targets);
+                    let hidden = graph.layers_batched(
+                        graph.embeddings(&batch_inputs),
+                        batch_size,
+                        self.config.seq_len,
+                        0,
+                        self.model.config.num_layers,
+                    );
+                    let loss = graph.loss(graph.head(hidden), &batch_targets);
                     let loss_value = {
                         let loss_probe = loss.clone();
                         match crate::training::autodiff::values(loss_probe) {
                             Ok(v) => match v.first().copied() {
                                 Some(val) => val,
-                                None => return TrainExitStatus::Aborted("Missing scalar loss".into()),
+                                None => {
+                                    return TrainExitStatus::Aborted("Missing scalar loss".into())
+                                }
                             },
                             Err(e) => return TrainExitStatus::Aborted(e),
                         }
                     };
                     if !loss_value.is_finite() {
-                        return TrainExitStatus::Aborted("Non-finite loss".into());
+                        tripped_non_finite = Some((
+                            FailureKind::NonFiniteLoss,
+                            format!(
+                                "Runtime guard tripped at step {}: non-finite loss ({loss_value})",
+                                self.step + 1
+                            ),
+                        ));
+                        break;
                     }
                     let gradients = match graph.gradients(loss) {
                         Ok(g) => g,
                         Err(e) => return TrainExitStatus::Aborted(e),
                     };
-                    drop(graph);
-                    (loss_value, gradients)
-                };
-                let _ = device.sync();
-                device.memory_cleanup();
 
-                accumulated_loss += loss_value;
-                for (name, gradient) in gradients {
-                    let entry = accumulated_gradients
-                        .entry(name)
-                        .or_insert_with(|| vec![0.0; gradient.len()]);
-                    for (sum, value) in entry.iter_mut().zip(gradient) {
-                        *sum += value;
+                    accumulated_loss += loss_value;
+                    for (name, gradient) in gradients {
+                        let entry = accumulated_gradients
+                            .entry(name)
+                            .or_insert_with(|| vec![0.0; gradient.len()]);
+                        for (sum, value) in entry.iter_mut().zip(gradient) {
+                            *sum += value;
+                        }
                     }
                 }
+                drop(graph);
             }
-            last_loss = accumulated_loss / accumulation_steps as f32;
-            let gradient_norm = accumulated_gradients
-                .values()
-                .flat_map(|values| values.iter())
-                .map(|value| f64::from(*value) * f64::from(*value))
-                .sum::<f64>()
-                .sqrt();
+            if let Some((kind, reason)) = tripped_non_finite {
+                return self.trip_with_last_good_snapshot(
+                    kind,
+                    reason,
+                    step_start_cursor,
+                    last_saved.as_ref(),
+                );
+            }
+
+            let candidate_loss = accumulated_loss / accumulation_steps as f32;
+            if !candidate_loss.is_finite() {
+                return self.trip_with_last_good_snapshot(
+                    FailureKind::NonFiniteLoss,
+                    format!(
+                        "Runtime guard tripped at step {}: non-finite accumulated loss ({candidate_loss})",
+                        self.step + 1
+                    ),
+                    step_start_cursor,
+                    last_saved.as_ref(),
+                );
+            }
+
             for gradient in accumulated_gradients.values_mut() {
                 for value in gradient {
                     *value /= accumulation_steps as f32;
                 }
             }
-            let mut weights = self.model.export_weights();
+
+            if !crate::training::autodiff::check_gradients_finite(&accumulated_gradients) {
+                return self.trip_with_last_good_snapshot(
+                    FailureKind::NonFiniteGradient,
+                    format!(
+                        "Runtime guard tripped at step {}: non-finite gradient detected before optimizer update",
+                        self.step + 1
+                    ),
+                    step_start_cursor,
+                    last_saved.as_ref(),
+                );
+            }
+
+            if self.config.loss_spike_multiplier > 0.0
+                && self.config.loss_spike_multiplier.is_finite()
+                && loss_history.len() >= 5
+            {
+                let avg = loss_history.iter().sum::<f64>() / loss_history.len() as f64;
+                if avg.is_finite()
+                    && avg > 0.0
+                    && f64::from(candidate_loss) > self.config.loss_spike_multiplier * avg
+                {
+                    let reason = format!(
+                        "Runtime guard tripped at step {}: loss {candidate_loss:.4} exceeded {:.2}x moving avg ({avg:.4})",
+                        self.step + 1,
+                        self.config.loss_spike_multiplier
+                    );
+                    return self.trip_with_last_good_snapshot(
+                        FailureKind::LossSpike {
+                            loss: candidate_loss,
+                            moving_avg: avg,
+                            multiplier: self.config.loss_spike_multiplier,
+                        },
+                        reason,
+                        step_start_cursor,
+                        last_saved.as_ref(),
+                    );
+                }
+            }
+
+            let gradient_norm = crate::training::autodiff::clip_grad_norm(
+                &mut accumulated_gradients,
+                self.config.grad_clip_norm,
+            );
+            if !gradient_norm.is_finite() {
+                return self.trip_with_last_good_snapshot(
+                    FailureKind::NonFiniteGradient,
+                    format!(
+                        "Runtime guard tripped at step {}: non-finite gradient norm ({gradient_norm})",
+                        self.step + 1
+                    ),
+                    step_start_cursor,
+                    last_saved.as_ref(),
+                );
+            }
             if let Err(e) = crate::training::autodiff::adamw(
                 &mut weights,
                 &accumulated_gradients,
@@ -422,12 +982,25 @@ impl Trainer {
                 &self.config,
                 self.step,
             ) {
-                return TrainExitStatus::Aborted(e);
+                return self.trip_with_last_good_snapshot(
+                    FailureKind::NonFiniteGradient,
+                    format!(
+                        "Runtime guard tripped at step {}: optimizer validation failed: {e}",
+                        self.step + 1
+                    ),
+                    step_start_cursor,
+                    last_saved.as_ref(),
+                );
             }
             self.model.load_weights(&weights);
 
+            last_loss = candidate_loss;
             self.last_loss = last_loss;
             self.step += 1;
+            if loss_history.len() >= 20 {
+                loss_history.pop_front();
+            }
+            loss_history.push_back(f64::from(last_loss));
 
             let elapsed = step_started.elapsed().as_secs_f64();
 
@@ -454,7 +1027,7 @@ impl Trainer {
                 validation_loss: step_validation_loss,
                 step_time_ms: elapsed * 1000.0,
                 tokens_per_second: if elapsed > 0.0 {
-                    (accumulation_steps * self.config.seq_len) as f64 / elapsed
+                    (accumulation_steps * batch_size * self.config.seq_len) as f64 / elapsed
                 } else {
                     0.0
                 },
@@ -467,15 +1040,22 @@ impl Trainer {
                 .step
                 .is_multiple_of(self.config.checkpoint_interval_steps)
             {
-                if let Err(e) = self.save_state(dataset.cursor(), last_loss) {
-                    return TrainExitStatus::Aborted(e.to_string());
+                match self.save_state(dataset.cursor(), last_loss) {
+                    Ok(path) => last_saved = Some((self.step, path)),
+                    Err(e) => return TrainExitStatus::Aborted(e.to_string()),
                 }
             }
         }
 
-        // Save final checkpoint snapshot upon loop completion
-        if let Err(e) = self.save_state(dataset.cursor(), last_loss) {
-            return TrainExitStatus::Aborted(e.to_string());
+        // Save final checkpoint snapshot upon loop completion unless this exact step
+        // was already persisted by the periodic checkpoint interval.
+        if !last_saved
+            .as_ref()
+            .is_some_and(|(saved_step, saved_path)| *saved_step == self.step && saved_path.exists())
+        {
+            if let Err(e) = self.save_state(dataset.cursor(), last_loss) {
+                return TrainExitStatus::Aborted(e.to_string());
+            }
         }
 
         TrainExitStatus::Completed {
@@ -499,7 +1079,7 @@ impl Trainer {
             for _ in 0..steps {
                 let (inputs, targets) = dataset
                     .next_batch(self.config.seq_len)
-                    .ok_or_else(|| "validation dataset exhausted unexpectedly".to_string())?;
+                    .map_err(|e| format!("validation stream error: {e}"))?;
                 crate::training::autodiff::validate_batch(&self.model.config, &inputs, &targets)?;
                 let logits = self.model.forward(&inputs);
                 total += self.model.compute_loss_and_grad(&logits, &targets).0;
@@ -512,9 +1092,64 @@ impl Trainer {
         result
     }
 
-    /// Persists the active trainer state into a checkpoint and prunes older snapshots (keeps latest 3).
+    pub fn is_state_finite(&self) -> bool {
+        self.last_loss.is_finite()
+            && self
+                .model
+                .export_weights()
+                .values()
+                .all(|v| crate::compute::zig_kernels::check_finite_f32(v))
+            && self
+                .optimizer_m
+                .values()
+                .all(|v| crate::compute::zig_kernels::check_finite_f32(v))
+            && self
+                .optimizer_v
+                .values()
+                .all(|v| crate::compute::zig_kernels::check_finite_f32(v))
+    }
+
+    fn trip_with_last_good_snapshot(
+        &self,
+        kind: FailureKind,
+        reason: String,
+        step_start_cursor: u64,
+        last_saved: Option<&(usize, PathBuf)>,
+    ) -> TrainExitStatus {
+        let recovery_checkpoint = if !self.config.auto_snapshot_on_failure {
+            None
+        } else if !self.is_state_finite() {
+            return TrainExitStatus::Aborted(format!(
+                "{reason}; refusing to save corrupt non-finite in-memory state"
+            ));
+        } else if let Some((saved_step, saved_path)) = last_saved
+            .filter(|(saved_step, saved_path)| *saved_step == self.step && saved_path.is_file())
+        {
+            let _ = saved_step;
+            Some(saved_path.clone())
+        } else {
+            match self.save_state(step_start_cursor, self.last_loss) {
+                Ok(path) => Some(path),
+                Err(e) => {
+                    return TrainExitStatus::Aborted(format!(
+                        "{reason}; failed to save recovery snapshot: {e}"
+                    ));
+                }
+            }
+        };
+
+        TrainExitStatus::Tripped {
+            kind,
+            reason,
+            step: self.step,
+            last_good_loss: self.last_loss,
+            recovery_checkpoint,
+        }
+    }
+
+    /// Persists the active trainer state into a checkpoint and prunes older snapshots using `keep_checkpoints`.
     pub fn save_state(&self, dataset_cursor: u64, loss: f32) -> Result<PathBuf, CheckpointError> {
-        self.save_state_with_retention(dataset_cursor, loss, 3)
+        self.save_state_with_retention(dataset_cursor, loss, self.config.keep_checkpoints)
     }
 
     /// Persists the active trainer state into a checkpoint with customizable retention.
@@ -524,40 +1159,58 @@ impl Trainer {
         loss: f32,
         keep_count: usize,
     ) -> Result<PathBuf, CheckpointError> {
-        let ckpt = TrainingCheckpoint {
-            resume: super::checkpoint::ResumeState {
-                version: 2,
-                trainer: Some(self.config.clone()),
-                dataset_identity: self.dataset_identity.clone(),
-                dataset_path: self.dataset_path.clone(),
-                worker_snapshot_hash: self.worker_snapshot_hash.clone(),
-                execution_plan_hash: self.execution_plan_hash.clone(),
-                worker: self.worker_snapshot.clone(),
-            },
-
+        #[cfg(test)]
+        tests::record_test_save();
+        let weights = self.model.export_weights();
+        let timestamp_utc = chrono::Utc::now().to_rfc3339();
+        let borrowed = super::checkpoint::BorrowedCheckpoint {
+            version: 2,
+            trainer: Some(&self.config),
+            dataset_identity: self.dataset_identity.as_deref(),
+            dataset_path: self.dataset_path.as_deref(),
+            worker_snapshot_hash: self.worker_snapshot_hash.as_deref(),
+            execution_plan_hash: self.execution_plan_hash.as_deref(),
+            worker: self.worker_snapshot.as_ref(),
             step: self.step,
             epoch: self.epoch,
             loss,
             validation_loss: self.validation_loss,
             learning_rate: self.config.learning_rate,
             dataset_cursor,
-            config: self.model.config.clone(),
-            weights: self.model.export_weights(),
-            optimizer_m: self.optimizer_m.clone(),
-            optimizer_v: self.optimizer_v.clone(),
-            timestamp_utc: chrono::Utc::now().to_rfc3339(),
+            config: &self.model.config,
+            weights: &weights,
+            optimizer_m: &self.optimizer_m,
+            optimizer_v: &self.optimizer_v,
+            timestamp_utc: &timestamp_utc,
         };
 
         self.checkpoint_manager
-            .save_with_retention(&ckpt, keep_count)
+            .save_borrowed_with_retention(&borrowed, keep_count)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::training::dataset::SyntheticTokenDataset;
+    use crate::training::dataset::{DatasetError, SyntheticTokenDataset};
     use crate::training::model::TransformerConfig;
+    use std::cell::Cell;
+
+    thread_local! {
+        static TEST_SAVE_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_test_save() {
+        TEST_SAVE_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    fn reset_test_save_calls() -> usize {
+        TEST_SAVE_CALLS.with(|c| c.replace(0))
+    }
+
+    fn take_test_save_calls() -> usize {
+        TEST_SAVE_CALLS.with(|c| c.replace(0))
+    }
 
     #[test]
     fn test_trainer_executes_and_pauses_gracefully() {
@@ -632,5 +1285,303 @@ mod tests {
             CheckpointManager::load(latest.join("checkpoint.json")).expect("load checkpoint");
         assert!(checkpoint.validation_loss.is_some());
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn resume_policy_exact_rejects_and_allow_all_safe_reports_overrides() {
+        let dir = std::env::temp_dir().join(format!("test_resume_policy_{}", uuid::Uuid::new_v4()));
+        let cfg = TransformerConfig::micro_config();
+        let save_cfg = TrainerConfig {
+            learning_rate: 1e-3,
+            max_steps: 2,
+            checkpoint_interval_steps: 2,
+            seq_len: 8,
+            batch_size: 2,
+            gradient_accumulation_steps: 1,
+            grad_clip_norm: 0.5,
+            tokenizer_id: Some("byte:v1:256".into()),
+            ..Default::default()
+        };
+        let mut trainer =
+            Trainer::new(TransformerLm::new_seeded(cfg, 5), save_cfg.clone(), &dir).unwrap();
+        let mut ds = SyntheticTokenDataset::new(256, 128);
+        assert!(matches!(
+            trainer.train(&mut ds),
+            TrainExitStatus::Completed { final_step: 2, .. }
+        ));
+        let ckpt_path = dir.join("step_00000002/checkpoint.json");
+
+        // Exact policy rejects batch_size, seq_len, and grad_clip_norm changes.
+        let mut bad_bs = save_cfg.clone();
+        bad_bs.max_steps = 4;
+        bad_bs.batch_size = 4;
+        assert!(matches!(
+            Trainer::resume_from_with_policy(
+                &ckpt_path,
+                bad_bs,
+                &dir,
+                ResumeOverridePolicy::exact()
+            ),
+            Err(CheckpointError::ResumeConfigMismatch(_))
+        ));
+
+        let mut bad_seq = save_cfg.clone();
+        bad_seq.max_steps = 4;
+        bad_seq.seq_len = 4;
+        assert!(matches!(
+            Trainer::resume_from_with_policy(
+                &ckpt_path,
+                bad_seq,
+                &dir,
+                ResumeOverridePolicy::exact()
+            ),
+            Err(CheckpointError::ResumeConfigMismatch(_))
+        ));
+
+        let mut bad_clip = save_cfg.clone();
+        bad_clip.max_steps = 4;
+        bad_clip.grad_clip_norm = 0.25;
+        assert!(matches!(
+            Trainer::resume_from_with_policy(
+                &ckpt_path,
+                bad_clip,
+                &dir,
+                ResumeOverridePolicy::exact()
+            ),
+            Err(CheckpointError::ResumeConfigMismatch(_))
+        ));
+
+        let mut bad_tok = save_cfg.clone();
+        bad_tok.max_steps = 4;
+        bad_tok.tokenizer_id = Some("gpt2-bpe:v1:50257".into());
+        assert!(matches!(
+            Trainer::resume_from_with_policy(
+                &ckpt_path,
+                bad_tok,
+                &dir,
+                ResumeOverridePolicy::allow_all_safe()
+            ),
+            Err(CheckpointError::ResumeConfigMismatch(_))
+        ));
+
+        // allow_all_safe applies explicit safe overrides and emits ResumeReport.
+        let override_cfg = TrainerConfig {
+            learning_rate: 1e-3,
+            max_steps: 4,
+            checkpoint_interval_steps: 2,
+            seq_len: 4,
+            batch_size: 4,
+            gradient_accumulation_steps: 2,
+            grad_clip_norm: 0.25,
+            tokenizer_id: Some("byte:v1:256".into()),
+            ..Default::default()
+        };
+        let (resumed, report) = Trainer::resume_from_with_policy(
+            &ckpt_path,
+            override_cfg,
+            &dir,
+            ResumeOverridePolicy::allow_all_safe(),
+        )
+        .expect("allow_all_safe resume");
+        assert_eq!(report.checkpoint_step, 2);
+        assert_eq!(resumed.config.batch_size, 4);
+        assert_eq!(resumed.config.gradient_accumulation_steps, 2);
+        assert_eq!(resumed.config.seq_len, 4);
+        assert!((resumed.config.grad_clip_norm - 0.25).abs() < 1e-12);
+        let override_fields: Vec<&str> = report.applied_overrides.iter().map(|r| r.field).collect();
+        assert!(override_fields.contains(&"batch_size"));
+        assert!(override_fields.contains(&"gradient_accumulation_steps"));
+        assert!(override_fields.contains(&"seq_len"));
+        assert!(override_fields.contains(&"grad_clip_norm"));
+        assert!(report.preserved_fields.contains(&"backend"));
+        assert!(report.preserved_fields.contains(&"learning_rate"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skips_duplicate_final_save_when_max_steps_matches_checkpoint_interval() {
+        let dir = std::env::temp_dir().join(format!("test_no_dup_save_{}", uuid::Uuid::new_v4()));
+        let cfg = TransformerConfig::micro_config();
+        let train_cfg = TrainerConfig {
+            learning_rate: 1e-3,
+            max_steps: 2,
+            checkpoint_interval_steps: 2,
+            seq_len: 8,
+            ..Default::default()
+        };
+        let mut trainer = Trainer::new(TransformerLm::new_seeded(cfg, 3), train_cfg, &dir).unwrap();
+        let mut ds = SyntheticTokenDataset::new(256, 128);
+
+        let _ = reset_test_save_calls();
+        let status = trainer.train(&mut ds);
+        let saves = take_test_save_calls();
+        assert!(matches!(
+            status,
+            TrainExitStatus::Completed { final_step: 2, .. }
+        ));
+        assert_eq!(
+            saves, 1,
+            "final step coinciding with checkpoint_interval_steps must save once"
+        );
+        let step2_dir = dir.join("step_00000002");
+        let tensor_blobs = std::fs::read_dir(&step2_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("tensors-") && n.ends_with(".zbin"))
+            })
+            .count();
+        assert_eq!(tensor_blobs, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_nan_guard_trips_and_saves_resumable_snapshot_at_step_start_cursor() {
+        let dir = std::env::temp_dir().join(format!("test_nan_trip_{}", uuid::Uuid::new_v4()));
+        let cfg = TransformerConfig::micro_config();
+        let train_cfg = TrainerConfig {
+            learning_rate: 1e-3,
+            max_steps: 1,
+            checkpoint_interval_steps: 10,
+            seq_len: 4,
+            batch_size: 1,
+            auto_snapshot_on_failure: true,
+            ..Default::default()
+        };
+        let mut trainer = Trainer::new(TransformerLm::new_seeded(cfg, 7), train_cfg, &dir).unwrap();
+        let mut ds = SyntheticTokenDataset::new(256, 128);
+        assert!(matches!(
+            trainer.train(&mut ds),
+            TrainExitStatus::Completed { final_step: 1, .. }
+        ));
+        let cursor_before_bad_step = ds.cursor();
+        assert!(cursor_before_bad_step > 0);
+
+        // Scale finite parameters so forward/backward overflows f32 into non-finite loss/grads
+        // while keeping pre-step model weights finite for safe recovery snapshot creation.
+        let mut huge_weights = trainer.model.export_weights();
+        for tensor in huge_weights.values_mut() {
+            for v in tensor {
+                *v *= 1e20;
+            }
+        }
+        trainer.model.load_weights(&huge_weights);
+        trainer.config.max_steps = 3;
+
+        let status = trainer.train(&mut ds);
+        let recovery_path = match status {
+            TrainExitStatus::Tripped {
+                kind,
+                step,
+                recovery_checkpoint,
+                ..
+            } => {
+                assert!(matches!(
+                    kind,
+                    FailureKind::NonFiniteLoss | FailureKind::NonFiniteGradient
+                ));
+                assert_eq!(step, 1);
+                recovery_checkpoint.expect("recovery snapshot must be saved")
+            }
+            other => panic!("expected Tripped, got {other:?}"),
+        };
+
+        let restored_cfg = TrainerConfig {
+            learning_rate: 1e-3,
+            max_steps: 3,
+            checkpoint_interval_steps: 10,
+            seq_len: 4,
+            batch_size: 1,
+            auto_snapshot_on_failure: true,
+            ..Default::default()
+        };
+        let (resumed, report) = Trainer::resume_from_with_policy(
+            &recovery_path,
+            restored_cfg,
+            &dir,
+            ResumeOverridePolicy::exact(),
+        )
+        .expect("resume recovery snapshot");
+        assert_eq!(resumed.step, 1);
+        assert_eq!(report.dataset_cursor, cursor_before_bad_step);
+        assert!(resumed.is_state_finite());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct SpikeStream {
+        step_idx: usize,
+        cursor: u64,
+    }
+
+    impl TokenStream for SpikeStream {
+        fn next_batch(&mut self, seq_len: usize) -> Result<(Vec<u32>, Vec<u32>), DatasetError> {
+            let token = if self.step_idx < 6 { 0 } else { 7 };
+            self.step_idx += 1;
+            self.cursor += seq_len as u64;
+            Ok((vec![token; seq_len], vec![token; seq_len]))
+        }
+
+        fn cursor(&self) -> u64 {
+            self.cursor
+        }
+
+        fn seek(&mut self, cursor: u64) -> Result<(), DatasetError> {
+            self.cursor = cursor;
+            Ok(())
+        }
+
+        fn identity(&self) -> String {
+            "spike-stream:v1".into()
+        }
+    }
+
+    #[test]
+    fn loss_spike_breaker_trips_at_three_x_moving_average() {
+        let dir = std::env::temp_dir().join(format!("test_loss_spike_{}", uuid::Uuid::new_v4()));
+        let mut cfg = TransformerConfig::micro_config();
+        cfg.vocab_size = 16;
+        let train_cfg = TrainerConfig {
+            learning_rate: 0.1,
+            max_steps: 10,
+            checkpoint_interval_steps: 10,
+            seq_len: 4,
+            batch_size: 1,
+            auto_snapshot_on_failure: true,
+            loss_spike_multiplier: 3.0,
+            ..Default::default()
+        };
+        let mut trainer = Trainer::new(TransformerLm::new_seeded(cfg, 1), train_cfg, &dir).unwrap();
+        let mut ds = SpikeStream {
+            step_idx: 0,
+            cursor: 0,
+        };
+
+        let status = trainer.train(&mut ds);
+        match status {
+            TrainExitStatus::Tripped {
+                kind:
+                    FailureKind::LossSpike {
+                        loss,
+                        moving_avg,
+                        multiplier,
+                    },
+                step,
+                recovery_checkpoint,
+                ..
+            } => {
+                assert!(step >= 5);
+                assert!((multiplier - 3.0).abs() < 1e-12);
+                assert!(f64::from(loss) > 3.0 * moving_avg);
+                assert!(recovery_checkpoint.is_some_and(|p| p.is_file()));
+            }
+            other => panic!("expected LossSpike Tripped, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

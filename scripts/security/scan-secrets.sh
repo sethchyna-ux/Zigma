@@ -10,7 +10,6 @@
 
 set -euo pipefail
 
-# ANSI Color Codes for terminal ergonomics
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -22,7 +21,7 @@ MODE="${1:---staged}"
 
 echo -e "${BLUE}${BOLD}[Zigma Security]${NC} Initializing automated secret scanning gate (Mode: ${MODE})..."
 
-# Secret Signature Patterns (Regex)
+# Case-sensitive portable POSIX ERE patterns
 PATTERNS=(
     # AWS Access Keys
     '(AKIA|ASIA)[0-9A-Z]{16}'
@@ -40,21 +39,23 @@ PATTERNS=(
     # Slack Tokens
     'xox[baprs]-[0-9A-Za-z]{10,48}'
     # Cryptographic Private Keys
-    '-----BEGIN (?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED)? ?PRIVATE KEY-----'
-    # Generic High-Entropy API key assignments
-    '(?i)(?:api_key|client_secret|auth_token|access_token|private_token)\s*[:=]\s*["'\''][A-Za-z0-9+/=_-]{24,}["'\'']'
-    # Database Connection URIs with Passwords
-    '[a-zA-Z][a-zA-Z0-9+.-]*://[^:\s]+:[^@\s]+@[a-zA-Z0-9.-]+'
+    '-----BEGIN ((RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED) )?PRIVATE KEY-----'
+    # Database Connection URIs with Passwords (POSIX ERE compliant)
+    '[a-zA-Z][a-zA-Z0-9+.-]*://[^:[:space:]/]+:[^@[:space:]]+@[a-zA-Z0-9.-]+'
 )
 
-# Forbidden Filenames (e.g., raw credential files)
+# Case-insensitive portable POSIX ERE patterns
+CI_PATTERNS=(
+    '(api_key|client_secret|auth_token|access_token|private_token)[[:space:]]*[:=][[:space:]]*["'\''][A-Za-z0-9+/=_-]{24,}["'\'']'
+)
+
 FORBIDDEN_FILES=(
-    '\.env$'
-    '\.env\.local$'
-    '\.env\.production$'
-    'id_rsa$'
-    'id_ecdsa$'
-    'id_ed25519$'
+    '(^|/)\.env$'
+    '(^|/)\.env\.local$'
+    '(^|/)\.env\.production$'
+    '(^|/)id_rsa$'
+    '(^|/)id_ecdsa$'
+    '(^|/)id_ed25519$'
     '.*\.pem$'
     '.*\.key$'
     '.*\.pfx$'
@@ -63,46 +64,47 @@ FORBIDDEN_FILES=(
 
 VIOLATIONS_FOUND=0
 
-# Helper to check forbidden filenames
+is_ignored_path() {
+    local file="$1"
+    if [[ "$file" =~ \.git/ ]] || [[ "$file" =~ target/ ]] || [[ "$file" =~ \.agentsroom/ ]] || \
+       [[ "$file" =~ \.png$ ]] || [[ "$file" =~ \.jpg$ ]] || [[ "$file" =~ \.jpeg$ ]] || \
+       [[ "$file" =~ \.m4a$ ]] || [[ "$file" =~ \.mp4$ ]] || [[ "$file" =~ \.icns$ ]] || \
+       [[ "$file" =~ Zigma\.app/ ]] || [[ "$file" =~ Cargo\.lock$ ]] || \
+       [[ "$file" =~ tests/fixtures/ ]] || [[ "$file" =~ evals/ ]] || \
+       [[ "$file" =~ tests/security/test_secret_gate\.sh$ ]]; then
+        return 0
+    fi
+    return 1
+}
+
 check_forbidden_files() {
     local file="$1"
     for forbidden in "${FORBIDDEN_FILES[@]}"; do
-        if echo "$file" | grep -E -q "$forbidden"; then
+        if printf '%s\n' "$file" | grep -E -q "$forbidden"; then
             echo -e "${RED}${BOLD}[BLOCKED FILE]${NC} Forbidden credential/env file committed: ${file}"
             VIOLATIONS_FOUND=$((VIOLATIONS_FOUND + 1))
         fi
     done
 }
 
-# Helper to scan a single file content
-scan_file_content() {
+run_pattern_grep() {
     local file="$1"
-    # Skip non-existent files or directories or binary files
-    if [ ! -f "$file" ]; then
-        return
+    local insensitive="$2"
+    shift 2
+    local -a grep_flags=(-n -E)
+    if [ "$insensitive" = "1" ]; then
+        grep_flags+=(-i)
     fi
 
-    # Ignore git internal, target dirs, node_modules, mock test fixtures, media files, evals
-    if [[ "$file" =~ \.git/ ]] || [[ "$file" =~ target/ ]] || [[ "$file" =~ \.agentsroom/ ]] || \
-       [[ "$file" =~ \.png$ ]] || [[ "$file" =~ \.m4a$ ]] || [[ "$file" =~ \.mp4$ ]] || \
-       [[ "$file" =~ \.icns$ ]] || [[ "$file" =~ Zircon\.app/ ]] || \
-       [[ "$file" =~ Cargo\.lock$ ]] || [[ "$file" =~ tests/fixtures/ ]] || \
-       [[ "$file" =~ evals/ ]] || \
-       [[ "$file" =~ tests/security/test_secret_gate\.sh ]]; then
-        return
-    fi
-
-    for pattern in "${PATTERNS[@]}"; do
-        # Use grep with line numbers and -e to prevent pattern leading dash interpretation
+    for pattern in "$@"; do
         local matches
-        if matches=$(grep -n -E -e "$pattern" "$file" 2>/dev/null || true); then
+        if matches=$(grep "${grep_flags[@]}" -e "$pattern" "$file" 2>/dev/null || true); then
             if [ -n "$matches" ]; then
                 echo -e "${RED}${BOLD}[SECRET DETECTED]${NC} File: ${file}"
                 while IFS= read -r match_line; do
-                    local line_no
-                    line_no=$(echo "$match_line" | cut -d':' -f1)
-                    local content
-                    content=$(echo "$match_line" | cut -d':' -f2- | head -c 120)
+                    local line_no content
+                    line_no=$(printf '%s\n' "$match_line" | cut -d':' -f1)
+                    content=$(printf '%s\n' "$match_line" | cut -d':' -f2- | head -c 120)
                     echo -e "  Line ${line_no}: ${YELLOW}${content}...${NC}"
                 done <<< "$matches"
                 VIOLATIONS_FOUND=$((VIOLATIONS_FOUND + 1))
@@ -111,11 +113,38 @@ scan_file_content() {
     done
 }
 
-# Scan staged changes for pre-commit
+scan_file_content() {
+    local file="$1"
+    if [ ! -f "$file" ] || is_ignored_path "$file"; then
+        return
+    fi
+
+    run_pattern_grep "$file" 0 "${PATTERNS[@]}"
+    run_pattern_grep "$file" 1 "${CI_PATTERNS[@]}"
+}
+
+run_diff_grep() {
+    local file="$1"
+    local insensitive="$2"
+    shift 2
+    local -a grep_flags=(-n -E)
+    if [ "$insensitive" = "1" ]; then
+        grep_flags+=(-i)
+    fi
+
+    for pattern in "$@"; do
+        local diff_matches
+        diff_matches=$(git diff --cached -U0 "$file" | grep '^[+]' | grep -v '^[+][+][+]' | grep "${grep_flags[@]}" -e "$pattern" || true)
+        if [ -n "$diff_matches" ]; then
+            echo -e "${RED}${BOLD}[SECRET DETECTED IN STAGED DIFF]${NC} File: ${file}"
+            echo -e "  ${YELLOW}${diff_matches}${NC}"
+            VIOLATIONS_FOUND=$((VIOLATIONS_FOUND + 1))
+        fi
+    done
+}
+
 scan_staged() {
     echo -e "${BLUE}Scanning staged git index for secret signatures...${NC}"
-    
-    # Get staged files
     local staged_files
     staged_files=$(git diff --cached --name-only --diff-filter=ACM || true)
 
@@ -126,44 +155,34 @@ scan_staged() {
 
     while IFS= read -r file; do
         if [ -n "$file" ]; then
-            # Skip ignored files in staged mode as well
-            if [[ "$file" =~ \.git/ ]] || [[ "$file" =~ target/ ]] || [[ "$file" =~ \.agentsroom/ ]] || \
-               [[ "$file" =~ \.png$ ]] || [[ "$file" =~ \.m4a$ ]] || [[ "$file" =~ \.mp4$ ]] || \
-               [[ "$file" =~ \.icns$ ]] || [[ "$file" =~ Zircon\.app/ ]] || \
-               [[ "$file" =~ Cargo\.lock$ ]] || [[ "$file" =~ tests/fixtures/ ]] || \
-               [[ "$file" =~ evals/ ]] || \
-               [[ "$file" =~ tests/security/test_secret_gate\.sh ]]; then
+            if is_ignored_path "$file"; then
                 continue
             fi
-
             check_forbidden_files "$file"
-            
-            # Scan staged content additions specifically
-            for pattern in "${PATTERNS[@]}"; do
-                local diff_matches
-                diff_matches=$(git diff --cached -U0 "$file" | grep '^[+]' | grep -v '^[+][+][+]' | grep -n -E -e "$pattern" || true)
-                if [ -n "$diff_matches" ]; then
-                    echo -e "${RED}${BOLD}[SECRET DETECTED IN STAGED DIFF]${NC} File: ${file}"
-                    echo -e "  ${YELLOW}${diff_matches}${NC}"
-                    VIOLATIONS_FOUND=$((VIOLATIONS_FOUND + 1))
-                fi
-            done
+            run_diff_grep "$file" 0 "${PATTERNS[@]}"
+            run_diff_grep "$file" 1 "${CI_PATTERNS[@]}"
         fi
     done <<< "$staged_files"
 }
 
-# Scan entire repository for CI
 scan_all() {
-    echo -e "${BLUE}Scanning all tracked files in repository for secret signatures...${NC}"
-    local tracked_files
-    tracked_files=$(git ls-files || true)
+    echo -e "${BLUE}Scanning all repository files for secret signatures...${NC}"
+    local files_list
+    if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        files_list=$(git ls-files || true)
+    else
+        files_list=$(find . -type f | sed 's|^\./||' || true)
+    fi
 
     while IFS= read -r file; do
         if [ -n "$file" ]; then
+            if is_ignored_path "$file"; then
+                continue
+            fi
             check_forbidden_files "$file"
             scan_file_content "$file"
         fi
-    done <<< "$tracked_files"
+    done <<< "$files_list"
 }
 
 case "$MODE" in

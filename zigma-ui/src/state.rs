@@ -46,7 +46,7 @@ pub struct CheckpointInfo {
     pub bytes: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredRun {
     pub manifest_path: PathBuf,
     pub pid: u32,
@@ -62,6 +62,8 @@ pub struct DiscoveredRun {
     pub current_step: usize,
     pub is_alive: bool,
     pub db_path: Option<PathBuf>,
+    pub failure_reason: Option<String>,
+    pub recovery_checkpoint: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -127,12 +129,20 @@ pub struct PersistedWorkspaceState {
     pub preflight_security_gate: bool,
 }
 
+fn default_worker_endpoint() -> String {
+    std::env::var("ZIGMA_WORKER_ENDPOINT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:50051".into())
+}
+
 fn default_recent_worker_endpoints() -> Vec<String> {
-    vec![
-        "http://10.77.0.2:50052".into(),
-        "http://127.0.0.1:50052".into(),
-        "http://192.168.1.150:50051".into(),
-    ]
+    let primary = default_worker_endpoint();
+    if primary == "http://127.0.0.1:50051" {
+        vec!["http://127.0.0.1:50051".into()]
+    } else {
+        vec![primary, "http://127.0.0.1:50051".into()]
+    }
 }
 
 fn default_datasets_dir() -> String {
@@ -150,7 +160,7 @@ fn default_tensor_split() -> String {
 impl Default for PersistedWorkspaceState {
     fn default() -> Self {
         Self {
-            worker_endpoint: "http://10.77.0.2:50052".into(),
+            worker_endpoint: default_worker_endpoint(),
             recent_worker_endpoints: default_recent_worker_endpoints(),
             checkpoints_dir: "./checkpoints".into(),
             datasets_dir: "./data".into(),
@@ -173,12 +183,13 @@ impl PersistedWorkspaceState {
     fn state_path() -> PathBuf {
         std::env::var_os("ZIGMA_UI_STATE_PATH")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(".zigma/zircon_ui_state.json"))
+            .unwrap_or_else(|| PathBuf::from(".zigma/zigma_ui_state.json"))
     }
 
     pub fn load() -> Self {
         let path = Self::state_path();
-        let Ok(bytes) = std::fs::read(path) else {
+        let bytes = std::fs::read(&path).or_else(|_| std::fs::read(".zigma/zircon_ui_state.json"));
+        let Ok(bytes) = bytes else {
             return Self::default();
         };
         serde_json::from_slice(&bytes).unwrap_or_default()
@@ -195,7 +206,8 @@ impl PersistedWorkspaceState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TrainingForm {
     pub model_size: String,
     pub backend: String,
@@ -241,7 +253,7 @@ impl Default for TrainingForm {
             tensor_split: "1,1".into(),
             execution_plan: String::new(),
             data: String::new(),
-            checkpoint_dir: "./checkpoints/zircon".into(),
+            checkpoint_dir: "./checkpoints/zigma".into(),
             worker: String::new(),
             steps: "100".into(),
             interval: "20".into(),
@@ -311,6 +323,10 @@ pub struct UiState {
     pub training_log: Vec<String>,
     pub loss_points: Vec<[f64; 2]>,
     pub validation_points: Vec<[f64; 2]>,
+    pub cached_plot_key: Option<(usize, usize, u32, usize, bool)>,
+    pub cached_raw_plot: Vec<[f64; 2]>,
+    pub cached_ema_plot: Vec<[f64; 2]>,
+    pub cached_val_plot: Vec<[f64; 2]>,
     pub current_step: usize,
     pub target_steps: usize,
     pub rolling_tok_per_sec: VecDeque<f64>,
@@ -339,6 +355,7 @@ pub struct UiState {
     pub datasets_dir: String,
     pub datasets: Vec<zigma_core::training::dataset::DatasetMetadata>,
     pub selected_dataset_idx: Option<usize>,
+    pub dataset_active_tab: usize,
     pub dataset_filter: String,
     pub dataset_status_msg: Option<String>,
     pub dataset_busy: bool,
@@ -365,11 +382,12 @@ pub struct UiState {
     pub inference_show_shader_viewer: bool,
     pub inference_selected_shader: String,
     pub inference_tokens: String,
-    pub inference_attention_tile: String,
     pub inference_temperature: String,
     pub inference_top_k: String,
     pub inference_top_p: String,
     pub inference_seed: String,
+    pub inference_stop_on_double_newline: bool,
+    pub inference_stop_sequence: String,
     pub inference_kernel_report: String,
     pub inference_token_heatmap: Vec<TokenSampleTelemetry>,
     pub arena_mode: String,
@@ -431,7 +449,7 @@ impl Default for UiState {
             hardware: "Probe pending".into(),
             worker_status: "Not checked".into(),
             worker_snapshot_status: "No checkpoint snapshot observed".into(),
-            worker_endpoint: "http://10.77.0.2:50052".into(),
+            worker_endpoint: default_worker_endpoint(),
             recent_worker_endpoints: default_recent_worker_endpoints(),
             probe_in_flight: false,
             discovered_cli_runs: Vec::new(),
@@ -444,6 +462,10 @@ impl Default for UiState {
             training_log: Vec::new(),
             loss_points: Vec::new(),
             validation_points: Vec::new(),
+            cached_plot_key: None,
+            cached_raw_plot: Vec::new(),
+            cached_ema_plot: Vec::new(),
+            cached_val_plot: Vec::new(),
             current_step: 0,
             target_steps: 100,
             rolling_tok_per_sec: VecDeque::with_capacity(50),
@@ -472,6 +494,7 @@ impl Default for UiState {
             datasets_dir: "./data".into(),
             datasets: Vec::new(),
             selected_dataset_idx: None,
+            dataset_active_tab: 0,
             dataset_filter: String::new(),
             dataset_status_msg: None,
             dataset_busy: false,
@@ -498,11 +521,12 @@ impl Default for UiState {
             inference_show_shader_viewer: false,
             inference_selected_shader: "gemv_decode_64".into(),
             inference_tokens: "50".into(),
-            inference_attention_tile: "16".into(),
             inference_temperature: "0.8".into(),
             inference_top_k: "40".into(),
             inference_top_p: "0.95".into(),
             inference_seed: "42".into(),
+            inference_stop_on_double_newline: false,
+            inference_stop_sequence: r"\n\n".into(),
             inference_kernel_report: "No kernel parity run yet".into(),
             inference_token_heatmap: Vec::new(),
             arena_mode: "tile_16_vs_32".into(),
@@ -529,13 +553,13 @@ impl Default for UiState {
             planner_lora_alpha: "16".into(),
             planner_lora_targets: "q_proj,v_proj".into(),
             planner_lora_mode: "runtime".into(),
-            planner_plan_path: "./zircon-execution-plan.json".into(),
+            planner_plan_path: "./zigma-execution-plan.json".into(),
             planner_output: String::new(),
             planner_plan: None,
             planner_applied_status: None,
             security_input: String::new(),
             security_audit_payload: String::new(),
-            security_tenant: "zircon-ui".into(),
+            security_tenant: "zigma-ui".into(),
             security_epsilon: "0.0".into(),
             security_audit_key: String::new(),
             security_audit_signature: String::new(),
@@ -547,7 +571,7 @@ impl Default for UiState {
             terminal_lines: {
                 let mut q = VecDeque::new();
                 q.push_back(TerminalLine {
-                    text: "Zircon Interactive Shell & Engine Console (zsh / bash)".into(),
+                    text: "Zigma Interactive Shell & Engine Console (zsh / bash)".into(),
                     is_stderr: false,
                     is_command: false,
                     timestamp: String::new(),
@@ -695,6 +719,85 @@ impl UiState {
             return Err("CLI command input is empty".into());
         }
         self.hydrate_from_argv(&words)
+    }
+
+    /// Resolves `checkpoint.json` or `tensors.zbin` (or a `step_XXXXXXXX` directory) and
+    /// auto-populates the `TrainingForm` architecture, sequence length, steps, and checkpoint dir.
+    pub fn populate_from_checkpoint_path(&mut self, raw_path: &str, is_exact_resume: bool) -> bool {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Ok(resolved) =
+            zigma_core::training::CheckpointManager::resolve_checkpoint_file(Path::new(trimmed))
+        else {
+            return false;
+        };
+        let resolved_str = resolved.display().to_string();
+        if is_exact_resume {
+            self.training.resume = resolved_str;
+            self.training.warm_start.clear();
+        } else {
+            self.training.warm_start = resolved_str;
+            self.training.resume.clear();
+        }
+        let Ok(meta) = zigma_core::training::CheckpointManager::load_metadata(&resolved) else {
+            return false;
+        };
+        self.training.model_size = "custom".into();
+        self.training.d_model = meta.config.d_model.to_string();
+        self.training.layers = meta.config.num_layers.to_string();
+        self.training.heads = meta.config.num_heads.to_string();
+        self.training.d_ff = meta.config.d_ff.to_string();
+        self.training.vocab_size = meta.config.vocab_size.to_string();
+        self.training.distributed = meta.has_worker;
+        if meta.has_worker && self.training.worker.trim().is_empty() {
+            self.training.worker = self.worker_endpoint.clone();
+        }
+        if let Some(trainer) = meta.trainer {
+            if !trainer.backend.trim().is_empty() {
+                self.training.backend = trainer.backend;
+            }
+            self.training.seq_len = if trainer.seq_len > 0 {
+                trainer.seq_len
+            } else {
+                meta.config.max_seq_len
+            }
+            .to_string();
+            self.training.batch_size = trainer.batch_size.max(1).to_string();
+            if trainer.max_steps > 0 {
+                self.training.steps = trainer.max_steps.to_string();
+                self.target_steps = trainer.max_steps;
+            }
+            if trainer.checkpoint_interval_steps > 0 {
+                self.training.interval = trainer.checkpoint_interval_steps.to_string();
+            }
+            self.training.keep = trainer.keep_checkpoints.to_string();
+            self.training.micro_batches = trainer.gradient_accumulation_steps.max(1).to_string();
+        } else {
+            self.training.seq_len = meta.config.max_seq_len.to_string();
+        }
+        if let Some(ref data_path) = meta.dataset_path {
+            if Path::new(data_path).exists() {
+                self.training.data = data_path.clone();
+            }
+        }
+        if let Some(step_dir) = resolved.parent() {
+            if step_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("step_"))
+            {
+                if let Some(base_ckpt_dir) = step_dir.parent() {
+                    let dir_str = base_ckpt_dir.display().to_string();
+                    self.training.checkpoint_dir = dir_str.clone();
+                    self.checkpoints_dir = dir_str.clone();
+                    self.record_recent_checkpoint_dir(&dir_str);
+                }
+            }
+        }
+        self.current_step = meta.step;
+        true
     }
 
     /// Hydrates `TrainingForm`, planner inputs, and worker/checkpoint fields from an argv vector.
@@ -1243,8 +1346,8 @@ pub struct ImageStudioState {
     pub num_frames: String,             // "16" default
     pub fps: String,                    // "12" default
     pub motion_scale: String,           // "1.05" default
-    pub camera_motion: String,          // "none", "zoom_in", "pan_left", "pan_right", "orbit", "subtle_breathe"
-    pub i2v_noise_aug: String,          // "0.18" default
+    pub camera_motion: String, // "none", "zoom_in", "pan_left", "pan_right", "orbit", "subtle_breathe"
+    pub i2v_noise_aug: String, // "0.18" default
     pub video_frames_png: Vec<Vec<u8>>, // Decoded PNG frames for live looping playback
     pub video_playing: bool,
     pub active_video_frame_idx: usize,
@@ -1253,14 +1356,19 @@ pub struct ImageStudioState {
 
 impl Default for ImageStudioState {
     fn default() -> Self {
-        let default_model = [
-            "/Volumes/remove/CyberRealistic_FINAL_FP16.safetensors",
-            "/Users/yocan/Zigma/checkpoints/CyberRealistic_FINAL_FP16.safetensors",
-        ]
-        .into_iter()
-        .find(|p| Path::new(p).is_file())
-        .unwrap_or("models/sdxl_base_1.0.safetensors")
-        .to_string();
+        let mut model_candidates: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = std::env::var_os("ZIGMA_MODELS_DIR") {
+            let base = PathBuf::from(dir);
+            model_candidates.push(base.join("sdxl_base_1.0.safetensors"));
+            model_candidates.push(base.join("sd_v1_5.safetensors"));
+        }
+        model_candidates.push(PathBuf::from("models/sdxl_base_1.0.safetensors"));
+        model_candidates.push(PathBuf::from("checkpoints/sdxl_base_1.0.safetensors"));
+        let default_model = model_candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "models/sdxl_base_1.0.safetensors".to_string());
 
         Self {
             nodes: default_comfy_graph_nodes(),
@@ -1278,10 +1386,12 @@ impl Default for ImageStudioState {
             lora_scale: "0.85".into(),
             lora_mode: "runtime".into(),
             use_llm_expander: false,
-            llm_checkpoint: "/Volumes/remove/step_00012000/checkpoint.json".into(),
-            prompt: "neon purple hair with green highlights laying by pool in bikini, cinematic lighting, 8k".into(),
+            llm_checkpoint: String::new(),
+            prompt: "cinematic alpine lake at golden hour, volumetric lighting, ultra-detailed"
+                .into(),
             expanded_prompt: String::new(),
-            negative_prompt: "blurry, low quality, deformed, watermark, oversaturated, artifacts".into(),
+            negative_prompt: "blurry, low quality, deformed, watermark, oversaturated, artifacts"
+                .into(),
             width: "512".into(),
             height: "512".into(),
             steps: "20".into(),
@@ -1750,7 +1860,7 @@ mod tests {
     #[test]
     fn hydrates_training_state_from_cli_command_string() {
         let mut state = UiState::default();
-        let cmd = r#"cargo run -p zigma-cli -- --train --training-backend wgpu --model-size 50m --tokenizer-path ./tok.json --seq-len 128 --batch-size 8 --steps 10000 --checkpoint-dir "/Users/yocan/Zigma/checkpoints/run 1" --arch-worker http://10.77.0.2:50052"#;
+        let cmd = r#"cargo run -p zigma-cli -- --train --training-backend wgpu --model-size 50m --tokenizer-path ./tok.json --seq-len 128 --batch-size 8 --steps 10000 --checkpoint-dir "/tmp/zigma/checkpoints/run 1" --arch-worker http://127.0.0.1:50052"#;
         let parsed = state.hydrate_from_command_str(cmd).expect("parse cmd");
         assert!(parsed >= 7);
         assert_eq!(state.training.backend, "wgpu");
@@ -1763,10 +1873,10 @@ mod tests {
         assert_eq!(state.training.d_model, "512");
         assert_eq!(state.training.layers, "12");
         assert!(state.training.distributed);
-        assert_eq!(state.training.worker, "http://10.77.0.2:50052");
+        assert_eq!(state.training.worker, "http://127.0.0.1:50052");
         assert_eq!(
             state.training.checkpoint_dir,
-            "/Users/yocan/Zigma/checkpoints/run 1"
+            "/tmp/zigma/checkpoints/run 1"
         );
     }
 

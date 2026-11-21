@@ -8,15 +8,9 @@ pub mod zgeneration {
 }
 
 pub mod compute;
-pub mod config;
-pub mod db;
-pub mod evaluation;
-pub mod governance;
+pub use zigma_db as db;
+pub use zigma_governance::{evaluation, governance, mcp, security};
 pub mod inference;
-pub mod mcp;
-pub mod rpc;
-pub mod scheduler;
-pub mod security;
 pub mod training;
 // Re-export the hybrid ML stack for convenience
 pub use burn;

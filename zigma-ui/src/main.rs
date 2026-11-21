@@ -1,16 +1,20 @@
 mod app;
 mod bridge;
+mod profiles;
 mod state;
 mod views;
 
 fn ensure_writable_workspace_cwd() {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
-    let is_root_or_ro = cwd == std::path::Path::new("/")
-        || std::fs::create_dir_all(cwd.join(".zigma")).is_err();
+    let is_root_or_ro =
+        cwd == std::path::Path::new("/") || std::fs::create_dir_all(cwd.join(".zigma")).is_err();
     if !is_root_or_ro {
         return;
     }
-    let mut candidates = vec![std::path::PathBuf::from("/Volumes/remove/Zigma")];
+    let mut candidates = Vec::new();
+    if let Some(ws) = std::env::var_os("ZIGMA_WORKSPACE_DIR") {
+        candidates.push(std::path::PathBuf::from(ws));
+    }
     if let Some(home) = std::env::var_os("HOME") {
         let h = std::path::PathBuf::from(home);
         candidates.push(h.join("Zigma"));
@@ -48,8 +52,8 @@ fn main() -> Result<(), eframe::Error> {
         ..Default::default()
     };
     eframe::run_native(
-        "Zigma Studio (zigma-ui)",
+        "Zigma",
         options,
-        Box::new(|_cc| Ok(Box::new(app::ZirconApp::new()))),
+        Box::new(|_cc| Ok(Box::new(app::ZigmaApp::new()))),
     )
 }

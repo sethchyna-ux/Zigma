@@ -7,10 +7,10 @@ import math
 import os
 import struct
 import sys
-import torch  # type: ignore[missing-import]
-import torch.nn as nn  # type: ignore[missing-import]
-import torch.nn.functional as F  # type: ignore[missing-import]
-from safetensors.torch import load_file  # type: ignore[missing-import]
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from safetensors.torch import load_file
 
 
 def timestep_embedding(timesteps: torch.Tensor, dim: int, max_period: int = 10000) -> torch.Tensor:
@@ -271,6 +271,144 @@ def read_frame(stream):
     return read_exact(stream, length)
 
 
+def _diffusers_unet_to_ldm_key(rest: str) -> str:
+    k = (
+        rest.replace("_resnets_", ".resnets.")
+        .replace("_attentions_", ".attentions.")
+        .replace("_transformer_blocks_", ".transformer_blocks.")
+        .replace("_downsamplers_0_", ".downsamplers.0.")
+        .replace("_upsamplers_0_", ".upsamplers.0.")
+        .replace("down_blocks_", "down_blocks.")
+        .replace("mid_block_", "mid_block.")
+        .replace("up_blocks_", "up_blocks.")
+        .replace("time_embedding_linear_", "time_embedding.linear_")
+        .replace("_time_emb_proj", ".time_emb_proj")
+        .replace("_conv_shortcut", ".conv_shortcut")
+        .replace("_conv_in", ".conv_in")
+        .replace("_conv_out", ".conv_out")
+        .replace("_conv1", ".conv1")
+        .replace("_conv2", ".conv2")
+        .replace("_conv", ".conv")
+        .replace("_proj_in", ".proj_in")
+        .replace("_proj_out", ".proj_out")
+        .replace("_attn1_", ".attn1.")
+        .replace("_attn2_", ".attn2.")
+        .replace("_ff_net_0_proj", ".ff.net.0.proj")
+        .replace("_ff_net_2", ".ff.net.2")
+        .replace("_ff_net_", ".ff.net.")
+        .replace("_to_out_0", ".to_out.0")
+        .replace("_to_q", ".to_q")
+        .replace("_to_k", ".to_k")
+        .replace("_to_v", ".to_v")
+    )
+
+    def rev_inner(s: str) -> str:
+        return (
+            s.replace(".norm1.", ".in_layers.0.")
+            .replace(".conv1.", ".in_layers.2.")
+            .replace(".norm2.", ".out_layers.0.")
+            .replace(".conv2.", ".out_layers.3.")
+            .replace(".time_emb_proj.", ".emb_layers.1.")
+            .replace(".conv_shortcut.", ".skip_connection.")
+        )
+
+    if k.startswith("time_embedding.linear_1"):
+        return k.replace("time_embedding.linear_1", "time_embed.0", 1)
+    if k.startswith("time_embedding.linear_2"):
+        return k.replace("time_embedding.linear_2", "time_embed.2", 1)
+    if k.startswith("conv_in"):
+        return k.replace("conv_in", "input_blocks.0.0", 1)
+    if k.startswith("conv_norm_out"):
+        return k.replace("conv_norm_out", "out.0", 1)
+    if k.startswith("conv_out"):
+        return k.replace("conv_out", "out.2", 1)
+    if k.startswith("mid_block.resnets.0."):
+        return rev_inner(k.replace("mid_block.resnets.0.", "middle_block.0.", 1))
+    if k.startswith("mid_block.attentions.0."):
+        return k.replace("mid_block.attentions.0.", "middle_block.1.", 1)
+    if k.startswith("mid_block.resnets.1."):
+        return rev_inner(k.replace("mid_block.resnets.1.", "middle_block.2.", 1))
+    if k.startswith("down_blocks."):
+        parts = k.split(".", 3)
+        if len(parts) == 4 and parts[1].isdigit():
+            b_id = int(parts[1])
+            if parts[2] == "downsamplers" and parts[3].startswith("0.conv"):
+                idx = b_id * 3 + 3
+                tail = parts[3][len("0.conv") :]
+                return f"input_blocks.{idx}.0.op{tail}"
+            sub_parts = parts[3].split(".", 1)
+            if len(sub_parts) == 2 and sub_parts[0].isdigit():
+                l_id = int(sub_parts[0])
+                idx = b_id * 3 + l_id + 1
+                if parts[2] == "resnets":
+                    return rev_inner(f"input_blocks.{idx}.0.{sub_parts[1]}")
+                if parts[2] == "attentions":
+                    return f"input_blocks.{idx}.1.{sub_parts[1]}"
+    if k.startswith("up_blocks."):
+        parts = k.split(".", 3)
+        if len(parts) == 4 and parts[1].isdigit():
+            b_id = int(parts[1])
+            if parts[2] == "upsamplers" and parts[3].startswith("0."):
+                idx = b_id * 3 + 2
+                sub_idx = 1 if b_id == 0 else 2
+                return f"output_blocks.{idx}.{sub_idx}.{parts[3][2:]}"
+            sub_parts = parts[3].split(".", 1)
+            if len(sub_parts) == 2 and sub_parts[0].isdigit():
+                l_id = int(sub_parts[0])
+                idx = b_id * 3 + l_id
+                if parts[2] == "resnets":
+                    return rev_inner(f"output_blocks.{idx}.0.{sub_parts[1]}")
+                if parts[2] == "attentions":
+                    return f"output_blocks.{idx}.1.{sub_parts[1]}"
+    return rev_inner(k)
+
+
+def apply_lora_to_ldm_unet(unet_sd: dict, lora_path: str, scale: float, dtype: torch.dtype):
+    if not lora_path or abs(scale) < 1e-6 or not os.path.isfile(lora_path):
+        return
+    lora_sd = load_file(lora_path, device="cpu")
+    bases = [k[: -len(".lora_down.weight")] for k in lora_sd.keys() if k.endswith(".lora_down.weight")]
+    for base in bases:
+        if not base.startswith("lora_unet_"):
+            continue
+        down = lora_sd.get(f"{base}.lora_down.weight")
+        up = lora_sd.get(f"{base}.lora_up.weight")
+        if down is None or up is None:
+            continue
+        rank = max(int(down.shape[0]), 1)
+        alpha_t = lora_sd.get(f"{base}.alpha")
+        alpha = float(alpha_t.item()) if alpha_t is not None else float(rank)
+        factor = (alpha / float(rank)) * float(scale)
+        ldm_key = f"{_diffusers_unet_to_ldm_key(base[len('lora_unet_'):])}.weight"
+        orig = unet_sd.get(ldm_key)
+        if orig is None:
+            continue
+        if up.ndim == 2 and down.ndim == 2:
+            delta = (up.float() @ down.float()) * factor
+        elif up.ndim == 4 and down.ndim == 4:
+            out_c, r, k1, k2 = up.shape
+            dr, in_c, dk1, dk2 = down.shape
+            if r != dr:
+                continue
+            if k1 == 1 and k2 == 1:
+                delta = (up.reshape(out_c, r).float() @ down.reshape(r, in_c * dk1 * dk2).float()) * factor
+                delta = delta.reshape(out_c, in_c, dk1, dk2)
+            elif dk1 == 1 and dk2 == 1:
+                u2 = up.permute(0, 2, 3, 1).reshape(out_c * k1 * k2, r).float()
+                d2 = down.reshape(r, in_c).float()
+                delta = (u2 @ d2).reshape(out_c, k1, k2, in_c).permute(0, 3, 1, 2) * factor
+            else:
+                continue
+        else:
+            continue
+        if delta.shape != orig.shape:
+            try:
+                delta = delta.reshape(orig.shape)
+            except RuntimeError:
+                continue
+        unet_sd[ldm_key] = (orig.float() + delta).to(dtype=dtype)
+
+
 def write_frame(stream, payload: bytes):
     stream.write(struct.pack("<I", len(payload)))
     stream.write(payload)
@@ -323,6 +461,8 @@ def main():
             break
         elif cmd == "INIT":
             model_path = read_frame(stdin).decode("utf-8")
+            lora_path = read_frame(stdin).decode("utf-8")
+            (lora_scale,) = struct.unpack("<f", read_frame(stdin))
             neg_bytes = read_frame(stdin)
 
             state_dict = load_file(model_path, device="cpu")
@@ -332,6 +472,7 @@ def main():
                 if k.startswith("model.diffusion_model.")
             }
             del state_dict
+            apply_lora_to_ldm_unet(unet_sd, lora_path, lora_scale, dtype)
             model = LdmUNetSD15()
             model.load_state_dict(unet_sd, strict=True)
             model = model.to(device=device, dtype=dtype).eval()

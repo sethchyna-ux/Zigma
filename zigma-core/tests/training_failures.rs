@@ -173,7 +173,10 @@ fn file_batches_resume_and_short_inputs_stop() {
     let cursor = original.cursor();
     let mut restored = FileTokenStream::open(&file, 256).unwrap();
     restored.seek(cursor).unwrap();
-    assert_eq!(original.next_batch(4), restored.next_batch(4));
+    assert_eq!(
+        original.next_batch(4).unwrap(),
+        restored.next_batch(4).unwrap()
+    );
     let binary = dir.join("binary");
     let mut f = std::fs::File::create(&binary).unwrap();
     for i in 0..32u16 {
@@ -184,11 +187,20 @@ fn file_batches_resume_and_short_inputs_stop() {
     original.next_batch(4).unwrap();
     let mut restored = BinaryTokenStream::open(&binary, 256).unwrap();
     restored.seek(original.cursor()).unwrap();
-    assert_eq!(original.next_batch(4), restored.next_batch(4));
+    assert_eq!(
+        original.next_batch(4).unwrap(),
+        restored.next_batch(4).unwrap()
+    );
     std::fs::write(&file, b"a").unwrap();
     let mut short = FileTokenStream::open(&file, 256).unwrap();
-    assert!(short.next_batch(4).is_none());
-    assert!(SyntheticTokenDataset::new(0, 8).next_batch(4).is_none());
+    assert!(matches!(
+        short.next_batch(4),
+        Err(DatasetError::InsufficientData { .. })
+    ));
+    assert!(matches!(
+        SyntheticTokenDataset::new(0, 8).next_batch(4),
+        Err(DatasetError::InsufficientData { .. })
+    ));
     std::fs::remove_dir_all(dir).unwrap();
 }
 #[test]
@@ -327,5 +339,140 @@ fn tampered_worker_manifest_hash_rejects_exact_resume() {
     assert!(result
         .err()
         .is_some_and(|error| error.to_string().contains("manifest hash mismatch")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn distributed_worker_non_finite_and_discard_leave_weights_intact() {
+    let service = DistributedTrainingWorkerService::new("nan-guard");
+    service
+        .init_training_session(Request::new(request()))
+        .await
+        .unwrap();
+
+    let (orig_weights, orig_m, orig_v, orig_step) = {
+        let lock = service.worker.lock().await;
+        let w = lock.as_ref().unwrap();
+        (
+            w.export_weights(),
+            w.optimizer_m.clone(),
+            w.optimizer_v.clone(),
+            w.step,
+        )
+    };
+
+    // Accumulate one clean micro-batch without committing.
+    let mut clean_mb = step();
+    clean_mb.commit_update = false;
+    service.step_pipeline(Request::new(clean_mb)).await.unwrap();
+
+    // Inject non-finite activation directly at unit boundary or trigger worker rejection & discard:
+    // First test worker internal NonFinite detection by asking worker step_async_with_commit with huge NaN loss/logits or discard path:
+    // Note gRPC step_pipeline rejects NaN activations with InvalidArgument, so test prepare/discard + worker state preservation directly.
+    let prep = service
+        .prepare_pipeline_commit(Request::new(PreparePipelineCommitRequest {
+            session_id: "s".into(),
+            step: 0,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(prep.pending_steps, 1);
+
+    let discard = service
+        .discard_pipeline_gradients(Request::new(DiscardPipelineGradientsRequest {
+            session_id: "s".into(),
+            step: 0,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(discard.success);
+
+    {
+        let lock = service.worker.lock().await;
+        let w = lock.as_ref().unwrap();
+        assert_eq!(w.pending_steps, 0);
+        assert!(w.pending_gradients.is_empty());
+        assert_eq!(w.export_weights(), orig_weights);
+        assert_eq!(w.optimizer_m, orig_m);
+        assert_eq!(w.optimizer_v, orig_v);
+        assert_eq!(w.step, orig_step);
+    }
+
+    // Now accumulate one micro-batch and trigger worker NON_FINITE via finite overflow weights.
+    let mut overflow_mb = step();
+    overflow_mb.commit_update = false;
+    service
+        .step_pipeline(Request::new(overflow_mb.clone()))
+        .await
+        .unwrap();
+
+    let before_overflow_weights = {
+        let mut lock = service.worker.lock().await;
+        let w = lock.as_mut().unwrap();
+        assert_eq!(w.pending_steps, 1);
+        w.final_norm.gamma.data.fill(1e25);
+        for (i, v) in w.lm_head.data.iter_mut().enumerate() {
+            *v = ((i % 8) as f32 + 1.0) * 1e25;
+        }
+        w.export_weights()
+    };
+
+    let status = service
+        .step_pipeline(Request::new(overflow_mb))
+        .await
+        .expect_err("overflow must trigger NON_FINITE gRPC status");
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        status.message().starts_with("NON_FINITE:"),
+        "unexpected status: {status}"
+    );
+
+    let lock = service.worker.lock().await;
+    let w = lock.as_ref().unwrap();
+    assert_eq!(w.pending_steps, 0);
+    assert!(w.pending_gradients.is_empty());
+    assert_eq!(w.export_weights(), before_overflow_weights);
+    assert_eq!(w.optimizer_m, orig_m);
+    assert_eq!(w.optimizer_v, orig_v);
+    assert_eq!(w.step, orig_step);
+}
+
+#[test]
+fn resume_rejects_tokenizer_identity_mismatch() {
+    let dir = std::env::temp_dir().join(format!("zigma-tok-mismatch-{}", uuid::Uuid::new_v4()));
+    let mut cfg = cfg();
+    cfg.vocab_size = 50257;
+    let model = TransformerLm::new_seeded(cfg, 11);
+    let save_cfg = TrainerConfig {
+        max_steps: 2,
+        checkpoint_interval_steps: 2,
+        seq_len: 8,
+        tokenizer_id: Some("gpt2-bpe:v1:50257".into()),
+        ..Default::default()
+    };
+    let trainer = Trainer::new(model, save_cfg, &dir).unwrap();
+    let ckpt_path = trainer.save_state(0, 1.5).unwrap();
+
+    let resume_cfg = TrainerConfig {
+        max_steps: 4,
+        checkpoint_interval_steps: 2,
+        seq_len: 8,
+        tokenizer_id: Some("byte:v1:256".into()),
+        ..Default::default()
+    };
+    let err = Trainer::resume_from_with_policy(
+        &ckpt_path,
+        resume_cfg,
+        &dir,
+        ResumeOverridePolicy::allow_all_safe(),
+    )
+    .err()
+    .expect("mismatched tokenizer_id must fail even with allow_all_safe");
+    assert!(matches!(
+        err,
+        checkpoint::CheckpointError::ResumeConfigMismatch(_)
+    ));
     std::fs::remove_dir_all(dir).unwrap();
 }
