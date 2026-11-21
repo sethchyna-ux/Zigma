@@ -210,12 +210,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     .on_hover_text("Pick any corpus file on disk to scan for leaked secrets or credentials")
                     .clicked()
                 {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Choose dataset file to scan")
-                        .pick_file()
-                    {
-                        bridge.send(BridgeCommand::ScanSecrets(path));
-                    }
+                    crate::file_dialog::pick_file(
+                        ui.ctx(),
+                        "security.scan_dataset",
+                        Some("Choose dataset file to scan"),
+                        &[],
+                    );
+                }
+                if let Some(path) = crate::file_dialog::take("security.scan_dataset") {
+                    bridge.send(BridgeCommand::ScanSecrets(path));
                 }
                 if !state.training.data.trim().is_empty()
                     && ui
@@ -249,9 +252,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     {
                         Some(path)
                     } else {
-                        rfd::FileDialog::new()
-                            .set_title("Choose checkpoint to audit")
-                            .pick_file()
+                        crate::file_dialog::pick_file(
+                            ui.ctx(),
+                            "security.audit_checkpoint",
+                            Some("Choose checkpoint to audit"),
+                            &[],
+                        );
+                        None
                     };
                     if let Some(path) = selected {
                         state.inference_checkpoint = path.display().to_string();
@@ -259,13 +266,16 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     }
                 }
                 if ui.button("📂 Browse checkpoint…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Choose checkpoint to audit")
-                        .pick_file()
-                    {
-                        state.inference_checkpoint = path.display().to_string();
-                        bridge.send(BridgeCommand::InspectCheckpoint(path));
-                    }
+                    crate::file_dialog::pick_file(
+                        ui.ctx(),
+                        "security.audit_checkpoint",
+                        Some("Choose checkpoint to audit"),
+                        &[],
+                    );
+                }
+                if let Some(path) = crate::file_dialog::take("security.audit_checkpoint") {
+                    state.inference_checkpoint = path.display().to_string();
+                    bridge.send(BridgeCommand::InspectCheckpoint(path));
                 }
                 if ui.button("⚡ Run CubeCL/WGSL parity probe").clicked() {
                     state.probe_in_flight = true;

@@ -1126,17 +1126,19 @@ fn draw_profile_toolbar(ui: &mut egui::Ui, state: &mut UiState) {
             .on_hover_text("Export full ComfyUI node graph + settings to a standalone JSON file")
             .clicked()
         {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Export Zigma Node-Graph Workflow")
-                .add_filter("JSON Workflow", &["json"])
-                .save_file()
-            {
-                let snap = capture_profile_from_state(state, "Exported Workflow", true);
-                if let Ok(json) = serde_json::to_string_pretty(&snap) {
-                    let _ = std::fs::write(&path, json);
-                    state.image_studio.status_line =
-                        format!("Exported workflow graph to {}", path.display());
-                }
+            crate::file_dialog::save_file(
+                ui.ctx(),
+                "image_studio.export_workflow",
+                Some("Export Zigma Node-Graph Workflow"),
+                &[("JSON Workflow", &["json"])],
+            );
+        }
+        if let Some(path) = crate::file_dialog::take("image_studio.export_workflow") {
+            let snap = capture_profile_from_state(state, "Exported Workflow", true);
+            if let Ok(json) = serde_json::to_string_pretty(&snap) {
+                let _ = std::fs::write(&path, json);
+                state.image_studio.status_line =
+                    format!("Exported workflow graph to {}", path.display());
             }
         }
         if ui
@@ -1144,15 +1146,17 @@ fn draw_profile_toolbar(ui: &mut egui::Ui, state: &mut UiState) {
             .on_hover_text("Load a saved Zigma workflow JSON file")
             .clicked()
         {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Import Zigma Node-Graph Workflow")
-                .add_filter("JSON Workflow", &["json"])
-                .pick_file()
-            {
-                if let Ok(raw) = std::fs::read_to_string(&path) {
-                    if let Ok(p) = serde_json::from_str::<ImageStudioProfile>(&raw) {
-                        profile_to_apply = Some(p);
-                    }
+            crate::file_dialog::pick_file(
+                ui.ctx(),
+                "image_studio.import_workflow",
+                Some("Import Zigma Node-Graph Workflow"),
+                &[("JSON Workflow", &["json"])],
+            );
+        }
+        if let Some(path) = crate::file_dialog::take("image_studio.import_workflow") {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(p) = serde_json::from_str::<ImageStudioProfile>(&raw) {
+                    profile_to_apply = Some(p);
                 }
             }
         }
@@ -1757,12 +1761,15 @@ fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut UiState) {
                 );
                 ui.horizontal(|ui| {
                     if ui.button("Browse…").clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Safetensors", &["safetensors"])
-                            .pick_file()
-                        {
-                            state.image_studio.model_path = p.display().to_string();
-                        }
+                        crate::file_dialog::pick_file(
+                            ui.ctx(),
+                            "image_studio.model_path",
+                            Some("Choose Diffusion Model (.safetensors)"),
+                            &[("Safetensors", &["safetensors"])],
+                        );
+                    }
+                    if let Some(p) = crate::file_dialog::take("image_studio.model_path") {
+                        state.image_studio.model_path = p.display().to_string();
                     }
                     with_profile_store(|store| {
                         if !store.discovered_models.is_empty() {
@@ -1797,12 +1804,15 @@ fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut UiState) {
                 );
                 ui.horizontal(|ui| {
                     if ui.small_button("…").clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Safetensors", &["safetensors"])
-                            .pick_file()
-                        {
-                            state.image_studio.lora_path = p.display().to_string();
-                        }
+                        crate::file_dialog::pick_file(
+                            ui.ctx(),
+                            "image_studio.lora_path",
+                            Some("Choose LoRA Adapter (.safetensors)"),
+                            &[("Safetensors", &["safetensors"])],
+                        );
+                    }
+                    if let Some(p) = crate::file_dialog::take("image_studio.lora_path") {
+                        state.image_studio.lora_path = p.display().to_string();
                     }
                     drag_num(
                         ui,
@@ -2020,12 +2030,15 @@ fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut UiState) {
                             .hint_text(".zigma/outputs/img_...png"),
                     );
                     if ui.small_button("Browse…").clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Image", &["png", "jpg", "webp"])
-                            .pick_file()
-                        {
-                            state.image_studio.i2v_source_image_path = p.display().to_string();
-                        }
+                        crate::file_dialog::pick_file(
+                            ui.ctx(),
+                            "image_studio.i2v_source_image_path",
+                            Some("Choose I2V Source Image"),
+                            &[("Image", &["png", "jpg", "webp"])],
+                        );
+                    }
+                    if let Some(p) = crate::file_dialog::take("image_studio.i2v_source_image_path") {
+                        state.image_studio.i2v_source_image_path = p.display().to_string();
                     }
                     if let Some(latest) = state.image_studio.latest_output_path.clone() {
                         if latest.ends_with(".png")

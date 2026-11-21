@@ -340,20 +340,26 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 ui.label("Plan JSON path");
                 ui.add(TextEdit::singleline(&mut state.planner_plan_path).desired_width(210.0));
                 if ui.button("Browse…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Choose execution plan JSON")
-                        .pick_file()
-                    {
-                        state.planner_plan_path = path.display().to_string();
-                    }
+                    crate::file_dialog::pick_file(
+                        ui.ctx(),
+                        "planner.open_plan",
+                        Some("Choose execution plan JSON"),
+                        &[],
+                    );
+                }
+                if let Some(path) = crate::file_dialog::take("planner.open_plan") {
+                    state.planner_plan_path = path.display().to_string();
                 }
                 if ui.button("Save as…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Save execution plan JSON")
-                        .save_file()
-                    {
-                        state.planner_plan_path = path.display().to_string();
-                    }
+                    crate::file_dialog::save_file(
+                        ui.ctx(),
+                        "planner.save_plan",
+                        Some("Save execution plan JSON"),
+                        &[],
+                    );
+                }
+                if let Some(path) = crate::file_dialog::take("planner.save_plan") {
+                    state.planner_plan_path = path.display().to_string();
                 }
             });
 

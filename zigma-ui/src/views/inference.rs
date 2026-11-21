@@ -21,34 +21,37 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             .on_hover_text("Pick a ZGS2 checkpoint.json, tensors.zbin, or Cora .safetensors model for inference")
             .clicked()
         {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Choose inference checkpoint or .safetensors LLM")
-                .pick_file()
+            crate::file_dialog::pick_file(
+                ui.ctx(),
+                "inference.checkpoint",
+                Some("Choose inference checkpoint or .safetensors LLM"),
+                &[],
+            );
+        }
+        if let Some(path) = crate::file_dialog::take("inference.checkpoint") {
+            let resolved = if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zbin"))
             {
-                let resolved = if path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zbin"))
-                {
-                    path.with_file_name("checkpoint.json")
-                } else {
-                    path.clone()
-                };
-                state.inference_checkpoint = resolved.display().to_string();
-                // Auto-detect tokenizer.json in checkpoint directory or parents
-                if state.inference_tokenizer_path.trim().is_empty() {
-                    if let Some(dir) = resolved.parent() {
-                        for cand in [
-                            dir.join("cora_qwen_tokenizer.json"),
-                            dir.join("tokenizer.json"),
-                            dir.parent()
-                                .map(|p| p.join("tokenizer.json"))
-                                .unwrap_or_default(),
-                        ] {
-                            if cand.is_file() {
-                                state.inference_tokenizer_path = cand.display().to_string();
-                                break;
-                            }
+                path.with_file_name("checkpoint.json")
+            } else {
+                path.clone()
+            };
+            state.inference_checkpoint = resolved.display().to_string();
+            // Auto-detect tokenizer.json in checkpoint directory or parents
+            if state.inference_tokenizer_path.trim().is_empty() {
+                if let Some(dir) = resolved.parent() {
+                    for cand in [
+                        dir.join("cora_qwen_tokenizer.json"),
+                        dir.join("tokenizer.json"),
+                        dir.parent()
+                            .map(|p| p.join("tokenizer.json"))
+                            .unwrap_or_default(),
+                    ] {
+                        if cand.is_file() {
+                            state.inference_tokenizer_path = cand.display().to_string();
+                            break;
                         }
                     }
                 }
@@ -83,12 +86,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             .on_hover_text("Pick a tokenizer.json or vocab file (optional; auto-detected if omitted)")
             .clicked()
         {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Choose tokenizer.json")
-                .pick_file()
-            {
-                state.inference_tokenizer_path = path.display().to_string();
-            }
+            crate::file_dialog::pick_file(
+                ui.ctx(),
+                "inference.tokenizer",
+                Some("Choose tokenizer.json"),
+                &[],
+            );
+        }
+        if let Some(path) = crate::file_dialog::take("inference.tokenizer") {
+            state.inference_tokenizer_path = path.display().to_string();
         }
 
         ui.separator();
@@ -342,12 +348,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             .hint_text("optional second checkpoint for side-by-side arena"),
                     );
                     if ui.button("Choose B…").clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_title("Choose Checkpoint B")
-                            .pick_file()
-                        {
-                            state.arena_checkpoint_b = path.display().to_string();
-                        }
+                        crate::file_dialog::pick_file(
+                            ui.ctx(),
+                            "inference.arena_b",
+                            Some("Choose Checkpoint B"),
+                            &[],
+                        );
+                    }
+                    if let Some(path) = crate::file_dialog::take("inference.arena_b") {
+                        state.arena_checkpoint_b = path.display().to_string();
                     }
                 });
             }

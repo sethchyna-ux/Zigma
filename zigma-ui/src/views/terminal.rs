@@ -50,16 +50,18 @@ fn draw_terminal_surface(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge
             .on_hover_text("Change terminal working directory")
             .clicked()
         {
-            if let Some(folder) = rfd::FileDialog::new()
-                .set_title("Choose Terminal Working Directory")
-                .pick_folder()
-            {
-                state.terminal_cwd = folder.clone();
-                bridge.send(BridgeCommand::RunTerminalCommand {
-                    command: format!("cd \"{}\"", folder.display()),
-                    cwd: folder,
-                });
-            }
+            crate::file_dialog::pick_folder(
+                ui.ctx(),
+                "terminal.cwd",
+                Some("Choose Terminal Working Directory"),
+            );
+        }
+        if let Some(folder) = crate::file_dialog::take("terminal.cwd") {
+            state.terminal_cwd = folder.clone();
+            bridge.send(BridgeCommand::RunTerminalCommand {
+                command: format!("cd \"{}\"", folder.display()),
+                cwd: folder,
+            });
         }
 
         ui.separator();

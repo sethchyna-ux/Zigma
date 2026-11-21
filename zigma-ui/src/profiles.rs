@@ -384,17 +384,19 @@ pub fn draw_global_profile_bar(
             .on_hover_text("Export full Zigma app profile to JSON")
             .clicked()
         {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Export Zigma App Profile")
-                .add_filter("JSON Profile", &["json"])
-                .save_file()
-            {
-                let snap = AppProfile::capture_from_state(state, "Exported Zigma Profile", true);
-                if let Ok(json) = serde_json::to_string_pretty(&snap) {
-                    let _ = std::fs::write(&path, json);
-                    state.cli_parse_status =
-                        Some(format!("Exported app profile to {}", path.display()));
-                }
+            crate::file_dialog::save_file(
+                ui.ctx(),
+                "profiles.export",
+                Some("Export Zigma App Profile"),
+                &[("JSON Profile", &["json"])],
+            );
+        }
+        if let Some(path) = crate::file_dialog::take("profiles.export") {
+            let snap = AppProfile::capture_from_state(state, "Exported Zigma Profile", true);
+            if let Ok(json) = serde_json::to_string_pretty(&snap) {
+                let _ = std::fs::write(&path, json);
+                state.cli_parse_status =
+                    Some(format!("Exported app profile to {}", path.display()));
             }
         }
         if ui
@@ -402,15 +404,17 @@ pub fn draw_global_profile_bar(
             .on_hover_text("Import full Zigma app profile from JSON")
             .clicked()
         {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Import Zigma App Profile")
-                .add_filter("JSON Profile", &["json"])
-                .pick_file()
-            {
-                if let Ok(raw) = std::fs::read_to_string(&path) {
-                    if let Ok(p) = serde_json::from_str::<AppProfile>(&raw) {
-                        profile_to_apply = Some(p);
-                    }
+            crate::file_dialog::pick_file(
+                ui.ctx(),
+                "profiles.import",
+                Some("Import Zigma App Profile"),
+                &[("JSON Profile", &["json"])],
+            );
+        }
+        if let Some(path) = crate::file_dialog::take("profiles.import") {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(p) = serde_json::from_str::<AppProfile>(&raw) {
+                    profile_to_apply = Some(p);
                 }
             }
         }

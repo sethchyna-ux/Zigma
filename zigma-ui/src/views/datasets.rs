@@ -76,14 +76,16 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             )
             .clicked()
         {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Choose dataset directory")
-                .pick_folder()
-            {
-                state.datasets_dir = path.display().to_string();
-                state.to_persisted().save();
-                bridge.send(BridgeCommand::ScanDatasets(path));
-            }
+            crate::file_dialog::pick_folder(
+                ui.ctx(),
+                "datasets.root_dir",
+                Some("Choose dataset directory"),
+            );
+        }
+        if let Some(path) = crate::file_dialog::take("datasets.root_dir") {
+            state.datasets_dir = path.display().to_string();
+            state.to_persisted().save();
+            bridge.send(BridgeCommand::ScanDatasets(path));
         }
         if ui
             .button("⟳ Scan")
@@ -522,12 +524,15 @@ fn draw_tokenize_tab(
                     TextEdit::singleline(&mut state.dataset_bin_output_path).desired_width(340.0),
                 );
                 if ui.button("Browse…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Save pre-tokenized binary dataset")
-                        .save_file()
-                    {
-                        state.dataset_bin_output_path = path.display().to_string();
-                    }
+                    crate::file_dialog::save_file(
+                        ui.ctx(),
+                        "datasets.bin_output",
+                        Some("Save pre-tokenized binary dataset"),
+                        &[],
+                    );
+                }
+                if let Some(path) = crate::file_dialog::take("datasets.bin_output") {
+                    state.dataset_bin_output_path = path.display().to_string();
                 }
             });
             ui.end_row();
@@ -542,12 +547,15 @@ fn draw_tokenize_tab(
                         ),
                 );
                 if ui.button("Choose…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Choose tokenizer.json or vocab.json")
-                        .pick_file()
-                    {
-                        state.dataset_tokenizer_path = path.display().to_string();
-                    }
+                    crate::file_dialog::pick_file(
+                        ui.ctx(),
+                        "datasets.tokenizer_path",
+                        Some("Choose tokenizer.json or vocab.json"),
+                        &[],
+                    );
+                }
+                if let Some(path) = crate::file_dialog::take("datasets.tokenizer_path") {
+                    state.dataset_tokenizer_path = path.display().to_string();
                 }
             });
             ui.end_row();
@@ -708,12 +716,14 @@ fn draw_split_tab(
                             .desired_width(300.0),
                     );
                     if ui.button("Browse…").clicked() {
-                        if let Some(folder) = rfd::FileDialog::new()
-                            .set_title("Choose splits destination directory")
-                            .pick_folder()
-                        {
-                            state.dataset_split_dest_dir = folder.display().to_string();
-                        }
+                        crate::file_dialog::pick_folder(
+                            ui.ctx(),
+                            "datasets.split_dest_dir",
+                            Some("Choose splits destination directory"),
+                        );
+                    }
+                    if let Some(folder) = crate::file_dialog::take("datasets.split_dest_dir") {
+                        state.dataset_split_dest_dir = folder.display().to_string();
                     }
                 });
                 ui.end_row();

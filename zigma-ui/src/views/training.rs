@@ -860,17 +860,17 @@ fn path_with_browse(
         if resp.lost_focus() && !value.trim().is_empty() {
             picked = true;
         }
+        let dialog_key = format!("training.browse:{dialog_title}");
         if ui.button("Browse…").clicked() {
-            let dialog = rfd::FileDialog::new().set_title(dialog_title);
-            let chosen = if folder {
-                dialog.pick_folder()
+            if folder {
+                crate::file_dialog::pick_folder(ui.ctx(), &dialog_key, Some(dialog_title));
             } else {
-                dialog.pick_file()
-            };
-            if let Some(path) = chosen {
-                *value = path.display().to_string();
-                picked = true;
+                crate::file_dialog::pick_file(ui.ctx(), &dialog_key, Some(dialog_title), &[]);
             }
+        }
+        if let Some(path) = crate::file_dialog::take(&dialog_key) {
+            *value = path.display().to_string();
+            picked = true;
         }
     });
     picked

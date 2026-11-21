@@ -25,19 +25,21 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     .on_hover_text("Select the directory containing ZGS2 training checkpoints")
                     .clicked()
                 {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Choose checkpoint directory")
-                        .pick_folder()
-                    {
-                        let text = path.display().to_string();
-                        state.checkpoints_dir = text.clone();
-                        state.record_recent_checkpoint_dir(&text);
-                        state.to_persisted().save();
-                        bridge.send(BridgeCommand::SetCheckpointWatchDir {
-                            dir: path,
-                            auto_watch: state.auto_watch_checkpoints,
-                        });
-                    }
+                    crate::file_dialog::pick_folder(
+                        ui.ctx(),
+                        "checkpoints.dir",
+                        Some("Choose checkpoint directory"),
+                    );
+                }
+                if let Some(path) = crate::file_dialog::take("checkpoints.dir") {
+                    let text = path.display().to_string();
+                    state.checkpoints_dir = text.clone();
+                    state.record_recent_checkpoint_dir(&text);
+                    state.to_persisted().save();
+                    bridge.send(BridgeCommand::SetCheckpointWatchDir {
+                        dir: path,
+                        auto_watch: state.auto_watch_checkpoints,
+                    });
                 }
                 if !state.recent_checkpoint_dirs.is_empty() {
                     egui::ComboBox::from_id_salt("recent-checkpoint-dirs")
@@ -104,12 +106,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     .on_hover_text("Browse for the dataset file matching this checkpoint")
                     .clicked()
                 {
-                    if let Some(file) = rfd::FileDialog::new()
-                        .set_title("Choose dataset file")
-                        .pick_file()
-                    {
-                        state.training.data = file.display().to_string();
-                    }
+                    crate::file_dialog::pick_file(
+                        ui.ctx(),
+                        "checkpoints.dataset_file",
+                        Some("Choose dataset file"),
+                        &[],
+                    );
+                }
+                if let Some(file) = crate::file_dialog::take("checkpoints.dataset_file") {
+                    state.training.data = file.display().to_string();
                 }
                 if ui
                     .button("🔑 Fingerprint")
