@@ -627,6 +627,243 @@ impl TransformerBlock {
         }
     }
 
+    pub fn new_zeros(cfg: &TransformerConfig) -> Self {
+        let head_dim = cfg.d_model / cfg.num_heads.max(1);
+        Self {
+            norm1: RmsNorm::new(cfg.d_model, cfg.rms_norm_eps),
+            attn: CausalAttention {
+                d_model: cfg.d_model,
+                num_heads: cfg.num_heads,
+                head_dim,
+                w_q: ParamMatrix::zeros(cfg.d_model, cfg.d_model),
+                w_k: ParamMatrix::zeros(cfg.d_model, cfg.d_model),
+                w_v: ParamMatrix::zeros(cfg.d_model, cfg.d_model),
+                w_out: ParamMatrix::zeros(cfg.d_model, cfg.d_model),
+                rope_theta: cfg.rope_theta,
+            },
+            norm2: RmsNorm::new(cfg.d_model, cfg.rms_norm_eps),
+            mlp: SwiGluMlp {
+                d_model: cfg.d_model,
+                d_ff: cfg.d_ff,
+                w_gate: ParamMatrix::zeros(cfg.d_model, cfg.d_ff),
+                w_up: ParamMatrix::zeros(cfg.d_model, cfg.d_ff),
+                w_down: ParamMatrix::zeros(cfg.d_ff, cfg.d_model),
+            },
+        }
+    }
+
+    /// Loads one transformer block's weights in-place from a page-backed store without
+    /// retaining any other layer's weights in memory.
+    pub fn load_from_paged_store(
+        &mut self,
+        layer_idx: usize,
+        store: &crate::compute::PagedTensorStore,
+    ) -> Result<(), String> {
+        let prefix = format!("layer_{layer_idx}");
+        let targets: [(&str, &mut [f32]); 9] = [
+            ("norm1.gamma", &mut self.norm1.gamma.data),
+            ("attn.w_q", &mut self.attn.w_q.data),
+            ("attn.w_k", &mut self.attn.w_k.data),
+            ("attn.w_v", &mut self.attn.w_v.data),
+            ("attn.w_out", &mut self.attn.w_out.data),
+            ("norm2.gamma", &mut self.norm2.gamma.data),
+            ("mlp.w_gate", &mut self.mlp.w_gate.data),
+            ("mlp.w_up", &mut self.mlp.w_up.data),
+            ("mlp.w_down", &mut self.mlp.w_down.data),
+        ];
+        for (suffix, dst) in targets {
+            let full_name = format!("{prefix}.{suffix}");
+            let values = store
+                .read_tensor(&full_name)
+                .map_err(|error| format!("paged tensor {full_name}: {error}"))?;
+            if values.len() != dst.len() {
+                return Err(format!(
+                    "paged tensor {full_name} has {} elements, expected {}",
+                    values.len(),
+                    dst.len()
+                ));
+            }
+            dst.copy_from_slice(&values);
+        }
+        Ok(())
+    }
+
+    pub fn forward_step_with_runtime_lora(
+        &self,
+        layer_idx: usize,
+        x: &[f32],
+        pos: usize,
+        cache: &mut crate::training::kv_cache::LayerKvCache,
+        runtime_patches: &[crate::compute::LoraPatch],
+    ) -> Result<Vec<f32>, String> {
+        if runtime_patches.is_empty() {
+            return Ok(self.forward_step(x, pos, cache));
+        }
+
+        let d_model = self.attn.d_model;
+        let d_ff = self.mlp.d_ff;
+
+        let norm1_out = self.norm1.forward(x, 1);
+
+        let mut q = vec![0.0; d_model];
+        let mut k = vec![0.0; d_model];
+        let mut v = vec![0.0; d_model];
+
+        matmul_vec_row_major(&norm1_out, &self.attn.w_q.data, d_model, d_model, &mut q);
+        matmul_vec_row_major(&norm1_out, &self.attn.w_k.data, d_model, d_model, &mut k);
+        matmul_vec_row_major(&norm1_out, &self.attn.w_v.data, d_model, d_model, &mut v);
+
+        apply_runtime_lora_for_tensor(
+            &norm1_out,
+            1,
+            d_model,
+            d_model,
+            &format!("layer_{layer_idx}.attn.w_q"),
+            runtime_patches,
+            &mut q,
+        )?;
+        apply_runtime_lora_for_tensor(
+            &norm1_out,
+            1,
+            d_model,
+            d_model,
+            &format!("layer_{layer_idx}.attn.w_k"),
+            runtime_patches,
+            &mut k,
+        )?;
+        apply_runtime_lora_for_tensor(
+            &norm1_out,
+            1,
+            d_model,
+            d_model,
+            &format!("layer_{layer_idx}.attn.w_v"),
+            runtime_patches,
+            &mut v,
+        )?;
+
+        self.attn.apply_rope_single_pos(&mut q, pos);
+        self.attn.apply_rope_single_pos(&mut k, pos);
+
+        let active_slot = cache.append(&k, &v);
+        let cached_len = active_slot + 1;
+
+        let scale = 1.0 / (self.attn.head_dim as f32).sqrt();
+        let mut attn_out = vec![0.0; d_model];
+        let mut scores = vec![f32::NEG_INFINITY; cached_len];
+
+        for h in 0..self.attn.num_heads {
+            let head_offset = h * self.attn.head_dim;
+            let q_head = &q[head_offset..head_offset + self.attn.head_dim];
+
+            let mut max_score = f32::NEG_INFINITY;
+            for j in 0..cached_len {
+                let kj_offset = j * d_model + head_offset;
+                let kj = &cache.k_cache[kj_offset..kj_offset + self.attn.head_dim];
+                let mut dot = 0.0;
+                for d in 0..self.attn.head_dim {
+                    dot += q_head[d] * kj[d];
+                }
+                let s = dot * scale;
+                scores[j] = s;
+                if s > max_score {
+                    max_score = s;
+                }
+            }
+
+            let mut sum_exp = 0.0;
+            for j in 0..cached_len {
+                scores[j] = (scores[j] - max_score).exp();
+                sum_exp += scores[j];
+            }
+            let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+            for j in 0..cached_len {
+                scores[j] *= inv_sum;
+            }
+
+            accumulate_weighted_v(
+                &scores[..cached_len],
+                &cache.v_cache,
+                d_model,
+                head_offset,
+                self.attn.head_dim,
+                &mut attn_out[head_offset..head_offset + self.attn.head_dim],
+            );
+        }
+
+        let mut final_attn = vec![0.0; d_model];
+        matmul_vec_row_major(
+            &attn_out,
+            &self.attn.w_out.data,
+            d_model,
+            d_model,
+            &mut final_attn,
+        );
+        apply_runtime_lora_for_tensor(
+            &attn_out,
+            1,
+            d_model,
+            d_model,
+            &format!("layer_{layer_idx}.attn.w_out"),
+            runtime_patches,
+            &mut final_attn,
+        )?;
+
+        let mut x1 = vec![0.0; d_model];
+        for i in 0..d_model {
+            x1[i] = x[i] + final_attn[i];
+        }
+
+        let norm2_out = self.norm2.forward(&x1, 1);
+
+        let mut gate = vec![0.0; d_ff];
+        let mut up = vec![0.0; d_ff];
+        matmul_vec_row_major(&norm2_out, &self.mlp.w_gate.data, d_model, d_ff, &mut gate);
+        matmul_vec_row_major(&norm2_out, &self.mlp.w_up.data, d_model, d_ff, &mut up);
+        apply_runtime_lora_for_tensor(
+            &norm2_out,
+            1,
+            d_model,
+            d_ff,
+            &format!("layer_{layer_idx}.mlp.w_gate"),
+            runtime_patches,
+            &mut gate,
+        )?;
+        apply_runtime_lora_for_tensor(
+            &norm2_out,
+            1,
+            d_model,
+            d_ff,
+            &format!("layer_{layer_idx}.mlp.w_up"),
+            runtime_patches,
+            &mut up,
+        )?;
+
+        let mut hidden = vec![0.0; d_ff];
+        for f in 0..d_ff {
+            let g = gate[f];
+            let silu = g / (1.0 + (-g).exp());
+            hidden[f] = silu * up[f];
+        }
+
+        let mut mlp_out = vec![0.0; d_model];
+        matmul_vec_row_major(&hidden, &self.mlp.w_down.data, d_ff, d_model, &mut mlp_out);
+        apply_runtime_lora_for_tensor(
+            &hidden,
+            1,
+            d_ff,
+            d_model,
+            &format!("layer_{layer_idx}.mlp.w_down"),
+            runtime_patches,
+            &mut mlp_out,
+        )?;
+
+        let mut x2 = vec![0.0; d_model];
+        for i in 0..d_model {
+            x2[i] = x1[i] + mlp_out[i];
+        }
+        Ok(x2)
+    }
+
     pub fn forward(&self, x: &[f32], seq_len: usize) -> Vec<f32> {
         // x1 = x + attn(norm1(x))
         let norm1_out = self.norm1.forward(x, seq_len);
@@ -1291,7 +1528,7 @@ impl TransformerLm {
 
     /// Forward pass that retrieves verified tensors from a page-backed store as
     /// each execution stage needs them. Layer tensors are fetched immediately
-    /// before that layer runs; the resulting logits match [`Self::forward`].
+    /// before that layer runs; rejects out-of-range tokens explicitly.
     pub fn forward_with_paged_weights(
         &mut self,
         tokens: &[u32],
@@ -1305,7 +1542,7 @@ impl TransformerLm {
         }
         let mut hidden = vec![0.0; seq_len * self.config.d_model];
         for (s, &tok) in tokens.iter().enumerate() {
-            let tok_idx = (tok as usize).min(self.config.vocab_size - 1);
+            let tok_idx = validate_token_id(tok, self.config.vocab_size)?;
             let embed_offset = tok_idx * self.config.d_model;
             let hidden_offset = s * self.config.d_model;
             hidden[hidden_offset..hidden_offset + self.config.d_model].copy_from_slice(
@@ -1392,6 +1629,53 @@ impl TransformerLm {
         );
 
         logits
+    }
+
+    /// Forward pass for a single token with dynamic runtime LoRA activation deltas (`x * B * A * scale`).
+    /// Validates token ID bounds and rejects runtime LoRA targeting unsupported non-linear tensors.
+    pub fn forward_one_token_with_runtime_lora(
+        &self,
+        token: u32,
+        pos: usize,
+        cache: &mut crate::training::kv_cache::ModelKvCache,
+        runtime_patches: &[crate::compute::LoraPatch],
+    ) -> Result<Vec<f32>, String> {
+        validate_runtime_lora_patches(&self.config, runtime_patches)?;
+        let tok_idx = validate_token_id(token, self.config.vocab_size)?;
+        let embed_offset = tok_idx * self.config.d_model;
+        let mut hidden =
+            self.token_embeddings.data[embed_offset..embed_offset + self.config.d_model].to_vec();
+
+        for (i, layer) in self.layers.iter().enumerate() {
+            hidden = layer.forward_step_with_runtime_lora(
+                i,
+                &hidden,
+                pos,
+                &mut cache.layers[i],
+                runtime_patches,
+            )?;
+        }
+
+        let normed = self.final_norm.forward(&hidden, 1);
+        let mut logits = vec![0.0; self.config.vocab_size];
+        matmul_vec_row_major(
+            &normed,
+            &self.lm_head.data,
+            self.config.d_model,
+            self.config.vocab_size,
+            &mut logits,
+        );
+        apply_runtime_lora_for_tensor(
+            &normed,
+            1,
+            self.config.d_model,
+            self.config.vocab_size,
+            "lm_head",
+            runtime_patches,
+            &mut logits,
+        )?;
+
+        Ok(logits)
     }
 
     /// Forward pass for a single token using GPU hardware acceleration and an active model KV-cache.
@@ -1728,6 +2012,241 @@ impl TransformerLm {
     }
 }
 
+fn validate_token_id(token: u32, vocab_size: usize) -> Result<usize, String> {
+    let idx = token as usize;
+    if vocab_size == 0 || idx >= vocab_size {
+        return Err(format!(
+            "token ID {token} is out of range for vocab_size {vocab_size}"
+        ));
+    }
+    Ok(idx)
+}
+
+fn apply_runtime_lora_for_tensor(
+    activations: &[f32],
+    batch: usize,
+    expected_in: usize,
+    expected_out: usize,
+    tensor_name: &str,
+    runtime_patches: &[crate::compute::LoraPatch],
+    dst: &mut [f32],
+) -> Result<(), String> {
+    let target_key = crate::compute::canonical_lora_tensor_key(tensor_name);
+    for patch in runtime_patches {
+        let matches = patch.tensor_name == tensor_name
+            || (target_key.is_some()
+                && crate::compute::canonical_lora_tensor_key(&patch.tensor_name) == target_key);
+        if !matches {
+            continue;
+        }
+        if patch.input_dim != expected_in || patch.output_dim != expected_out {
+            return Err(format!(
+                "Runtime LoRA '{}' shape [{}x{}] does not match expected [{}x{}] for {}",
+                patch.tensor_name,
+                patch.input_dim,
+                patch.output_dim,
+                expected_in,
+                expected_out,
+                tensor_name
+            ));
+        }
+        let delta = crate::compute::runtime_activation_delta(
+            activations,
+            batch,
+            expected_in,
+            expected_out,
+            &patch.a,
+            &patch.b,
+            patch.rank,
+            patch.scale,
+        )
+        .map_err(|error| format!("Runtime LoRA '{}': {error}", patch.tensor_name))?;
+        for (out_val, d_val) in dst.iter_mut().zip(delta.iter()) {
+            *out_val += *d_val;
+        }
+    }
+    Ok(())
+}
+
+fn validate_runtime_lora_patches(
+    config: &TransformerConfig,
+    runtime_patches: &[crate::compute::LoraPatch],
+) -> Result<(), String> {
+    for patch in runtime_patches {
+        let Some((layer_opt, role)) = crate::compute::canonical_lora_tensor_key(&patch.tensor_name)
+        else {
+            return Err(format!(
+                "Runtime LoRA patch '{}' is not a recognized linear projection (supported: attn q/k/v/out, mlp gate/up/down, lm_head)",
+                patch.tensor_name
+            ));
+        };
+        match (layer_opt, role) {
+            (
+                Some(layer_idx),
+                "q_proj" | "k_proj" | "v_proj" | "out_proj" | "gate_proj" | "up_proj" | "down_proj",
+            ) => {
+                if layer_idx >= config.num_layers {
+                    return Err(format!(
+                        "Runtime LoRA patch '{}' targets layer {layer_idx}, but model only has {} layers",
+                        patch.tensor_name, config.num_layers
+                    ));
+                }
+            }
+            (None, "lm_head") => {}
+            _ => {
+                return Err(format!(
+                    "Runtime LoRA activation delta cannot patch '{}'; use --lora-apply-mode immediately for embedding/non-linear tensors",
+                    patch.tensor_name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bounded-memory autoregressive executor that streams one transformer block at a time from a
+/// verified `PagedTensorStore` and maintains a sequential KV-cache so inference does not hold all
+/// layers in resident RAM or recompute O(T^2) context on every generated token.
+pub struct PagedTransformerExecutor<'a> {
+    config: TransformerConfig,
+    store: &'a crate::compute::PagedTensorStore,
+    scratch_layer: TransformerBlock,
+    final_norm: RmsNorm,
+    kv_cache: crate::training::kv_cache::ModelKvCache,
+    position: usize,
+}
+
+impl<'a> PagedTransformerExecutor<'a> {
+    pub fn new(
+        config: TransformerConfig,
+        store: &'a crate::compute::PagedTensorStore,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        let scratch_layer = TransformerBlock::new_zeros(&config);
+        let final_norm = RmsNorm::new(config.d_model, config.rms_norm_eps);
+        let kv_cache = crate::training::kv_cache::ModelKvCache::new(
+            config.num_layers,
+            config.max_seq_len,
+            config.d_model,
+        );
+        Ok(Self {
+            config,
+            store,
+            scratch_layer,
+            final_norm,
+            kv_cache,
+            position: 0,
+        })
+    }
+
+    pub fn config(&self) -> &TransformerConfig {
+        &self.config
+    }
+
+    fn load_checked_tensor(&self, name: &str, expected_len: usize) -> Result<Vec<f32>, String> {
+        let values = self
+            .store
+            .read_tensor(name)
+            .map_err(|error| format!("paged tensor {name}: {error}"))?;
+        if values.len() != expected_len {
+            return Err(format!(
+                "paged tensor {name} has {} elements, expected {}",
+                values.len(),
+                expected_len
+            ));
+        }
+        Ok(values)
+    }
+
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() {
+            return Err("Paged prefill requires at least one token".into());
+        }
+        if tokens.len() > self.config.max_seq_len {
+            return Err("Sequence exceeds max_seq_len".into());
+        }
+        let d_model = self.config.d_model;
+        let tok_indices: Vec<usize> = tokens
+            .iter()
+            .map(|&tok| validate_token_id(tok, self.config.vocab_size))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let embed =
+            self.load_checked_tensor("token_embeddings", self.config.vocab_size * d_model)?;
+        let mut hidden_seq: Vec<Vec<f32>> = tok_indices
+            .iter()
+            .map(|&idx| embed[idx * d_model..(idx + 1) * d_model].to_vec())
+            .collect();
+        drop(embed);
+
+        for layer_idx in 0..self.config.num_layers {
+            self.scratch_layer
+                .load_from_paged_store(layer_idx, self.store)?;
+            for (offset, h) in hidden_seq.iter_mut().enumerate() {
+                *h = self.scratch_layer.forward_step(
+                    h,
+                    self.position + offset,
+                    &mut self.kv_cache.layers[layer_idx],
+                );
+            }
+        }
+        self.position += tokens.len();
+
+        let last_hidden = hidden_seq
+            .pop()
+            .ok_or_else(|| "missing final hidden state after prefill".to_string())?;
+        let final_gamma = self.load_checked_tensor("final_norm.gamma", d_model)?;
+        self.final_norm.gamma.data.copy_from_slice(&final_gamma);
+        let normed = self.final_norm.forward(&last_hidden, 1);
+
+        let lm_head = self.load_checked_tensor("lm_head", d_model * self.config.vocab_size)?;
+        let mut logits = vec![0.0; self.config.vocab_size];
+        matmul_vec_row_major(
+            &normed,
+            &lm_head,
+            d_model,
+            self.config.vocab_size,
+            &mut logits,
+        );
+        Ok(logits)
+    }
+
+    pub fn decode_one_token(&mut self, token: u32) -> Result<Vec<f32>, String> {
+        let d_model = self.config.d_model;
+        let tok_idx = validate_token_id(token, self.config.vocab_size)?;
+        let embed =
+            self.load_checked_tensor("token_embeddings", self.config.vocab_size * d_model)?;
+        let mut hidden = embed[tok_idx * d_model..(tok_idx + 1) * d_model].to_vec();
+        drop(embed);
+
+        for layer_idx in 0..self.config.num_layers {
+            self.scratch_layer
+                .load_from_paged_store(layer_idx, self.store)?;
+            hidden = self.scratch_layer.forward_step(
+                &hidden,
+                self.position,
+                &mut self.kv_cache.layers[layer_idx],
+            );
+        }
+        self.position += 1;
+
+        let final_gamma = self.load_checked_tensor("final_norm.gamma", d_model)?;
+        self.final_norm.gamma.data.copy_from_slice(&final_gamma);
+        let normed = self.final_norm.forward(&hidden, 1);
+
+        let lm_head = self.load_checked_tensor("lm_head", d_model * self.config.vocab_size)?;
+        let mut logits = vec![0.0; self.config.vocab_size];
+        matmul_vec_row_major(
+            &normed,
+            &lm_head,
+            d_model,
+            self.config.vocab_size,
+            &mut logits,
+        );
+        Ok(logits)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1834,5 +2353,125 @@ mod tests {
             .unwrap();
         assert_eq!(paged_logits, expected_logits);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn paged_kv_executor_matches_resident_kv_forward_and_rejects_oob_tokens() {
+        let cfg = TransformerConfig::micro_config();
+        let model = TransformerLm::new_seeded(cfg.clone(), 31);
+        let root = std::env::temp_dir().join(format!(
+            "zigma-paged-kv-exec-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = model.materialize_paged_weights(&root, 4096).unwrap();
+        let mut paged_exec = PagedTransformerExecutor::new(cfg.clone(), &store).unwrap();
+
+        let prompt = [3u32, 17, 42, 9];
+        let mut resident_cache = crate::training::kv_cache::ModelKvCache::new(
+            cfg.num_layers,
+            cfg.max_seq_len,
+            cfg.d_model,
+        );
+        let mut resident_logits = Vec::new();
+        for (pos, &tok) in prompt.iter().enumerate() {
+            resident_logits = model.forward_one_token(tok, pos, &mut resident_cache);
+        }
+        let paged_logits = paged_exec.prefill(&prompt).unwrap();
+        assert_eq!(paged_logits.len(), resident_logits.len());
+        for (a, b) in paged_logits.iter().zip(resident_logits.iter()) {
+            assert!((a - b).abs() <= 1e-5, "{a} != {b}");
+        }
+
+        for (step, tok) in [5u32, 88, 12].into_iter().enumerate() {
+            let pos = prompt.len() + step;
+            let res_next = model.forward_one_token(tok, pos, &mut resident_cache);
+            let paged_next = paged_exec.decode_one_token(tok).unwrap();
+            for (a, b) in paged_next.iter().zip(res_next.iter()) {
+                assert!((a - b).abs() <= 1e-5, "{a} != {b}");
+            }
+        }
+
+        let oob_tok = cfg.vocab_size as u32;
+        assert!(paged_exec.decode_one_token(oob_tok).is_err());
+        assert!(PagedTransformerExecutor::new(cfg.clone(), &store)
+            .unwrap()
+            .prefill(&[oob_tok])
+            .is_err());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn runtime_lora_matches_static_lora_patch_within_tolerance() {
+        let cfg = TransformerConfig::micro_config();
+        let base_model = TransformerLm::new_seeded(cfg.clone(), 42);
+        let patches = vec![
+            crate::compute::LoraPatch {
+                tensor_name: "layer_0.attn.w_q".into(),
+                input_dim: cfg.d_model,
+                output_dim: cfg.d_model,
+                rank: 2,
+                a: (0..cfg.d_model * 2)
+                    .map(|i| ((i % 7) as f32 - 3.0) * 0.02)
+                    .collect(),
+                b: (0..2 * cfg.d_model)
+                    .map(|i| ((i % 5) as f32 - 2.0) * 0.03)
+                    .collect(),
+                scale: 0.75,
+            },
+            crate::compute::LoraPatch {
+                tensor_name: "layer_1.mlp.w_down".into(),
+                input_dim: cfg.d_ff,
+                output_dim: cfg.d_model,
+                rank: 2,
+                a: (0..cfg.d_ff * 2)
+                    .map(|i| ((i % 9) as f32 - 4.0) * 0.015)
+                    .collect(),
+                b: (0..2 * cfg.d_model)
+                    .map(|i| ((i % 11) as f32 - 5.0) * 0.015)
+                    .collect(),
+                scale: 0.5,
+            },
+            crate::compute::LoraPatch {
+                tensor_name: "lm_head".into(),
+                input_dim: cfg.d_model,
+                output_dim: cfg.vocab_size,
+                rank: 2,
+                a: (0..cfg.d_model * 2)
+                    .map(|i| ((i % 5) as f32 - 2.0) * 0.02)
+                    .collect(),
+                b: (0..2 * cfg.vocab_size)
+                    .map(|i| ((i % 7) as f32 - 3.0) * 0.02)
+                    .collect(),
+                scale: 0.5,
+            },
+        ];
+
+        let mut static_model = base_model.clone();
+        static_model.apply_lora_patches(&patches).unwrap();
+
+        let mut static_cache = crate::training::kv_cache::ModelKvCache::new(
+            cfg.num_layers,
+            cfg.max_seq_len,
+            cfg.d_model,
+        );
+        let mut runtime_cache = crate::training::kv_cache::ModelKvCache::new(
+            cfg.num_layers,
+            cfg.max_seq_len,
+            cfg.d_model,
+        );
+
+        for (pos, &tok) in [4u32, 19, 77].iter().enumerate() {
+            let static_logits = static_model.forward_one_token(tok, pos, &mut static_cache);
+            let runtime_logits = base_model
+                .forward_one_token_with_runtime_lora(tok, pos, &mut runtime_cache, &patches)
+                .unwrap();
+            for (a, b) in runtime_logits.iter().zip(static_logits.iter()) {
+                assert!((a - b).abs() <= 1e-4, "{a} != {b}");
+            }
+        }
     }
 }

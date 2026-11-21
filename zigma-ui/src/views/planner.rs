@@ -98,11 +98,53 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         ui.end_row();
                     }
 
-                    ui.label("Layers");
-                    drag_num(ui, &mut state.planner_layers, 1..=256, 1.0, None, None);
+                    ui.label("Layers / Heads / KV");
+                    ui.horizontal(|ui| {
+                        drag_num(
+                            ui,
+                            &mut state.planner_layers,
+                            1..=256,
+                            1.0,
+                            None,
+                            Some("L: "),
+                        );
+                        drag_num(
+                            ui,
+                            &mut state.planner_heads,
+                            1..=256,
+                            1.0,
+                            None,
+                            Some("H: "),
+                        );
+                        drag_num(
+                            ui,
+                            &mut state.planner_kv_heads,
+                            1..=256,
+                            1.0,
+                            None,
+                            Some("KV: "),
+                        );
+                    });
 
-                    ui.label("Hidden (d_model)");
-                    drag_num(ui, &mut state.planner_hidden, 16..=16_384, 16.0, None, None);
+                    ui.label("Hidden / Vocab");
+                    ui.horizontal(|ui| {
+                        drag_num(
+                            ui,
+                            &mut state.planner_hidden,
+                            16..=16_384,
+                            16.0,
+                            None,
+                            Some("D: "),
+                        );
+                        drag_num(
+                            ui,
+                            &mut state.planner_vocab_size,
+                            128..=262_144,
+                            128.0,
+                            None,
+                            Some("V: "),
+                        );
+                    });
                     ui.end_row();
 
                     ui.label("Feed-forward");
@@ -327,8 +369,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             SplitMode::Layer
                         },
                         layers: state.planner_layers.parse().unwrap_or(1),
+                        heads: state.planner_heads.parse().unwrap_or(1),
+                        kv_heads: state.planner_kv_heads.parse().unwrap_or(1),
                         hidden: state.planner_hidden.parse().unwrap_or(64),
                         ff: state.planner_ff.parse().unwrap_or(160),
+                        vocab_size: state.planner_vocab_size.parse().unwrap_or(256),
                         batch: state.planner_batch.parse().unwrap_or(1),
                         seq: state.planner_seq.parse().unwrap_or(64),
                         coordinator_vram_mib: state
@@ -560,13 +605,18 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             ui.add_space(4.0);
             ui.label(RichText::new(&state.worker_status).small());
             ui.add_space(4.0);
+            let vram_label = state
+                .live_vram_bytes
+                .filter(|&bytes| bytes > 0)
+                .map(|bytes| format!("{:.2} GiB", bytes as f64 / 1024.0 / 1024.0 / 1024.0))
+                .unwrap_or_else(|| "N/A".into());
             ui.label(
                 RichText::new(format!(
-                    "Observed runtime stream: step {} | boundary {:.1} KiB | RPC {:.1} ms | reported VRAM {:.2} GiB",
+                    "Observed runtime stream: step {} | boundary {:.1} KiB | RPC {:.1} ms | reported VRAM {}",
                     state.current_step,
                     state.boundary_kib,
                     state.rpc_ms,
-                    state.live_vram_bytes as f64 / 1024.0 / 1024.0 / 1024.0
+                    vram_label
                 ))
                 .small()
                 .color(Color32::from_rgb(130, 200, 255)),
@@ -717,8 +767,10 @@ fn apply_plan_to_training_studio(state: &mut UiState) {
     }
     state.training.model_size = "custom".into();
     state.training.layers = state.planner_layers.clone();
+    state.training.heads = state.planner_heads.clone();
     state.training.d_model = state.planner_hidden.clone();
     state.training.d_ff = state.planner_ff.clone();
+    state.training.vocab_size = state.planner_vocab_size.clone();
     state.training.batch_size = state.planner_batch.clone();
     state.training.seq_len = state.planner_seq.clone();
     if plan.memory_plan.devices.len() > 1 {

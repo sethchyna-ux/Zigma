@@ -180,6 +180,7 @@ pub struct DistributedStageWorker {
     pub pending_loss: f32,
     pub pending_steps: usize,
     pub pending_averaged: bool,
+    pub use_bf16_boundary: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -233,6 +234,7 @@ impl DistributedStageWorker {
             pending_loss: 0.0,
             pending_steps: 0,
             pending_averaged: false,
+            use_bf16_boundary: false,
         }
     }
 
@@ -1093,6 +1095,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                         ready: true,
                         backend,
                         allocated_layers,
+                        bf16_boundary_enabled: existing.use_bf16_boundary,
                         message: format!(
                             "Worker '{}' optimizer chunk loaded ({}/{} m, {}/{} v)",
                             service.node_id,
@@ -1144,6 +1147,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             } else {
                 req.training_backend.clone()
             };
+            stage_worker.use_bf16_boundary = req.use_bf16_boundary;
             if !req.optimizer_config_json.is_empty() {
                 stage_worker.optimizer_config = serde_json::from_str(&req.optimizer_config_json)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -1225,6 +1229,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 ready: true,
                 backend,
                 allocated_layers,
+                bf16_boundary_enabled: req.use_bf16_boundary,
                 message: format!(
                     "Worker '{}' initialized with {} pipeline layers",
                     service.node_id, allocated_layers
@@ -1241,53 +1246,78 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         self.authorize(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
-        let req = request.into_inner();
-        let mut lock = service.worker.lock().await;
-        let worker = lock.as_mut().ok_or_else(|| {
-            Status::failed_precondition("Distributed training session uninitialized on worker")
-        })?;
-
-        if req.session_id != worker.session_id || req.step != worker.step as u64 {
-            return Err(Status::failed_precondition("session/step mismatch; restore the last complete checkpoint after transport failure"));
-        }
-        let seq = req.seq_len as usize;
-        if seq == 0
-            || seq > worker.config.max_seq_len
-            || req.hidden_dim as usize != worker.config.d_model
-            || req.activations.len() != seq * worker.config.d_model
-            || req.target_tokens.len() != seq
-            || req
-                .target_tokens
-                .iter()
-                .any(|&t| t as usize >= worker.config.vocab_size)
-            || req.activations.iter().any(|x| !x.is_finite())
-        {
-            return Err(Status::invalid_argument(
-                "invalid pipeline tensor dimensions, tokens, or values",
-            ));
-        }
-        let (loss, grad_activations) = worker
-            .step_async_with_commit(
+            let req = request.into_inner();
+            let seq = req.seq_len as usize;
+            let hidden_dim = req.hidden_dim as usize;
+            if seq == 0 || hidden_dim == 0 || req.target_tokens.len() != seq {
+                return Err(Status::invalid_argument(
+                    "invalid pipeline tensor dimensions or target tokens",
+                ));
+            }
+            let expected_elems = seq
+                .checked_mul(hidden_dim)
+                .ok_or_else(|| Status::invalid_argument("pipeline tensor size overflow"))?;
+            let activations = decode_boundary_activations(
                 &req.activations,
-                &req.target_tokens,
-                req.seq_len as usize,
-                req.commit_update,
-            )
-            .await
-            .map_err(|e| match e {
-                DistributedError::NonFinite(msg) => {
-                    Status::failed_precondition(format!("NON_FINITE: {msg}"))
+                &req.activations_bf16,
+                expected_elems,
+            )?;
+            let target_tokens = req.target_tokens;
+            let req_bf16 = !req.activations_bf16.is_empty();
+
+            let (loss, grad_activations, respond_bf16) = {
+                let mut lock = service.worker.lock().await;
+                let worker = lock.as_mut().ok_or_else(|| {
+                    Status::failed_precondition(
+                        "Distributed training session uninitialized on worker",
+                    )
+                })?;
+
+                if req.session_id != worker.session_id || req.step != worker.step as u64 {
+                    return Err(Status::failed_precondition("session/step mismatch; restore the last complete checkpoint after transport failure"));
                 }
-                other => Status::internal(other.to_string()),
-            })?;
+                if seq > worker.config.max_seq_len
+                    || hidden_dim != worker.config.d_model
+                    || target_tokens
+                        .iter()
+                        .any(|&t| t as usize >= worker.config.vocab_size)
+                {
+                    return Err(Status::invalid_argument(
+                        "invalid pipeline tensor dimensions, tokens, or values",
+                    ));
+                }
+                let respond_bf16 = worker.use_bf16_boundary || req_bf16;
+                let (loss, grad_activations) = worker
+                    .step_async_with_commit(
+                        &activations,
+                        &target_tokens,
+                        seq,
+                        req.commit_update,
+                    )
+                    .await
+                    .map_err(|e| match e {
+                        DistributedError::NonFinite(msg) => {
+                            Status::failed_precondition(format!("NON_FINITE: {msg}"))
+                        }
+                        other => Status::internal(other.to_string()),
+                    })?;
+                (loss, grad_activations, respond_bf16)
+            };
 
-        Ok(Response::new(PipelineStepResponse {
-            loss,
-            grad_activations,
-            step: req.step,
-        }))
+            let (grad_activations, grad_activations_bf16) = if respond_bf16 {
+                (Vec::new(), pack_f32_to_bf16_bytes(&grad_activations))
+            } else {
+                (grad_activations, Vec::new())
+            };
 
-        }).await
+            Ok(Response::new(PipelineStepResponse {
+                loss,
+                grad_activations,
+                grad_activations_bf16,
+                step: req.step,
+            }))
+        })
+        .await
     }
 
     async fn evaluate_pipeline(
@@ -1298,21 +1328,42 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
-            let lock = service.worker.lock().await;
-            let worker = lock.as_ref().ok_or_else(|| {
-                Status::failed_precondition("Distributed training session uninitialized on worker")
-            })?;
-            if req.session_id != worker.session_id || req.step != worker.step as u64 {
-                return Err(Status::failed_precondition("session/step mismatch"));
-            }
-            if req.hidden_dim as usize != worker.config.d_model {
+            let seq = req.seq_len as usize;
+            let hidden_dim = req.hidden_dim as usize;
+            if seq == 0 || hidden_dim == 0 || req.target_tokens.len() != seq {
                 return Err(Status::invalid_argument(
-                    "invalid evaluation hidden dimension",
+                    "invalid evaluation tensor dimensions or target tokens",
                 ));
             }
-            let loss = worker
-                .evaluate_batch(&req.activations, &req.target_tokens, req.seq_len as usize)
-                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            let expected_elems = seq
+                .checked_mul(hidden_dim)
+                .ok_or_else(|| Status::invalid_argument("evaluation tensor size overflow"))?;
+            let activations = decode_boundary_activations(
+                &req.activations,
+                &req.activations_bf16,
+                expected_elems,
+            )?;
+            let target_tokens = req.target_tokens;
+
+            let loss = {
+                let lock = service.worker.lock().await;
+                let worker = lock.as_ref().ok_or_else(|| {
+                    Status::failed_precondition(
+                        "Distributed training session uninitialized on worker",
+                    )
+                })?;
+                if req.session_id != worker.session_id || req.step != worker.step as u64 {
+                    return Err(Status::failed_precondition("session/step mismatch"));
+                }
+                if hidden_dim != worker.config.d_model {
+                    return Err(Status::invalid_argument(
+                        "invalid evaluation hidden dimension",
+                    ));
+                }
+                worker
+                    .evaluate_batch(&activations, &target_tokens, seq)
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?
+            };
             Ok(Response::new(EvaluatePipelineResponse { loss }))
         })
         .await
@@ -1949,6 +2000,7 @@ impl DistributedCoordinatorClient {
         )
         .await
     }
+    #[allow(clippy::too_many_arguments)]
     pub async fn init_session_state(
         &mut self,
         session_id: &str,
@@ -1960,6 +2012,35 @@ impl DistributedCoordinatorClient {
         initial_weights: Option<&HashMap<String, Vec<f32>>>,
         snapshot: Option<&super::checkpoint::WorkerSnapshot>,
         optimizer: &super::trainer::TrainerConfig,
+    ) -> Result<InitSessionResponse, DistributedError> {
+        self.init_session_state_with_transport(
+            session_id,
+            config,
+            stage_start_layer,
+            stage_end_layer,
+            learning_rate,
+            weight_decay,
+            initial_weights,
+            snapshot,
+            optimizer,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn init_session_state_with_transport(
+        &mut self,
+        session_id: &str,
+        config: &TransformerConfig,
+        stage_start_layer: usize,
+        stage_end_layer: usize,
+        learning_rate: f64,
+        weight_decay: f64,
+        initial_weights: Option<&HashMap<String, Vec<f32>>>,
+        snapshot: Option<&super::checkpoint::WorkerSnapshot>,
+        optimizer: &super::trainer::TrainerConfig,
+        use_bf16_boundary: bool,
     ) -> Result<InitSessionResponse, DistributedError> {
         let config_json = serde_json::to_string(config)?;
         let optimizer_config_json = serde_json::to_string(optimizer)?;
@@ -1987,6 +2068,7 @@ impl DistributedCoordinatorClient {
                     resume_snapshot_json: Vec::new(),
                     optimizer_config_json: optimizer_config_json.clone(),
                     training_backend: optimizer.backend.clone(),
+                    use_bf16_boundary,
                 })?;
                 let mut last_resp = self
                     .client
@@ -2066,6 +2148,7 @@ impl DistributedCoordinatorClient {
                             .map_err(DistributedError::Session)?,
                         optimizer_config_json: optimizer_config_json.clone(),
                         training_backend: optimizer.backend.clone(),
+                        use_bf16_boundary,
                     })?;
                     last_resp = self
                         .client
@@ -2099,11 +2182,13 @@ impl DistributedCoordinatorClient {
                 .unwrap_or_default(),
             optimizer_config_json,
             training_backend: optimizer.backend.clone(),
+            use_bf16_boundary,
         })?;
         let resp = self.client.init_training_session(req).await?.into_inner();
         Ok(resp)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn step_pipeline(
         &mut self,
         session_id: &str,
@@ -2114,17 +2199,70 @@ impl DistributedCoordinatorClient {
         target_tokens: Vec<u32>,
         commit_update: bool,
     ) -> Result<(f32, Vec<f32>), DistributedError> {
+        let (loss, grad_activations, _, _) = self
+            .step_pipeline_with_dtype(
+                session_id,
+                step,
+                seq_len,
+                hidden_dim,
+                activations,
+                target_tokens,
+                commit_update,
+                false,
+            )
+            .await?;
+        Ok((loss, grad_activations))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn step_pipeline_with_dtype(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        seq_len: usize,
+        hidden_dim: usize,
+        activations: Vec<f32>,
+        target_tokens: Vec<u32>,
+        commit_update: bool,
+        use_bf16: bool,
+    ) -> Result<(f32, Vec<f32>, usize, usize), DistributedError> {
+        let (activations_f32, activations_bf16, sent_wire_bytes) = if use_bf16 {
+            let packed = pack_f32_to_bf16_bytes(&activations);
+            let len = packed.len();
+            (Vec::new(), packed, len)
+        } else {
+            let len = activations.len() * std::mem::size_of::<f32>();
+            (activations, Vec::new(), len)
+        };
         let req = self.authorized_request(PipelineStepRequest {
             session_id: session_id.to_string(),
             step,
             seq_len: seq_len as u32,
             hidden_dim: hidden_dim as u32,
-            activations,
+            activations: activations_f32,
+            activations_bf16,
             target_tokens,
             commit_update,
         })?;
         let resp = self.client.step_pipeline(req).await?.into_inner();
-        Ok((resp.loss, resp.grad_activations))
+        if !resp.grad_activations.is_empty() && !resp.grad_activations_bf16.is_empty() {
+            return Err(DistributedError::Session(
+                "worker returned both f32 and bf16 boundary gradients".into(),
+            ));
+        }
+        let (grad_activations, recv_wire_bytes) = if !resp.grad_activations_bf16.is_empty() {
+            if !resp.grad_activations_bf16.len().is_multiple_of(2) {
+                return Err(DistributedError::Session(
+                    "worker returned odd-length bf16 boundary gradient buffer".into(),
+                ));
+            }
+            let len = resp.grad_activations_bf16.len();
+            (unpack_bf16_bytes_to_f32(&resp.grad_activations_bf16), len)
+        } else {
+            let len = resp.grad_activations.len() * std::mem::size_of::<f32>();
+            (resp.grad_activations, len)
+        };
+        Ok((resp.loss, grad_activations, sent_wire_bytes, recv_wire_bytes))
     }
 
     /// Computes one row-sharded GEMM partial on the worker. The coordinator
@@ -2237,6 +2375,7 @@ impl DistributedCoordinatorClient {
         Ok(output)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn evaluate_pipeline(
         &mut self,
         session_id: &str,
@@ -2246,13 +2385,42 @@ impl DistributedCoordinatorClient {
         activations: Vec<f32>,
         target_tokens: Vec<u32>,
     ) -> Result<f32, DistributedError> {
+        self.evaluate_pipeline_with_dtype(
+            session_id,
+            step,
+            seq_len,
+            hidden_dim,
+            activations,
+            target_tokens,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn evaluate_pipeline_with_dtype(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        seq_len: usize,
+        hidden_dim: usize,
+        activations: Vec<f32>,
+        target_tokens: Vec<u32>,
+        use_bf16: bool,
+    ) -> Result<f32, DistributedError> {
+        let (activations_f32, activations_bf16) = if use_bf16 {
+            (Vec::new(), pack_f32_to_bf16_bytes(&activations))
+        } else {
+            (activations, Vec::new())
+        };
         let req = self.authorized_request(EvaluatePipelineRequest {
             session_id: session_id.to_string(),
             step,
             seq_len: seq_len as u32,
             hidden_dim: hidden_dim as u32,
-            activations,
+            activations: activations_f32,
             target_tokens,
+            activations_bf16,
         })?;
         let response = self.client.evaluate_pipeline(req).await?.into_inner();
         Ok(response.loss)
@@ -2598,6 +2766,42 @@ pub fn pack_f32_to_bf16_bytes(src: &[f32]) -> Vec<u8> {
 #[inline]
 pub fn unpack_bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
     crate::compute::zig_kernels::unpack_bf16_bytes(bytes)
+}
+
+fn decode_boundary_activations(
+    f32_vals: &[f32],
+    bf16_bytes: &[u8],
+    expected_elems: usize,
+) -> Result<Vec<f32>, Status> {
+    if !f32_vals.is_empty() && !bf16_bytes.is_empty() {
+        return Err(Status::invalid_argument(
+            "pipeline request cannot contain both f32 and bf16 boundary activations",
+        ));
+    }
+    let activations = if !bf16_bytes.is_empty() {
+        let expected_bytes = expected_elems
+            .checked_mul(2)
+            .ok_or_else(|| Status::invalid_argument("bf16 tensor byte length overflow"))?;
+        if bf16_bytes.len() != expected_bytes {
+            return Err(Status::invalid_argument(
+                "invalid bf16 pipeline activation byte length",
+            ));
+        }
+        unpack_bf16_bytes_to_f32(bf16_bytes)
+    } else {
+        if f32_vals.len() != expected_elems {
+            return Err(Status::invalid_argument(
+                "invalid pipeline tensor dimensions, tokens, or values",
+            ));
+        }
+        f32_vals.to_vec()
+    };
+    if !crate::compute::zig_kernels::check_finite_f32(&activations) {
+        return Err(Status::invalid_argument(
+            "non-finite pipeline boundary activations",
+        ));
+    }
+    Ok(activations)
 }
 
 #[cfg(test)]
@@ -2983,5 +3187,160 @@ mod tests {
         assert_eq!(unpacked[4], 0.0);
         assert!(unpacked[5] == 0.0 && unpacked[5].is_sign_negative());
         assert!((unpacked[6] - 1.5).abs() < 1e-3);
+    }
+
+    #[tokio::test]
+    async fn bf16_boundary_transport_halves_wire_bytes_and_converges_close_to_fp32() {
+        use tonic::transport::Server;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("Bind ephemeral port");
+        let local_addr = listener.local_addr().expect("Get local addr");
+        drop(listener);
+
+        let server_endpoint = format!("http://{local_addr}");
+        let worker_service = DistributedTrainingWorkerService::new("bf16-test-node");
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(DistributedTrainingServiceServer::new(worker_service))
+                .serve(local_addr)
+                .await;
+        });
+
+        let mut client = None;
+        for _ in 0..20 {
+            tokio::time::sleep(tokio::time::Duration::from_millis(25)).await;
+            if let Ok(c) = DistributedCoordinatorClient::connect(server_endpoint.clone()).await {
+                client = Some(c);
+                break;
+            }
+        }
+        let mut client = client.expect("Failed to connect to ephemeral bf16 test worker");
+
+        let cfg = TransformerConfig::micro_config();
+        let model = crate::training::model::TransformerLm::new_seeded(cfg.clone(), 42);
+        let initial_weights = model.export_weights();
+        let optimizer = crate::training::trainer::TrainerConfig::default();
+
+        let seq_len = 8;
+        let activations: Vec<f32> = (0..seq_len * cfg.d_model)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+            .collect();
+        let targets: Vec<u32> = (0..seq_len).map(|i| (i % cfg.vocab_size) as u32).collect();
+
+        let fp32_init = client
+            .init_session_state_with_transport(
+                "sess-fp32",
+                &cfg,
+                1,
+                cfg.num_layers,
+                optimizer.learning_rate,
+                optimizer.weight_decay,
+                Some(&initial_weights),
+                None,
+                &optimizer,
+                false,
+            )
+            .await
+            .expect("init fp32 session");
+        assert!(fp32_init.ready);
+        assert!(!fp32_init.bf16_boundary_enabled);
+
+        let (fp32_loss, fp32_grads, fp32_sent, fp32_recv) = client
+            .step_pipeline_with_dtype(
+                "sess-fp32",
+                0,
+                seq_len,
+                cfg.d_model,
+                activations.clone(),
+                targets.clone(),
+                true,
+                false,
+            )
+            .await
+            .expect("fp32 pipeline step");
+        let fp32_eval = client
+            .evaluate_pipeline_with_dtype(
+                "sess-fp32",
+                1,
+                seq_len,
+                cfg.d_model,
+                activations.clone(),
+                targets.clone(),
+                false,
+            )
+            .await
+            .expect("fp32 pipeline eval");
+
+        let bf16_init = client
+            .init_session_state_with_transport(
+                "sess-bf16",
+                &cfg,
+                1,
+                cfg.num_layers,
+                optimizer.learning_rate,
+                optimizer.weight_decay,
+                Some(&initial_weights),
+                None,
+                &optimizer,
+                true,
+            )
+            .await
+            .expect("init bf16 session");
+        assert!(bf16_init.ready);
+        assert!(bf16_init.bf16_boundary_enabled);
+
+        let (bf16_loss, bf16_grads, bf16_sent, bf16_recv) = client
+            .step_pipeline_with_dtype(
+                "sess-bf16",
+                0,
+                seq_len,
+                cfg.d_model,
+                activations.clone(),
+                targets.clone(),
+                true,
+                true,
+            )
+            .await
+            .expect("bf16 pipeline step");
+        let bf16_eval = client
+            .evaluate_pipeline_with_dtype(
+                "sess-bf16",
+                1,
+                seq_len,
+                cfg.d_model,
+                activations,
+                targets,
+                true,
+            )
+            .await
+            .expect("bf16 pipeline eval");
+
+        assert_eq!(fp32_sent, seq_len * cfg.d_model * std::mem::size_of::<f32>());
+        assert_eq!(fp32_recv, seq_len * cfg.d_model * std::mem::size_of::<f32>());
+        assert_eq!(bf16_sent, fp32_sent / 2);
+        assert_eq!(bf16_recv, fp32_recv / 2);
+        assert!(fp32_loss.is_finite() && bf16_loss.is_finite());
+        assert!(fp32_eval.is_finite() && bf16_eval.is_finite());
+        assert!(
+            (fp32_loss - bf16_loss).abs() < 0.05,
+            "fp32_loss={fp32_loss}, bf16_loss={bf16_loss}"
+        );
+        assert!(
+            (fp32_eval - bf16_eval).abs() < 0.05,
+            "fp32_eval={fp32_eval}, bf16_eval={bf16_eval}"
+        );
+        assert_eq!(fp32_grads.len(), bf16_grads.len());
+        let max_grad_diff = fp32_grads
+            .iter()
+            .zip(bf16_grads.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_grad_diff < 0.05, "max_grad_diff={max_grad_diff}");
+
+        let term_ok = client
+            .terminate_session("sess-bf16")
+            .await
+            .expect("terminate bf16 session");
+        assert!(term_ok);
     }
 }

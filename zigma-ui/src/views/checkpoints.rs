@@ -182,13 +182,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         .max_height(270.0)
         .show(ui, |ui| {
             egui::Grid::new("checkpoints_table_grid")
-                .num_columns(7)
+                .num_columns(8)
                 .striped(true)
                 .spacing([14.0, 6.0])
                 .show(ui, |ui| {
                     ui.strong("Checkpoint");
                     ui.strong("Step");
                     ui.strong("Loss / Val");
+                    ui.strong("Integrity");
                     ui.strong("Dataset SHA-256");
                     ui.strong("Plan Hash");
                     ui.strong("ZGS2 Shards");
@@ -234,6 +235,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 .map(|loss| format!("{loss:.4}"))
                                 .unwrap_or_else(|| "n/a".into())
                         ));
+                        let integrity_label = if checkpoint.verified_ok {
+                            RichText::new("✓ SHA-256")
+                                .color(Color32::from_rgb(90, 210, 130))
+                                .small()
+                        } else {
+                            RichText::new("✗ UNVERIFIED/CORRUPT")
+                                .color(Color32::from_rgb(245, 95, 95))
+                                .small()
+                        };
+                        let integrity_resp = ui.label(integrity_label);
+                        if let Some(ref detail) = checkpoint.verification_detail {
+                            integrity_resp.on_hover_text(detail);
+                        }
                         ui.label(
                             RichText::new(short_hash(checkpoint.dataset_identity.as_deref()))
                                 .monospace()
@@ -329,6 +343,29 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 .as_deref()
                 .unwrap_or("not recorded (unplanned run)")
         ));
+        if index.verified_ok {
+            ui.colored_label(
+                Color32::from_rgb(90, 210, 130),
+                format!(
+                    "Tensor integrity: {}",
+                    index
+                        .verification_detail
+                        .as_deref()
+                        .unwrap_or("SHA-256 verified")
+                ),
+            );
+        } else {
+            ui.colored_label(
+                Color32::from_rgb(245, 95, 95),
+                format!(
+                    "Tensor integrity FAILED: {}",
+                    index
+                        .verification_detail
+                        .as_deref()
+                        .unwrap_or("not verified")
+                ),
+            );
+        }
         ui.label(&state.checkpoint_verification);
 
         ui.horizontal_wrapped(|ui| {
@@ -336,7 +373,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             let distributed_checkpoint = index.has_worker;
             let distributed_form = state.training.distributed;
             let topology_matches = distributed_checkpoint == distributed_form;
-            let exact_enabled = dataset_matches && topology_matches;
+            let exact_enabled = index.verified_ok && dataset_matches && topology_matches;
             if ui
                 .add_enabled(exact_enabled, egui::Button::new("Use exact resume"))
                 .clicked()
@@ -354,7 +391,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     state.training.resume.clear();
                 }
             }
-            if !topology_matches {
+            if !index.verified_ok {
+                ui.colored_label(
+                    Color32::from_rgb(245, 95, 95),
+                    "Checkpoint integrity check failed; exact resume disabled",
+                );
+            } else if !topology_matches {
                 ui.colored_label(
                     Color32::YELLOW,
                     "Topology mismatch: exact resume disabled; use warm start",

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -148,6 +149,10 @@ pub enum TenantLifecycleState {
     Terminated,
 }
 
+fn default_revoked_flag() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
+}
+
 /// Execution context tracking tenant identity, session isolation, and lifecycle state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TenantContext {
@@ -157,6 +162,8 @@ pub struct TenantContext {
     pub state: TenantLifecycleState,
     pub created_at_epoch_ms: u64,
     pub metadata: HashMap<String, String>,
+    #[serde(skip, default = "default_revoked_flag")]
+    revoked: Arc<AtomicBool>,
 }
 
 impl TenantContext {
@@ -173,19 +180,36 @@ impl TenantContext {
             state: TenantLifecycleState::Active,
             created_at_epoch_ms: epoch_ms,
             metadata: HashMap::new(),
+            revoked: default_revoked_flag(),
+        }
+    }
+
+    /// Returns `true` if this context or any cloned handle sharing its session has been revoked.
+    pub fn is_revoked(&self) -> bool {
+        self.state == TenantLifecycleState::Terminated || self.revoked.load(Ordering::Acquire)
+    }
+
+    /// Returns the effective lifecycle state accounting for shared session revocation across clones.
+    pub fn effective_state(&self) -> TenantLifecycleState {
+        if self.is_revoked() {
+            TenantLifecycleState::Terminated
+        } else {
+            self.state
         }
     }
 
     /// Enforce state transition rules across the tenant lifecycle.
     pub fn transition_to(&mut self, next: TenantLifecycleState) -> Result<(), TenantSecurityError> {
-        match (self.state, next) {
-            (TenantLifecycleState::Terminated, _) => {
-                Err(TenantSecurityError::InvalidLifecycleTransition {
-                    from: self.state,
-                    to: next,
-                })
-            }
-            (current, target) if current == target => Ok(()),
+        let current = self.effective_state();
+        if current == TenantLifecycleState::Terminated {
+            self.state = TenantLifecycleState::Terminated;
+            return Err(TenantSecurityError::InvalidLifecycleTransition {
+                from: TenantLifecycleState::Terminated,
+                to: next,
+            });
+        }
+        match (current, next) {
+            (cur, target) if cur == target => Ok(()),
             (TenantLifecycleState::Initializing, TenantLifecycleState::Active)
             | (TenantLifecycleState::Active, TenantLifecycleState::Suspended)
             | (TenantLifecycleState::Suspended, TenantLifecycleState::Active)
@@ -195,6 +219,9 @@ impl TenantContext {
             | (TenantLifecycleState::Active, TenantLifecycleState::Terminated)
             | (TenantLifecycleState::Suspended, TenantLifecycleState::Terminated) => {
                 self.state = next;
+                if next == TenantLifecycleState::Terminated {
+                    self.revoked.store(true, Ordering::Release);
+                }
                 Ok(())
             }
             (from, to) => Err(TenantSecurityError::InvalidLifecycleTransition { from, to }),
@@ -203,8 +230,9 @@ impl TenantContext {
 
     /// Verifies that the tenant context is active.
     pub fn assert_active(&self) -> Result<(), TenantSecurityError> {
-        if self.state != TenantLifecycleState::Active {
-            if self.state == TenantLifecycleState::Terminated {
+        let current = self.effective_state();
+        if current != TenantLifecycleState::Active {
+            if current == TenantLifecycleState::Terminated {
                 return Err(TenantSecurityError::TenantTerminated {
                     tenant_id: self.tenant_id.0.clone(),
                     session_id: self.session_id.0.clone(),
@@ -213,7 +241,7 @@ impl TenantContext {
             return Err(TenantSecurityError::InactiveContext {
                 tenant_id: self.tenant_id.0.clone(),
                 session_id: self.session_id.0.clone(),
-                current_state: self.state,
+                current_state: current,
             });
         }
         Ok(())
@@ -1178,5 +1206,65 @@ mod tests {
         for handle in handles {
             handle.join().expect("Thread should not panic");
         }
+    }
+
+    #[test]
+    fn cloned_contexts_observe_immediate_revocation_on_terminate_session() {
+        let manager = TenantIsolationManager::new();
+        let tenant = TenantId::new("tenant-cloned-revoke");
+        let ctx_registered = manager
+            .create_session(tenant, IsolationBoundary::CryptographicBoundary)
+            .expect("create session");
+        let mut stale_clone = ctx_registered.clone();
+
+        let mut prompt_buf = PromptAssemblyBuffer::new(&stale_clone).expect("prompt buf");
+        manager
+            .kv_cache()
+            .put(&stale_clone, "k", b"secret".to_vec())
+            .expect("put before termination");
+        manager
+            .embedding_registry()
+            .register(&stale_clone, "doc", vec![1.0, 2.0])
+            .expect("register before termination");
+
+        let terminated = manager
+            .terminate_session(&ctx_registered.session_id)
+            .expect("terminate session");
+        assert_eq!(terminated.state, TenantLifecycleState::Terminated);
+        assert!(stale_clone.is_revoked());
+        assert_eq!(
+            stale_clone.effective_state(),
+            TenantLifecycleState::Terminated
+        );
+
+        assert!(matches!(
+            stale_clone.assert_active(),
+            Err(TenantSecurityError::TenantTerminated { .. })
+        ));
+        assert!(matches!(
+            stale_clone.transition_to(TenantLifecycleState::Active),
+            Err(TenantSecurityError::InvalidLifecycleTransition {
+                from: TenantLifecycleState::Terminated,
+                to: TenantLifecycleState::Active,
+            })
+        ));
+        assert!(matches!(
+            manager.kv_cache().put(&stale_clone, "k2", vec![1]),
+            Err(TenantSecurityError::TenantTerminated { .. })
+        ));
+        assert!(matches!(
+            manager.kv_cache().get(&stale_clone, "k"),
+            Err(TenantSecurityError::TenantTerminated { .. })
+        ));
+        assert!(matches!(
+            manager
+                .embedding_registry()
+                .search(&stale_clone, &[1.0, 2.0], 1),
+            Err(TenantSecurityError::TenantTerminated { .. })
+        ));
+        assert!(matches!(
+            prompt_buf.append_context(&stale_clone, "after terminate"),
+            Err(TenantSecurityError::TenantTerminated { .. })
+        ));
     }
 }

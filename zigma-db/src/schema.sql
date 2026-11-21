@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS training_metrics (
     grad_norm       REAL NOT NULL,
     boundary_kib    REAL NOT NULL DEFAULT 0.0,
     rpc_ms          REAL NOT NULL DEFAULT 0.0,
-    vram_gib        REAL NOT NULL DEFAULT 0.0,
+    vram_gib        REAL,
     recorded_at_ms  INTEGER NOT NULL,
     PRIMARY KEY (run_id, step)
 );
@@ -75,15 +75,27 @@ CREATE TABLE IF NOT EXISTS inference_benchmarks (
 CREATE TABLE IF NOT EXISTS security_audits (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     tenant          TEXT NOT NULL,
-    action_type     TEXT NOT NULL,          -- 'secret_scan', 'pii_redact', 'ckpt_audit', 'det_suite'
+    action_type     TEXT NOT NULL,          -- 'secret_scan', 'pii_redact', 'dp_laplace', 'dp_budget_reset', 'preflight_gate', 'ckpt_audit', 'det_suite'
     target_ref      TEXT NOT NULL,          -- File path or prompt SHA-256
     verdict         TEXT NOT NULL,          -- 'PASS', 'REDACTED', 'VIOLATION'
     dp_epsilon      REAL NOT NULL DEFAULT 0.0,
     hmac_signature  TEXT,
     details_json    TEXT NOT NULL,
-    created_at_ms   INTEGER NOT NULL
+    created_at_ms   INTEGER NOT NULL,
+    prev_hash       TEXT NOT NULL DEFAULT '',
+    row_hash        TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_security_created ON security_audits(created_at_ms DESC);
+
+-- 7. Persistent Differential Privacy Budgets
+CREATE TABLE IF NOT EXISTS dp_privacy_budgets (
+    tenant           TEXT PRIMARY KEY,
+    max_epsilon      REAL NOT NULL DEFAULT 5.0,
+    consumed_epsilon REAL NOT NULL DEFAULT 0.0,
+    max_delta        REAL NOT NULL DEFAULT 1e-5,
+    consumed_delta   REAL NOT NULL DEFAULT 0.0,
+    updated_at_ms    INTEGER NOT NULL
+);
 
 -- 6. Image Generation & Node Graph Studio Ledger
 CREATE TABLE IF NOT EXISTS image_generations (

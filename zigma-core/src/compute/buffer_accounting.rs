@@ -49,6 +49,8 @@ pub struct ModelSpec {
     pub num_attention_heads: usize,
     pub num_kv_heads: usize,
     pub bytes_per_param: f64,
+    #[serde(default)]
+    pub vocab_size: Option<usize>,
     /// Weights for embeddings, text encoder, VAE, or language model head outside the repeating transformer blocks.
     pub non_layer_weights_bytes: u64,
     /// Memory required for one full transformer block's weight tensors.
@@ -69,13 +71,15 @@ impl ModelSpec {
         bytes_per_param: f64,
         non_layer_weights_bytes: u64,
     ) -> Self {
+        let heads = num_attention_heads.max(1);
+        let kv_heads = num_kv_heads.max(1);
         // Calculation of parameters per layer:
         // Self-attention: Q, K, V, O projections
         // MLP/FFN: Gate, Up, Down projections
         // LayerNorms: pre-attention norm, post-attention norm
         let q_params = hidden_dim * hidden_dim;
-        let k_params = hidden_dim * (num_kv_heads * hidden_dim / num_attention_heads);
-        let v_params = hidden_dim * (num_kv_heads * hidden_dim / num_attention_heads);
+        let k_params = hidden_dim * (kv_heads * hidden_dim / heads);
+        let v_params = hidden_dim * (kv_heads * hidden_dim / heads);
         let o_params = hidden_dim * hidden_dim;
         let mlp_params = 3 * hidden_dim * intermediate_dim;
         let norm_params = 2 * hidden_dim;
@@ -87,8 +91,7 @@ impl ModelSpec {
         let seq_len = 2048usize;
         let batch_size = 1usize;
         let activation_bytes = (batch_size * seq_len * hidden_dim * 4) as u64;
-        let attention_scratch =
-            (batch_size * num_attention_heads * seq_len * (seq_len / 4) * 2) as u64;
+        let attention_scratch = (batch_size * heads * seq_len * (seq_len / 4) * 2) as u64;
         let single_layer_scratch_bytes = activation_bytes + attention_scratch;
 
         Self {
@@ -96,13 +99,20 @@ impl ModelSpec {
             num_layers,
             hidden_dim,
             intermediate_dim,
-            num_attention_heads,
-            num_kv_heads,
+            num_attention_heads: heads,
+            num_kv_heads: kv_heads,
             bytes_per_param,
+            vocab_size: None,
             non_layer_weights_bytes,
             bytes_per_layer,
             single_layer_scratch_bytes,
         }
+    }
+
+    /// Attaches explicit vocabulary size metadata so LoRA tensor synthesis does not fall back to defaults.
+    pub fn with_vocab_size(mut self, vocab_size: usize) -> Self {
+        self.vocab_size = Some(vocab_size);
+        self
     }
 
     /// Total weight memory across all layers and non-layer weights.
@@ -260,6 +270,12 @@ pub enum MemoryAccountingError {
         name: String,
         deficit_bytes: u64,
     },
+    #[error("Invalid layer split {split_layer} for {num_layers}-layer model across {num_devices} devices")]
+    InvalidLayerSplit {
+        split_layer: usize,
+        num_layers: usize,
+        num_devices: usize,
+    },
 }
 
 /// Buffer accounting and partitioning engine.
@@ -274,12 +290,30 @@ impl MemoryAccountingEngine {
         batch_size: usize,
         seq_len: usize,
     ) -> Result<MultiGpuMemoryPlan, MemoryAccountingError> {
+        Self::calculate_layer_split_with_override(devices, model, batch_size, seq_len, None)
+    }
+
+    /// Calculate layer-split partitioning with an optional explicit coordinator/worker boundary layer.
+    pub fn calculate_layer_split_with_override(
+        devices: &[GpuDevice],
+        model: &ModelSpec,
+        batch_size: usize,
+        seq_len: usize,
+        stage_split_layer: Option<usize>,
+    ) -> Result<MultiGpuMemoryPlan, MemoryAccountingError> {
         if devices.is_empty() {
             return Err(MemoryAccountingError::NoDevicesAvailable);
         }
 
         let num_devices = devices.len();
         if num_devices == 1 {
+            if let Some(split_layer) = stage_split_layer {
+                return Err(MemoryAccountingError::InvalidLayerSplit {
+                    split_layer,
+                    num_layers: model.num_layers,
+                    num_devices,
+                });
+            }
             return Self::calculate_single_device(&devices[0], model, batch_size, seq_len);
         }
 
@@ -288,7 +322,7 @@ impl MemoryAccountingEngine {
         let total_headroom: u64 = headrooms.iter().sum();
         let total_weights = model.total_weights_bytes();
 
-        if total_headroom < total_weights {
+        if stage_split_layer.is_none() && total_headroom < total_weights {
             return Err(MemoryAccountingError::TotalVramInsufficient {
                 usable_bytes: total_headroom,
                 required_bytes: total_weights,
@@ -303,43 +337,88 @@ impl MemoryAccountingEngine {
         adjusted_headrooms[0] = remaining_headroom_primary;
         let total_adjusted_headroom: u64 = adjusted_headrooms.iter().sum();
 
-        // Calculate layer shares proportionally
         let mut layers_per_device = vec![0usize; num_devices];
-        let mut assigned_layers_count = 0usize;
-
-        for (i, &headroom) in adjusted_headrooms.iter().enumerate() {
-            if total_adjusted_headroom > 0 {
-                let share =
-                    (headroom as f64 / total_adjusted_headroom as f64) * model.num_layers as f64;
-                let count = share.round() as usize;
-                layers_per_device[i] = count;
-                assigned_layers_count += count;
+        if let Some(split_layer) = stage_split_layer {
+            if split_layer == 0 || split_layer >= model.num_layers {
+                return Err(MemoryAccountingError::InvalidLayerSplit {
+                    split_layer,
+                    num_layers: model.num_layers,
+                    num_devices,
+                });
             }
-        }
+            layers_per_device[0] = split_layer;
+            let remaining_layers = model.num_layers - split_layer;
+            let worker_headroom_sum: u64 = adjusted_headrooms[1..].iter().sum();
+            let mut assigned_workers = 0usize;
+            for i in 1..num_devices {
+                let count = if worker_headroom_sum > 0 {
+                    ((adjusted_headrooms[i] as f64 / worker_headroom_sum as f64)
+                        * remaining_layers as f64)
+                        .round() as usize
+                } else if i == 1 {
+                    remaining_layers
+                } else {
+                    0
+                };
+                layers_per_device[i] = count;
+                assigned_workers += count;
+            }
+            while assigned_workers < remaining_layers {
+                let max_idx = (1..num_devices)
+                    .max_by_key(|&idx| adjusted_headrooms[idx])
+                    .unwrap_or(1);
+                layers_per_device[max_idx] += 1;
+                assigned_workers += 1;
+            }
+            while assigned_workers > remaining_layers {
+                let max_idx = (1..num_devices)
+                    .max_by_key(|&idx| layers_per_device[idx])
+                    .unwrap_or(1);
+                if layers_per_device[max_idx] > 0 {
+                    layers_per_device[max_idx] -= 1;
+                    assigned_workers -= 1;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            // Calculate layer shares proportionally
+            let mut assigned_layers_count = 0usize;
 
-        // Fix rounding drift to guarantee exact match with model.num_layers
-        while assigned_layers_count < model.num_layers {
-            let max_idx = adjusted_headrooms
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, &h)| h)
-                .map(|(idx, _)| idx)
-                .unwrap_or(0);
-            layers_per_device[max_idx] += 1;
-            assigned_layers_count += 1;
-        }
-        while assigned_layers_count > model.num_layers {
-            let max_idx = layers_per_device
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, &c)| c)
-                .map(|(idx, _)| idx)
-                .unwrap_or(0);
-            if layers_per_device[max_idx] > 0 {
-                layers_per_device[max_idx] -= 1;
-                assigned_layers_count -= 1;
-            } else {
-                break;
+            for (i, &headroom) in adjusted_headrooms.iter().enumerate() {
+                if total_adjusted_headroom > 0 {
+                    let share = (headroom as f64 / total_adjusted_headroom as f64)
+                        * model.num_layers as f64;
+                    let count = share.round() as usize;
+                    layers_per_device[i] = count;
+                    assigned_layers_count += count;
+                }
+            }
+
+            // Fix rounding drift to guarantee exact match with model.num_layers
+            while assigned_layers_count < model.num_layers {
+                let max_idx = adjusted_headrooms
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, &h)| h)
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(0);
+                layers_per_device[max_idx] += 1;
+                assigned_layers_count += 1;
+            }
+            while assigned_layers_count > model.num_layers {
+                let max_idx = layers_per_device
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, &c)| c)
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(0);
+                if layers_per_device[max_idx] > 0 {
+                    layers_per_device[max_idx] -= 1;
+                    assigned_layers_count -= 1;
+                } else {
+                    break;
+                }
             }
         }
 

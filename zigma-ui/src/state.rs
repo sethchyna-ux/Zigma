@@ -44,6 +44,8 @@ pub struct CheckpointInfo {
     pub execution_plan_hash: Option<String>,
     pub optimizer_tensors: usize,
     pub bytes: u64,
+    pub verified_ok: bool,
+    pub verification_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +240,7 @@ pub struct TrainingForm {
     pub seed: String,
     pub resume: String,
     pub warm_start: String,
+    pub expected_data_sha256: String,
 }
 
 impl Default for TrainingForm {
@@ -272,6 +275,7 @@ impl Default for TrainingForm {
             seed: "42".into(),
             resume: String::new(),
             warm_start: String::new(),
+            expected_data_sha256: String::new(),
         }
     }
 }
@@ -337,7 +341,7 @@ pub struct UiState {
     pub circuit_breaker_enabled: bool,
     pub circuit_breaker_triggered: Option<String>,
     pub preflight_security_gate: bool,
-    pub live_vram_bytes: u64,
+    pub live_vram_bytes: Option<u64>,
     pub tokens_per_second: f64,
     pub step_time_ms: f64,
     pub learning_rate: f64,
@@ -398,8 +402,11 @@ pub struct UiState {
     pub planner_split_layer: String,
     pub planner_tensor_split: String,
     pub planner_layers: String,
+    pub planner_heads: String,
+    pub planner_kv_heads: String,
     pub planner_hidden: String,
     pub planner_ff: String,
+    pub planner_vocab_size: String,
     pub planner_batch: String,
     pub planner_seq: String,
     pub planner_coordinator_vram: String,
@@ -422,6 +429,8 @@ pub struct UiState {
     pub security_audit_payload: String,
     pub security_tenant: String,
     pub security_epsilon: String,
+    pub security_dp_sensitivity: String,
+    pub security_dp_vector: String,
     pub security_audit_key: String,
     pub security_audit_signature: String,
     pub security_envelope_json: String,
@@ -476,7 +485,7 @@ impl Default for UiState {
             circuit_breaker_enabled: true,
             circuit_breaker_triggered: None,
             preflight_security_gate: false,
-            live_vram_bytes: 0,
+            live_vram_bytes: None,
             tokens_per_second: 0.0,
             step_time_ms: 0.0,
             learning_rate: 0.0,
@@ -537,8 +546,11 @@ impl Default for UiState {
             planner_split_layer: "6".into(),
             planner_tensor_split: "1,1".into(),
             planner_layers: "12".into(),
+            planner_heads: "12".into(),
+            planner_kv_heads: "12".into(),
             planner_hidden: "768".into(),
             planner_ff: "3072".into(),
+            planner_vocab_size: "8192".into(),
             planner_batch: "8".into(),
             planner_seq: "768".into(),
             planner_coordinator_vram: "8192".into(),
@@ -560,7 +572,9 @@ impl Default for UiState {
             security_input: String::new(),
             security_audit_payload: String::new(),
             security_tenant: "zigma-ui".into(),
-            security_epsilon: "0.0".into(),
+            security_epsilon: "1.0".into(),
+            security_dp_sensitivity: "0.1".into(),
+            security_dp_vector: "1.0, 2.0, 3.0, 4.0".into(),
             security_audit_key: String::new(),
             security_audit_signature: String::new(),
             security_envelope_json: String::new(),
@@ -920,6 +934,10 @@ impl UiState {
                     self.training.resume.clear();
                     applied_flags += 1;
                 }
+                "--expected-data-sha256" => {
+                    self.training.expected_data_sha256 = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
                 "--steps" => {
                     let value = take_val(&mut index)?;
                     if let Ok(parsed) = value.parse::<usize>() {
@@ -1001,7 +1019,10 @@ impl UiState {
                     self.training.seq_len = value.clone();
                     self.planner_seq = value;
                 }
-                "vocab_size" => self.training.vocab_size = value,
+                "vocab_size" => {
+                    self.training.vocab_size = value.clone();
+                    self.planner_vocab_size = value;
+                }
                 "d_model" => {
                     self.training.d_model = value.clone();
                     self.planner_hidden = value;
@@ -1010,7 +1031,11 @@ impl UiState {
                     self.training.layers = value.clone();
                     self.planner_layers = value;
                 }
-                "heads" => self.training.heads = value,
+                "heads" => {
+                    self.training.heads = value.clone();
+                    self.planner_heads = value.clone();
+                    self.planner_kv_heads = value;
+                }
                 "d_ff" => {
                     self.training.d_ff = value.clone();
                     self.planner_ff = value;
@@ -1397,7 +1422,7 @@ impl Default for ImageStudioState {
             steps: "20".into(),
             cfg_scale: "7.0".into(),
             sampler: "euler_ancestral".into(),
-            scheduler: "karras".into(),
+            scheduler: "normal".into(),
             denoise: "1.00".into(),
             seed: "42".into(),
             execution_target: "split-auto-fit".into(),
@@ -1411,7 +1436,7 @@ impl Default for ImageStudioState {
             latest_output_path: None,
             history: Vec::new(),
             workflow_mode: "t2i".into(),
-            motion_module_path: "models/mm_sd_v15_v2.safetensors".into(),
+            motion_module_path: String::new(),
             i2v_source_image_path: String::new(),
             num_frames: "16".into(),
             fps: "12".into(),
@@ -1711,146 +1736,29 @@ pub fn default_comfy_graph_edges() -> Vec<GraphEdge> {
 
 pub fn default_comfy_video_graph_nodes(is_i2v: bool) -> Vec<StudioNode> {
     let mut nodes = default_comfy_graph_nodes();
-    // Insert Motion Module node between LoRA Patcher (1) and KSampler (6)
-    nodes.push(StudioNode {
-        id: 9,
-        title: "Motion Module (AnimateDiff / SVD)".into(),
-        kind: StudioNodeKind::MotionModuleLoader,
-        pos: [285.0, 502.0],
-        size: [215.0, 102.0],
-        placement_badge: "1D Temporal Attn (M4+1070)".into(),
-        inputs: vec![GraphPort {
-            name: "model".into(),
-            port_type: PortType::Model,
-        }],
-        outputs: vec![
-            GraphPort {
-                name: "MODEL".into(),
-                port_type: PortType::Model,
-            },
-            GraphPort {
-                name: "MOTION".into(),
-                port_type: PortType::MotionCtrl,
-            },
-        ],
-        last_ms: None,
-    });
 
     if is_i2v {
         if let Some(latent_node) = nodes.iter_mut().find(|n| n.id == 5) {
-            latent_node.title = "I2V Source Image -> Video Latent".into();
+            latent_node.title = "Load Source Image (2D Motion Anchor)".into();
             latent_node.kind = StudioNodeKind::LoadI2vImage;
-            latent_node.placement_badge = "Frame 0 Anchor + 16f Latent".into();
+            latent_node.placement_badge = "Skips diffusion -> 2D pan/zoom".into();
         }
     } else if let Some(latent_node) = nodes.iter_mut().find(|n| n.id == 5) {
-        latent_node.title = "Empty Video Latent [16f]".into();
-        latent_node.placement_badge = "16 frames [16,4,64,64]".into();
+        latent_node.title = "Empty Video Latent (2D Motion Keyframe)".into();
+        latent_node.placement_badge = "Single keyframe + 2D pan/zoom".into();
     }
 
     if let Some(save_node) = nodes.iter_mut().find(|n| n.id == 8) {
-        save_node.title = "Video Combine (GIF / MP4)".into();
+        save_node.title = "2D Camera Motion Export (GIF / MP4)".into();
         save_node.kind = StudioNodeKind::VideoCombineSave;
-        save_node.placement_badge = ".zigma/outputs/*.gif + .mp4".into();
+        save_node.placement_badge = "Bilinear pan/zoom post-process".into();
     }
 
     nodes
 }
 
 pub fn default_comfy_video_graph_edges() -> Vec<GraphEdge> {
-    vec![
-        GraphEdge {
-            from_node: 0,
-            from_output: 0,
-            to_node: 1,
-            to_input: 0,
-            port_type: PortType::Model,
-        },
-        GraphEdge {
-            from_node: 0,
-            from_output: 1,
-            to_node: 1,
-            to_input: 1,
-            port_type: PortType::Clip,
-        },
-        // Route LoRA MODEL output -> Motion Module (node 9) -> KSampler (node 6)
-        GraphEdge {
-            from_node: 1,
-            from_output: 0,
-            to_node: 9,
-            to_input: 0,
-            port_type: PortType::Model,
-        },
-        GraphEdge {
-            from_node: 9,
-            from_output: 0,
-            to_node: 6,
-            to_input: 0,
-            port_type: PortType::Model,
-        },
-        GraphEdge {
-            from_node: 1,
-            from_output: 1,
-            to_node: 3,
-            to_input: 0,
-            port_type: PortType::Clip,
-        },
-        GraphEdge {
-            from_node: 1,
-            from_output: 1,
-            to_node: 4,
-            to_input: 0,
-            port_type: PortType::Clip,
-        },
-        GraphEdge {
-            from_node: 2,
-            from_output: 0,
-            to_node: 3,
-            to_input: 1,
-            port_type: PortType::PromptText,
-        },
-        GraphEdge {
-            from_node: 3,
-            from_output: 0,
-            to_node: 6,
-            to_input: 1,
-            port_type: PortType::Conditioning,
-        },
-        GraphEdge {
-            from_node: 4,
-            from_output: 0,
-            to_node: 6,
-            to_input: 2,
-            port_type: PortType::Conditioning,
-        },
-        GraphEdge {
-            from_node: 5,
-            from_output: 0,
-            to_node: 6,
-            to_input: 3,
-            port_type: PortType::Latent,
-        },
-        GraphEdge {
-            from_node: 6,
-            from_output: 0,
-            to_node: 7,
-            to_input: 0,
-            port_type: PortType::Latent,
-        },
-        GraphEdge {
-            from_node: 0,
-            from_output: 2,
-            to_node: 7,
-            to_input: 1,
-            port_type: PortType::Vae,
-        },
-        GraphEdge {
-            from_node: 7,
-            from_output: 0,
-            to_node: 8,
-            to_input: 0,
-            port_type: PortType::Image,
-        },
-    ]
+    default_comfy_graph_edges()
 }
 
 #[cfg(test)]

@@ -106,10 +106,92 @@ impl InterconnectLink {
     }
 }
 
+mod links_map_serde {
+    use super::InterconnectLink;
+    use serde::de::{Error as DeError, MapAccess, SeqAccess, Visitor};
+    use serde::ser::SerializeMap;
+    use serde::{Deserializer, Serializer};
+    use std::collections::HashMap;
+    use std::fmt;
+
+    pub fn serialize<S>(
+        links: &HashMap<(usize, usize), InterconnectLink>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut entries: Vec<(&(usize, usize), &InterconnectLink)> = links.iter().collect();
+        entries.sort_by_key(|(&(src, dst), _)| (src, dst));
+        let mut map = serializer.serialize_map(Some(entries.len()))?;
+        for ((src, dst), link) in entries {
+            map.serialize_entry(&format!("{src}->{dst}"), link)?;
+        }
+        map.end()
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<HashMap<(usize, usize), InterconnectLink>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct LinksVisitor;
+
+        impl<'de> Visitor<'de> for LinksVisitor {
+            type Value = HashMap<(usize, usize), InterconnectLink>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map keyed by \"src->dst\" or sequence of InterconnectLink")
+            }
+
+            fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut links = HashMap::with_capacity(access.size_hint().unwrap_or(0));
+                while let Some((key, value)) = access.next_entry::<String, InterconnectLink>()? {
+                    let (src_str, dst_str) = key.split_once("->").ok_or_else(|| {
+                        M::Error::custom(format!(
+                            "invalid interconnect link key '{key}'; expected 'src->dst'"
+                        ))
+                    })?;
+                    let src = src_str.trim().parse::<usize>().map_err(|err| {
+                        M::Error::custom(format!(
+                            "invalid source GPU id in link key '{key}': {err}"
+                        ))
+                    })?;
+                    let dst = dst_str.trim().parse::<usize>().map_err(|err| {
+                        M::Error::custom(format!(
+                            "invalid target GPU id in link key '{key}': {err}"
+                        ))
+                    })?;
+                    links.insert((src, dst), value);
+                }
+                Ok(links)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut links = HashMap::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(link) = seq.next_element::<InterconnectLink>()? {
+                    links.insert((link.source_gpu_id, link.target_gpu_id), link);
+                }
+                Ok(links)
+            }
+        }
+
+        deserializer.deserialize_any(LinksVisitor)
+    }
+}
+
 /// Topology map describing inter-GPU interconnect links.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InterconnectTopology {
     /// Directed edge map: (src, dst) -> Link
+    #[serde(default, with = "links_map_serde")]
     pub links: HashMap<(usize, usize), InterconnectLink>,
     /// Minimum interconnect detected across all device pairs
     pub min_bandwidth_gbps: f64,
@@ -298,5 +380,43 @@ impl InterconnectTopology {
         }
 
         warnings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topology_roundtrips_through_json_and_accepts_empty_and_seq_forms() {
+        let topology = InterconnectTopology::homogeneous_mesh(&[0, 1], InterconnectType::PcieGen4);
+        let serialized = serde_json::to_string(&topology).expect("serialize topology");
+        let reparsed: InterconnectTopology =
+            serde_json::from_str(&serialized).expect("deserialize topology");
+        assert_eq!(reparsed, topology);
+
+        let empty_obj: InterconnectTopology =
+            serde_json::from_str(r#"{"links":{},"min_bandwidth_gbps":8.0,"all_pairs_p2p":true}"#)
+                .expect("deserialize empty map");
+        assert!(empty_obj.links.is_empty());
+
+        let seq_json = r#"{
+            "links": [
+                {
+                    "source_gpu_id": 0,
+                    "target_gpu_id": 1,
+                    "link_type": "PcieGen4",
+                    "bandwidth_gbps": 31.5,
+                    "p2p_supported": false,
+                    "latency_us": 2.0
+                }
+            ],
+            "min_bandwidth_gbps": 31.5,
+            "all_pairs_p2p": false
+        }"#;
+        let from_seq: InterconnectTopology =
+            serde_json::from_str(seq_json).expect("deserialize sequence links");
+        assert_eq!(from_seq.links.len(), 1);
+        assert!(from_seq.links.contains_key(&(0, 1)));
     }
 }

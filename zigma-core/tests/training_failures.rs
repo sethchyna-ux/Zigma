@@ -34,6 +34,7 @@ fn step() -> PipelineStepRequest {
         activations: vec![0.5; 32],
         target_tokens: vec![1; 4],
         commit_update: true,
+        ..Default::default()
     }
 }
 #[tokio::test]

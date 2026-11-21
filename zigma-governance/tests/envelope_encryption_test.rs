@@ -246,9 +246,15 @@ fn test_audit_flight_recorder_hmac_signatures() {
         let json_line = serde_json::to_string(&tampered_frame).unwrap();
         std::fs::write(&storage_path, format!("{}\n", json_line)).unwrap();
 
-        // Reloading file recorder must catch the invalid signature
+        // Reloading signed file recorder with signer must catch the invalid signature
+        let wrong_or_tampered =
+            FlightRecorder::from_file_with_signer(&storage_path, AuditSigner::generate());
+        assert!(
+            wrong_or_tampered.is_err(),
+            "Tampered signature must be rejected immediately when attaching signer on load"
+        );
+        // Hash-only load still validates the SHA-256 chain; attaching a signer afterward fails too
         let reloaded = FlightRecorder::from_file(&storage_path);
-        // Note: from_file without signer verifies hash; with signer verifies signature
         if let Ok(rec) = reloaded {
             let signed_reloaded = rec.with_audit_signer(AuditSigner::generate());
             let integrity = signed_reloaded.verify_integrity();

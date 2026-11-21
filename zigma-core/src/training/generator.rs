@@ -1,6 +1,6 @@
 use crate::compute::{GpuModelSession, WgpuComputeError, WgpuEngine};
 use crate::training::kv_cache::ModelKvCache;
-use crate::training::model::TransformerLm;
+use crate::training::model::{TransformerConfig, TransformerLm};
 use crate::training::tokenizer::Tokenizer;
 use rand::Rng;
 
@@ -58,29 +58,83 @@ impl<'a> TextGenerator<'a> {
         tokenizer.decode(&generated_tokens)
     }
 
-    /// Full-context CPU generation that retrieves model tensors from a verified
-    /// page store before each forward pass. This intentionally avoids the KV
-    /// cache so the page-backed layer scheduler remains the source of truth for
-    /// every token's weights.
-    pub fn generate_tokens_paged(
-        model: &mut TransformerLm,
+    /// Memory-bounded autoregressive generation using a single-layer streaming
+    /// `PagedTransformerExecutor` and sequential KV-cache (avoiding full-model
+    /// residency and quadratic recomputation) while strictly rejecting out-of-range tokens.
+    pub fn generate_tokens_paged_from_store(
+        config: &TransformerConfig,
         store: &crate::compute::PagedTensorStore,
         prompt_tokens: &[u32],
-        config: &GenerationConfig,
+        gen_config: &GenerationConfig,
     ) -> Result<Vec<u32>, String> {
         let mut tokens = if prompt_tokens.is_empty() {
             vec![0]
         } else {
             prompt_tokens.to_vec()
         };
-        for _ in 0..config.max_new_tokens {
-            let window_start = tokens.len().saturating_sub(model.config.max_seq_len);
-            let logits = model.forward_with_paged_weights(&tokens[window_start..], store)?;
-            let seq_len = tokens.len().saturating_sub(window_start);
-            let offset = (seq_len - 1) * model.config.vocab_size;
-            let next =
-                Self::sample_next_token(&logits[offset..offset + model.config.vocab_size], config);
+        let window_start = tokens.len().saturating_sub(config.max_seq_len);
+        let mut executor =
+            crate::training::model::PagedTransformerExecutor::new(config.clone(), store)?;
+        let mut last_logits = executor.prefill(&tokens[window_start..])?;
+        for step in 0..gen_config.max_new_tokens {
+            let next = Self::sample_next_token(&last_logits, gen_config);
             tokens.push(next);
+            if step + 1 < gen_config.max_new_tokens {
+                last_logits = executor.decode_one_token(next)?;
+            }
+        }
+        Ok(tokens)
+    }
+
+    /// Backwards-compatible wrapper delegating to `generate_tokens_paged_from_store`.
+    pub fn generate_tokens_paged(
+        model: &mut TransformerLm,
+        store: &crate::compute::PagedTensorStore,
+        prompt_tokens: &[u32],
+        config: &GenerationConfig,
+    ) -> Result<Vec<u32>, String> {
+        Self::generate_tokens_paged_from_store(&model.config, store, prompt_tokens, config)
+    }
+
+    /// KV-cache generation with dynamic runtime LoRA evaluation on CPU.
+    pub fn generate_tokens_with_runtime_lora(
+        &self,
+        prompt_tokens: &[u32],
+        config: &GenerationConfig,
+        runtime_patches: &[crate::compute::LoraPatch],
+    ) -> Result<Vec<u32>, String> {
+        let mut tokens = if prompt_tokens.is_empty() {
+            vec![0]
+        } else {
+            prompt_tokens.to_vec()
+        };
+        let prefill_len = tokens.len();
+        let mut cache = ModelKvCache::new(
+            self.model.config.num_layers,
+            self.model.config.max_seq_len,
+            self.model.config.d_model,
+        );
+        let mut last_logits = vec![0.0; self.model.config.vocab_size];
+        for (pos, &tok) in tokens.iter().enumerate() {
+            last_logits = self.model.forward_one_token_with_runtime_lora(
+                tok,
+                pos,
+                &mut cache,
+                runtime_patches,
+            )?;
+        }
+        for step in 0..config.max_new_tokens {
+            let next_tok = Self::sample_next_token(&last_logits, config);
+            tokens.push(next_tok);
+            if step + 1 < config.max_new_tokens {
+                let pos = prefill_len + step;
+                last_logits = self.model.forward_one_token_with_runtime_lora(
+                    next_tok,
+                    pos,
+                    &mut cache,
+                    runtime_patches,
+                )?;
+            }
         }
         Ok(tokens)
     }
@@ -586,5 +640,76 @@ mod tests {
         let kv = generator.generate_tokens_kv(&[], &gen_cfg);
         assert_eq!(kv, full);
         assert_eq!(kv.len(), 5);
+    }
+
+    #[test]
+    fn paged_store_generation_matches_resident_kv_and_rejects_oob_tokens() {
+        let mut model_cfg = TransformerConfig::micro_config();
+        model_cfg.vocab_size = 128;
+        let model = TransformerLm::new_seeded(model_cfg.clone(), 41);
+        let generator = TextGenerator::new(&model);
+        let gen_cfg = GenerationConfig {
+            max_new_tokens: 6,
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let prompt = [3u32, 9, 21, 5];
+        let resident = generator.generate_tokens_kv(&prompt, &gen_cfg);
+
+        let root = std::env::temp_dir().join(format!(
+            "zigma-paged-kv-gen-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = model.materialize_paged_weights(&root, 4096).unwrap();
+        let paged =
+            TextGenerator::generate_tokens_paged_from_store(&model_cfg, &store, &prompt, &gen_cfg)
+                .unwrap();
+        assert_eq!(paged, resident);
+
+        let oob = [model_cfg.vocab_size as u32];
+        assert!(TextGenerator::generate_tokens_paged_from_store(
+            &model_cfg, &store, &oob, &gen_cfg
+        )
+        .is_err());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn runtime_lora_generation_matches_static_lora_generation() {
+        let cfg = TransformerConfig::micro_config();
+        let base = TransformerLm::new_seeded(cfg.clone(), 53);
+        let patch = crate::compute::LoraPatch {
+            tensor_name: "layer_0.attn.w_q".into(),
+            input_dim: cfg.d_model,
+            output_dim: cfg.d_model,
+            rank: 2,
+            a: (0..cfg.d_model * 2)
+                .map(|i| ((i % 7) as f32 - 3.0) * 0.04)
+                .collect(),
+            b: (0..2 * cfg.d_model)
+                .map(|i| ((i % 5) as f32 - 2.0) * 0.04)
+                .collect(),
+            scale: 1.0,
+        };
+        let mut static_model = base.clone();
+        static_model
+            .apply_lora_patches(std::slice::from_ref(&patch))
+            .unwrap();
+
+        let gen_cfg = GenerationConfig {
+            max_new_tokens: 5,
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let prompt = [2u32, 8, 14];
+        let static_tokens = TextGenerator::new(&static_model).generate_tokens_kv(&prompt, &gen_cfg);
+        let runtime_tokens = TextGenerator::new(&base)
+            .generate_tokens_with_runtime_lora(&prompt, &gen_cfg, &[patch])
+            .unwrap();
+        assert_eq!(runtime_tokens, static_tokens);
     }
 }

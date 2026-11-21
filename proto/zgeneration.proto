@@ -85,6 +85,7 @@ message InitSessionRequest {
   bytes resume_snapshot_json = 9;
   string optimizer_config_json = 10;
   string training_backend = 11;
+  bool use_bf16_boundary = 12;
 }
 
 message InitSessionResponse {
@@ -92,6 +93,7 @@ message InitSessionResponse {
   string backend = 2;
   uint32 allocated_layers = 3;
   string message = 4;
+  bool bf16_boundary_enabled = 5;
 }
 
 message PipelineStepRequest {
@@ -103,12 +105,14 @@ message PipelineStepRequest {
   repeated uint32 target_tokens = 6;
   // Commit the accumulated worker gradients after this micro-batch.
   bool commit_update = 7;
+  bytes activations_bf16 = 8;
 }
 
 message PipelineStepResponse {
   float loss = 1;
   repeated float grad_activations = 2;
   uint64 step = 3;
+  bytes grad_activations_bf16 = 4;
 }
 
 message EvaluatePipelineRequest {
@@ -118,6 +122,7 @@ message EvaluatePipelineRequest {
   uint32 hidden_dim = 4;
   repeated float activations = 5;
   repeated uint32 target_tokens = 6;
+  bytes activations_bf16 = 7;
 }
 
 message EvaluatePipelineResponse {

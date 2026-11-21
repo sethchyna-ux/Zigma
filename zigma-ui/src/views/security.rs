@@ -1,4 +1,3 @@
-use super::drag_num;
 use crate::bridge::{Bridge, BridgeCommand};
 use crate::state::UiState;
 use eframe::egui::{self, RichText, TextEdit};
@@ -6,15 +5,15 @@ use std::path::PathBuf;
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     ui.heading("Security, governance & determinism");
-    ui.label("Run the same SecretGuardrail used by zigma-core against a prompt or dataset text.");
+    ui.label("Pre-flight SecretGuardrail + expected SHA-256 run before training launch (and CLI --expected-data-sha256); PII redaction, Laplace DP vector noise, HMAC ledger checks, and envelope verification operate as inspection/audit utilities.");
 
     ui.horizontal_wrapped(|ui| {
         if ui
             .checkbox(
                 &mut state.preflight_security_gate,
-                "Enable Pre-Flight Training Gate (scan dataset with SecretGuardrail + SHA-256 before launch)",
+                "Enable Pre-Flight Training Gate (scan text/JSONL datasets with SecretGuardrail + verify SHA-256 before launch)",
             )
-            .on_hover_text("Blocks training launch if API keys/secrets are detected or if dataset SHA-256 verification fails")
+            .on_hover_text("Blocks training launch if API keys/secrets are detected in text/JSONL corpora or if dataset SHA-256 verification fails")
             .changed()
         {
             state.to_persisted().save();
@@ -30,17 +29,94 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
         left.horizontal(|ui| {
             ui.label("Tenant");
-            ui.add(TextEdit::singleline(&mut state.security_tenant).desired_width(160.0));
-            ui.separator();
-            ui.label("DP epsilon cost");
-            drag_num(
-                ui,
-                &mut state.security_epsilon,
-                0.0..=100.0,
-                0.05,
-                Some(2),
-                None,
+            ui.add(TextEdit::singleline(&mut state.security_tenant).desired_width(180.0));
+        });
+
+        left.add_space(4.0);
+
+        left.collapsing("Differential privacy (Laplace vector noise)", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Epsilon (> 0)");
+                ui.add(TextEdit::singleline(&mut state.security_epsilon).desired_width(72.0));
+                ui.separator();
+                ui.label("L1 sensitivity (>= 0)");
+                ui.add(TextEdit::singleline(&mut state.security_dp_sensitivity).desired_width(72.0));
+            });
+            ui.label("Float vector (comma-separated)");
+            ui.add(
+                TextEdit::singleline(&mut state.security_dp_vector)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("1.0, 2.0, 3.0, 4.0"),
             );
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Perturb vector (Laplace DP)")
+                    .on_hover_text("Samples calibrated Laplace(sensitivity / epsilon) noise and deducts persisted tenant budget in SQLite")
+                    .clicked()
+                {
+                    let tenant = state.security_tenant.trim();
+                    let parsed_eps = state.security_epsilon.trim().parse::<f64>().ok();
+                    let parsed_sens = state.security_dp_sensitivity.trim().parse::<f64>().ok();
+                    let parsed_vec: Result<Vec<f32>, String> = state
+                        .security_dp_vector
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| {
+                            s.parse::<f32>()
+                                .map_err(|_| format!("Invalid float value '{s}' in DP vector"))
+                                .and_then(|v| {
+                                    if v.is_finite() {
+                                        Ok(v)
+                                    } else {
+                                        Err(format!("Non-finite float '{s}' in DP vector"))
+                                    }
+                                })
+                        })
+                        .collect();
+
+                    if tenant.is_empty() {
+                        state.last_error = Some("Tenant name must not be empty for DP perturbation".into());
+                    } else if !matches!(parsed_eps, Some(e) if e.is_finite() && e > 0.0) {
+                        state.last_error = Some("DP epsilon must be a finite number > 0.0".into());
+                    } else if !matches!(parsed_sens, Some(s) if s.is_finite() && s >= 0.0) {
+                        state.last_error = Some("L1 sensitivity must be a finite number >= 0.0".into());
+                    } else {
+                        match parsed_vec {
+                            Ok(vector) if !vector.is_empty() => {
+                                state.last_error = None;
+                                bridge.send(BridgeCommand::ApplyLaplaceDp {
+                                    tenant: tenant.to_string(),
+                                    vector,
+                                    epsilon: parsed_eps.unwrap_or(1.0),
+                                    sensitivity: parsed_sens.unwrap_or(0.1),
+                                });
+                            }
+                            Ok(_) => {
+                                state.last_error = Some("Enter at least one float in the DP vector".into());
+                            }
+                            Err(err) => {
+                                state.last_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                if ui
+                    .button("Reset tenant DP budget")
+                    .on_hover_text("Resets the persisted tenant (epsilon, delta) budget in .zigma/zircon.db")
+                    .clicked()
+                {
+                    let tenant = state.security_tenant.trim();
+                    if tenant.is_empty() {
+                        state.last_error = Some("Tenant name must not be empty".into());
+                    } else {
+                        state.last_error = None;
+                        bridge.send(BridgeCommand::ResetDpBudget {
+                            tenant: tenant.to_string(),
+                        });
+                    }
+                }
+            });
         });
 
         left.add_space(4.0);
@@ -121,19 +197,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 }
                 if ui
                     .button("🛡 Redact PII")
-                    .on_hover_text("Mask emails, phones, SSNs, and credit cards with optional differential-privacy noise")
+                    .on_hover_text("Deterministic regex/Luhn PII redaction (no differential-privacy noise)")
                     .clicked()
                 {
-                    let epsilon = state
-                        .security_epsilon
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|value| value.is_finite() && *value >= 0.0)
-                        .unwrap_or(0.0);
                     bridge.send(BridgeCommand::RedactPii {
                         text: state.security_input.clone(),
                         tenant: state.security_tenant.clone(),
-                        epsilon,
                     });
                 }
                 if ui
@@ -252,6 +321,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 if ui.small_button("⟳ Refresh").clicked() {
                     bridge.send(BridgeCommand::LoadSecurityAudits);
                 }
+                if ui.small_button("✓ Verify ledger").clicked() {
+                    bridge.send(BridgeCommand::VerifySecurityAuditLedger);
+                }
             });
         });
 
@@ -265,11 +337,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     .show(ui, |ui| {
                         egui::Grid::new("security-ledger-grid")
                             .striped(true)
-                            .num_columns(5)
+                            .num_columns(6)
                             .spacing([12.0, 4.0])
                             .show(ui, |ui| {
                                 ui.strong("Action");
                                 ui.strong("Verdict");
+                                ui.strong("MAC");
                                 ui.strong("Tenant");
                                 ui.strong("DP ε");
                                 ui.strong("Target");
@@ -282,6 +355,25 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                     };
                                     ui.label(RichText::new(&row.action_type).small());
                                     ui.colored_label(verdict_color, &row.verdict);
+                                    let mac_hover = format!(
+                                        "row_hash: {}\nhmac: {}",
+                                        if row.row_hash.is_empty() {
+                                            "legacy-unchained"
+                                        } else {
+                                            &row.row_hash
+                                        },
+                                        row.hmac_signature.as_deref().unwrap_or("unsigned")
+                                    );
+                                    if row.hmac_signature.is_some() {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(80, 200, 120),
+                                            RichText::new("HMAC").small(),
+                                        )
+                                        .on_hover_text(mac_hover);
+                                    } else {
+                                        ui.label(RichText::new("—").weak().small())
+                                            .on_hover_text(mac_hover);
+                                    }
                                     ui.label(RichText::new(&row.tenant).small());
                                     ui.label(RichText::new(format!("{:.2}", row.dp_epsilon)).small());
                                     let target_chars = row.target_ref.chars().count();

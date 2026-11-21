@@ -38,7 +38,8 @@ pub struct TelemetryRecord {
     pub gradient_norm: f64,
     pub boundary_kib: f64,
     pub rpc_ms: f64,
-    pub vram_bytes: u64,
+    #[serde(default)]
+    pub vram_bytes: Option<u64>,
     pub timestamp_unix_ms: u64,
 }
 
@@ -362,7 +363,7 @@ mod tests {
                 gradient_norm: 0.75,
                 boundary_kib: 0.0,
                 rpc_ms: 0.0,
-                vram_bytes: 0,
+                vram_bytes: None,
                 timestamp_unix_ms: super::unix_timestamp_ms(),
             })
             .expect("append telemetry");
@@ -380,6 +381,12 @@ mod tests {
             serde_json::from_str(jsonl.trim()).expect("parse telemetry record");
         assert_eq!(parsed.step, 1);
         assert_eq!(parsed.train_loss, Some(4.25));
+        assert_eq!(parsed.vram_bytes, None);
+
+        let legacy_json = r#"{"step":2,"max_steps":10,"train_loss":3.5,"val_loss":null,"tok_per_sec":100.0,"step_time_ms":5.0,"learning_rate":0.0003,"gradient_norm":0.5,"boundary_kib":0.0,"rpc_ms":0.0,"vram_bytes":1048576,"timestamp_unix_ms":1}"#;
+        let legacy_parsed: TelemetryRecord =
+            serde_json::from_str(legacy_json).expect("parse legacy vram_bytes");
+        assert_eq!(legacy_parsed.vram_bytes, Some(1_048_576));
 
         writer.set_status("Completed", 10).expect("set completed");
         let updated = discover_runs(std::slice::from_ref(&dir));

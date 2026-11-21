@@ -1,5 +1,6 @@
 mod app;
 mod bridge;
+mod image_graph;
 mod profiles;
 mod state;
 mod views;

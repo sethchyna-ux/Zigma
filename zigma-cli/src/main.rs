@@ -8,7 +8,7 @@ use zigma_core::{
     compute::{
         DiffusionPipelineSpec, DiskOffloadSpec, GpuDevice, HostRamSpec, InterconnectTopology,
         InterconnectType, LoraAdapter, LoraApplyMode, LoraPatch, ModelSpec, MultiGpuExecutionPlan,
-        MultiGpuPlanner, PagedTensorStore, RuntimeOffloadStore, SplitMode,
+        MultiGpuPlanner, PagedTensorStore, SplitMode,
     },
     db::{MetricPoint, RunRow, ZirconDb},
     training::{
@@ -291,9 +291,21 @@ struct Args {
     #[arg(long, value_name = "ADDR")]
     arch_worker: Option<String>,
 
+    /// Data type used for distributed pipeline boundary activations/gradients: 'f32' or 'bf16'
+    #[arg(long, default_value = "f32", value_parser = ["f32", "bf16"])]
+    boundary_dtype: String,
+
+    /// Maximum in-flight pipeline micro-batch depth for distributed training (1..=16)
+    #[arg(long, default_value_t = 2)]
+    pipeline_depth: usize,
+
     /// Sample text from a trained model checkpoint
     #[arg(long)]
     generate: bool,
+
+    /// Path to a checkpoint directory, or latest file, for --generate or resumption.
+    #[arg(long, value_name = "SHA256")]
+    expected_data_sha256: Option<String>,
 
     /// Text prompt to condition generation upon (default: "In the beginning")
     #[arg(long, default_value = "In the beginning")]
@@ -712,31 +724,25 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("Multi-GPU sharding, LoRA application, and offload require an executable plan; request --dry-run-plan with --plan-input or --example-plan, then rerun with --from-plan");
     }
 
-    // Materialize the host staging buffer and disk page files described by an executable
-    // plan before any training or inference work starts.  The store remains alive for the
-    // duration of this process so a future page executor can reuse the same resources.
-    let runtime_offload = loaded_plan
+    let plan_offload_dir: Option<PathBuf> = loaded_plan
         .as_ref()
         .and_then(|plan| plan.auto_fit_plan.as_ref())
-        .map(RuntimeOffloadStore::prepare)
-        .transpose()?;
-    if let Some(store) = runtime_offload.as_ref() {
-        println!(
-            "[ZIGMA OFFLOAD] Prepared {} host staging bytes, {} disk pages{}",
-            store.host_staging_bytes(),
-            store.page_count(),
-            store
-                .manifest_path()
-                .map(|path| format!(" (manifest: {})", path.display()))
-                .unwrap_or_default()
-        );
-    }
+        .and_then(|af| af.disk_offload_allocation.as_ref())
+        .map(|disk| disk.offload_dir.clone());
+    let plan_has_offload_schedule = loaded_plan
+        .as_ref()
+        .and_then(|plan| plan.auto_fit_plan.as_ref())
+        .is_some_and(|af| !af.paging_schedule.is_empty() || af.disk_offload_allocation.is_some());
 
     if args.train {
         if let Some(plan) = loaded_plan.as_ref() {
             anyhow::ensure!(
                 plan.split_mode == SplitMode::Layer,
                 "Loaded row/tensor execution plans are planner artifacts only; runtime training currently supports --split-mode layer"
+            );
+            anyhow::ensure!(
+                !plan_has_offload_schedule,
+                "Loaded AutoFit execution plan requires host/disk offload paging, which is supported for --generate paged execution and dry-run planning, not Burn autodiff --train"
             );
             if plan.memory_plan.devices.len() > 1 {
                 anyhow::ensure!(
@@ -836,20 +842,123 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
 
-        let ckpt = CheckpointManager::load(&ckpt_path)?;
-        let mut model = TransformerLm::new(ckpt.config);
-        model.load_weights(&ckpt.weights);
-        let ckpt_trainer = ckpt.resume.trainer.as_ref();
+        let (static_lora, runtime_lora, lora_warnings) = validate_and_resolve_plan_lora(
+            loaded_plan.as_ref(),
+            args.lora_patches.as_ref(),
+            false,
+        )?;
+        for warning in &lora_warnings {
+            eprintln!("[ZIGMA LORA WARN] {warning}");
+        }
+
         let explicit_strategy = cli_provided("tokenizer").then_some(args.tokenizer.as_str());
-        let tokenizer = resolve_inference_tokenizer(&InferenceTokenizerSpec {
-            explicit_path: args.effective_tokenizer_path(),
-            explicit_strategy,
-            checkpoint_path: Some(&ckpt_path),
-            model_vocab_size: model.config.vocab_size,
-            checkpoint_tokenizer_id: ckpt_trainer.and_then(|t| t.tokenizer_id.as_deref()),
-            checkpoint_tokenizer_sha256: ckpt_trainer.and_then(|t| t.tokenizer_sha256.as_deref()),
-        })
-        .map_err(anyhow::Error::msg)?;
+        let gen_cfg = GenerationConfig {
+            max_new_tokens: args.max_new_tokens,
+            temperature: args.temperature,
+            top_k: args.top_k,
+            top_p: args.top_p,
+        };
+
+        let effective_paged_dir = args.paged_weights_dir.clone().or(plan_offload_dir);
+        if let Some(ref dir) = effective_paged_dir {
+            anyhow::ensure!(
+                runtime_lora.is_empty(),
+                "Paged generation supports static LoRA patches (--lora-apply-mode immediately), not runtime LoRA activation deltas"
+            );
+            let meta = CheckpointManager::load_metadata(&ckpt_path)?;
+            meta.config.validate().map_err(anyhow::Error::msg)?;
+            let ckpt_trainer = meta.trainer.as_ref();
+            let tokenizer = resolve_inference_tokenizer(&InferenceTokenizerSpec {
+                explicit_path: args.effective_tokenizer_path(),
+                explicit_strategy,
+                checkpoint_path: Some(&ckpt_path),
+                model_vocab_size: meta.config.vocab_size,
+                checkpoint_tokenizer_id: ckpt_trainer.and_then(|t| t.tokenizer_id.as_deref()),
+                checkpoint_tokenizer_sha256: ckpt_trainer
+                    .and_then(|t| t.tokenizer_sha256.as_deref()),
+            })
+            .map_err(anyhow::Error::msg)?;
+            println!("Model Parameters:       {}", meta.config.parameter_count());
+            println!(
+                "Tokenizer:              {} (vocab_size={})",
+                tokenizer.identity(),
+                tokenizer.vocab_size()
+            );
+            println!(
+                "Sampling Strategy:      Temp={:.2}, Top-K={}, Top-P={:.2}, Max-Tokens={}",
+                args.temperature, args.top_k, args.top_p, args.max_new_tokens
+            );
+            println!("Prompt:                 \"{}\"", args.prompt);
+            println!(
+                "--------------------------------------------------------------------------------"
+            );
+            let manifest = dir.join("manifest.json");
+            let store = if manifest.is_file() && static_lora.is_empty() {
+                PagedTensorStore::open(dir)?
+            } else {
+                println!(
+                    "Materializing checkpoint weights into verified pages at {}",
+                    dir.display()
+                );
+                let ckpt = CheckpointManager::load(&ckpt_path)?;
+                if static_lora.is_empty() {
+                    let s = PagedTensorStore::materialize(&ckpt.weights, dir, 64 * 1024 * 1024)?;
+                    drop(ckpt);
+                    s
+                } else {
+                    let mut tmp = TransformerLm::new(ckpt.config.clone());
+                    tmp.load_weights(&ckpt.weights);
+                    drop(ckpt);
+                    tmp.apply_lora_patches(&static_lora)
+                        .map_err(anyhow::Error::msg)?;
+                    tmp.materialize_paged_weights(dir, 64 * 1024 * 1024)?
+                }
+            };
+            let prompt_tokens = tokenizer
+                .encode_checked(&args.prompt)
+                .map_err(anyhow::Error::msg)?;
+            let generated = TextGenerator::generate_tokens_paged_from_store(
+                &meta.config,
+                &store,
+                &prompt_tokens,
+                &gen_cfg,
+            )
+            .map_err(anyhow::Error::msg)?;
+            println!(
+                "Execution Engine:       Verified single-layer paged KV-cache executor ({})",
+                dir.display()
+            );
+            println!("\nGenerated Output:\n{}", tokenizer.decode(&generated));
+            return Ok(());
+        }
+
+        let (mut model, tokenizer) = {
+            let ckpt = CheckpointManager::load(&ckpt_path)?;
+            let mut model = TransformerLm::new(ckpt.config);
+            model.load_weights(&ckpt.weights);
+            let ckpt_trainer = ckpt.resume.trainer.as_ref();
+            let tokenizer = resolve_inference_tokenizer(&InferenceTokenizerSpec {
+                explicit_path: args.effective_tokenizer_path(),
+                explicit_strategy,
+                checkpoint_path: Some(&ckpt_path),
+                model_vocab_size: model.config.vocab_size,
+                checkpoint_tokenizer_id: ckpt_trainer.and_then(|t| t.tokenizer_id.as_deref()),
+                checkpoint_tokenizer_sha256: ckpt_trainer
+                    .and_then(|t| t.tokenizer_sha256.as_deref()),
+            })
+            .map_err(anyhow::Error::msg)?;
+            (model, tokenizer)
+        };
+
+        if !static_lora.is_empty() {
+            model
+                .apply_lora_patches(&static_lora)
+                .map_err(anyhow::Error::msg)?;
+            println!(
+                "Applied {} static LoRA patch(es) to generation model.",
+                static_lora.len()
+            );
+        }
 
         println!("Model Parameters:       {}", model.config.parameter_count());
         println!(
@@ -866,50 +975,15 @@ async fn main() -> anyhow::Result<()> {
             "--------------------------------------------------------------------------------"
         );
 
-        if let Some(ref dir) = args.paged_weights_dir {
-            anyhow::ensure!(
-                tokenizer.kind() == "byte",
-                "--paged-weights-dir currently supports byte tokenization (resolved '{}')",
-                tokenizer.identity()
-            );
-            let manifest = dir.join("manifest.json");
-            let store = if manifest.is_file() {
-                PagedTensorStore::open(dir)?
-            } else {
-                println!(
-                    "Materializing checkpoint weights into verified pages at {}",
-                    dir.display()
-                );
-                model.materialize_paged_weights(dir, 64 * 1024 * 1024)?
-            };
-            let prompt_tokens = tokenizer
-                .encode_checked(&args.prompt)
-                .map_err(anyhow::Error::msg)?;
-            let generated = TextGenerator::generate_tokens_paged(
-                &mut model,
-                &store,
-                &prompt_tokens,
-                &GenerationConfig {
-                    max_new_tokens: args.max_new_tokens,
-                    temperature: args.temperature,
-                    top_k: args.top_k,
-                    top_p: args.top_p,
-                },
-            )
-            .map_err(anyhow::Error::msg)?;
-            println!(
-                "Execution Engine:       Verified paged tensor store ({})",
-                dir.display()
-            );
-            println!("\nGenerated Output:\n{}", tokenizer.decode(&generated));
-            return Ok(());
-        }
-
         if args.split_mode == SplitMode::Row {
             anyhow::ensure!(
                 tokenizer.kind() == "byte",
                 "row-parallel generation currently supports byte tokenization (resolved '{}')",
                 tokenizer.identity()
+            );
+            anyhow::ensure!(
+                runtime_lora.is_empty(),
+                "Runtime LoRA patches are not yet supported on row-parallel generation; use standard CPU generation or static patching"
             );
             let raw = args.tensor_split.clone().unwrap_or_else(|| vec![1.0, 1.0]);
             anyhow::ensure!(
@@ -933,16 +1007,38 @@ async fn main() -> anyhow::Result<()> {
                 &model,
                 &fractions,
                 &prompt_tokens,
-                &GenerationConfig {
-                    max_new_tokens: args.max_new_tokens,
-                    temperature: args.temperature,
-                    top_k: args.top_k,
-                    top_p: args.top_p,
-                },
+                &gen_cfg,
             )
             .map_err(anyhow::Error::msg)?;
             println!("Execution Engine:       Row-parallel CPU all-reduce ({fractions:?})");
             println!("\nGenerated Output:\n{}", tokenizer.decode(&generated));
+            return Ok(());
+        }
+
+        let prompt_tokens = tokenizer
+            .encode_checked(&args.prompt)
+            .map_err(anyhow::Error::msg)?;
+        let generator = TextGenerator::new(&model);
+
+        if !runtime_lora.is_empty() {
+            anyhow::ensure!(
+                !args.compare_kernels,
+                "--compare-kernels is incompatible with dynamic runtime LoRA evaluation"
+            );
+            println!(
+                "Execution Engine:       CPU KV-Cache + Runtime LoRA ({} patches)",
+                runtime_lora.len()
+            );
+            println!(
+                "--------------------------------------------------------------------------------"
+            );
+            let generated = generator
+                .generate_tokens_with_runtime_lora(&prompt_tokens, &gen_cfg, &runtime_lora)
+                .map_err(anyhow::Error::msg)?;
+            println!("\nGenerated Output:\n{}", tokenizer.decode(&generated));
+            println!(
+                "================================================================================"
+            );
             return Ok(());
         }
 
@@ -989,18 +1085,7 @@ async fn main() -> anyhow::Result<()> {
             "--------------------------------------------------------------------------------"
         );
 
-        let generator = TextGenerator::new(&model);
-        let gen_cfg = GenerationConfig {
-            max_new_tokens: args.max_new_tokens,
-            temperature: args.temperature,
-            top_k: args.top_k,
-            top_p: args.top_p,
-        };
-
         let custom_req = args.compare_kernels;
-        let _ = tokenizer
-            .encode_checked(&args.prompt)
-            .map_err(anyhow::Error::msg)?;
         let generated_text = run_generation_with_fallback(
             &generator,
             &args.prompt,
@@ -1201,11 +1286,19 @@ async fn main() -> anyhow::Result<()> {
             args.resume.is_none() || args.lora_patches.is_none(),
             "--lora-patches cannot be combined with exact --resume; use --warm-start"
         );
-        let lora_patches = args
-            .lora_patches
-            .as_ref()
-            .map(load_lora_patches)
-            .transpose()?;
+        let lora_patches = if args.resume.is_some() {
+            None
+        } else {
+            let (static_lora, _, lora_warnings) = validate_and_resolve_plan_lora(
+                loaded_plan.as_ref(),
+                args.lora_patches.as_ref(),
+                true,
+            )?;
+            for warning in &lora_warnings {
+                eprintln!("[ZIGMA LORA WARN] {warning}");
+            }
+            (!static_lora.is_empty()).then_some(static_lora)
+        };
 
         let mut loaded_resume = args
             .resume
@@ -1226,6 +1319,16 @@ async fn main() -> anyhow::Result<()> {
                     args.data = Some(path);
                 }
             }
+        }
+
+        if let Some(ref expected_sha) = args.expected_data_sha256 {
+            let data_path = args.data.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--expected-data-sha256 requires --data FILE (or a resume checkpoint with dataset_path)"
+                )
+            })?;
+            let verified = verify_dataset_sha256(data_path, expected_sha)?;
+            println!("Dataset SHA-256:        VERIFIED ({verified})");
         }
 
         if let Some(ref snapshot) = loaded_resume {
@@ -1804,6 +1907,12 @@ async fn main() -> anyhow::Result<()> {
                 args.split_mode == SplitMode::Layer,
                 "distributed pipeline execution currently supports only layer plans; row/tensor plans remain offline planner artifacts"
             );
+            anyhow::ensure!(
+                (1..=16).contains(&args.pipeline_depth),
+                "--pipeline-depth must be between 1 and 16 (got {})",
+                args.pipeline_depth
+            );
+            let use_bf16_boundary = args.boundary_dtype == "bf16";
             println!("Cluster Topology:       Heterogeneous Distributed Pipeline");
             println!("Coordinator training backend: {}", trainer.config.backend);
             println!("Worker endpoint: {}", arch_addr);
@@ -1834,6 +1943,10 @@ async fn main() -> anyhow::Result<()> {
             println!(
                 "  Pipeline Partition:   Mac (Layers 0..{}) <---> Arch Linux (Layers {}..{})",
                 dist_spec.stage_split_layer, dist_spec.stage_split_layer, dist_spec.total_layers
+            );
+            println!(
+                "  Boundary Transport:   {} (pipeline depth: {})",
+                args.boundary_dtype, args.pipeline_depth
             );
 
             println!("Connecting to Arch Linux NVIDIA worker at {}...", arch_addr);
@@ -1881,7 +1994,7 @@ async fn main() -> anyhow::Result<()> {
             anyhow::ensure!(trainer.step==0 || trainer.worker_snapshot.is_some(),"Local checkpoints require weights-only warm start when switching to distributed training");
             let initial_worker_weights = trainer.model.export_weights();
             let init_resp = client
-                .init_session_state(
+                .init_session_state_with_transport(
                     "zigma-training-session",
                     &trainer.model.config,
                     dist_spec.stage_split_layer,
@@ -1891,11 +2004,15 @@ async fn main() -> anyhow::Result<()> {
                     Some(&initial_worker_weights),
                     trainer.worker_snapshot.as_ref(),
                     &trainer.config,
+                    use_bf16_boundary,
                 )
                 .await?;
             println!(
-                "[ZIGMA CLUSTER] Worker Handshake: {} (Backend: {}, Allocated Layers: {})",
-                init_resp.message, init_resp.backend, init_resp.allocated_layers
+                "[ZIGMA CLUSTER] Worker Handshake: {} (Backend: {}, Allocated Layers: {}, BF16 Boundary: {})",
+                init_resp.message,
+                init_resp.backend,
+                init_resp.allocated_layers,
+                init_resp.bf16_boundary_enabled
             );
 
             println!("Starting distributed training loop (Press Ctrl+C to pause)...");
@@ -1953,10 +2070,11 @@ async fn main() -> anyhow::Result<()> {
                 let micro_batches = trainer.config.gradient_accumulation_steps.max(1);
                 let mut accumulated_gradients = std::collections::HashMap::new();
                 let mut accumulated_loss = 0.0f32;
-                // Keep a two-entry pipeline window.  After warm-up, coordinator stage-1
-                // forward work and the oldest worker stage-2 backward RPC alternate instead
+                // Maintain a configurable pipeline window (default 2). After warm-up, coordinator
+                // stage-1 forward work and the oldest worker stage-2 backward RPC alternate instead
                 // of queuing every forward and creating a full pipeline bubble.
-                let mut pending_micro_batches = std::collections::VecDeque::with_capacity(2);
+                let mut pending_micro_batches =
+                    std::collections::VecDeque::with_capacity(args.pipeline_depth);
                 let mut rpc_elapsed_ms = 0.0f64;
                 let mut send_boundary_bytes = 0usize;
                 let mut recv_boundary_bytes = 0usize;
@@ -1983,14 +2101,21 @@ async fn main() -> anyhow::Result<()> {
                     let mut consume_rpc =
                         |hidden: zigma_core::burn::tensor::Tensor<2>,
                          input_len: usize,
-                         rpc_res: Result<(f32, Vec<f32>, f64), DistributedError>|
+                         rpc_res: Result<(f32, Vec<f32>, usize, usize, f64), DistributedError>|
                          -> anyhow::Result<Option<(FailureKind, String)>> {
                             match rpc_res {
-                                Ok((loss, grad_activations, elapsed_ms)) => {
+                                Ok((
+                                    loss,
+                                    grad_activations,
+                                    sent_wire_bytes,
+                                    recv_wire_bytes,
+                                    elapsed_ms,
+                                )) => {
                                     rpc_elapsed_ms += elapsed_ms;
-                                    recv_boundary_bytes = recv_boundary_bytes.saturating_add(
-                                        grad_activations.len() * std::mem::size_of::<f32>(),
-                                    );
+                                    send_boundary_bytes =
+                                        send_boundary_bytes.saturating_add(sent_wire_bytes);
+                                    recv_boundary_bytes =
+                                        recv_boundary_bytes.saturating_add(recv_wire_bytes);
                                     if grad_activations.len() != input_len * hidden_dim {
                                         anyhow::bail!(
                                         "Invalid worker response; restore the last complete checkpoint"
@@ -2079,8 +2204,6 @@ async fn main() -> anyhow::Result<()> {
                                 break;
                             }
                         };
-                        send_boundary_bytes = send_boundary_bytes
-                            .saturating_add(boundary.len() * std::mem::size_of::<f32>());
                         // Send forward boundary activations without committing the
                         // worker update. Cloned tonic channels let the next
                         // coordinator forward pass overlap this RPC's transport
@@ -2092,7 +2215,7 @@ async fn main() -> anyhow::Result<()> {
                         let rpc_handle = tokio::spawn(async move {
                             let rpc_started = std::time::Instant::now();
                             let result = rpc_client
-                                .step_pipeline(
+                                .step_pipeline_with_dtype(
                                     "zigma-training-session",
                                     rpc_step,
                                     input_len,
@@ -2100,15 +2223,24 @@ async fn main() -> anyhow::Result<()> {
                                     boundary,
                                     targets,
                                     false,
+                                    use_bf16_boundary,
                                 )
                                 .await;
                             let elapsed_ms = rpc_started.elapsed().as_secs_f64() * 1000.0;
-                            result.map(|(loss, grad_activations)| {
-                                (loss, grad_activations, elapsed_ms)
-                            })
+                            result.map(
+                                |(loss, grad_activations, sent_wire_bytes, recv_wire_bytes)| {
+                                    (
+                                        loss,
+                                        grad_activations,
+                                        sent_wire_bytes,
+                                        recv_wire_bytes,
+                                        elapsed_ms,
+                                    )
+                                },
+                            )
                         });
                         pending_micro_batches.push_back((hidden, input_len, rpc_handle));
-                        if pending_micro_batches.len() < 2 {
+                        if pending_micro_batches.len() < args.pipeline_depth {
                             continue;
                         }
 
@@ -2407,6 +2539,7 @@ async fn main() -> anyhow::Result<()> {
                                 seq_len: trainer.config.seq_len,
                                 stage_split_layer: dist_spec.stage_split_layer,
                                 step: trainer.step as u64,
+                                use_bf16: use_bf16_boundary,
                             },
                             validation_stream,
                             args.eval_steps,
@@ -2964,6 +3097,7 @@ struct DistributedEvalSpec<'a> {
     seq_len: usize,
     stage_split_layer: usize,
     step: u64,
+    use_bf16: bool,
 }
 
 fn open_token_stream(
@@ -3027,13 +3161,14 @@ async fn evaluate_distributed(
                 .map_err(anyhow::Error::msg)?;
             let boundary = spec.model.forward_stage1(&inputs, spec.stage_split_layer);
             let loss = client
-                .evaluate_pipeline(
+                .evaluate_pipeline_with_dtype(
                     "zigma-training-session",
                     spec.step,
                     inputs.len(),
                     spec.model.config.d_model,
                     boundary,
                     targets,
+                    spec.use_bf16,
                 )
                 .await?;
             anyhow::ensure!(loss.is_finite(), "non-finite distributed validation loss");
@@ -3126,6 +3261,41 @@ fn load_lora_patches(path: &PathBuf) -> anyhow::Result<Vec<LoraPatch>> {
     Ok(patches)
 }
 
+fn validate_and_resolve_plan_lora(
+    loaded_plan: Option<&MultiGpuExecutionPlan>,
+    lora_patches_path: Option<&PathBuf>,
+    is_training: bool,
+) -> anyhow::Result<(Vec<LoraPatch>, Vec<LoraPatch>, Vec<String>)> {
+    if let Some(lp) = loaded_plan.and_then(|plan| plan.lora_plan.as_ref()) {
+        let Some(path) = lora_patches_path else {
+            anyhow::bail!(
+                "Execution plan specifies LoRA adapter '{}' (--lora-apply-mode {}), but --lora-patches FILE was not provided",
+                lp.adapter_name,
+                lp.requested_mode
+            );
+        };
+        let patches = load_lora_patches(path)?;
+        let resolved = lp.resolve_patches(&patches).map_err(anyhow::Error::msg)?;
+        if is_training && !resolved.runtime_patches.is_empty() {
+            anyhow::bail!(
+                "Execution plan specifies runtime LoRA evaluation ({} patches), which is supported for --generate; regenerate plan with --lora-apply-mode immediately for static --train patching",
+                resolved.runtime_patches.len()
+            );
+        }
+        return Ok((
+            resolved.static_patches,
+            resolved.runtime_patches,
+            resolved.skipped_warnings,
+        ));
+    }
+
+    if let Some(path) = lora_patches_path {
+        return Ok((load_lora_patches(path)?, Vec::new(), Vec::new()));
+    }
+
+    Ok((Vec::new(), Vec::new(), Vec::new()))
+}
+
 #[derive(serde::Deserialize)]
 struct AdapterBudget {
     adapter_index: usize,
@@ -3166,8 +3336,10 @@ struct CliTelemetrySink {
     db: Option<ZirconDb>,
     run_id: String,
     tokens_per_step: u64,
+    gpu_active: bool,
     active: bool,
     db_warned: bool,
+    registry_warned: bool,
 }
 
 impl CliTelemetrySink {
@@ -3178,6 +3350,8 @@ impl CliTelemetrySink {
         max_steps: usize,
         tokens_per_step: u64,
     ) -> Self {
+        let gpu_active =
+            !backend.eq_ignore_ascii_case("cpu") && !backend.eq_ignore_ascii_case("flex");
         let argv: Vec<String> = std::env::args().collect();
         let run_id = format!("run_{}_{}", std::process::id(), zigma_core::db::now_ms());
         let registry = match RunRegistryWriter::start_with_run_id(
@@ -3246,14 +3420,18 @@ impl CliTelemetrySink {
             db,
             run_id,
             tokens_per_step,
+            gpu_active,
             active: true,
             db_warned: false,
+            registry_warned: false,
         }
     }
 
     fn record_step(&mut self, input: StepTelemetryInput) {
+        let vram_bytes = zigma_core::compute::query_process_vram_bytes(self.gpu_active);
+        let vram_gib = vram_bytes.map(|bytes| bytes as f64 / (1024.0 * 1024.0 * 1024.0));
         if let Some(ref mut reg) = self.registry {
-            let _ = reg.append_telemetry(&TelemetryRecord {
+            if let Err(error) = reg.append_telemetry(&TelemetryRecord {
                 step: input.step,
                 max_steps: input.max_steps,
                 train_loss: Some(input.train_loss),
@@ -3264,9 +3442,16 @@ impl CliTelemetrySink {
                 gradient_norm: input.gradient_norm,
                 boundary_kib: input.boundary_kib,
                 rpc_ms: input.rpc_ms,
-                vram_bytes: 0,
+                vram_bytes,
                 timestamp_unix_ms: zigma_core::training::unix_timestamp_ms(),
-            });
+            }) {
+                if !self.registry_warned {
+                    eprintln!(
+                        "[ZIGMA WARN] Unable to append step telemetry to run registry: {error}"
+                    );
+                    self.registry_warned = true;
+                }
+            }
         }
         if let Some(ref db) = self.db {
             if let Err(error) = db.insert_metric(
@@ -3282,7 +3467,7 @@ impl CliTelemetrySink {
                     grad_norm: input.gradient_norm,
                     boundary_kib: input.boundary_kib,
                     rpc_ms: input.rpc_ms,
-                    vram_gib: 0.0,
+                    vram_gib,
                 },
             ) {
                 if !self.db_warned {
@@ -3295,10 +3480,14 @@ impl CliTelemetrySink {
 
     fn finish(&mut self, registry_status: &str, db_status: &str, step: usize) {
         if let Some(ref mut reg) = self.registry {
-            let _ = reg.set_status(registry_status, step);
+            if let Err(error) = reg.set_status(registry_status, step) {
+                eprintln!("[ZIGMA WARN] Unable to update final run registry status: {error}");
+            }
         }
         if let Some(ref db) = self.db {
-            let _ = db.update_run_status(&self.run_id, db_status);
+            if let Err(error) = db.update_run_status(&self.run_id, db_status) {
+                eprintln!("[ZIGMA WARN] Unable to update final SQLite run status: {error}");
+            }
         }
         self.active = false;
     }
@@ -3310,10 +3499,14 @@ impl CliTelemetrySink {
         recovery_checkpoint: Option<&std::path::Path>,
     ) {
         if let Some(ref mut reg) = self.registry {
-            let _ = reg.set_tripped(step, reason, recovery_checkpoint);
+            if let Err(error) = reg.set_tripped(step, reason, recovery_checkpoint) {
+                eprintln!("[ZIGMA WARN] Unable to record tripped status in run registry: {error}");
+            }
         }
         if let Some(ref db) = self.db {
-            let _ = db.update_run_status(&self.run_id, "failed");
+            if let Err(error) = db.update_run_status(&self.run_id, "failed") {
+                eprintln!("[ZIGMA WARN] Unable to mark tripped run failed in SQLite: {error}");
+            }
         }
         self.active = false;
     }
@@ -3323,7 +3516,9 @@ impl Drop for CliTelemetrySink {
     fn drop(&mut self) {
         if self.active {
             if let Some(ref db) = self.db {
-                let _ = db.update_run_status(&self.run_id, "stopped");
+                if let Err(error) = db.update_run_status(&self.run_id, "stopped") {
+                    eprintln!("[ZIGMA WARN] Unable to mark dropped run stopped in SQLite: {error}");
+                }
             }
         }
     }
@@ -3345,9 +3540,38 @@ fn format_cli_size(bytes: u64) -> String {
     }
 }
 
+fn normalize_sha256_digest(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    let hex_part = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
+    anyhow::ensure!(
+        hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Expected 64-character SHA-256 hex digest (optional 'sha256:' prefix), got '{}'",
+        trimmed
+    );
+    Ok(format!("sha256:{}", hex_part.to_ascii_lowercase()))
+}
+
+fn verify_dataset_sha256(path: &std::path::Path, expected: &str) -> anyhow::Result<String> {
+    let expected_norm = normalize_sha256_digest(expected)?;
+    let actual = zigma_core::training::try_file_identity(path).map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        actual == expected_norm,
+        "Dataset SHA-256 mismatch for {}: expected {}, got {}",
+        path.display(),
+        expected_norm,
+        actual
+    );
+    Ok(actual)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{error_metrics, validate_plan_link_budget};
+    use super::{
+        error_metrics, normalize_sha256_digest, validate_plan_link_budget, verify_dataset_sha256,
+    };
     use zigma_core::compute::{
         GpuDevice, InterconnectLink, InterconnectTopology, InterconnectType, ModelSpec,
         MultiGpuPlanner, SplitMode,
@@ -3397,5 +3621,105 @@ mod tests {
         assert!(validate_plan_link_budget(&plan, 500.0, 2.0).is_err());
         assert!(validate_plan_link_budget(&plan, 7_900.0, 2.0).is_err());
         assert!(validate_plan_link_budget(&plan, 8_100.0, 1.0).is_ok());
+    }
+
+    #[test]
+    fn verify_expected_data_sha256_accepts_match_and_rejects_mismatch_or_bad_hex() {
+        let temp_file =
+            std::env::temp_dir().join(format!("zigma_cli_sha_{}.txt", std::process::id()));
+        std::fs::write(&temp_file, b"zigma deterministic dataset check").unwrap();
+
+        let actual = zigma_core::training::try_file_identity(&temp_file).unwrap();
+        let bare_hex = actual.strip_prefix("sha256:").unwrap().to_ascii_uppercase();
+        assert_eq!(normalize_sha256_digest(&bare_hex).unwrap(), actual);
+        assert_eq!(verify_dataset_sha256(&temp_file, &actual).unwrap(), actual);
+        assert_eq!(
+            verify_dataset_sha256(&temp_file, &bare_hex).unwrap(),
+            actual
+        );
+
+        assert!(verify_dataset_sha256(&temp_file, &"0".repeat(64)).is_err());
+        assert!(verify_dataset_sha256(&temp_file, "not-a-hex-digest").is_err());
+
+        let _ = std::fs::remove_file(&temp_file);
+    }
+
+    #[test]
+    fn validate_and_resolve_plan_lora_enforces_plan_mode_and_presence() {
+        use super::validate_and_resolve_plan_lora;
+        use zigma_core::compute::{LoraAdapter, LoraApplyMode, LoraPatch};
+
+        let topology =
+            InterconnectTopology::homogeneous_mesh(&[0, 1], InterconnectType::HostBridge);
+        let devices = vec![
+            GpuDevice::new(0, "coordinator", 8 << 30, 7 << 30),
+            GpuDevice::new(1, "worker", 8 << 30, 7 << 30),
+        ];
+        let model = ModelSpec::new_transformer("test", 2, 64, 160, 2, 2, 4.0, 16_384);
+        let adapter = LoraAdapter::new("adapter".to_string(), 2, 4.0, vec!["q_proj".to_string()]);
+
+        let runtime_plan = MultiGpuPlanner::plan(
+            SplitMode::Layer,
+            &devices,
+            &topology,
+            &model,
+            1,
+            8,
+            None,
+            Some(&adapter),
+            Some(LoraApplyMode::Runtime),
+        )
+        .expect("runtime plan");
+
+        assert!(validate_and_resolve_plan_lora(Some(&runtime_plan), None, false).is_err());
+
+        let patch_file =
+            std::env::temp_dir().join(format!("zigma_cli_lora_{}.json", std::process::id()));
+        let patches = vec![LoraPatch {
+            tensor_name: "layer_0.attn.w_q".to_string(),
+            input_dim: 4,
+            output_dim: 4,
+            rank: 2,
+            a: vec![0.1; 8],
+            b: vec![0.2; 8],
+            scale: 2.0,
+        }];
+        std::fs::write(&patch_file, serde_json::to_vec(&patches).unwrap()).unwrap();
+
+        assert!(
+            validate_and_resolve_plan_lora(Some(&runtime_plan), Some(&patch_file), true).is_err()
+        );
+        let (static_gen, runtime_gen, _) =
+            validate_and_resolve_plan_lora(Some(&runtime_plan), Some(&patch_file), false)
+                .expect("runtime lora generate");
+        assert!(static_gen.is_empty());
+        assert_eq!(runtime_gen.len(), 1);
+
+        let immediate_plan = MultiGpuPlanner::plan(
+            SplitMode::Layer,
+            &devices,
+            &topology,
+            &model,
+            1,
+            8,
+            None,
+            Some(&adapter),
+            Some(LoraApplyMode::Immediately),
+        )
+        .expect("immediate plan");
+
+        let (static_train, runtime_train, _) =
+            validate_and_resolve_plan_lora(Some(&immediate_plan), Some(&patch_file), true)
+                .expect("immediate lora train");
+        assert_eq!(static_train.len(), 1);
+        assert!(runtime_train.is_empty());
+
+        let (static_imm_gen, runtime_imm_gen, _) =
+            validate_and_resolve_plan_lora(Some(&immediate_plan), Some(&patch_file), false)
+                .expect("immediate lora generate");
+        assert_eq!(static_imm_gen.len(), 1);
+        assert!(runtime_imm_gen.is_empty());
+
+        let _ = std::fs::remove_file(&patch_file);
     }
 }

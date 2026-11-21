@@ -228,6 +228,60 @@ impl fmt::Display for LoraDiagnosticWarning {
     }
 }
 
+/// Resolved LoRA patch groups ready for execution according to a `LoraApplicationPlan`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ResolvedLoraPatches {
+    pub static_patches: Vec<LoraPatch>,
+    pub runtime_patches: Vec<LoraPatch>,
+    pub skipped_warnings: Vec<String>,
+}
+
+/// Canonical `(layer_index, tensor_role)` key bridging HuggingFace-style planner tensor
+/// names (`model.layers.0.self_attn.q_proj.weight`) and Zigma runtime tensor names
+/// (`layer_0.attn.w_q`).
+pub fn canonical_lora_tensor_key(name: &str) -> Option<(Option<usize>, &'static str)> {
+    if let Some(rest) = name.strip_prefix("layer_") {
+        let (idx_str, suffix) = rest.split_once('.')?;
+        let layer_idx = idx_str.parse::<usize>().ok()?;
+        let role = match suffix {
+            "attn.w_q" => "q_proj",
+            "attn.w_k" => "k_proj",
+            "attn.w_v" => "v_proj",
+            "attn.w_out" => "out_proj",
+            "mlp.w_gate" => "gate_proj",
+            "mlp.w_up" => "up_proj",
+            "mlp.w_down" => "down_proj",
+            _ => return None,
+        };
+        return Some((Some(layer_idx), role));
+    }
+    if let Some(rest) = name.strip_prefix("model.layers.") {
+        let (idx_str, suffix) = rest.split_once('.')?;
+        let layer_idx = idx_str.parse::<usize>().ok()?;
+        let role = match suffix {
+            "self_attn.q_proj.weight" | "self_attn.q_proj" => "q_proj",
+            "self_attn.k_proj.weight" | "self_attn.k_proj" => "k_proj",
+            "self_attn.v_proj.weight" | "self_attn.v_proj" => "v_proj",
+            "self_attn.out_proj.weight"
+            | "self_attn.o_proj.weight"
+            | "self_attn.out_proj"
+            | "self_attn.o_proj" => "out_proj",
+            "mlp.gate_proj.weight" | "mlp.gate_proj" => "gate_proj",
+            "mlp.up_proj.weight" | "mlp.up_proj" => "up_proj",
+            "mlp.down_proj.weight" | "mlp.down_proj" => "down_proj",
+            _ => return None,
+        };
+        return Some((Some(layer_idx), role));
+    }
+    match name {
+        "token_embeddings" | "model.embed_tokens.weight" | "embed_tokens" => {
+            Some((None, "embed_tokens"))
+        }
+        "lm_head" | "lm_head.weight" => Some((None, "lm_head")),
+        _ => None,
+    }
+}
+
 /// Comprehensive plan for applying LoRA adapters under the active split mode.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoraApplicationPlan {
@@ -352,6 +406,41 @@ impl LoraApplicationPlan {
             skipped_count,
         }
     }
+
+    /// Classifies concrete materialized `LoraPatch` weights according to this plan's
+    /// per-tensor resolutions (`PatchedStatically`, `EvaluatedAtRuntime`, or `SkippedWithWarning`).
+    /// Fails loudly if a patch targets a tensor not covered by the execution plan.
+    pub fn resolve_patches(&self, patches: &[LoraPatch]) -> Result<ResolvedLoraPatches, String> {
+        let mut resolved = ResolvedLoraPatches::default();
+        for patch in patches {
+            let patch_key = canonical_lora_tensor_key(&patch.tensor_name);
+            let matching = self.resolutions.iter().find(|res| {
+                res.tensor_name == patch.tensor_name
+                    || patch_key.is_some()
+                        && canonical_lora_tensor_key(&res.tensor_name) == patch_key
+            });
+            let Some(resolution) = matching else {
+                return Err(format!(
+                    "LoRA patch '{}' is not covered by execution plan adapter '{}' (targeted resolutions: {})",
+                    patch.tensor_name,
+                    self.adapter_name,
+                    self.resolutions.len()
+                ));
+            };
+            match &resolution.action {
+                LoraTensorAction::PatchedStatically => {
+                    resolved.static_patches.push(patch.clone());
+                }
+                LoraTensorAction::EvaluatedAtRuntime => {
+                    resolved.runtime_patches.push(patch.clone());
+                }
+                LoraTensorAction::SkippedWithWarning { reason } => {
+                    resolved.skipped_warnings.push(reason.clone());
+                }
+            }
+        }
+        Ok(resolved)
+    }
 }
 
 #[cfg(test)]
@@ -374,5 +463,90 @@ mod math_tests {
         let b = vec![2.0, 3.0, 4.0, 5.0];
         let delta = runtime_activation_delta(&activations, 2, 2, 2, &a, &b, 2, 1.0).unwrap();
         assert_eq!(delta, vec![10.0, 13.0, 22.0, 29.0]);
+    }
+
+    #[test]
+    fn plan_resolves_static_runtime_and_skipped_patches_across_naming_conventions() {
+        let adapter = LoraAdapter::new("style", 2, 4.0, vec!["q_proj".into(), "down_proj".into()]);
+        let meta = vec![
+            TensorMetadata::new(
+                "model.layers.0.self_attn.q_proj.weight",
+                Some(0),
+                false,
+                vec![8, 8],
+            ),
+            TensorMetadata::new(
+                "model.layers.0.mlp.down_proj.weight",
+                Some(0),
+                true,
+                vec![16, 8],
+            ),
+        ];
+
+        let q_patch = LoraPatch {
+            tensor_name: "layer_0.attn.w_q".into(),
+            input_dim: 8,
+            output_dim: 8,
+            rank: 2,
+            a: vec![0.1; 16],
+            b: vec![0.2; 16],
+            scale: 1.0,
+        };
+        let down_patch = LoraPatch {
+            tensor_name: "layer_0.mlp.w_down".into(),
+            input_dim: 16,
+            output_dim: 8,
+            rank: 2,
+            a: vec![0.1; 32],
+            b: vec![0.2; 16],
+            scale: 1.0,
+        };
+
+        let layer_plan = LoraApplicationPlan::build(
+            &adapter,
+            &meta,
+            SplitMode::Layer,
+            Some(LoraApplyMode::Immediately),
+        );
+        let res_layer = layer_plan
+            .resolve_patches(&[q_patch.clone(), down_patch.clone()])
+            .expect("layer plan resolves both");
+        assert_eq!(res_layer.static_patches.len(), 2);
+        assert!(res_layer.runtime_patches.is_empty());
+
+        let row_runtime_plan = LoraApplicationPlan::build(
+            &adapter,
+            &meta,
+            SplitMode::Row,
+            Some(LoraApplyMode::Runtime),
+        );
+        let res_row_runtime = row_runtime_plan
+            .resolve_patches(&[q_patch.clone(), down_patch.clone()])
+            .expect("row runtime resolves both");
+        assert!(res_row_runtime.static_patches.is_empty());
+        assert_eq!(res_row_runtime.runtime_patches.len(), 2);
+
+        let row_imm_plan = LoraApplicationPlan::build(
+            &adapter,
+            &meta,
+            SplitMode::Row,
+            Some(LoraApplyMode::Immediately),
+        );
+        let res_row_imm = row_imm_plan
+            .resolve_patches(&[q_patch, down_patch])
+            .expect("row immediate handles non-split vs row-split");
+        assert_eq!(res_row_imm.static_patches.len(), 1);
+        assert_eq!(res_row_imm.skipped_warnings.len(), 1);
+
+        let unmatched = LoraPatch {
+            tensor_name: "layer_1.attn.w_q".into(),
+            input_dim: 8,
+            output_dim: 8,
+            rank: 2,
+            a: vec![0.1; 16],
+            b: vec![0.2; 16],
+            scale: 1.0,
+        };
+        assert!(layer_plan.resolve_patches(&[unmatched]).is_err());
     }
 }

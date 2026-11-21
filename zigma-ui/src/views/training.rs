@@ -230,7 +230,27 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
             &mut state.preflight_security_gate,
             "Pre-flight SecretGuardrail + SHA-256 dataset gate",
         )
-        .on_hover_text("Scans the dataset for leaked secrets/keys and verifies dataset fingerprint before launching");
+        .on_hover_text("Scans text/JSONL datasets for leaked secrets/keys, checks .bin sidecars, and verifies expected SHA-256 before launching");
+    });
+    ui.horizontal(|ui| {
+        ui.label("Expected SHA-256");
+        ui.add(
+            egui::TextEdit::singleline(&mut state.training.expected_data_sha256)
+                .desired_width(360.0)
+                .hint_text("optional sha256:... for pre-flight & CLI check"),
+        );
+        if ui
+            .add_enabled(
+                !state.dataset_fingerprint.is_empty(),
+                egui::Button::new("Pin current"),
+            )
+            .on_hover_text(
+                "Copy the currently inspected dataset fingerprint into expected_data_sha256",
+            )
+            .clicked()
+        {
+            state.training.expected_data_sha256 = state.dataset_fingerprint.clone();
+        }
     });
 
     ui.separator();
@@ -980,6 +1000,8 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
         warm_start: warm_start
             .then(|| sanitize_ckpt(&state.training.warm_start))
             .flatten(),
+        expected_data_sha256: (!state.training.expected_data_sha256.trim().is_empty())
+            .then(|| state.training.expected_data_sha256.trim().to_string()),
     };
     state.record_recent_checkpoint_dir(&state.training.checkpoint_dir.clone());
     state.to_persisted().save();

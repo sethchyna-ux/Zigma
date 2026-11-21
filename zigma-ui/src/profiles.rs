@@ -41,8 +41,11 @@ pub struct AppProfile {
     pub planner_split_layer: String,
     pub planner_tensor_split: String,
     pub planner_layers: String,
+    pub planner_heads: String,
+    pub planner_kv_heads: String,
     pub planner_hidden: String,
     pub planner_ff: String,
+    pub planner_vocab_size: String,
     pub planner_batch: String,
     pub planner_seq: String,
     pub planner_lora_rank: String,
@@ -93,8 +96,11 @@ impl AppProfile {
             planner_split_layer: state.planner_split_layer.clone(),
             planner_tensor_split: state.planner_tensor_split.clone(),
             planner_layers: state.planner_layers.clone(),
+            planner_heads: state.planner_heads.clone(),
+            planner_kv_heads: state.planner_kv_heads.clone(),
             planner_hidden: state.planner_hidden.clone(),
             planner_ff: state.planner_ff.clone(),
+            planner_vocab_size: state.planner_vocab_size.clone(),
             planner_batch: state.planner_batch.clone(),
             planner_seq: state.planner_seq.clone(),
             planner_lora_rank: state.planner_lora_rank.clone(),
@@ -145,8 +151,11 @@ impl AppProfile {
         state.planner_split_layer = self.planner_split_layer.clone();
         state.planner_tensor_split = self.planner_tensor_split.clone();
         state.planner_layers = self.planner_layers.clone();
+        state.planner_heads = self.planner_heads.clone();
+        state.planner_kv_heads = self.planner_kv_heads.clone();
         state.planner_hidden = self.planner_hidden.clone();
         state.planner_ff = self.planner_ff.clone();
+        state.planner_vocab_size = self.planner_vocab_size.clone();
         state.planner_batch = self.planner_batch.clone();
         state.planner_seq = self.planner_seq.clone();
         state.planner_lora_rank = self.planner_lora_rank.clone();

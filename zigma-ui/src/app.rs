@@ -122,7 +122,7 @@ impl ZigmaApp {
                         gradient_norm: rec.gradient_norm,
                         boundary_kib: rec.boundary_kib,
                         rpc_ms: rec.rpc_ms,
-                        vram_bytes: rec.vram_bytes,
+                        vram_bytes: rec.vram_bytes.filter(|&bytes| bytes > 0),
                     });
                 }
                 UiEvent::TelemetryBatch { run_id, points } => {
@@ -152,7 +152,10 @@ impl ZigmaApp {
                             gradient_norm: pt.grad_norm,
                             boundary_kib: pt.boundary_kib,
                             rpc_ms: pt.rpc_ms,
-                            vram_bytes: (pt.vram_gib * 1024.0 * 1024.0 * 1024.0) as u64,
+                            vram_bytes: pt
+                                .vram_gib
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .map(|v| (v * 1024.0 * 1024.0 * 1024.0) as u64),
                         });
                     }
                 }
@@ -459,7 +462,7 @@ struct SyncedStep {
     gradient_norm: f64,
     boundary_kib: f64,
     rpc_ms: f64,
-    vram_bytes: u64,
+    vram_bytes: Option<u64>,
 }
 
 impl Drop for ZigmaApp {
@@ -1061,6 +1064,12 @@ fn command_line(state: &UiState) -> String {
     }
     if !t.warm_start.trim().is_empty() {
         command.push_str(&format!(" --warm-start {}", t.warm_start));
+    }
+    if !t.expected_data_sha256.trim().is_empty() {
+        command.push_str(&format!(
+            " --expected-data-sha256 {}",
+            t.expected_data_sha256.trim()
+        ));
     }
     command
 }

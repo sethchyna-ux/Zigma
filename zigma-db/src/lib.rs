@@ -1,7 +1,11 @@
+use hmac::{Hmac, Mac};
 use rusqlite::{params, Connection, Result as SqlResult};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunRow {
@@ -35,7 +39,7 @@ pub struct MetricPoint {
     pub grad_norm: f64,
     pub boundary_kib: f64,
     pub rpc_ms: f64,
-    pub vram_gib: f64,
+    pub vram_gib: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -99,6 +103,38 @@ pub struct SecurityAuditRow {
     pub hmac_signature: Option<String>,
     pub details_json: String,
     pub created_at_ms: i64,
+    pub prev_hash: String,
+    pub row_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DpBudgetRow {
+    pub tenant: String,
+    pub max_epsilon: f64,
+    pub consumed_epsilon: f64,
+    pub max_delta: f64,
+    pub consumed_delta: f64,
+    pub updated_at_ms: i64,
+}
+
+impl DpBudgetRow {
+    pub fn remaining_epsilon(&self) -> f64 {
+        (self.max_epsilon - self.consumed_epsilon).max(0.0)
+    }
+
+    pub fn remaining_delta(&self) -> f64 {
+        (self.max_delta - self.consumed_delta).max(0.0)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuditChainVerification {
+    pub total_rows: usize,
+    pub verified_hash_rows: usize,
+    pub verified_hmac_rows: usize,
+    pub unsigned_rows: usize,
+    pub legacy_unchained_rows: usize,
+    pub tampered_row_ids: Vec<i64>,
 }
 
 /// Embedded SQLite (WAL) store for training runs, step metrics, checkpoints, benchmarks, and security audits.
@@ -166,7 +202,62 @@ impl ZirconDb {
     }
 
     fn init_schema(&self) -> SqlResult<()> {
-        self.conn.execute_batch(include_str!("schema.sql"))
+        self.conn.execute_batch(include_str!("schema.sql"))?;
+        let mut metrics_stmt = self.conn.prepare("PRAGMA table_info(training_metrics)")?;
+        let vram_notnull = metrics_stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, i64>(3)?))
+            })?
+            .collect::<SqlResult<Vec<_>>>()?
+            .into_iter()
+            .any(|(name, notnull)| name == "vram_gib" && notnull != 0);
+        drop(metrics_stmt);
+        if vram_notnull {
+            self.conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE training_metrics_migrated (
+                     run_id          TEXT NOT NULL REFERENCES training_runs(run_id) ON DELETE CASCADE,
+                     step            INTEGER NOT NULL,
+                     tokens_seen     INTEGER NOT NULL,
+                     train_loss      REAL NOT NULL,
+                     val_loss        REAL,
+                     tok_per_sec     REAL NOT NULL,
+                     step_ms         REAL NOT NULL,
+                     lr              REAL NOT NULL,
+                     grad_norm       REAL NOT NULL,
+                     boundary_kib    REAL NOT NULL DEFAULT 0.0,
+                     rpc_ms          REAL NOT NULL DEFAULT 0.0,
+                     vram_gib        REAL,
+                     recorded_at_ms  INTEGER NOT NULL,
+                     PRIMARY KEY (run_id, step)
+                 );
+                 INSERT INTO training_metrics_migrated
+                 SELECT run_id, step, tokens_seen, train_loss, val_loss, tok_per_sec,
+                        step_ms, lr, grad_norm, boundary_kib, rpc_ms,
+                        CASE WHEN vram_gib > 0.0 THEN vram_gib ELSE NULL END,
+                        recorded_at_ms
+                 FROM training_metrics;
+                 DROP TABLE training_metrics;
+                 ALTER TABLE training_metrics_migrated RENAME TO training_metrics;
+                 CREATE INDEX IF NOT EXISTS idx_metrics_run_step ON training_metrics(run_id, step);
+                 COMMIT;",
+            )?;
+        }
+        let mut stmt = self.conn.prepare("PRAGMA table_info(security_audits)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<SqlResult<_>>()?;
+        if !cols.iter().any(|c| c == "prev_hash") {
+            self.conn.execute_batch(
+                "ALTER TABLE security_audits ADD COLUMN prev_hash TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        if !cols.iter().any(|c| c == "row_hash") {
+            self.conn.execute_batch(
+                "ALTER TABLE security_audits ADD COLUMN row_hash TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        Ok(())
     }
 
     // =========================================================================
@@ -530,8 +621,83 @@ impl ZirconDb {
     }
 
     // =========================================================================
-    // 5. SECURITY & GOVERNANCE AUDIT LEDGER
+    // 5. SECURITY, HMAC AUDIT LEDGER & PERSISTENT DP BUDGETS
     // =========================================================================
+
+    fn with_immediate_tx<T, F>(&self, f: F) -> SqlResult<T>
+    where
+        F: FnOnce() -> SqlResult<T>,
+    {
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        match f() {
+            Ok(val) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_security_audit_internal(
+        &self,
+        tenant: &str,
+        action_type: &str,
+        target_ref: &str,
+        verdict: &str,
+        dp_epsilon: f64,
+        explicit_hmac: Option<&str>,
+        signing_key: Option<&[u8]>,
+        details_json: &str,
+    ) -> SqlResult<i64> {
+        let now = now_ms();
+        self.with_immediate_tx(|| {
+            let mut prev_stmt = self.conn.prepare_cached(
+                "SELECT row_hash FROM security_audits WHERE row_hash != '' ORDER BY id DESC LIMIT 1",
+            )?;
+            let prev_hash = match prev_stmt.query_row([], |row| row.get::<_, String>(0)) {
+                Ok(hash) => hash,
+                Err(rusqlite::Error::QueryReturnedNoRows) => "0".repeat(64),
+                Err(err) => return Err(err),
+            };
+            let row_hash = compute_audit_row_hash(
+                &prev_hash,
+                tenant,
+                action_type,
+                target_ref,
+                verdict,
+                dp_epsilon,
+                details_json,
+                now,
+            );
+            let computed_hmac = explicit_hmac
+                .map(ToString::to_string)
+                .or_else(|| signing_key.and_then(|key| sign_audit_hash(key, &row_hash)));
+            self.conn.execute(
+                "INSERT INTO security_audits (
+                    tenant, action_type, target_ref, verdict,
+                    dp_epsilon, hmac_signature, details_json, created_at_ms,
+                    prev_hash, row_hash
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    tenant,
+                    action_type,
+                    target_ref,
+                    verdict,
+                    dp_epsilon,
+                    computed_hmac,
+                    details_json,
+                    now,
+                    prev_hash,
+                    row_hash
+                ],
+            )?;
+            Ok(self.conn.last_insert_rowid())
+        })
+    }
 
     #[allow(clippy::too_many_arguments)]
     pub fn record_security_audit(
@@ -544,49 +710,318 @@ impl ZirconDb {
         hmac_signature: Option<&str>,
         details_json: &str,
     ) -> SqlResult<i64> {
-        let now = now_ms();
-        self.conn.execute(
-            "INSERT INTO security_audits (
-                tenant, action_type, target_ref, verdict,
-                dp_epsilon, hmac_signature, details_json, created_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                tenant,
-                action_type,
-                target_ref,
-                verdict,
-                dp_epsilon,
-                hmac_signature,
-                details_json,
-                now
-            ],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        self.insert_security_audit_internal(
+            tenant,
+            action_type,
+            target_ref,
+            verdict,
+            dp_epsilon,
+            hmac_signature,
+            None,
+            details_json,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_security_audit_signed(
+        &self,
+        tenant: &str,
+        action_type: &str,
+        target_ref: &str,
+        verdict: &str,
+        dp_epsilon: f64,
+        signing_key: Option<&[u8]>,
+        details_json: &str,
+    ) -> SqlResult<i64> {
+        self.insert_security_audit_internal(
+            tenant,
+            action_type,
+            target_ref,
+            verdict,
+            dp_epsilon,
+            None,
+            signing_key,
+            details_json,
+        )
     }
 
     pub fn recent_security_audits(&self, limit: usize) -> SqlResult<Vec<SecurityAuditRow>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, tenant, action_type, target_ref, verdict,
-                    dp_epsilon, hmac_signature, details_json, created_at_ms
+                    dp_epsilon, hmac_signature, details_json, created_at_ms,
+                    prev_hash, row_hash
              FROM security_audits
              ORDER BY created_at_ms DESC, id DESC
              LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
-            Ok(SecurityAuditRow {
-                id: row.get(0)?,
-                tenant: row.get(1)?,
-                action_type: row.get(2)?,
-                target_ref: row.get(3)?,
-                verdict: row.get(4)?,
-                dp_epsilon: row.get(5)?,
-                hmac_signature: row.get(6)?,
-                details_json: row.get(7)?,
-                created_at_ms: row.get(8)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![limit as i64], row_to_security_audit)?;
         rows.collect()
     }
+
+    pub fn verify_security_audit_chain(
+        &self,
+        signing_key: Option<&[u8]>,
+    ) -> SqlResult<AuditChainVerification> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, tenant, action_type, target_ref, verdict,
+                    dp_epsilon, hmac_signature, details_json, created_at_ms,
+                    prev_hash, row_hash
+             FROM security_audits
+             ORDER BY id ASC",
+        )?;
+        let rows: Vec<SecurityAuditRow> = stmt
+            .query_map([], row_to_security_audit)?
+            .collect::<SqlResult<_>>()?;
+
+        let mut verification = AuditChainVerification {
+            total_rows: rows.len(),
+            verified_hash_rows: 0,
+            verified_hmac_rows: 0,
+            unsigned_rows: 0,
+            legacy_unchained_rows: 0,
+            tampered_row_ids: Vec::new(),
+        };
+        let mut expected_prev_hash = "0".repeat(64);
+
+        for row in rows {
+            if row.row_hash.is_empty() {
+                verification.legacy_unchained_rows += 1;
+                continue;
+            }
+            let recomputed = compute_audit_row_hash(
+                &row.prev_hash,
+                &row.tenant,
+                &row.action_type,
+                &row.target_ref,
+                &row.verdict,
+                row.dp_epsilon,
+                &row.details_json,
+                row.created_at_ms,
+            );
+            let link_ok = row.prev_hash == expected_prev_hash;
+            let hash_ok = recomputed == row.row_hash;
+            if link_ok && hash_ok {
+                verification.verified_hash_rows += 1;
+            } else {
+                verification.tampered_row_ids.push(row.id);
+            }
+
+            if let Some(key) = signing_key {
+                match row.hmac_signature.as_deref() {
+                    Some(sig) if verify_audit_hash(key, &row.row_hash, sig) => {
+                        verification.verified_hmac_rows += 1;
+                    }
+                    Some(_) => {
+                        if !verification.tampered_row_ids.contains(&row.id) {
+                            verification.tampered_row_ids.push(row.id);
+                        }
+                    }
+                    None => {
+                        verification.unsigned_rows += 1;
+                    }
+                }
+            }
+            expected_prev_hash = if hash_ok { row.row_hash } else { recomputed };
+        }
+        Ok(verification)
+    }
+
+    pub fn get_dp_budget(
+        &self,
+        tenant: &str,
+        default_max_epsilon: f64,
+        default_max_delta: f64,
+    ) -> SqlResult<DpBudgetRow> {
+        let now = now_ms();
+        self.with_immediate_tx(|| {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO dp_privacy_budgets (
+                    tenant, max_epsilon, consumed_epsilon, max_delta, consumed_delta, updated_at_ms
+                 ) VALUES (?1, ?2, 0.0, ?3, 0.0, ?4)",
+                params![tenant, default_max_epsilon, default_max_delta, now],
+            )?;
+            self.conn.query_row(
+                "SELECT tenant, max_epsilon, consumed_epsilon, max_delta, consumed_delta, updated_at_ms
+                 FROM dp_privacy_budgets
+                 WHERE tenant = ?1",
+                params![tenant],
+                row_to_dp_budget,
+            )
+        })
+    }
+
+    pub fn consume_dp_budget(
+        &self,
+        tenant: &str,
+        epsilon: f64,
+        delta: f64,
+        default_max_epsilon: f64,
+        default_max_delta: f64,
+    ) -> Result<DpBudgetRow, String> {
+        if !epsilon.is_finite() || epsilon <= 0.0 || !delta.is_finite() || delta < 0.0 {
+            return Err(
+                "Differential privacy epsilon must be finite/positive and delta finite/non-negative"
+                    .into(),
+            );
+        }
+        let now = now_ms();
+        self.with_immediate_tx(|| {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO dp_privacy_budgets (
+                    tenant, max_epsilon, consumed_epsilon, max_delta, consumed_delta, updated_at_ms
+                 ) VALUES (?1, ?2, 0.0, ?3, 0.0, ?4)",
+                params![tenant, default_max_epsilon, default_max_delta, now],
+            )?;
+            let mut row = self.conn.query_row(
+                "SELECT tenant, max_epsilon, consumed_epsilon, max_delta, consumed_delta, updated_at_ms
+                 FROM dp_privacy_budgets
+                 WHERE tenant = ?1",
+                params![tenant],
+                row_to_dp_budget,
+            )?;
+            if row.consumed_epsilon + epsilon > row.max_epsilon {
+                return Ok(Err(format!(
+                    "Privacy budget exhausted for tenant '{}': requested epsilon {:.4}, remaining {:.4}",
+                    tenant,
+                    epsilon,
+                    row.remaining_epsilon()
+                )));
+            }
+            if row.consumed_delta + delta > row.max_delta {
+                return Ok(Err(format!(
+                    "Privacy delta budget exhausted for tenant '{}': requested {:.6}, remaining {:.6}",
+                    tenant,
+                    delta,
+                    row.remaining_delta()
+                )));
+            }
+            row.consumed_epsilon += epsilon;
+            row.consumed_delta += delta;
+            row.updated_at_ms = now;
+            self.conn.execute(
+                "UPDATE dp_privacy_budgets
+                 SET consumed_epsilon = ?2, consumed_delta = ?3, updated_at_ms = ?4
+                 WHERE tenant = ?1",
+                params![tenant, row.consumed_epsilon, row.consumed_delta, now],
+            )?;
+            Ok(Ok(row))
+        })
+        .map_err(|err| format!("SQLite DP budget error: {err}"))?
+    }
+
+    pub fn reset_dp_budget(
+        &self,
+        tenant: &str,
+        max_epsilon: f64,
+        max_delta: f64,
+    ) -> SqlResult<DpBudgetRow> {
+        let now = now_ms();
+        self.conn.execute(
+            "INSERT INTO dp_privacy_budgets (
+                tenant, max_epsilon, consumed_epsilon, max_delta, consumed_delta, updated_at_ms
+             ) VALUES (?1, ?2, 0.0, ?3, 0.0, ?4)
+             ON CONFLICT(tenant) DO UPDATE SET
+                max_epsilon = excluded.max_epsilon,
+                consumed_epsilon = 0.0,
+                max_delta = excluded.max_delta,
+                consumed_delta = 0.0,
+                updated_at_ms = excluded.updated_at_ms",
+            params![tenant, max_epsilon, max_delta, now],
+        )?;
+        self.conn.query_row(
+            "SELECT tenant, max_epsilon, consumed_epsilon, max_delta, consumed_delta, updated_at_ms
+             FROM dp_privacy_budgets
+             WHERE tenant = ?1",
+            params![tenant],
+            row_to_dp_budget,
+        )
+    }
+}
+
+fn row_to_security_audit(row: &rusqlite::Row<'_>) -> SqlResult<SecurityAuditRow> {
+    Ok(SecurityAuditRow {
+        id: row.get(0)?,
+        tenant: row.get(1)?,
+        action_type: row.get(2)?,
+        target_ref: row.get(3)?,
+        verdict: row.get(4)?,
+        dp_epsilon: row.get(5)?,
+        hmac_signature: row.get(6)?,
+        details_json: row.get(7)?,
+        created_at_ms: row.get(8)?,
+        prev_hash: row.get(9)?,
+        row_hash: row.get(10)?,
+    })
+}
+
+fn row_to_dp_budget(row: &rusqlite::Row<'_>) -> SqlResult<DpBudgetRow> {
+    Ok(DpBudgetRow {
+        tenant: row.get(0)?,
+        max_epsilon: row.get(1)?,
+        consumed_epsilon: row.get(2)?,
+        max_delta: row.get(3)?,
+        consumed_delta: row.get(4)?,
+        updated_at_ms: row.get(5)?,
+    })
+}
+
+fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_audit_row_hash(
+    prev_hash: &str,
+    tenant: &str,
+    action_type: &str,
+    target_ref: &str,
+    verdict: &str,
+    dp_epsilon: f64,
+    details_json: &str,
+    created_at_ms: i64,
+) -> String {
+    let mut hasher = Sha256::new();
+    update_len_prefixed(&mut hasher, prev_hash.as_bytes());
+    update_len_prefixed(&mut hasher, tenant.as_bytes());
+    update_len_prefixed(&mut hasher, action_type.as_bytes());
+    update_len_prefixed(&mut hasher, target_ref.as_bytes());
+    update_len_prefixed(&mut hasher, verdict.as_bytes());
+    hasher.update(dp_epsilon.to_bits().to_be_bytes());
+    update_len_prefixed(&mut hasher, details_json.as_bytes());
+    hasher.update(created_at_ms.to_be_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    let trimmed = hex.trim();
+    if !trimmed.is_ascii() || !trimmed.len().is_multiple_of(2) {
+        return Err("invalid hex string".into());
+    }
+    (0..trimmed.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(&trimmed[i..i + 2], 16)
+                .map_err(|_| format!("invalid hex byte at offset {i}"))
+        })
+        .collect()
+}
+
+pub fn sign_audit_hash(key: &[u8], row_hash: &str) -> Option<String> {
+    let mut mac = HmacSha256::new_from_slice(key).ok()?;
+    mac.update(row_hash.as_bytes());
+    Some(format!("{:x}", mac.finalize().into_bytes()))
+}
+
+pub fn verify_audit_hash(key: &[u8], row_hash: &str, signature_hex: &str) -> bool {
+    let Ok(sig_bytes) = decode_hex_bytes(signature_hex) else {
+        return false;
+    };
+    let Ok(mut mac) = HmacSha256::new_from_slice(key) else {
+        return false;
+    };
+    mac.update(row_hash.as_bytes());
+    mac.verify_slice(&sig_bytes).is_ok()
 }
 
 fn row_to_run(row: &rusqlite::Row<'_>) -> SqlResult<RunRow> {
@@ -678,7 +1113,7 @@ mod tests {
                     grad_norm: 1.2,
                     boundary_kib: 256.0,
                     rpc_ms: 42.0,
-                    vram_gib: 5.4,
+                    vram_gib: Some(5.4),
                 },
             )
             .expect("insert step 1");
@@ -696,7 +1131,7 @@ mod tests {
                     grad_norm: 1.1,
                     boundary_kib: 256.0,
                     rpc_ms: 40.0,
-                    vram_gib: 5.4,
+                    vram_gib: None,
                 },
             )
             .expect("insert step 2");
@@ -711,6 +1146,7 @@ mod tests {
         assert_eq!(incremental.len(), 1);
         assert_eq!(incremental[0].step, 2);
         assert_eq!(incremental[0].val_loss, Some(4.9));
+        assert_eq!(incremental[0].vram_gib, None);
 
         writer
             .upsert_checkpoint(&CheckpointRow {
@@ -809,7 +1245,7 @@ mod tests {
                     grad_norm: 1.0,
                     boundary_kib: 0.0,
                     rpc_ms: 0.0,
-                    vram_gib: 0.0,
+                    vram_gib: None,
                 },
             )
             .expect("insert metric");
@@ -823,6 +1259,206 @@ mod tests {
             .expect("fetch retained metrics");
         assert_eq!(retained.len(), 1);
         assert_eq!(retained[0].step, 1);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn security_audit_hash_chain_and_hmac_detect_sql_tampering() {
+        let ws = temp_workspace("audit-chain-tamper");
+        let db = ZirconDb::open_workspace(&ws).expect("open db");
+        let signing_key = b"zigma-test-hmac-key-32-bytes-001";
+
+        let id1 = db
+            .record_security_audit_signed(
+                "tenant-a",
+                "secret_scan",
+                "sha256:aaa",
+                "PASS",
+                0.0,
+                Some(signing_key),
+                r#"{"findings":0}"#,
+            )
+            .expect("insert audit 1");
+        let id2 = db
+            .record_security_audit_signed(
+                "tenant-a",
+                "pii_redact",
+                "sha256:bbb",
+                "REDACTED",
+                0.0,
+                Some(signing_key),
+                r#"{"redacted_items":2}"#,
+            )
+            .expect("insert audit 2");
+        let id3 = db
+            .record_security_audit_signed(
+                "tenant-a",
+                "dp_laplace",
+                "vector:3",
+                "PASS",
+                0.5,
+                Some(signing_key),
+                r#"{"remaining":4.5}"#,
+            )
+            .expect("insert audit 3");
+
+        let clean = db
+            .verify_security_audit_chain(Some(signing_key))
+            .expect("verify clean");
+        assert_eq!(clean.total_rows, 3);
+        assert_eq!(clean.verified_hash_rows, 3);
+        assert_eq!(clean.verified_hmac_rows, 3);
+        assert_eq!(clean.unsigned_rows, 0);
+        assert!(clean.tampered_row_ids.is_empty());
+
+        // Wrong HMAC key must flag all 3 signed rows even without SQL mutation
+        let wrong = db
+            .verify_security_audit_chain(Some(b"wrong-key"))
+            .expect("verify wrong key");
+        assert_eq!(wrong.verified_hmac_rows, 0);
+        assert_eq!(wrong.tampered_row_ids, vec![id1, id2, id3]);
+
+        // Raw SQL tampering on row 2 must invalidate row 2 hash and row 3 prev_hash linkage
+        db.conn
+            .execute(
+                "UPDATE security_audits SET verdict = 'PASS' WHERE id = ?1",
+                rusqlite::params![id2],
+            )
+            .expect("tamper row 2");
+        let tampered = db
+            .verify_security_audit_chain(Some(signing_key))
+            .expect("verify tampered");
+        assert_eq!(tampered.verified_hash_rows, 1);
+        assert!(tampered.tampered_row_ids.contains(&id2));
+        assert!(tampered.tampered_row_ids.contains(&id3));
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn dp_privacy_budgets_persist_across_reopen_and_enforce_cap() {
+        let ws = temp_workspace("dp-budget-persist");
+        {
+            let db = ZirconDb::open_workspace(&ws).expect("open db");
+            let initial = db
+                .get_dp_budget("tenant-x", 2.0, 1e-5)
+                .expect("get initial");
+            assert!((initial.remaining_epsilon() - 2.0).abs() < 1e-9);
+
+            let after1 = db
+                .consume_dp_budget("tenant-x", 1.25, 0.0, 2.0, 1e-5)
+                .expect("consume 1.25");
+            assert!((after1.remaining_epsilon() - 0.75).abs() < 1e-9);
+        }
+
+        // Reopen database from disk to verify persistence
+        let reopened = ZirconDb::open_workspace(&ws).expect("reopen db");
+        let persisted = reopened
+            .get_dp_budget("tenant-x", 2.0, 1e-5)
+            .expect("get persisted");
+        assert!((persisted.remaining_epsilon() - 0.75).abs() < 1e-9);
+
+        let err = reopened
+            .consume_dp_budget("tenant-x", 1.0, 0.0, 2.0, 1e-5)
+            .expect_err("over-budget request must fail");
+        assert!(err.contains("Privacy budget exhausted"));
+
+        let reset = reopened
+            .reset_dp_budget("tenant-x", 2.0, 1e-5)
+            .expect("reset");
+        assert!((reset.remaining_epsilon() - 2.0).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn migrates_legacy_notnull_vram_gib_column_to_nullable() {
+        let ws = temp_workspace("migrate-vram-nullable");
+        let db_path = ws.join(".zigma").join("zircon.db");
+        std::fs::create_dir_all(db_path.parent().expect("parent")).expect("mkdir");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+            conn.execute_batch(
+                "CREATE TABLE training_runs (
+                    run_id TEXT PRIMARY KEY,
+                    pid INTEGER NOT NULL,
+                    source TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    preset TEXT NOT NULL,
+                    backend TEXT NOT NULL,
+                    split_mode TEXT NOT NULL,
+                    worker_endpoint TEXT,
+                    data_path TEXT NOT NULL,
+                    val_data_path TEXT,
+                    checkpoint_dir TEXT NOT NULL,
+                    plan_path TEXT,
+                    argv_json TEXT NOT NULL,
+                    max_steps INTEGER NOT NULL,
+                    started_at_ms INTEGER NOT NULL,
+                    heartbeat_ms INTEGER NOT NULL
+                );
+                CREATE TABLE training_metrics (
+                    run_id TEXT NOT NULL REFERENCES training_runs(run_id) ON DELETE CASCADE,
+                    step INTEGER NOT NULL,
+                    tokens_seen INTEGER NOT NULL,
+                    train_loss REAL NOT NULL,
+                    val_loss REAL,
+                    tok_per_sec REAL NOT NULL,
+                    step_ms REAL NOT NULL,
+                    lr REAL NOT NULL,
+                    grad_norm REAL NOT NULL,
+                    boundary_kib REAL NOT NULL DEFAULT 0.0,
+                    rpc_ms REAL NOT NULL DEFAULT 0.0,
+                    vram_gib REAL NOT NULL DEFAULT 0.0,
+                    recorded_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (run_id, step)
+                );
+                INSERT INTO training_runs VALUES (
+                    'legacy_run', 1, 'cli', 'completed', 'micro', 'cpu', 'layer',
+                    NULL, 'data.txt', NULL, './ckpt', NULL, '[]', 10, 1, 1
+                );
+                INSERT INTO training_metrics VALUES (
+                    'legacy_run', 1, 64, 4.0, NULL, 100.0, 10.0, 0.001, 0.5, 0.0, 0.0, 0.0, 1
+                );
+                INSERT INTO training_metrics VALUES (
+                    'legacy_run', 2, 128, 3.5, NULL, 100.0, 10.0, 0.001, 0.5, 0.0, 0.0, 2.5, 2
+                );",
+            )
+            .expect("seed legacy schema");
+        }
+
+        let db = ZirconDb::open(&db_path).expect("reopen with migration");
+        let rows = db
+            .fetch_metrics_since("legacy_run", 0)
+            .expect("fetch migrated metrics");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].vram_gib, None);
+        assert_eq!(rows[1].vram_gib, Some(2.5));
+
+        db.insert_metric(
+            "legacy_run",
+            &MetricPoint {
+                step: 3,
+                tokens_seen: 192,
+                train_loss: 3.1,
+                val_loss: None,
+                tok_per_sec: 110.0,
+                step_ms: 9.0,
+                lr: 0.001,
+                grad_norm: 0.4,
+                boundary_kib: 0.0,
+                rpc_ms: 0.0,
+                vram_gib: None,
+            },
+        )
+        .expect("insert nullable metric after migration");
+
+        let rows_after = db
+            .fetch_metrics_since("legacy_run", 2)
+            .expect("fetch step 3");
+        assert_eq!(rows_after.len(), 1);
+        assert_eq!(rows_after[0].vram_gib, None);
 
         let _ = std::fs::remove_dir_all(&ws);
     }

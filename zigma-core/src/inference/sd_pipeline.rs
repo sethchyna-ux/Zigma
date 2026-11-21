@@ -4,8 +4,12 @@ use candle_transformers::models::stable_diffusion::{
     clip::ClipTextTransformer,
     ddim::DDIMSchedulerConfig,
     euler_ancestral_discrete::EulerAncestralDiscreteSchedulerConfig,
-    schedulers::{Scheduler, SchedulerConfig},
+    schedulers::{BetaSchedule, Scheduler, SchedulerConfig, TimestepSpacing},
     unet_2d::UNet2DConditionModel,
+    uni_pc::{
+        ExponentialSigmaSchedule, KarrasSigmaSchedule, SigmaSchedule, TimestepSchedule,
+        UniPCSchedulerConfig,
+    },
     vae::AutoEncoderKL,
     StableDiffusionConfig,
 };
@@ -26,6 +30,7 @@ pub struct SdGenerationParams {
     pub steps: usize,
     pub cfg_scale: f64,
     pub sampler: String,
+    pub scheduler: String,
     pub seed: u64,
     pub cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub worker_endpoint: Option<String>,
@@ -37,10 +42,168 @@ pub struct SdImageBuffer {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SdStageTimings {
+    pub checkpoint_load_ms: f64,
+    pub clip_pos_ms: f64,
+    pub clip_neg_ms: f64,
+    pub unet_load_ms: f64,
+    pub lora_apply_ms: Option<f64>,
+    pub latent_init_ms: f64,
+    pub denoise_ms: f64,
+    pub vae_decode_ms: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SdPipelineStage {
+    CheckpointLoad,
+    ClipPositive,
+    ClipNegative,
+    UnetLoad,
+    LoraApply,
+    LatentInit,
+    Denoise,
+    VaeDecode,
+}
+
+pub enum SdPipelineEvent {
+    StageStarted {
+        stage: SdPipelineStage,
+        status: String,
+    },
+    StageCompleted {
+        stage: SdPipelineStage,
+        elapsed_ms: f64,
+    },
+    DenoiseStep {
+        step: usize,
+        total_steps: usize,
+        step_ms: f64,
+        preview: Option<SdImageBuffer>,
+    },
+    RemoteFallback {
+        reason: String,
+        device_label: String,
+    },
+}
+
 pub struct SdGenerationOutput {
     pub image: SdImageBuffer,
     pub device_label: String,
     pub architecture: String,
+    pub stage_timings: SdStageTimings,
+    pub fallback_events: Vec<String>,
+}
+
+pub fn build_sd_scheduler(
+    sampler: &str,
+    scheduler: &str,
+    steps: usize,
+) -> Result<Box<dyn Scheduler>, String> {
+    if steps == 0 {
+        return Err("Diffusion steps must be at least 1".into());
+    }
+    let sampler_norm = sampler.trim().to_ascii_lowercase();
+    let sched_norm = scheduler.trim().to_ascii_lowercase();
+
+    let parse_beta_and_spacing = |s: &str| -> Option<(BetaSchedule, TimestepSpacing)> {
+        match s {
+            "normal" | "leading" => Some((BetaSchedule::ScaledLinear, TimestepSpacing::Leading)),
+            "linspace" => Some((BetaSchedule::ScaledLinear, TimestepSpacing::Linspace)),
+            "trailing" => Some((BetaSchedule::ScaledLinear, TimestepSpacing::Trailing)),
+            "cosine" => Some((BetaSchedule::SquaredcosCapV2, TimestepSpacing::Leading)),
+            "linear" => Some((BetaSchedule::Linear, TimestepSpacing::Leading)),
+            _ => None,
+        }
+    };
+
+    match sampler_norm.as_str() {
+        "euler_ancestral" => {
+            let (beta_schedule, timestep_spacing) =
+                parse_beta_and_spacing(&sched_norm).ok_or_else(|| {
+                    format!(
+                        "Unsupported scheduler '{scheduler}' for sampler 'euler_ancestral'; supported: normal, trailing, linspace, cosine, linear (use sampler 'unipc' for karras/exponential)"
+                    )
+                })?;
+            EulerAncestralDiscreteSchedulerConfig {
+                beta_schedule,
+                timestep_spacing,
+                ..Default::default()
+            }
+            .build(steps)
+            .map_err(|e| format!("Scheduler error: {e}"))
+        }
+        "ddim" => {
+            let (beta_schedule, timestep_spacing) =
+                parse_beta_and_spacing(&sched_norm).ok_or_else(|| {
+                    format!(
+                        "Unsupported scheduler '{scheduler}' for sampler 'ddim'; supported: normal, trailing, linspace, cosine, linear (use sampler 'unipc' for karras/exponential)"
+                    )
+                })?;
+            DDIMSchedulerConfig {
+                beta_schedule,
+                timestep_spacing,
+                ..Default::default()
+            }
+            .build(steps)
+            .map_err(|e| format!("Scheduler error: {e}"))
+        }
+        "unipc" => {
+            let (sigma_schedule, timestep_schedule) = match sched_norm.as_str() {
+                "karras" => (
+                    SigmaSchedule::Karras(KarrasSigmaSchedule::default()),
+                    TimestepSchedule::FromSigmas,
+                ),
+                "exponential" => (
+                    SigmaSchedule::Exponential(ExponentialSigmaSchedule::default()),
+                    TimestepSchedule::FromSigmas,
+                ),
+                "normal" | "linspace" => (
+                    SigmaSchedule::Karras(KarrasSigmaSchedule::default()),
+                    TimestepSchedule::Linspace,
+                ),
+                _ => {
+                    return Err(format!(
+                        "Unsupported scheduler '{scheduler}' for sampler 'unipc'; supported: karras, exponential, normal, linspace"
+                    ));
+                }
+            };
+            UniPCSchedulerConfig {
+                sigma_schedule,
+                timestep_schedule,
+                ..Default::default()
+            }
+            .build(steps)
+            .map_err(|e| format!("Scheduler error: {e}"))
+        }
+        _ => Err(format!(
+            "Unsupported sampler '{sampler}'; supported: euler_ancestral, ddim, unipc"
+        )),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CfgSplitOutcome<R, L> {
+    BothOk(R, L),
+    RemoteFailedLocalOk { remote_err: String, local: L },
+}
+
+fn resolve_cfg_split_outcome<R, L, RE, LE>(
+    remote: Result<R, RE>,
+    local: Result<L, LE>,
+) -> Result<CfgSplitOutcome<R, L>, String>
+where
+    RE: std::fmt::Display,
+    LE: std::fmt::Display,
+{
+    let local_val = local.map_err(|err| format!("Local UNet forward error: {err}"))?;
+    match remote {
+        Ok(remote_val) => Ok(CfgSplitOutcome::BothOk(remote_val, local_val)),
+        Err(remote_err) => Ok(CfgSplitOutcome::RemoteFailedLocalOk {
+            remote_err: remote_err.to_string(),
+            local: local_val,
+        }),
+    }
 }
 
 fn select_candle_device() -> (Device, DType, &'static str) {
@@ -825,13 +988,47 @@ pub fn run_safetensors_sd_pipeline<F>(
 where
     F: FnMut(usize, usize, f64, Option<SdImageBuffer>),
 {
+    run_safetensors_sd_pipeline_with_events(params, |event| {
+        if let SdPipelineEvent::DenoiseStep {
+            step,
+            total_steps,
+            step_ms,
+            preview,
+        } = event
+        {
+            on_step(step, total_steps, step_ms, preview);
+        }
+    })
+}
+
+pub fn run_safetensors_sd_pipeline_with_events<F>(
+    params: &SdGenerationParams,
+    mut on_event: F,
+) -> Result<SdGenerationOutput, String>
+where
+    F: FnMut(SdPipelineEvent),
+{
     if !params.model_path.is_file() {
         return Err(format!(
             "Model file not found: {}",
             params.model_path.display()
         ));
     }
+    if let Some(ref lora) = params.lora_path {
+        if !lora.is_file() {
+            return Err(format!("LoRA file not found: {}", lora.display()));
+        }
+    }
+    let mut scheduler = build_sd_scheduler(&params.sampler, &params.scheduler, params.steps)?;
     let (device, dtype, device_label) = select_candle_device();
+    let mut stage_timings = SdStageTimings::default();
+    let mut fallback_events = Vec::new();
+
+    on_event(SdPipelineEvent::StageStarted {
+        stage: SdPipelineStage::CheckpointLoad,
+        status: format!("Loading checkpoint {}...", params.model_path.display()),
+    });
+    let t_ckpt = std::time::Instant::now();
 
     // Memory-map .safetensors and auto-detect SDXL vs SD 1.5
     let mmap = unsafe { candle::safetensors::MmapedSafetensors::new(&params.model_path) }.map_err(
@@ -897,36 +1094,74 @@ where
     } else {
         StableDiffusionConfig::v1_5(None, Some(height), Some(width))
     };
+    stage_timings.checkpoint_load_ms = t_ckpt.elapsed().as_secs_f64() * 1000.0;
+    on_event(SdPipelineEvent::StageCompleted {
+        stage: SdPipelineStage::CheckpointLoad,
+        elapsed_ms: stage_timings.checkpoint_load_ms,
+    });
 
     // 1. CLIP Text Encode (and drop CLIP weights immediately to save RAM/VRAM)
     let tokenizer = load_clip_tokenizer()?;
     let vs_clip = VarBuilder::from_tensors(clip_map, dtype, &device);
     let clip_model = ClipTextTransformer::new(vs_clip, &sd_cfg.clip)
         .map_err(|e| format!("Failed to build CLIP transformer: {e}"))?;
+
+    on_event(SdPipelineEvent::StageStarted {
+        stage: SdPipelineStage::ClipPositive,
+        status: "Encoding positive conditioning (CLIP)...".into(),
+    });
+    let t_pos = std::time::Instant::now();
     let mut pos_emb = encode_clip_prompt(&tokenizer, &clip_model, &params.prompt, &device)?;
+    stage_timings.clip_pos_ms = t_pos.elapsed().as_secs_f64() * 1000.0;
+
+    on_event(SdPipelineEvent::StageStarted {
+        stage: SdPipelineStage::ClipNegative,
+        status: "Encoding negative conditioning (CLIP)...".into(),
+    });
+    let t_neg = std::time::Instant::now();
     let mut neg_emb =
         encode_clip_prompt(&tokenizer, &clip_model, &params.negative_prompt, &device)?;
     drop(clip_model);
+    stage_timings.clip_neg_ms = t_neg.elapsed().as_secs_f64() * 1000.0;
 
     if is_sdxl {
         if let Some(ref clip2_cfg) = sd_cfg.clip2 {
             let vs_clip2 = VarBuilder::from_tensors(clip2_map, dtype, &device);
             let clip2_model = ClipTextTransformer::new(vs_clip2, clip2_cfg)
                 .map_err(|e| format!("Failed to build SDXL OpenCLIP-2: {e}"))?;
+            let t_pos2 = std::time::Instant::now();
             let pos2 = encode_clip_prompt(&tokenizer, &clip2_model, &params.prompt, &device)?;
+            pos_emb = Tensor::cat(&[&pos_emb, &pos2], candle::D::Minus1)
+                .map_err(|e| format!("SDXL CLIP concat error: {e}"))?;
+            stage_timings.clip_pos_ms += t_pos2.elapsed().as_secs_f64() * 1000.0;
+
+            let t_neg2 = std::time::Instant::now();
             let neg2 =
                 encode_clip_prompt(&tokenizer, &clip2_model, &params.negative_prompt, &device)?;
             drop(clip2_model);
-            pos_emb = Tensor::cat(&[&pos_emb, &pos2], candle::D::Minus1)
-                .map_err(|e| format!("SDXL CLIP concat error: {e}"))?;
             neg_emb = Tensor::cat(&[&neg_emb, &neg2], candle::D::Minus1)
                 .map_err(|e| format!("SDXL CLIP concat error: {e}"))?;
+            stage_timings.clip_neg_ms += t_neg2.elapsed().as_secs_f64() * 1000.0;
         }
     }
+    on_event(SdPipelineEvent::StageCompleted {
+        stage: SdPipelineStage::ClipPositive,
+        elapsed_ms: stage_timings.clip_pos_ms,
+    });
+    on_event(SdPipelineEvent::StageCompleted {
+        stage: SdPipelineStage::ClipNegative,
+        elapsed_ms: stage_timings.clip_neg_ms,
+    });
+
     let text_embeddings =
         Tensor::cat(&[&neg_emb, &pos_emb], 0).map_err(|e| format!("CLIP concat error: {e}"))?;
 
-    // 2. Stream UNet from mmap & Build
+    // 2. Stream UNet from mmap & Apply optional LoRA
+    on_event(SdPipelineEvent::StageStarted {
+        stage: SdPipelineStage::UnetLoad,
+        status: "Loading UNet2D weights...".into(),
+    });
+    let t_unet = std::time::Instant::now();
     let mut unet_map = HashMap::new();
     for name in &all_names {
         if name.starts_with("model.diffusion_model.") {
@@ -951,19 +1186,32 @@ where
             unet_map.insert(mapped, t);
         }
     }
+    stage_timings.unet_load_ms = t_unet.elapsed().as_secs_f64() * 1000.0;
+
     if let Some(ref lora) = params.lora_path {
-        if lora.is_file() {
-            let mut empty_clip = HashMap::new();
-            let _ = apply_lora_to_maps(
-                lora,
-                params.lora_scale,
-                &mut empty_clip,
-                &mut unet_map,
-                &device,
-                dtype,
-            )?;
-        }
+        on_event(SdPipelineEvent::StageStarted {
+            stage: SdPipelineStage::LoraApply,
+            status: format!("Applying LoRA adapter {}...", lora.display()),
+        });
+        let t_lora = std::time::Instant::now();
+        let mut empty_clip = HashMap::new();
+        let _ = apply_lora_to_maps(
+            lora,
+            params.lora_scale,
+            &mut empty_clip,
+            &mut unet_map,
+            &device,
+            dtype,
+        )?;
+        let lora_ms = t_lora.elapsed().as_secs_f64() * 1000.0;
+        stage_timings.lora_apply_ms = Some(lora_ms);
+        on_event(SdPipelineEvent::StageCompleted {
+            stage: SdPipelineStage::LoraApply,
+            elapsed_ms: lora_ms,
+        });
     }
+
+    let t_unet_build = std::time::Instant::now();
     let vs_unet = VarBuilder::from_tensors(unet_map, dtype, &device);
     let unet_cfg = if is_sdxl {
         sdxl_unet_config(Some(1))
@@ -972,16 +1220,21 @@ where
     };
     let unet = UNet2DConditionModel::new(vs_unet, 4, 4, false, unet_cfg)
         .map_err(|e| format!("Failed to build UNet2D: {e}"))?;
+    stage_timings.unet_load_ms += t_unet_build.elapsed().as_secs_f64() * 1000.0;
+    on_event(SdPipelineEvent::StageCompleted {
+        stage: SdPipelineStage::UnetLoad,
+        elapsed_ms: stage_timings.unet_load_ms,
+    });
 
-    // Optional Remote Worker CFG Split (SD 1.5: Unconditional branch on GTX 1070, Conditional on M4 Metal)
+    // Optional Remote Worker CFG Split (SD 1.5: Unconditional branch on worker, Conditional local)
     let mut final_device_label = device_label.to_string();
-    let rt = if !is_sdxl {
-        params.worker_endpoint.as_ref().and_then(|_| {
+    let rt = if !is_sdxl && params.worker_endpoint.is_some() {
+        Some(
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .ok()
-        })
+                .map_err(|e| format!("Failed to build remote worker tokio runtime: {e}"))?,
+        )
     } else {
         None
     };
@@ -989,8 +1242,20 @@ where
         crate::training::distributed::DistributedCoordinatorClient,
         String,
     )> = None;
-    if let (Some(ep), Some(runtime)) = (&params.worker_endpoint, &rt) {
-        if let Ok(neg_bytes) = tensor_to_f32_le_bytes(&neg_emb) {
+    if let Some(ref ep) = params.worker_endpoint {
+        if is_sdxl {
+            let reason = format!(
+                "Remote CFG split ({ep}) supports SD1.5 only; falling back to local SDXL execution"
+            );
+            tracing::warn!("{reason}");
+            final_device_label = format!("{device_label} (local fallback: SDXL)");
+            fallback_events.push(reason.clone());
+            on_event(SdPipelineEvent::RemoteFallback {
+                reason,
+                device_label: final_device_label.clone(),
+            });
+        } else if let Some(ref runtime) = rt {
+            let neg_bytes = tensor_to_f32_le_bytes(&neg_emb)?;
             let sid = format!("diff_{}", params.seed);
             let model_str = params.model_path.to_string_lossy().to_string();
             let lora_str = params
@@ -1015,26 +1280,48 @@ where
                     .map_err(|e| e.to_string())?;
                 Ok((client, sid, resp))
             });
-            if let Ok((client, sid, resp)) = res {
-                if resp.ready {
+            match res {
+                Ok((client, sid, resp)) if resp.ready => {
                     final_device_label = format!("{device_label} + {}", resp.device_label);
                     remote_session = Some((client, sid));
+                }
+                Ok((_, _, resp)) => {
+                    let reason = format!(
+                        "Remote diffusion worker {} not ready ({}); falling back to local execution",
+                        ep, resp.device_label
+                    );
+                    tracing::warn!("{reason}");
+                    final_device_label = format!("{device_label} (local fallback: worker unready)");
+                    fallback_events.push(reason.clone());
+                    on_event(SdPipelineEvent::RemoteFallback {
+                        reason,
+                        device_label: final_device_label.clone(),
+                    });
+                }
+                Err(err) => {
+                    let reason = format!(
+                        "Remote diffusion worker {ep} connect/init failed ({err}); falling back to local execution"
+                    );
+                    tracing::warn!("{reason}");
+                    final_device_label = format!("{device_label} (local fallback: init failed)");
+                    fallback_events.push(reason.clone());
+                    on_event(SdPipelineEvent::RemoteFallback {
+                        reason,
+                        device_label: final_device_label.clone(),
+                    });
                 }
             }
         }
     }
 
-    let mut scheduler: Box<dyn Scheduler> = match params.sampler.as_str() {
-        "euler_ancestral" => EulerAncestralDiscreteSchedulerConfig::default()
-            .build(params.steps)
-            .map_err(|e| format!("Scheduler error: {e}"))?,
-        _ => DDIMSchedulerConfig::default()
-            .build(params.steps)
-            .map_err(|e| format!("Scheduler error: {e}"))?,
-    };
     let timesteps = scheduler.timesteps().to_vec();
 
     // 3. Seeded Initial Latents (Box-Muller Gaussian noise)
+    on_event(SdPipelineEvent::StageStarted {
+        stage: SdPipelineStage::LatentInit,
+        status: format!("Initializing {}x{} seeded latent...", width, height),
+    });
+    let t_latent = std::time::Instant::now();
     let lh = height / 8;
     let lw = width / 8;
     let n_elems = 4 * lh * lw;
@@ -1054,9 +1341,22 @@ where
         .and_then(|t| t * scheduler.init_noise_sigma())
         .and_then(|t| t.to_dtype(dtype))
         .map_err(|e| format!("Latent init error: {e}"))?;
+    stage_timings.latent_init_ms = t_latent.elapsed().as_secs_f64() * 1000.0;
+    on_event(SdPipelineEvent::StageCompleted {
+        stage: SdPipelineStage::LatentInit,
+        elapsed_ms: stage_timings.latent_init_ms,
+    });
 
     // 4. Denoising Loop
     let total_steps = timesteps.len().max(1);
+    on_event(SdPipelineEvent::StageStarted {
+        stage: SdPipelineStage::Denoise,
+        status: format!(
+            "Denoising {} steps ({} / {}) on {}...",
+            total_steps, params.sampler, params.scheduler, final_device_label
+        ),
+    });
+    let t_denoise = std::time::Instant::now();
     for (idx, &t) in timesteps.iter().enumerate() {
         if params
             .cancel_flag
@@ -1066,65 +1366,75 @@ where
             return Err("Generation cancelled by user.".into());
         }
         let step_t0 = std::time::Instant::now();
-        let (noise_uncond, noise_text) =
-            if let (Some((ref mut client, ref sid)), Some(runtime)) = (&mut remote_session, &rt) {
-                let scaled_single = scheduler
-                    .scale_model_input(latents.clone(), t)
-                    .map_err(|e| e.to_string())?;
-                let lat_bytes = tensor_to_f32_le_bytes(&scaled_single)?;
+        let (noise_uncond, noise_text) = if let (Some((ref mut client, ref sid)), Some(runtime)) =
+            (&mut remote_session, &rt)
+        {
+            let scaled_single = scheduler
+                .scale_model_input(latents.clone(), t)
+                .map_err(|e| e.to_string())?;
+            let lat_bytes = tensor_to_f32_le_bytes(&scaled_single)?;
 
-                let (remote_res, local_res) = std::thread::scope(|s| {
-                    let r_handle = s.spawn(|| {
+            let (remote_res, local_res) = std::thread::scope(|s| {
+                let r_handle =
+                    s.spawn(|| {
                         runtime.block_on(client.step_diffusion_unet(
                             sid, t as f64, 1, 4, lh as u32, lw as u32, lat_bytes,
                         ))
                     });
-                    let l_res = unet.forward(&scaled_single, t as f64, &pos_emb);
-                    let r_res = r_handle.join().unwrap_or_else(|_| {
-                        Err(crate::training::distributed::DistributedError::Worker(
-                            "remote thread panicked".into(),
-                        ))
-                    });
-                    (r_res, l_res)
+                let l_res = unet.forward(&scaled_single, t as f64, &pos_emb);
+                let r_res = r_handle.join().unwrap_or_else(|_| {
+                    Err(crate::training::distributed::DistributedError::Worker(
+                        "remote thread panicked".into(),
+                    ))
                 });
+                (r_res, l_res)
+            });
 
-                match (remote_res, local_res) {
-                    (Ok(resp), Ok(text_pred)) => {
-                        let uncond_pred = f32_le_bytes_to_tensor(
-                            &resp.noise_pred_f32,
-                            &[1, 4, lh, lw],
-                            &device,
-                            dtype,
-                        )?;
-                        (uncond_pred, text_pred)
-                    }
-                    _ => {
-                        // Fallback to local batched CFG if worker dropped mid-run
-                        remote_session = None;
-                        let latent_model_input =
-                            Tensor::cat(&[&latents, &latents], 0).map_err(|e| e.to_string())?;
-                        let latent_model_input = scheduler
-                            .scale_model_input(latent_model_input, t)
-                            .map_err(|e| e.to_string())?;
-                        let noise_pred = unet
-                            .forward(&latent_model_input, t as f64, &text_embeddings)
-                            .map_err(|e| format!("UNet forward error at step {idx}: {e}"))?;
-                        let chunks = noise_pred.chunk(2, 0).map_err(|e| e.to_string())?;
-                        (chunks[0].clone(), chunks[1].clone())
-                    }
+            match resolve_cfg_split_outcome(remote_res, local_res)? {
+                CfgSplitOutcome::BothOk(resp, text_pred) => {
+                    let uncond_pred = f32_le_bytes_to_tensor(
+                        &resp.noise_pred_f32,
+                        &[1, 4, lh, lw],
+                        &device,
+                        dtype,
+                    )?;
+                    (uncond_pred, text_pred)
                 }
-            } else {
-                let latent_model_input =
-                    Tensor::cat(&[&latents, &latents], 0).map_err(|e| e.to_string())?;
-                let latent_model_input = scheduler
-                    .scale_model_input(latent_model_input, t)
-                    .map_err(|e| e.to_string())?;
-                let noise_pred = unet
-                    .forward(&latent_model_input, t as f64, &text_embeddings)
-                    .map_err(|e| format!("UNet forward error at step {idx}: {e}"))?;
-                let chunks = noise_pred.chunk(2, 0).map_err(|e| e.to_string())?;
-                (chunks[0].clone(), chunks[1].clone())
-            };
+                CfgSplitOutcome::RemoteFailedLocalOk {
+                    remote_err,
+                    local: text_pred,
+                } => {
+                    remote_session = None;
+                    let reason = format!(
+                            "Remote diffusion worker failed at step {}: {remote_err}; computing remaining CFG branches locally",
+                            idx + 1
+                        );
+                    tracing::warn!("{reason}");
+                    final_device_label =
+                        format!("{device_label} (local fallback after step {})", idx + 1);
+                    fallback_events.push(reason.clone());
+                    on_event(SdPipelineEvent::RemoteFallback {
+                        reason,
+                        device_label: final_device_label.clone(),
+                    });
+                    let uncond_pred = unet
+                        .forward(&scaled_single, t as f64, &neg_emb)
+                        .map_err(|e| format!("Local UNet fallback error at step {idx}: {e}"))?;
+                    (uncond_pred, text_pred)
+                }
+            }
+        } else {
+            let latent_model_input =
+                Tensor::cat(&[&latents, &latents], 0).map_err(|e| e.to_string())?;
+            let latent_model_input = scheduler
+                .scale_model_input(latent_model_input, t)
+                .map_err(|e| e.to_string())?;
+            let noise_pred = unet
+                .forward(&latent_model_input, t as f64, &text_embeddings)
+                .map_err(|e| format!("UNet forward error at step {idx}: {e}"))?;
+            let chunks = noise_pred.chunk(2, 0).map_err(|e| e.to_string())?;
+            (chunks[0].clone(), chunks[1].clone())
+        };
 
         let diff = (&noise_text - &noise_uncond).map_err(|e| e.to_string())?;
         let guided = (&noise_uncond + (diff * params.cfg_scale).map_err(|e| e.to_string())?)
@@ -1140,14 +1450,29 @@ where
         } else {
             None
         };
-        on_step(idx + 1, total_steps, step_ms, preview);
+        on_event(SdPipelineEvent::DenoiseStep {
+            step: idx + 1,
+            total_steps,
+            step_ms,
+            preview,
+        });
     }
+    stage_timings.denoise_ms = t_denoise.elapsed().as_secs_f64() * 1000.0;
+    on_event(SdPipelineEvent::StageCompleted {
+        stage: SdPipelineStage::Denoise,
+        elapsed_ms: stage_timings.denoise_ms,
+    });
     drop(unet);
     if let (Some((mut client, sid)), Some(runtime)) = (remote_session, &rt) {
         let _ = runtime.block_on(client.terminate_diffusion_worker(&sid));
     }
 
     // 5. Stream VAE from mmap & Decode (drop UNet already done above)
+    on_event(SdPipelineEvent::StageStarted {
+        stage: SdPipelineStage::VaeDecode,
+        status: format!("Decoding latent via VAE on {final_device_label}..."),
+    });
+    let t_vae = std::time::Instant::now();
     let mut vae_map = HashMap::new();
     for name in &all_names {
         if name.starts_with("first_stage_model.") {
@@ -1177,6 +1502,11 @@ where
         .decode(&scaled_latents)
         .map_err(|e| format!("VAE decode error: {e}"))?;
     let image = tensor_to_rgba(&decoded)?;
+    stage_timings.vae_decode_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
+    on_event(SdPipelineEvent::StageCompleted {
+        stage: SdPipelineStage::VaeDecode,
+        elapsed_ms: stage_timings.vae_decode_ms,
+    });
 
     Ok(SdGenerationOutput {
         image,
@@ -1186,12 +1516,60 @@ where
         } else {
             "SD1.5 (Candle)".into()
         },
+        stage_timings,
+        fallback_events,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduler_factory_propagates_distinct_schedules_and_rejects_unsupported() {
+        let euler_normal = build_sd_scheduler("euler_ancestral", "normal", 10).unwrap();
+        let euler_trailing = build_sd_scheduler("euler_ancestral", "trailing", 10).unwrap();
+        let euler_linspace = build_sd_scheduler("euler_ancestral", "linspace", 10).unwrap();
+        assert_ne!(euler_normal.timesteps(), euler_trailing.timesteps());
+        assert_ne!(euler_normal.timesteps(), euler_linspace.timesteps());
+
+        let ddim_normal = build_sd_scheduler("ddim", "normal", 10).unwrap();
+        let ddim_linspace = build_sd_scheduler("ddim", "linspace", 10).unwrap();
+        assert_ne!(ddim_normal.timesteps(), ddim_linspace.timesteps());
+
+        let unipc_karras = build_sd_scheduler("unipc", "karras", 10).unwrap();
+        let unipc_exp = build_sd_scheduler("unipc", "exponential", 10).unwrap();
+        let unipc_normal = build_sd_scheduler("unipc", "normal", 10).unwrap();
+        assert_ne!(unipc_karras.timesteps(), unipc_exp.timesteps());
+        assert_ne!(unipc_karras.timesteps(), unipc_normal.timesteps());
+
+        assert!(build_sd_scheduler("dpmpp_2m_sde", "karras", 10).is_err());
+        assert!(build_sd_scheduler("flow_match_euler", "normal", 10).is_err());
+        assert!(build_sd_scheduler("euler_ancestral", "karras", 10).is_err());
+        assert!(build_sd_scheduler("ddim", "normal", 0).is_err());
+    }
+
+    #[test]
+    fn cfg_split_outcome_propagates_local_errors_and_surfaces_remote_fallback() {
+        assert_eq!(
+            resolve_cfg_split_outcome::<i32, i32, &str, &str>(Ok(1), Ok(2)).unwrap(),
+            CfgSplitOutcome::BothOk(1, 2)
+        );
+        assert_eq!(
+            resolve_cfg_split_outcome::<i32, i32, &str, &str>(Err("rpc lost"), Ok(2)).unwrap(),
+            CfgSplitOutcome::RemoteFailedLocalOk {
+                remote_err: "rpc lost".into(),
+                local: 2,
+            }
+        );
+        let err_local =
+            resolve_cfg_split_outcome::<i32, i32, &str, &str>(Ok(1), Err("metal oom")).unwrap_err();
+        assert!(err_local.contains("metal oom"));
+        let err_both =
+            resolve_cfg_split_outcome::<i32, i32, &str, &str>(Err("rpc lost"), Err("local fail"))
+                .unwrap_err();
+        assert!(err_both.contains("local fail"));
+    }
 
     #[test]
     fn smoke_test_cyberrealistic_fp16_two_steps() {
@@ -1212,6 +1590,7 @@ mod tests {
             steps: 2,
             cfg_scale: 7.0,
             sampler: "euler_ancestral".into(),
+            scheduler: "normal".into(),
             seed: 42,
             cancel_flag: None,
             worker_endpoint: None,

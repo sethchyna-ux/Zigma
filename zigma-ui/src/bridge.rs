@@ -19,11 +19,12 @@ use zigma_core::compute::{
 use zigma_core::db::{CheckpointRow, MetricPoint, SecurityAuditRow, ZirconDb};
 use zigma_core::security::privacy::{MaskingStrategy, PrivacyFilter};
 use zigma_core::security::tenant::TenantId;
-use zigma_core::security::SecretGuardrail;
+use zigma_core::security::{AuditSigner, SecretGuardrail};
 use zigma_core::training::{
     discover_runs, is_pid_alive, resolve_converter_tokenizer, resolve_inference_tokenizer,
-    CheckpointManager, CorpusBpeTokenizer, DistributedCoordinatorClient, InferenceTokenizerSpec,
-    ModelKvCache, TelemetryRecord, Tokenizer, TransformerConfig, TransformerLm,
+    BinaryDatasetMeta, CheckpointManager, CorpusBpeTokenizer, DistributedCoordinatorClient,
+    InferenceTokenizerSpec, ModelKvCache, TelemetryRecord, Tokenizer, TransformerConfig,
+    TransformerLm,
 };
 
 #[derive(Debug, Clone)]
@@ -58,6 +59,7 @@ pub struct TrainingLaunch {
     pub loss_spike_multiplier: f64,
     pub resume: Option<PathBuf>,
     pub warm_start: Option<PathBuf>,
+    pub expected_data_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,8 +97,11 @@ pub struct PlanLaunch {
     pub model: String,
     pub split_mode: SplitMode,
     pub layers: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
     pub hidden: usize,
     pub ff: usize,
+    pub vocab_size: usize,
     pub batch: usize,
     pub seq: usize,
     pub coordinator_vram_mib: u64,
@@ -151,8 +156,17 @@ pub enum BridgeCommand {
     RedactPii {
         text: String,
         tenant: String,
-        epsilon: f64,
     },
+    ApplyLaplaceDp {
+        tenant: String,
+        vector: Vec<f32>,
+        epsilon: f64,
+        sensitivity: f64,
+    },
+    ResetDpBudget {
+        tenant: String,
+    },
+    VerifySecurityAuditLedger,
     VerifyAuditSignature {
         payload: String,
         key: String,
@@ -218,7 +232,6 @@ pub struct ImageWorkflowLaunch {
     pub prompt: String,
     pub negative_prompt: String,
     pub model_path: String,
-    pub motion_module_path: Option<String>,
     pub i2v_source_image_path: Option<PathBuf>,
     pub lora_path: Option<String>,
     pub lora_scale: f32,
@@ -240,6 +253,7 @@ pub struct ImageWorkflowLaunch {
     pub worker_endpoint: Option<String>,
     pub workflow_json: String,
     pub batch_count: usize,
+    pub compiled: crate::image_graph::CompiledImageGraph,
 }
 
 #[derive(Debug, Clone)]
@@ -659,14 +673,21 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
             }
         },
         BridgeCommand::StartTraining {
-            launch,
+            mut launch,
             preflight_gate,
         } => {
             if preflight_gate {
-                if let Err(reason) = run_preflight_security_gate(&launch, &tx) {
-                    let _ = tx.send(UiEvent::Error(reason.clone()));
-                    let _ = tx.send(UiEvent::TrainingFinished(reason));
-                    return;
+                match run_preflight_security_gate(&launch, &tx) {
+                    Ok(verified_hash) => {
+                        if launch.expected_data_sha256.is_none() {
+                            launch.expected_data_sha256 = verified_hash;
+                        }
+                    }
+                    Err(reason) => {
+                        let _ = tx.send(UiEvent::Error(reason.clone()));
+                        let _ = tx.send(UiEvent::TrainingFinished(reason));
+                        return;
+                    }
                 }
             }
             run_cli(*launch, tx, ctx.child_slot);
@@ -681,18 +702,35 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         BridgeCommand::Generate(launch) => run_generation(launch, tx),
         BridgeCommand::RunArenaComparison(launch) => run_arena_comparison(launch, tx),
         BridgeCommand::Plan(plan_req) => run_planner(*plan_req, tx),
-        BridgeCommand::ScanSecrets(path) => match std::fs::read_to_string(&path) {
-            Ok(text) => scan_secret_text(text, tx),
-            Err(error) => {
-                let _ = tx.send(UiEvent::Error(format!("security scan: {error}")));
+        BridgeCommand::ScanSecrets(path) => {
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("bin"))
+            {
+                let _ = tx.send(UiEvent::Security(format!(
+                    "{} is a u16 token binary (.bin); SecretGuardrail regex scanning applies to source .txt/.jsonl corpora before tokenization.",
+                    path.display()
+                )));
+            } else {
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => scan_secret_text(text, tx),
+                    Err(error) => {
+                        let _ = tx.send(UiEvent::Error(format!("security scan: {error}")));
+                    }
+                }
             }
-        },
+        }
         BridgeCommand::ScanSecretText(text) => scan_secret_text(text, tx),
-        BridgeCommand::RedactPii {
-            text,
+        BridgeCommand::RedactPii { text, tenant } => redact_pii_text(text, tenant, tx),
+        BridgeCommand::ApplyLaplaceDp {
             tenant,
+            vector,
             epsilon,
-        } => redact_pii_text_with_budget(text, tenant, epsilon, tx),
+            sensitivity,
+        } => apply_laplace_dp(tenant, vector, epsilon, sensitivity, tx),
+        BridgeCommand::ResetDpBudget { tenant } => reset_dp_budget(tenant, tx),
+        BridgeCommand::VerifySecurityAuditLedger => verify_security_audit_ledger(tx),
         BridgeCommand::VerifyAuditSignature {
             payload,
             key,
@@ -1441,23 +1479,133 @@ struct SecurityAuditEvent<'a> {
     target_ref: &'a str,
     verdict: &'a str,
     dp_epsilon: f64,
-    hmac_signature: Option<&'a str>,
     details_json: &'a str,
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn parse_audit_key_text(raw: &str) -> Option<Vec<u8>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() == 64 {
+        if let Ok(decoded) = decode_hex(trimmed) {
+            return Some(decoded);
+        }
+    }
+    Some(trimmed.as_bytes().to_vec())
+}
+
+fn resolve_audit_signing_key(db: &ZirconDb) -> Result<Vec<u8>, String> {
+    if let Ok(env_key) = std::env::var("ZIGMA_AUDIT_HMAC_KEY") {
+        if !env_key.trim().is_empty() {
+            return Ok(env_key.into_bytes());
+        }
+    }
+    let key_path = db
+        .path()
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("audit.key");
+    if key_path.is_file() {
+        let contents = std::fs::read_to_string(&key_path)
+            .map_err(|e| format!("read audit key {}: {e}", key_path.display()))?;
+        if let Some(parsed) = parse_audit_key_text(&contents) {
+            return Ok(parsed);
+        }
+    }
+    if let Some(parent) = key_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create audit key dir {}: {e}", parent.display()))?;
+    }
+    let key_bytes = AuditSigner::generate_key_bytes();
+    let encoded = format!("{}\n", encode_hex(&key_bytes));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&key_path) {
+        Ok(mut file) => {
+            use std::io::Write;
+            file.write_all(encoded.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|e| format!("write audit key {}: {e}", key_path.display()))?;
+            Ok(key_bytes.to_vec())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let contents = std::fs::read_to_string(&key_path)
+                .map_err(|e| format!("read audit key {}: {e}", key_path.display()))?;
+            parse_audit_key_text(&contents)
+                .ok_or_else(|| format!("audit key {} exists but is empty", key_path.display()))
+        }
+        Err(err) => Err(format!("create audit key {}: {err}", key_path.display())),
+    }
 }
 
 fn record_security_audit_and_emit(tx: &mpsc::Sender<UiEvent>, event: SecurityAuditEvent<'_>) {
     if let Ok(db) = ZirconDb::open_default() {
-        let _ = db.record_security_audit(
+        let signing_key = resolve_audit_signing_key(&db).ok();
+        let _ = db.record_security_audit_signed(
             event.tenant,
             event.action_type,
             event.target_ref,
             event.verdict,
             event.dp_epsilon,
-            event.hmac_signature,
+            signing_key.as_deref(),
             event.details_json,
         );
         if let Ok(rows) = db.recent_security_audits(30) {
             let _ = tx.send(UiEvent::SecurityAudits(rows));
+        }
+    }
+}
+
+fn verify_security_audit_ledger(tx: mpsc::Sender<UiEvent>) {
+    let outcome = (|| -> Result<String, String> {
+        let db = ZirconDb::open_default().map_err(|e| format!("open audit db: {e}"))?;
+        let key = resolve_audit_signing_key(&db)?;
+        let report = db
+            .verify_security_audit_chain(Some(&key))
+            .map_err(|e| format!("verify audit chain: {e}"))?;
+        if !report.tampered_row_ids.is_empty() {
+            return Err(format!(
+                "Audit ledger TAMPERING detected on {} row(s): {:?} (verified hash={}/{}, hmac={}, unsigned={}, legacy={})",
+                report.tampered_row_ids.len(),
+                report.tampered_row_ids,
+                report.verified_hash_rows,
+                report.total_rows,
+                report.verified_hmac_rows,
+                report.unsigned_rows,
+                report.legacy_unchained_rows
+            ));
+        }
+        Ok(format!(
+            "Audit ledger verification PASSED: total_rows={} verified_hash={} verified_hmac={} unsigned={} legacy_unchained={}",
+            report.total_rows,
+            report.verified_hash_rows,
+            report.verified_hmac_rows,
+            report.unsigned_rows,
+            report.legacy_unchained_rows
+        ))
+    })();
+    match outcome {
+        Ok(summary) => {
+            let _ = tx.send(UiEvent::Security(summary));
+        }
+        Err(err) => {
+            let _ = tx.send(UiEvent::Error(err));
         }
     }
 }
@@ -1546,18 +1694,133 @@ fn signal_external_pause(pid: u32) -> Result<(), String> {
     }
 }
 
+fn normalize_sha256_digest(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let hex_part = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
+    if hex_part.len() != 64 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "Invalid expected SHA-256 '{trimmed}': expected 64 hex digits (optional 'sha256:' prefix)"
+        ));
+    }
+    Ok(format!("sha256:{}", hex_part.to_ascii_lowercase()))
+}
+
 fn run_preflight_security_gate(
     launch: &TrainingLaunch,
     tx: &mpsc::Sender<UiEvent>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let Some(data_path) = launch.data.as_ref() else {
         let _ = tx.send(UiEvent::Security(
             "Pre-flight gate passed: synthetic token stream selected (no dataset file).".into(),
         ));
-        return Ok(());
+        return Ok(None);
     };
     let hash = fingerprint(data_path).map_err(|err| format!("pre-flight fingerprint: {err}"))?;
     let _ = tx.send(UiEvent::Fingerprint(hash.clone()));
+
+    if let Some(ref raw_expected) = launch.expected_data_sha256 {
+        let expected_norm = normalize_sha256_digest(raw_expected)?;
+        if hash != expected_norm {
+            record_security_audit_and_emit(
+                tx,
+                SecurityAuditEvent {
+                    tenant: "zircon-ui",
+                    action_type: "preflight_gate",
+                    target_ref: &data_path.display().to_string(),
+                    verdict: "VIOLATION",
+                    dp_epsilon: 0.0,
+                    details_json: &serde_json::json!({
+                        "expected_sha256": expected_norm,
+                        "actual_sha256": hash,
+                    })
+                    .to_string(),
+                },
+            );
+            return Err(format!(
+                "Pre-flight gate blocked launch: SHA-256 mismatch for {} (expected {}, got {})",
+                data_path.display(),
+                expected_norm,
+                hash
+            ));
+        }
+    }
+
+    let is_bin = data_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bin"));
+    if is_bin {
+        let meta = std::fs::metadata(data_path)
+            .map_err(|err| format!("pre-flight dataset stat: {err}"))?;
+        let bytes_len = meta.len();
+        if !bytes_len.is_multiple_of(2) {
+            return Err(format!(
+                "Pre-flight gate blocked launch: binary dataset {} has odd byte count ({bytes_len})",
+                data_path.display()
+            ));
+        }
+        let sidecar = BinaryDatasetMeta::load_for(data_path)
+            .map_err(|err| format!("pre-flight binary metadata check: {err}"))?;
+        if let Some(ref meta_info) = sidecar {
+            if meta_info.bin_sha256 != hash {
+                record_security_audit_and_emit(
+                    tx,
+                    SecurityAuditEvent {
+                        tenant: "zircon-ui",
+                        action_type: "preflight_gate",
+                        target_ref: &data_path.display().to_string(),
+                        verdict: "VIOLATION",
+                        dp_epsilon: 0.0,
+                        details_json: &serde_json::json!({
+                            "sidecar_sha256": meta_info.bin_sha256,
+                            "actual_sha256": hash,
+                        })
+                        .to_string(),
+                    },
+                );
+                return Err(format!(
+                    "Pre-flight gate blocked launch: {} does not match sidecar .bin.meta.json SHA-256",
+                    data_path.display()
+                ));
+            }
+        }
+        let sidecar_note = sidecar
+            .as_ref()
+            .map(|m| {
+                format!(
+                    "Sidecar tokenizer: {} (vocab={}). ",
+                    m.tokenizer_id, m.vocab_size
+                )
+            })
+            .unwrap_or_default();
+        let report = format!(
+            "Pre-flight security gate PASSED (binary SHA-256 verified) for {}\nFingerprint: {hash}\n{sidecar_note}u16 token binary ({} tokens); scan source text/JSONL before tokenization for secret regex checks.",
+            data_path.display(),
+            bytes_len / 2
+        );
+        record_security_audit_and_emit(
+            tx,
+            SecurityAuditEvent {
+                tenant: "zircon-ui",
+                action_type: "preflight_gate",
+                target_ref: &data_path.display().to_string(),
+                verdict: "PASS",
+                dp_epsilon: 0.0,
+                details_json: &serde_json::json!({
+                    "fingerprint": hash,
+                    "bytes": bytes_len,
+                    "format": "bin_u16",
+                    "sidecar_verified": sidecar.is_some(),
+                })
+                .to_string(),
+            },
+        );
+        let _ = tx.send(UiEvent::Security(report));
+        return Ok(Some(hash));
+    }
 
     let mut file =
         std::fs::File::open(data_path).map_err(|err| format!("pre-flight dataset open: {err}"))?;
@@ -1610,7 +1873,6 @@ fn run_preflight_security_gate(
                 target_ref: &data_path.display().to_string(),
                 verdict: "PASS",
                 dp_epsilon: 0.0,
-                hmac_signature: None,
                 details_json: &serde_json::json!({
                     "fingerprint": hash,
                     "bytes": bytes_scanned,
@@ -1620,7 +1882,7 @@ fn run_preflight_security_gate(
             },
         );
         let _ = tx.send(UiEvent::Security(report));
-        Ok(())
+        Ok(Some(hash))
     } else {
         let summary = findings
             .iter()
@@ -1646,7 +1908,6 @@ fn run_preflight_security_gate(
                 target_ref: &data_path.display().to_string(),
                 verdict: "VIOLATION",
                 dp_epsilon: 0.0,
-                hmac_signature: None,
                 details_json: &serde_json::json!({
                     "fingerprint": hash,
                     "findings": findings.len()
@@ -1675,6 +1936,18 @@ fn run_planner(req: PlanLaunch, tx: mpsc::Sender<UiEvent>) {
         let _ = tx.send(UiEvent::Error("worker adapter identity is required".into()));
         return;
     }
+    if req.heads == 0
+        || req.kv_heads == 0
+        || req.kv_heads > req.heads
+        || !req.hidden.is_multiple_of(req.heads)
+        || req.vocab_size == 0
+    {
+        let _ = tx.send(UiEvent::Error(format!(
+            "invalid planner geometry: heads={} kv_heads={} hidden={} vocab_size={}",
+            req.heads, req.kv_heads, req.hidden, req.vocab_size
+        )));
+        return;
+    }
     let mib = 1024 * 1024;
     let devices = vec![
         GpuDevice::new(
@@ -1690,16 +1963,23 @@ fn run_planner(req: PlanLaunch, tx: mpsc::Sender<UiEvent>) {
             req.worker_free_mib.saturating_mul(mib),
         ),
     ];
+    // Token embeddings + LM head + final RMSNorm (in FP32 = 4 bytes/param).
+    let non_layer_weights_bytes = ((2u64
+        .saturating_mul(req.vocab_size as u64)
+        .saturating_mul(req.hidden as u64))
+    .saturating_add(req.hidden as u64))
+    .saturating_mul(4);
     let spec = ModelSpec::new_transformer(
         req.model,
         req.layers,
         req.hidden,
         req.ff,
-        12,
-        12,
+        req.heads,
+        req.kv_heads,
         4.0,
-        256 * req.hidden as u64,
-    );
+        non_layer_weights_bytes,
+    )
+    .with_vocab_size(req.vocab_size);
     let mut topology =
         InterconnectTopology::homogeneous_mesh(&[0, 1], InterconnectType::HostBridge);
     let link = InterconnectLink::new(0, 1, InterconnectType::HostBridge)
@@ -1732,7 +2012,12 @@ fn run_planner(req: PlanLaunch, tx: mpsc::Sender<UiEvent>) {
         _ => None,
     };
     let tensor_split_slice = req.tensor_split.as_deref();
-    match MultiGpuPlanner::plan(
+    let stage_split_layer = if req.split_mode == SplitMode::Layer {
+        req.stage_split_layer
+    } else {
+        None
+    };
+    match MultiGpuPlanner::plan_with_layer_split(
         req.split_mode,
         &devices,
         &topology,
@@ -1742,19 +2027,10 @@ fn run_planner(req: PlanLaunch, tx: mpsc::Sender<UiEvent>) {
         tensor_split_slice,
         lora_adapter.as_ref(),
         requested_lora_mode,
+        stage_split_layer,
     ) {
         Ok(plan) => {
             let mut report = plan.to_string();
-            if let Some(split_layer) = req.stage_split_layer {
-                if req.split_mode == SplitMode::Layer {
-                    report.push_str(&format!(
-                        "\nCustom Stage Split Layer Override: L0..L{} (Coordinator) <-> L{}..L{} (Worker)",
-                        split_layer.saturating_sub(1),
-                        split_layer,
-                        req.layers.saturating_sub(1)
-                    ));
-                }
-            }
             if let Some(path) = req.output {
                 match serde_json::to_vec_pretty(&plan)
                     .map_err(|error| error.to_string())
@@ -1854,7 +2130,6 @@ fn run_cubecl_probe(tx: mpsc::Sender<UiEvent>) {
                         "VIOLATION"
                     },
                     dp_epsilon: 0.0,
-                    hmac_signature: None,
                     details_json: &serde_json::json!({ "success": output.status.success() })
                         .to_string(),
                 },
@@ -1924,7 +2199,6 @@ fn run_deterministic_suite(tx: mpsc::Sender<UiEvent>) {
                         "VIOLATION"
                     },
                     dp_epsilon: 0.0,
-                    hmac_signature: None,
                     details_json: &serde_json::json!({ "success": output.status.success() })
                         .to_string(),
                 },
@@ -1996,7 +2270,6 @@ fn scan_secret_text(text: String, tx: mpsc::Sender<UiEvent>) {
             target_ref: &target_hash,
             verdict,
             dp_epsilon: 0.0,
-            hmac_signature: None,
             details_json: &serde_json::json!({
                 "findings": findings.len(),
                 "bytes": text.len()
@@ -2007,91 +2280,121 @@ fn scan_secret_text(text: String, tx: mpsc::Sender<UiEvent>) {
     let _ = tx.send(UiEvent::Security(report));
 }
 
-static UI_PRIVACY_FILTER: std::sync::OnceLock<PrivacyFilter> = std::sync::OnceLock::new();
+fn redact_pii_text(text: String, tenant_id: String, tx: mpsc::Sender<UiEvent>) {
+    let filter = PrivacyFilter::default();
+    let target_hash = format!("sha256:{:x}", Sha256::digest(text.as_bytes()));
+    let report = filter.redact_text(&text, &MaskingStrategy::Redact);
+    let found_count = report.detected_pii.len();
+    let mut output = format!(
+        "Deterministic PII redaction detected {} items (no DP noise applied).\n\nSanitized text:\n{}",
+        found_count, report.sanitized_text
+    );
+    if !report.detected_pii.is_empty() {
+        output.push_str("\n\nFindings:");
+        for finding in report.detected_pii {
+            output.push_str(&format!(
+                "\n- {} at {}..{}",
+                finding.kind, finding.start, finding.end
+            ));
+        }
+    }
+    record_security_audit_and_emit(
+        &tx,
+        SecurityAuditEvent {
+            tenant: if tenant_id.trim().is_empty() {
+                "zircon-ui"
+            } else {
+                tenant_id.trim()
+            },
+            action_type: "pii_redact",
+            target_ref: &target_hash,
+            verdict: if found_count > 0 { "REDACTED" } else { "PASS" },
+            dp_epsilon: 0.0,
+            details_json: &serde_json::json!({
+                "redacted_items": found_count,
+                "mode": "deterministic_redaction"
+            })
+            .to_string(),
+        },
+    );
+    let _ = tx.send(UiEvent::Security(output));
+}
 
-fn redact_pii_text_with_budget(
-    text: String,
+fn apply_laplace_dp(
     tenant_id: String,
-    epsilon_cost: f64,
+    vector: Vec<f32>,
+    epsilon: f64,
+    sensitivity: f64,
     tx: mpsc::Sender<UiEvent>,
 ) {
-    let filter = UI_PRIVACY_FILTER.get_or_init(PrivacyFilter::default);
-    let tenant = TenantId::new(tenant_id.clone());
-    let target_hash = format!("sha256:{:x}", Sha256::digest(text.as_bytes()));
-    if !epsilon_cost.is_finite() || epsilon_cost < 0.0 {
+    let tenant_name = tenant_id.trim();
+    if tenant_name.is_empty() {
         let _ = tx.send(UiEvent::Error(
-            "PII redaction: epsilon cost must be finite and non-negative".into(),
+            "Laplace DP: tenant name must not be empty".into(),
         ));
         return;
     }
-    match filter.sanitize(&tenant, &text, &MaskingStrategy::Redact, epsilon_cost) {
-        Ok(report) => {
-            let found_count = report.detected_pii.len();
-            let mut output = format!(
-                "Detected {} PII/credential items.\n\nSanitized text:\n{}",
-                found_count, report.sanitized_text
-            );
-            if !report.detected_pii.is_empty() {
-                output.push_str("\n\nFindings:");
-                for finding in report.detected_pii {
-                    output.push_str(&format!(
-                        "\n- {} at {}..{}",
-                        finding.kind, finding.start, finding.end
-                    ));
-                }
-            }
-            record_security_audit_and_emit(
-                &tx,
-                SecurityAuditEvent {
-                    tenant: &tenant_id,
-                    action_type: "pii_redact",
-                    target_ref: &target_hash,
-                    verdict: if found_count > 0 { "REDACTED" } else { "PASS" },
-                    dp_epsilon: epsilon_cost.max(0.0),
-                    hmac_signature: None,
-                    details_json: &serde_json::json!({ "redacted_items": found_count }).to_string(),
-                },
-            );
-            let _ = tx.send(UiEvent::Security(output));
-        }
-        Err(error) => {
-            let _ = tx.send(UiEvent::Error(format!("PII redaction: {error}")));
-        }
+    if !epsilon.is_finite() || epsilon <= 0.0 || !sensitivity.is_finite() || sensitivity < 0.0 {
+        let _ = tx.send(UiEvent::Error(
+            "Laplace DP: epsilon must be > 0 and sensitivity >= 0".into(),
+        ));
+        return;
     }
-}
+    if vector.is_empty() || vector.iter().any(|v| !v.is_finite()) {
+        let _ = tx.send(UiEvent::Error(
+            "Laplace DP: vector must be non-empty and finite".into(),
+        ));
+        return;
+    }
 
-fn inspect_checkpoint(path: PathBuf, tx: mpsc::Sender<UiEvent>) {
-    match parse_checkpoint_metadata_fast(&path, None, None) {
-        Ok(info) => {
-            let topology = if info.has_worker {
-                "distributed pipeline stage worker"
-            } else {
-                "local coordinator-only"
-            };
-            let report = format!(
-                "Checkpoint audit: {}\nstep={} format_version={} timestamp={}\nparameters={}\ndataset_identity={}\nworker_snapshot={} topology={}\n",
-                info.path.display(),
-                info.step,
-                info.version,
-                if info.timestamp.is_empty() { "recorded" } else { &info.timestamp },
-                info.parameters,
-                info.dataset_identity.as_deref().unwrap_or("not recorded"),
-                info.worker_snapshot_hash.as_deref().unwrap_or("not recorded"),
-                topology
-            );
+    let result = (|| -> Result<(String, f64, f64, f64), String> {
+        let db = ZirconDb::open_default().map_err(|e| format!("open DP budget db: {e}"))?;
+        let budget_row = db.consume_dp_budget(tenant_name, epsilon, 0.0, 5.0, 1e-5)?;
+        let tenant = TenantId::new(tenant_name);
+        let filter =
+            PrivacyFilter::new(budget_row.max_epsilon + 1e-12, budget_row.max_delta + 1e-12);
+        filter.budget_manager().hydrate_budget(
+            &tenant,
+            budget_row.max_epsilon + 1e-12,
+            (budget_row.consumed_epsilon - epsilon).max(0.0),
+            budget_row.max_delta + 1e-12,
+            budget_row.consumed_delta,
+        );
+        let noisy = filter
+            .add_laplace_noise_to_vector(&tenant, &vector, epsilon, sensitivity)
+            .map_err(|e| e.to_string())?;
+        let formatted: Vec<String> = noisy.iter().map(|v| format!("{v:.6}")).collect();
+        let report = format!(
+            "Applied calibrated ({epsilon:.4}, 0)-Laplace DP noise (scale={:.6}) to {}-dim vector for tenant '{tenant_name}'.\nRemaining persisted budget: {:.4} / {:.4} epsilon\n\nPerturbed vector:\n[{}]",
+            sensitivity / epsilon,
+            vector.len(),
+            budget_row.remaining_epsilon(),
+            budget_row.max_epsilon,
+            formatted.join(", ")
+        );
+        Ok((
+            report,
+            budget_row.remaining_epsilon(),
+            budget_row.max_epsilon,
+            noisy.len() as f64,
+        ))
+    })();
+
+    match result {
+        Ok((report, remaining_eps, max_eps, dims)) => {
             record_security_audit_and_emit(
                 &tx,
                 SecurityAuditEvent {
-                    tenant: "zircon-ui",
-                    action_type: "ckpt_audit",
-                    target_ref: &path.display().to_string(),
+                    tenant: tenant_name,
+                    action_type: "dp_laplace",
+                    target_ref: &format!("vector:len={}", dims as usize),
                     verdict: "PASS",
-                    dp_epsilon: 0.0,
-                    hmac_signature: info.worker_snapshot_hash.as_deref(),
+                    dp_epsilon: epsilon,
                     details_json: &serde_json::json!({
-                        "step": info.step,
-                        "parameters": info.parameters,
-                        "topology": topology,
+                        "sensitivity": sensitivity,
+                        "noise_scale": sensitivity / epsilon,
+                        "remaining_epsilon": remaining_eps,
+                        "max_epsilon": max_eps,
                     })
                     .to_string(),
                 },
@@ -2102,12 +2405,163 @@ fn inspect_checkpoint(path: PathBuf, tx: mpsc::Sender<UiEvent>) {
             record_security_audit_and_emit(
                 &tx,
                 SecurityAuditEvent {
+                    tenant: tenant_name,
+                    action_type: "dp_laplace",
+                    target_ref: &format!("vector:len={}", vector.len()),
+                    verdict: "VIOLATION",
+                    dp_epsilon: 0.0,
+                    details_json: &serde_json::json!({ "error": error }).to_string(),
+                },
+            );
+            let _ = tx.send(UiEvent::Error(format!("Laplace DP: {error}")));
+        }
+    }
+}
+
+fn reset_dp_budget(tenant_id: String, tx: mpsc::Sender<UiEvent>) {
+    let tenant_name = tenant_id.trim();
+    if tenant_name.is_empty() {
+        let _ = tx.send(UiEvent::Error(
+            "DP budget reset: tenant name must not be empty".into(),
+        ));
+        return;
+    }
+    match ZirconDb::open_default()
+        .map_err(|e| e.to_string())
+        .and_then(|db| {
+            db.reset_dp_budget(tenant_name, 5.0, 1e-5)
+                .map_err(|e| e.to_string())
+        }) {
+        Ok(row) => {
+            record_security_audit_and_emit(
+                &tx,
+                SecurityAuditEvent {
+                    tenant: tenant_name,
+                    action_type: "dp_budget_reset",
+                    target_ref: tenant_name,
+                    verdict: "PASS",
+                    dp_epsilon: 0.0,
+                    details_json: &serde_json::json!({
+                        "max_epsilon": row.max_epsilon,
+                        "remaining_epsilon": row.remaining_epsilon()
+                    })
+                    .to_string(),
+                },
+            );
+            let _ = tx.send(UiEvent::Security(format!(
+                "Reset persisted DP budget for tenant '{tenant_name}' to {:.4} epsilon / {:.1e} delta.",
+                row.max_epsilon, row.max_delta
+            )));
+        }
+        Err(err) => {
+            let _ = tx.send(UiEvent::Error(format!("DP budget reset: {err}")));
+        }
+    }
+}
+
+fn inspect_checkpoint(path: PathBuf, tx: mpsc::Sender<UiEvent>) {
+    match CheckpointManager::verify_integrity(&path) {
+        Ok(report) => {
+            let topology = if report.has_worker {
+                "distributed pipeline stage worker"
+            } else {
+                "local coordinator-only"
+            };
+            let verdict = if report.verified_ok {
+                "PASS"
+            } else {
+                "VIOLATION"
+            };
+            let text = format!(
+                "Checkpoint audit ({verdict}): {}\nstep={} format_version={} timestamp={}\nparameters={}\ndataset_identity={}\nworker_snapshot={} topology={}\ntensors_file={}\nexpected_sha256={}\nactual_sha256={}\nintegrity={}\n",
+                report.path.display(),
+                report.step,
+                report.version,
+                if report.timestamp_utc.is_empty() {
+                    "recorded"
+                } else {
+                    &report.timestamp_utc
+                },
+                report.parameters,
+                report.dataset_identity.as_deref().unwrap_or("not recorded"),
+                report
+                    .worker_snapshot_hash
+                    .as_deref()
+                    .unwrap_or("not recorded"),
+                topology,
+                report.tensors_file.as_deref().unwrap_or("inline JSON"),
+                report
+                    .expected_tensors_sha256
+                    .as_deref()
+                    .unwrap_or("not recorded"),
+                report
+                    .actual_tensors_sha256
+                    .as_deref()
+                    .unwrap_or("not computed"),
+                report.verification_detail,
+            );
+            if let Ok(db) = ZirconDb::open_default() {
+                if let Ok(meta) = CheckpointManager::load_metadata(&path) {
+                    let info = CheckpointInfo {
+                        path: path.clone(),
+                        step: meta.step,
+                        loss: meta.loss,
+                        validation_loss: meta.validation_loss,
+                        timestamp: meta.timestamp_utc,
+                        version: meta.version,
+                        dataset_identity: meta.dataset_identity,
+                        dataset_cursor: meta.dataset_cursor,
+                        parameters: meta.config.parameter_count(),
+                        has_worker: meta.has_worker,
+                        worker_snapshot_hash: meta.worker_snapshot_hash,
+                        execution_plan_hash: meta.execution_plan_hash,
+                        optimizer_tensors: if meta.has_worker { 2 } else { 0 },
+                        bytes: report.bytes,
+                        verified_ok: report.verified_ok,
+                        verification_detail: Some(report.verification_detail.clone()),
+                    };
+                    upsert_checkpoint_cache(&db, &info);
+                }
+            }
+            record_security_audit_and_emit(
+                &tx,
+                SecurityAuditEvent {
+                    tenant: "zircon-ui",
+                    action_type: "ckpt_audit",
+                    target_ref: &path.display().to_string(),
+                    verdict,
+                    dp_epsilon: 0.0,
+                    details_json: &serde_json::json!({
+                        "step": report.step,
+                        "parameters": report.parameters,
+                        "topology": topology,
+                        "verified_ok": report.verified_ok,
+                        "verification_detail": report.verification_detail,
+                        "expected_tensors_sha256": report.expected_tensors_sha256,
+                        "actual_tensors_sha256": report.actual_tensors_sha256,
+                        "worker_snapshot_hash": report.worker_snapshot_hash,
+                    })
+                    .to_string(),
+                },
+            );
+            if !report.verified_ok {
+                let _ = tx.send(UiEvent::Error(format!(
+                    "checkpoint audit FAILED {}: {}",
+                    path.display(),
+                    report.verification_detail
+                )));
+            }
+            let _ = tx.send(UiEvent::Security(text));
+        }
+        Err(error) => {
+            record_security_audit_and_emit(
+                &tx,
+                SecurityAuditEvent {
                     tenant: "zircon-ui",
                     action_type: "ckpt_audit",
                     target_ref: &path.display().to_string(),
                     verdict: "VIOLATION",
                     dp_epsilon: 0.0,
-                    hmac_signature: None,
                     details_json: &serde_json::json!({ "error": error.to_string() }).to_string(),
                 },
             );
@@ -2139,8 +2593,11 @@ fn verify_audit_signature(
             target_ref: &target_hash,
             verdict,
             dp_epsilon: 0.0,
-            hmac_signature: Some(signature.trim()),
-            details_json: &serde_json::json!({ "valid": verdict == "PASS" }).to_string(),
+            details_json: &serde_json::json!({
+                "valid": verdict == "PASS",
+                "inspected_signature": signature.trim(),
+            })
+            .to_string(),
         },
     );
     let _ = tx.send(UiEvent::Security(report));
@@ -2190,7 +2647,6 @@ fn verify_envelope(
             target_ref: &key_id,
             verdict,
             dp_epsilon: 0.0,
-            hmac_signature: None,
             details_json: &serde_json::json!({
                 "kek_id": key_id,
                 "valid": verdict == "PASS"
@@ -2263,13 +2719,23 @@ fn parse_checkpoint_metadata_fast(
 
     if bytes <= 512 * 1024 {
         if let Ok(ckpt_meta) = CheckpointManager::load_metadata(&checkpoint_file) {
-            if let (Some(rel), Some(parent)) =
+            let report = CheckpointManager::verify_integrity(&checkpoint_file).ok();
+            if let Some(ref rep) = report {
+                bytes = rep.bytes;
+            } else if let (Some(rel), Some(parent)) =
                 (ckpt_meta.tensors_file.as_deref(), checkpoint_file.parent())
             {
                 if let Ok(bin_meta) = std::fs::metadata(parent.join(rel)) {
                     bytes = bytes.saturating_add(bin_meta.len());
                 }
             }
+            let (verified_ok, verification_detail) = match report {
+                Some(rep) => (rep.verified_ok, Some(rep.verification_detail)),
+                None => (
+                    false,
+                    Some("Failed to verify binary tensor sidecar integrity".into()),
+                ),
+            };
             let info = CheckpointInfo {
                 path: path.to_path_buf(),
                 step: ckpt_meta.step,
@@ -2285,6 +2751,8 @@ fn parse_checkpoint_metadata_fast(
                 execution_plan_hash: ckpt_meta.execution_plan_hash,
                 optimizer_tensors: if ckpt_meta.has_worker { 2 } else { 0 },
                 bytes,
+                verified_ok,
+                verification_detail,
             };
             if let Some(db) = db {
                 upsert_checkpoint_cache(db, &info);
@@ -2326,6 +2794,11 @@ fn parse_checkpoint_metadata_fast(
             execution_plan_hash,
             optimizer_tensors: if has_worker { 2 } else { 0 },
             bytes,
+            verified_ok: false,
+            verification_detail: Some(
+                "Large legacy JSON checkpoint was not re-hashed during scan; run Audit to verify"
+                    .into(),
+            ),
         });
     }
 
@@ -2454,6 +2927,11 @@ fn parse_checkpoint_metadata_fast(
         execution_plan_hash,
         optimizer_tensors: if has_worker { 2 } else { 0 },
         bytes,
+        verified_ok: false,
+        verification_detail: Some(
+            "Legacy JSON metadata scan did not verify full tensor payload; run Audit to verify"
+                .into(),
+        ),
     };
 
     if let Some(db) = db {
@@ -2485,7 +2963,7 @@ fn upsert_checkpoint_cache(db: &ZirconDb, info: &CheckpointInfo) {
         } else {
             "local".into()
         },
-        verified_ok: true,
+        verified_ok: info.verified_ok,
         created_at_ms: 0,
     });
 }
@@ -2793,6 +3271,9 @@ fn run_cli(
     }
     if let Some(data) = launch.data {
         command.arg("--data").arg(data);
+    }
+    if let Some(expected_sha) = launch.expected_data_sha256 {
+        command.arg("--expected-data-sha256").arg(expected_sha);
     }
     if let Some(plan) = launch.execution_plan {
         command.arg("--from-plan").arg(plan);
@@ -3768,37 +4249,18 @@ fn run_image_workflow(
         )));
         return false;
     }
-    let mut node_timings = Vec::new();
 
-    // Node 0 & 1: Checkpoint & LoRA Loader
-    let t0 = Instant::now();
-    let _ = tx.send(UiEvent::ImageNodeProgress {
-        node_id: Some(0),
-        step: 0,
-        total_steps: launch.steps,
-        ms_per_step: 0.0,
-        status: format!("Staging {} across Auto-Fit tiers...", launch.model_path),
-        expanded_prompt: None,
-        preview_png: None,
-    });
-    thread::sleep(Duration::from_millis(65));
-    node_timings.push((0, t0.elapsed().as_secs_f64() * 1000.0));
+    let compiled = launch.compiled.clone();
+    let mut node_timings: Vec<(usize, f64)> = Vec::new();
+    let mut record_node_timing = |node_id: usize, ms: f64| {
+        if let Some((_, existing)) = node_timings.iter_mut().find(|(id, _)| *id == node_id) {
+            *existing += ms;
+        } else {
+            node_timings.push((node_id, ms));
+        }
+    };
 
-    let t1 = Instant::now();
-    let _ = tx.send(UiEvent::ImageNodeProgress {
-        node_id: Some(1),
-        step: 0,
-        total_steps: launch.steps,
-        ms_per_step: 0.0,
-        status: "Applying LoRA adapter patches...".into(),
-        expanded_prompt: None,
-        preview_png: None,
-    });
-    thread::sleep(Duration::from_millis(35));
-    node_timings.push((1, t1.elapsed().as_secs_f64() * 1000.0));
-
-    // Node 2: Optional Zigma / Cora LLM Prompt Expander
-    let t2 = Instant::now();
+    // Optional Zigma / Cora LLM Prompt Expander node (only when wired & active in graph)
     let mut final_prompt = launch.prompt.clone();
     let model_is_cora_llm = zigma_core::inference::model_loader::is_llm_safetensors(Path::new(
         launch.model_path.trim(),
@@ -3808,151 +4270,125 @@ fn run_image_workflow(
     } else {
         launch.llm_checkpoint.clone()
     };
-    if launch.use_llm_expander || model_is_cora_llm {
-        let _ = tx.send(UiEvent::ImageNodeProgress {
-            node_id: Some(2),
-            step: 0,
-            total_steps: launch.steps,
-            ms_per_step: 0.0,
-            status: "Expanding prompt with Cora / Zigma LLM checkpoint...".into(),
-            expanded_prompt: None,
-            preview_png: None,
-        });
-        if let Some(ref ckpt_path) = effective_llm_ckpt {
-            if zigma_core::inference::model_loader::is_llm_safetensors(ckpt_path) {
-                let director_sys = "You are Cora's Visual Photography Director. Convert the user's idea into a single comma-separated 35mm photography prompt featuring Cora (18yo female, neon purple hair, hazel eyes, East Tennessee cyberpunk systems engineer, playful knowing smirk), describing her pose, outfit, setting, and lighting. Output ONLY comma-separated visual tags.";
-                let llm_params = zigma_core::inference::model_loader::SafetensorsLlmParams {
-                    model_path: ckpt_path.clone(),
-                    tokenizer_path: None,
-                    prompt: format!("Scene idea: {}\nVisual photography tags:", launch.prompt),
-                    system_prompt: Some(director_sys.to_string()),
-                    max_new_tokens: 48,
-                    temperature: 0.7,
-                    top_k: 40,
-                    top_p: 0.9,
-                    seed: launch.seed,
-                    stop_sequence: Some("\n".to_string()),
-                };
-                if let Ok(out) = zigma_core::inference::model_loader::run_safetensors_llm_generation(
-                    &llm_params,
-                    |_| {},
-                ) {
-                    let cleaned = out.text.trim();
-                    if !cleaned.is_empty() {
-                        final_prompt = format!(
-                            "cora persona, {cleaned}, candid raw 35mm photography, volumetric lighting, sharp focus"
-                        );
-                    }
-                }
-            } else if let Ok(ckpt) = CheckpointManager::load(ckpt_path) {
-                let mut model = TransformerLm::new(ckpt.config);
-                model.load_weights(&ckpt.weights);
-                let ckpt_trainer = ckpt.resume.trainer.as_ref();
-                if let Ok(tok) = resolve_inference_tokenizer(&InferenceTokenizerSpec {
-                    explicit_path: None,
-                    explicit_strategy: None,
-                    checkpoint_path: Some(ckpt_path),
-                    model_vocab_size: model.config.vocab_size,
-                    checkpoint_tokenizer_id: ckpt_trainer.and_then(|t| t.tokenizer_id.as_deref()),
-                    checkpoint_tokenizer_sha256: ckpt_trainer
-                        .and_then(|t| t.tokenizer_sha256.as_deref()),
-                }) {
-                    let params = SamplingParams {
-                        prompt: &launch.prompt,
-                        tokens: 18,
+    if let Some(llm_node_id) = compiled.llm_expander_node_id {
+        if launch.use_llm_expander || model_is_cora_llm {
+            let t_llm = Instant::now();
+            let _ = tx.send(UiEvent::ImageNodeProgress {
+                node_id: Some(llm_node_id),
+                step: 0,
+                total_steps: launch.steps,
+                ms_per_step: 0.0,
+                status: "Expanding prompt with Cora / Zigma LLM checkpoint...".into(),
+                expanded_prompt: None,
+                preview_png: None,
+            });
+            if let Some(ref ckpt_path) = effective_llm_ckpt {
+                if zigma_core::inference::model_loader::is_llm_safetensors(ckpt_path) {
+                    let director_sys = "You are Cora's Visual Photography Director. Convert the user's idea into a single comma-separated 35mm photography prompt featuring Cora (18yo female, neon purple hair, hazel eyes, East Tennessee cyberpunk systems engineer, playful knowing smirk), describing her pose, outfit, setting, and lighting. Output ONLY comma-separated visual tags.";
+                    let llm_params = zigma_core::inference::model_loader::SafetensorsLlmParams {
+                        model_path: ckpt_path.clone(),
+                        tokenizer_path: None,
+                        prompt: format!("Scene idea: {}\nVisual photography tags:", launch.prompt),
+                        system_prompt: Some(director_sys.to_string()),
+                        max_new_tokens: 48,
                         temperature: 0.7,
-                        top_k: 30,
+                        top_k: 40,
                         top_p: 0.9,
                         seed: launch.seed,
+                        stop_sequence: Some("\n".to_string()),
                     };
-                    if let Ok(out) = execute_model_generation(
-                        &model,
-                        &params,
-                        None,
-                        None,
-                        false,
-                        tok.as_ref(),
-                        None,
-                        |_| {},
-                    ) {
-                        final_prompt = format!(
-                            "{}, volumetric lighting, ultra-detailed, sharp focus",
-                            out.text.trim()
-                        );
+                    if let Ok(out) =
+                        zigma_core::inference::model_loader::run_safetensors_llm_generation(
+                            &llm_params,
+                            |_| {},
+                        )
+                    {
+                        let cleaned = out.text.trim();
+                        if !cleaned.is_empty() {
+                            final_prompt = format!(
+                                "cora persona, {cleaned}, candid raw 35mm photography, volumetric lighting, sharp focus"
+                            );
+                        }
+                    }
+                } else if let Ok(ckpt) = CheckpointManager::load(ckpt_path) {
+                    let mut model = TransformerLm::new(ckpt.config);
+                    model.load_weights(&ckpt.weights);
+                    let ckpt_trainer = ckpt.resume.trainer.as_ref();
+                    if let Ok(tok) = resolve_inference_tokenizer(&InferenceTokenizerSpec {
+                        explicit_path: None,
+                        explicit_strategy: None,
+                        checkpoint_path: Some(ckpt_path),
+                        model_vocab_size: model.config.vocab_size,
+                        checkpoint_tokenizer_id: ckpt_trainer
+                            .and_then(|t| t.tokenizer_id.as_deref()),
+                        checkpoint_tokenizer_sha256: ckpt_trainer
+                            .and_then(|t| t.tokenizer_sha256.as_deref()),
+                    }) {
+                        let params = SamplingParams {
+                            prompt: &launch.prompt,
+                            tokens: 18,
+                            temperature: 0.7,
+                            top_k: 30,
+                            top_p: 0.9,
+                            seed: launch.seed,
+                        };
+                        if let Ok(out) = execute_model_generation(
+                            &model,
+                            &params,
+                            None,
+                            None,
+                            false,
+                            tok.as_ref(),
+                            None,
+                            |_| {},
+                        ) {
+                            final_prompt = format!(
+                                "{}, volumetric lighting, ultra-detailed, sharp focus",
+                                out.text.trim()
+                            );
+                        }
                     }
                 }
             }
+            if final_prompt == launch.prompt {
+                final_prompt = format!(
+                    "{}, volumetric lighting, subsurface scattering, 8k masterwork",
+                    launch.prompt.trim()
+                );
+            }
+            record_node_timing(llm_node_id, t_llm.elapsed().as_secs_f64() * 1000.0);
         }
-        if final_prompt == launch.prompt {
-            final_prompt = format!(
-                "{}, volumetric lighting, subsurface scattering, 8k masterwork",
-                launch.prompt.trim()
-            );
-        }
-    }
-    node_timings.push((2, t2.elapsed().as_secs_f64() * 1000.0));
-
-    // Nodes 3, 4, 5: CLIP Conditioning & Empty Latent Allocation
-    for (nid, label) in [
-        (3, "Encoding positive conditioning (CLIP-L / OpenCLIP-G)..."),
-        (4, "Encoding negative conditioning..."),
-        (5, "Allocating latent tensor in VRAM..."),
-    ] {
-        let tn = Instant::now();
-        let _ = tx.send(UiEvent::ImageNodeProgress {
-            node_id: Some(nid),
-            step: 0,
-            total_steps: launch.steps,
-            ms_per_step: 0.0,
-            status: label.into(),
-            expanded_prompt: Some(final_prompt.clone()),
-            preview_png: None,
-        });
-        thread::sleep(Duration::from_millis(30));
-        node_timings.push((nid, tn.elapsed().as_secs_f64() * 1000.0));
     }
 
-    let is_video = launch.workflow_mode == "t2v" || launch.workflow_mode == "i2v";
-    if is_video {
-        let t9 = Instant::now();
-        let mm_label = launch
-            .motion_module_path
-            .as_deref()
-            .unwrap_or("1D Temporal Attn");
-        let _ = tx.send(UiEvent::ImageNodeProgress {
-            node_id: Some(9),
-            step: 0,
-            total_steps: launch.steps,
-            ms_per_step: 0.0,
-            status: format!("Loading Motion Module ({mm_label})..."),
-            expanded_prompt: Some(final_prompt.clone()),
-            preview_png: None,
-        });
-        thread::sleep(Duration::from_millis(25));
-        node_timings.push((9, t9.elapsed().as_secs_f64() * 1000.0));
-    }
-
-    // Node 6 & 7: Real Candle/Metal Stable Diffusion Execution (or I2V anchor load)
     let total_steps = launch.steps.max(1);
     let t_sampler = Instant::now();
-    let i2v_loaded_rgba = if launch.workflow_mode == "i2v" {
-        launch
-            .i2v_source_image_path
-            .as_ref()
-            .filter(|p| p.is_file())
-            .and_then(|p| image::open(p).ok().map(|img| img.to_rgba8()))
-    } else {
-        None
-    };
-
-    let (base_rgba, sampler_ms, device_label) = if let Some(anchor_rgba) = i2v_loaded_rgba {
+    let (base_rgba, sampler_ms, device_label) = if compiled.i2v_anchor_mode {
+        let Some(ref anchor_path) = launch.i2v_source_image_path else {
+            let _ = tx.send(UiEvent::Error(
+                "LoadI2vImage node is active but no anchor image path was supplied".into(),
+            ));
+            return false;
+        };
+        let t_anchor = Instant::now();
+        let anchor_rgba = match image::open(anchor_path) {
+            Ok(img) => img.to_rgba8(),
+            Err(err) => {
+                let _ = tx.send(UiEvent::Error(format!(
+                    "Failed to open I2V source image {}: {err}",
+                    anchor_path.display()
+                )));
+                return false;
+            }
+        };
+        let anchor_ms = t_anchor.elapsed().as_secs_f64() * 1000.0;
+        record_node_timing(compiled.latent_node_id, anchor_ms);
         let _ = tx.send(UiEvent::ImageNodeProgress {
-            node_id: Some(6),
+            node_id: Some(compiled.latent_node_id),
             step: total_steps,
             total_steps,
-            ms_per_step: 1.0,
+            ms_per_step: anchor_ms / total_steps as f64,
             status: format!(
-                "I2V Anchor loaded ({}x{}) — synthesizing {} temporal frames...",
+                "Loaded 2D motion anchor ({}x{}) — skipping diffusion and applying {} bilinear camera frames...",
                 anchor_rgba.width(),
                 anchor_rgba.height(),
                 launch.num_frames.clamp(4, 64)
@@ -3960,9 +4396,7 @@ fn run_image_workflow(
             expanded_prompt: Some(final_prompt.clone()),
             preview_png: None,
         });
-        let ms = t_sampler.elapsed().as_secs_f64() * 1000.0;
-        node_timings.push((6, ms));
-        (anchor_rgba, ms.max(1.0), "I2V-Anchor".to_string())
+        (anchor_rgba, anchor_ms.max(0.01), "2D-Anchor".to_string())
     } else {
         let mut model_file = PathBuf::from(launch.model_path.trim());
         if zigma_core::inference::model_loader::is_llm_safetensors(&model_file) {
@@ -3984,10 +4418,12 @@ fn run_image_workflow(
             return false;
         }
 
-        let mut step_times = Vec::new();
         let sd_params = zigma_core::inference::sd_pipeline::SdGenerationParams {
             model_path: model_file,
-            lora_path: launch.lora_path.as_ref().map(PathBuf::from),
+            lora_path: compiled
+                .lora_node_id
+                .and(launch.lora_path.as_ref())
+                .map(PathBuf::from),
             lora_scale: launch.lora_scale,
             prompt: final_prompt.clone(),
             negative_prompt: launch.negative_prompt.clone(),
@@ -3996,76 +4432,134 @@ fn run_image_workflow(
             steps: total_steps,
             cfg_scale: f64::from(launch.cfg_scale),
             sampler: launch.sampler.clone(),
+            scheduler: launch.scheduler.clone(),
             seed: launch.seed,
             cancel_flag: Some(Arc::clone(&cancel_flag)),
             worker_endpoint: launch.worker_endpoint.clone(),
         };
 
-        let _ = tx.send(UiEvent::ImageNodeProgress {
-            node_id: Some(6),
-            step: 0,
-            total_steps,
-            ms_per_step: 0.0,
-            status: format!("Loading {} onto Metal/Candle...", launch.model_path),
-            expanded_prompt: Some(final_prompt.clone()),
-            preview_png: None,
-        });
+        let stage_to_node =
+            |stage: zigma_core::inference::sd_pipeline::SdPipelineStage| -> Option<usize> {
+                use zigma_core::inference::sd_pipeline::SdPipelineStage;
+                match stage {
+                    SdPipelineStage::CheckpointLoad | SdPipelineStage::UnetLoad => {
+                        compiled.checkpoint_node_id
+                    }
+                    SdPipelineStage::LoraApply => compiled.lora_node_id,
+                    SdPipelineStage::ClipPositive => compiled.clip_pos_node_id,
+                    SdPipelineStage::ClipNegative => compiled.clip_neg_node_id,
+                    SdPipelineStage::LatentInit => Some(compiled.latent_node_id),
+                    SdPipelineStage::Denoise => Some(compiled.sampler_node_id),
+                    SdPipelineStage::VaeDecode => Some(compiled.vae_node_id),
+                }
+            };
 
-        let sd_out = match zigma_core::inference::sd_pipeline::run_safetensors_sd_pipeline(
-            &sd_params,
-            |step, tot, step_ms, preview_buf| {
-                step_times.push(step_ms);
-                let preview_png = preview_buf.and_then(|buf| {
-                    let preview_w = (launch.width / 4).clamp(128, 320);
-                    let preview_h = (launch.height / 4).clamp(128, 320);
-                    let img = image::RgbaImage::from_raw(buf.width, buf.height, buf.rgba)?;
-                    let resized = image::imageops::resize(
-                        &img,
-                        preview_w,
-                        preview_h,
-                        image::imageops::FilterType::Triangle,
-                    );
-                    let mut bytes = Vec::new();
-                    let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
-                    image::ImageEncoder::write_image(
-                        encoder,
-                        resized.as_raw(),
-                        preview_w,
-                        preview_h,
-                        image::ExtendedColorType::Rgba8,
-                    )
-                    .ok()?;
-                    Some(bytes)
-                });
-                let _ = tx.send(UiEvent::ImageNodeProgress {
-                    node_id: Some(6),
-                    step,
-                    total_steps: tot,
-                    ms_per_step: step_ms,
-                    status: format!(
-                        "KSampler ({}) — step {}/{} ({:.1} ms/step)",
-                        launch.sampler, step, tot, step_ms
-                    ),
-                    expanded_prompt: Some(final_prompt.clone()),
-                    preview_png,
-                });
-            },
-        ) {
-            Ok(out) => out,
-            Err(err) => {
-                let _ = tx.send(UiEvent::Error(format!(
-                    "Stable Diffusion pipeline error: {err}"
-                )));
-                return false;
-            }
-        };
+        let mut step_times = Vec::new();
+        let mut active_device_banner = launch.backend.clone();
+        let sd_out =
+            match zigma_core::inference::sd_pipeline::run_safetensors_sd_pipeline_with_events(
+                &sd_params,
+                |event| {
+                    use zigma_core::inference::sd_pipeline::SdPipelineEvent;
+                    match event {
+                        SdPipelineEvent::StageStarted { stage, status } => {
+                            let _ = tx.send(UiEvent::ImageNodeProgress {
+                                node_id: stage_to_node(stage),
+                                step: 0,
+                                total_steps,
+                                ms_per_step: 0.0,
+                                status,
+                                expanded_prompt: Some(final_prompt.clone()),
+                                preview_png: None,
+                            });
+                        }
+                        SdPipelineEvent::StageCompleted { stage, elapsed_ms } => {
+                            if let Some(nid) = stage_to_node(stage) {
+                                record_node_timing(nid, elapsed_ms);
+                            }
+                        }
+                        SdPipelineEvent::DenoiseStep {
+                            step,
+                            total_steps: tot,
+                            step_ms,
+                            preview,
+                        } => {
+                            step_times.push(step_ms);
+                            let preview_png = preview.and_then(|buf| {
+                                let preview_w = (launch.width / 4).clamp(128, 320);
+                                let preview_h = (launch.height / 4).clamp(128, 320);
+                                let img =
+                                    image::RgbaImage::from_raw(buf.width, buf.height, buf.rgba)?;
+                                let resized = image::imageops::resize(
+                                    &img,
+                                    preview_w,
+                                    preview_h,
+                                    image::imageops::FilterType::Triangle,
+                                );
+                                let mut bytes = Vec::new();
+                                let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+                                image::ImageEncoder::write_image(
+                                    encoder,
+                                    resized.as_raw(),
+                                    preview_w,
+                                    preview_h,
+                                    image::ExtendedColorType::Rgba8,
+                                )
+                                .ok()?;
+                                Some(bytes)
+                            });
+                            let _ = tx.send(UiEvent::ImageNodeProgress {
+                                node_id: Some(compiled.sampler_node_id),
+                                step,
+                                total_steps: tot,
+                                ms_per_step: step_ms,
+                                status: format!(
+                                    "KSampler ({} / {}) on {} — step {}/{} ({:.1} ms/step)",
+                                    launch.sampler,
+                                    launch.scheduler,
+                                    active_device_banner,
+                                    step,
+                                    tot,
+                                    step_ms
+                                ),
+                                expanded_prompt: Some(final_prompt.clone()),
+                                preview_png,
+                            });
+                        }
+                        SdPipelineEvent::RemoteFallback {
+                            reason,
+                            device_label,
+                        } => {
+                            active_device_banner = device_label;
+                            let _ = tx.send(UiEvent::ImageNodeProgress {
+                                node_id: Some(compiled.sampler_node_id),
+                                step: step_times.len(),
+                                total_steps,
+                                ms_per_step: 0.0,
+                                status: format!(
+                                    "Worker fallback -> {active_device_banner}: {reason}"
+                                ),
+                                expanded_prompt: Some(final_prompt.clone()),
+                                preview_png: None,
+                            });
+                        }
+                    }
+                },
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    let _ = tx.send(UiEvent::Error(format!(
+                        "Stable Diffusion pipeline error: {err}"
+                    )));
+                    return false;
+                }
+            };
 
         let ms = if step_times.is_empty() {
             t_sampler.elapsed().as_secs_f64() * 1000.0
         } else {
             step_times.iter().sum::<f64>()
         };
-        node_timings.push((6, ms));
         let Some(rgba) =
             image::RgbaImage::from_raw(sd_out.image.width, sd_out.image.height, sd_out.image.rgba)
         else {
@@ -4077,21 +4571,7 @@ fn run_image_workflow(
         (rgba, ms, sd_out.device_label)
     };
 
-    let t7 = Instant::now();
-    let _ = tx.send(UiEvent::ImageNodeProgress {
-        node_id: Some(7),
-        step: total_steps,
-        total_steps,
-        ms_per_step: sampler_ms / total_steps as f64,
-        status: if is_video {
-            format!("VAE Decoded on {device_label} — synthesizing temporal frames...")
-        } else {
-            format!("VAE Decoded on {device_label} — encoding PNG...")
-        },
-        expanded_prompt: None,
-        preview_png: None,
-    });
-
+    let t_encode = Instant::now();
     let mut final_png = Vec::new();
     let encoder = image::codecs::png::PngEncoder::new(&mut final_png);
     if let Err(err) = image::ImageEncoder::write_image(
@@ -4104,19 +4584,25 @@ fn run_image_workflow(
         let _ = tx.send(UiEvent::Error(format!("Failed to encode final PNG: {err}")));
         return false;
     }
-    node_timings.push((7, t7.elapsed().as_secs_f64() * 1000.0));
 
-    // Node 8: Save to disk (.png or animated .gif + optional .mp4) & SQLite WAL
-    let t8 = Instant::now();
+    let is_video = compiled.export_2d_camera_motion;
     let out_dir = PathBuf::from(".zigma/outputs");
-    let _ = std::fs::create_dir_all(&out_dir);
+    if compiled.save_to_disk {
+        if let Err(err) = std::fs::create_dir_all(&out_dir) {
+            let _ = tx.send(UiEvent::Error(format!(
+                "Failed to create output directory {}: {err}",
+                out_dir.display()
+            )));
+            return false;
+        }
+    }
     let prefix = if is_video { "vid" } else { "img" };
     let job_id = format!(
         "{prefix}_{}_{}",
         zigma_core::db::now_ms(),
         launch.seed % 10000
     );
-    let (out_path, video_frames_png) = if is_video {
+    let (out_path_display, video_frames_png) = if is_video {
         let gif_path = out_dir.join(format!("{job_id}.gif"));
         let frames = build_temporal_video_frames_and_gif(
             &base_rgba,
@@ -4126,33 +4612,51 @@ fn run_image_workflow(
             launch.i2v_noise_aug,
             &launch.camera_motion,
             launch.seed,
-            &gif_path,
+            compiled.save_to_disk.then_some(gif_path.as_path()),
         );
-        let mp4_path = out_dir.join(format!("{job_id}.mp4"));
-        let _ = std::process::Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-i",
-                &gif_path.to_string_lossy(),
-                "-movflags",
-                "faststart",
-                "-pix_fmt",
-                "yuv420p",
-                "-vf",
-                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                &mp4_path.to_string_lossy(),
-            ])
-            .output();
+        if compiled.save_to_disk {
+            let mp4_path = out_dir.join(format!("{job_id}.mp4"));
+            let _ = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-i",
+                    &gif_path.to_string_lossy(),
+                    "-movflags",
+                    "faststart",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-vf",
+                    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                    &mp4_path.to_string_lossy(),
+                ])
+                .output();
+        }
         if let Some(first_frame) = frames.first() {
             final_png = first_frame.clone();
         }
-        (gif_path, frames)
-    } else {
+        let path_str = if compiled.save_to_disk {
+            gif_path.display().to_string()
+        } else {
+            "(preview only — save node bypassed)".into()
+        };
+        (path_str, frames)
+    } else if compiled.save_to_disk {
         let png_path = out_dir.join(format!("{job_id}.png"));
-        let _ = std::fs::write(&png_path, &final_png);
-        (png_path, Vec::new())
+        if let Err(err) = std::fs::write(&png_path, &final_png) {
+            let _ = tx.send(UiEvent::Error(format!(
+                "Failed to save PNG {}: {err}",
+                png_path.display()
+            )));
+            return false;
+        }
+        (png_path.display().to_string(), Vec::new())
+    } else {
+        ("(preview only — save node bypassed)".into(), Vec::new())
     };
-    node_timings.push((8, t8.elapsed().as_secs_f64() * 1000.0));
+    record_node_timing(
+        compiled.output_node_id,
+        t_encode.elapsed().as_secs_f64() * 1000.0,
+    );
 
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     let ms_per_step = sampler_ms / total_steps as f64;
@@ -4163,7 +4667,7 @@ fn run_image_workflow(
         expanded_prompt: final_prompt,
         negative_prompt: launch.negative_prompt,
         model_path: launch.model_path,
-        lora_path: launch.lora_path,
+        lora_path: compiled.lora_node_id.and(launch.lora_path),
         lora_scale: f64::from(launch.lora_scale),
         width: base_rgba.width(),
         height: base_rgba.height(),
@@ -4171,16 +4675,18 @@ fn run_image_workflow(
         cfg_scale: f64::from(launch.cfg_scale),
         seed: launch.seed,
         sampler: format!("{}_{}", launch.sampler, launch.scheduler),
-        backend: launch.backend,
+        backend: device_label,
         total_ms,
         ms_per_step,
-        output_png_path: out_path.display().to_string(),
+        output_png_path: out_path_display,
         workflow_json: launch.workflow_json,
         created_at_ms: zigma_core::db::now_ms(),
     };
 
-    if let Ok(db) = ZirconDb::open_default() {
-        let _ = db.insert_image_generation(&row);
+    if compiled.save_to_disk {
+        if let Ok(db) = ZirconDb::open_default() {
+            let _ = db.insert_image_generation(&row);
+        }
     }
 
     let _ = tx.send(UiEvent::ImageWorkflowFinished {
@@ -4193,10 +4699,8 @@ fn run_image_workflow(
     true
 }
 
-/// Generates an N-frame coherent video sequence from a base frame (I2V from an existing
-/// rendered image or T2V from the freshly denoised keyframe), applying camera motion
-/// trajectories (`zoom_in`, `pan_left`, `pan_right`, `orbit`, `subtle_breathe`) and
-/// temporal water/light harmonics, and saves an animated `.gif` alongside frame PNGs.
+/// Generates an N-frame coherent 2D camera pan/zoom sequence from a base image using bilinear
+/// sampling and saves an animated `.gif` when `out_gif_path` is provided.
 #[allow(clippy::too_many_arguments)]
 fn build_temporal_video_frames_and_gif(
     base_rgba: &image::RgbaImage,
@@ -4206,7 +4710,7 @@ fn build_temporal_video_frames_and_gif(
     i2v_noise_aug: f32,
     camera_motion: &str,
     seed: u64,
-    out_gif_path: &std::path::Path,
+    out_gif_path: Option<&std::path::Path>,
 ) -> Vec<Vec<u8>> {
     use image::codecs::gif::{GifEncoder, Repeat};
     use image::codecs::png::PngEncoder;
@@ -4265,14 +4769,18 @@ fn build_temporal_video_frames_and_gif(
         let _ = encoder.write_image(frame_img.as_raw(), w, h, image::ExtendedColorType::Rgba8);
         frames_png.push(png_buf);
 
-        let delay = Delay::from_numer_denom_ms(delay_ms, 1);
-        gif_frames.push(Frame::from_parts(frame_img, 0, 0, delay));
+        if out_gif_path.is_some() {
+            let delay = Delay::from_numer_denom_ms(delay_ms, 1);
+            gif_frames.push(Frame::from_parts(frame_img, 0, 0, delay));
+        }
     }
 
-    if let Ok(file) = std::fs::File::create(out_gif_path) {
-        let mut gif_enc = GifEncoder::new_with_speed(file, 10);
-        let _ = gif_enc.set_repeat(Repeat::Infinite);
-        let _ = gif_enc.encode_frames(gif_frames);
+    if let Some(gif_path) = out_gif_path {
+        if let Ok(file) = std::fs::File::create(gif_path) {
+            let mut gif_enc = GifEncoder::new_with_speed(file, 10);
+            let _ = gif_enc.set_repeat(Repeat::Infinite);
+            let _ = gif_enc.encode_frames(gif_frames);
+        }
     }
 
     frames_png
@@ -4393,6 +4901,32 @@ mod tests {
             assert_eq!(scanned.len(), 1);
             assert_eq!(scanned[0].step, 1500);
             assert!((scanned[0].loss - 2.5).abs() < 1e-4);
+            assert!(scanned[0].verified_ok);
+
+            // Flip 1 tensor byte inside the .zbin sidecar and verify scan & cache reflect failure.
+            let step_dir = temp_dir.join("step_00001500");
+            let meta = zigma_core::training::CheckpointManager::load_metadata(&step_dir)
+                .expect("load metadata");
+            let zbin_path = step_dir.join(meta.tensors_file.expect("tensors file"));
+            let mut raw = std::fs::read(&zbin_path).expect("read .zbin");
+            let last = raw.len() - 1;
+            raw[last] ^= 0x01;
+            std::fs::write(&zbin_path, raw).expect("write tampered .zbin");
+
+            let tampered = super::scan_checkpoints(&temp_dir).expect("rescan tampered");
+            assert_eq!(tampered.len(), 1);
+            assert!(!tampered[0].verified_ok);
+            assert!(tampered[0]
+                .verification_detail
+                .as_deref()
+                .is_some_and(|d| d.contains("SHA-256 mismatch")));
+
+            if let Ok(db) = zigma_core::db::ZirconDb::open_workspace(&temp_dir) {
+                super::upsert_checkpoint_cache(&db, &tampered[0]);
+                let cached = db.list_cached_checkpoints(10).expect("list cached");
+                assert_eq!(cached.len(), 1);
+                assert!(!cached[0].verified_ok);
+            }
             let _ = std::fs::remove_dir_all(&temp_dir);
         }
     }

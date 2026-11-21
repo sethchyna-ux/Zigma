@@ -316,6 +316,8 @@ pub enum ExecutionPlannerError {
     AutoFit(#[from] AutoFitError),
     #[error("Zero compute devices provided to planner")]
     ZeroDevices,
+    #[error("Stage split layer override is only valid for --split-mode layer")]
+    InvalidLayerSplitForRowMode,
 }
 
 /// Orchestrator for formulating execution plans.
@@ -333,28 +335,67 @@ impl MultiGpuPlanner {
         lora_adapter: Option<&LoraAdapter>,
         requested_lora_mode: Option<LoraApplyMode>,
     ) -> Result<MultiGpuExecutionPlan, ExecutionPlannerError> {
+        Self::plan_with_layer_split(
+            split_mode,
+            devices,
+            topology,
+            model,
+            batch_size,
+            seq_len,
+            tensor_split_proportions,
+            lora_adapter,
+            requested_lora_mode,
+            None,
+        )
+    }
+
+    pub fn plan_with_layer_split(
+        split_mode: SplitMode,
+        devices: &[GpuDevice],
+        topology: &InterconnectTopology,
+        model: &ModelSpec,
+        batch_size: usize,
+        seq_len: usize,
+        tensor_split_proportions: Option<&[f64]>,
+        lora_adapter: Option<&LoraAdapter>,
+        requested_lora_mode: Option<LoraApplyMode>,
+        stage_split_layer: Option<usize>,
+    ) -> Result<MultiGpuExecutionPlan, ExecutionPlannerError> {
         if devices.is_empty() {
             return Err(ExecutionPlannerError::ZeroDevices);
         }
 
         // 1. Calculate memory allocation plan
         let memory_plan = match split_mode {
-            SplitMode::Layer => {
-                MemoryAccountingEngine::calculate_layer_split(devices, model, batch_size, seq_len)?
-            }
-            SplitMode::Row => MemoryAccountingEngine::calculate_row_split(
+            SplitMode::Layer => MemoryAccountingEngine::calculate_layer_split_with_override(
                 devices,
                 model,
                 batch_size,
                 seq_len,
-                tensor_split_proportions,
+                stage_split_layer,
             )?,
+            SplitMode::Row => {
+                if stage_split_layer.is_some() {
+                    return Err(ExecutionPlannerError::InvalidLayerSplitForRowMode);
+                }
+                MemoryAccountingEngine::calculate_row_split(
+                    devices,
+                    model,
+                    batch_size,
+                    seq_len,
+                    tensor_split_proportions,
+                )?
+            }
         };
 
         // 2. Validate interconnect topology against split mode
         let topology_warnings = topology.validate_split_mode(split_mode);
 
-        // 3. Synthesize model tensors for LoRA inspection
+        // 3. Synthesize model tensors for LoRA inspection using real model geometry
+        let kv_dim = ((model.num_kv_heads.max(1) * model.hidden_dim)
+            / model.num_attention_heads.max(1))
+        .max(1);
+        let vocab_size = model.vocab_size.unwrap_or(32_000);
         let mut model_tensors = Vec::new();
         for l in 0..model.num_layers {
             let is_row_split = split_mode == SplitMode::Row;
@@ -368,19 +409,31 @@ impl MultiGpuPlanner {
                 format!("model.layers.{}.self_attn.k_proj.weight", l),
                 Some(l),
                 is_row_split,
-                vec![model.hidden_dim, model.hidden_dim / 4],
+                vec![model.hidden_dim, kv_dim],
             ));
             model_tensors.push(TensorMetadata::new(
                 format!("model.layers.{}.self_attn.v_proj.weight", l),
                 Some(l),
                 is_row_split,
-                vec![model.hidden_dim, model.hidden_dim / 4],
+                vec![model.hidden_dim, kv_dim],
             ));
             model_tensors.push(TensorMetadata::new(
                 format!("model.layers.{}.self_attn.out_proj.weight", l),
                 Some(l),
                 is_row_split,
                 vec![model.hidden_dim, model.hidden_dim],
+            ));
+            model_tensors.push(TensorMetadata::new(
+                format!("model.layers.{}.mlp.gate_proj.weight", l),
+                Some(l),
+                is_row_split,
+                vec![model.hidden_dim, model.intermediate_dim],
+            ));
+            model_tensors.push(TensorMetadata::new(
+                format!("model.layers.{}.mlp.up_proj.weight", l),
+                Some(l),
+                is_row_split,
+                vec![model.hidden_dim, model.intermediate_dim],
             ));
             model_tensors.push(TensorMetadata::new(
                 format!("model.layers.{}.mlp.down_proj.weight", l),
@@ -395,7 +448,7 @@ impl MultiGpuPlanner {
             "model.embed_tokens.weight",
             None,
             false,
-            vec![32000, model.hidden_dim],
+            vec![vocab_size, model.hidden_dim],
         ));
 
         // 4. Formulate LoRA application plan if adapter provided
@@ -520,6 +573,7 @@ impl MultiGpuPlanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compute::InterconnectType;
 
     #[test]
     fn test_planning_input_to_execution_plan_roundtrip() {
@@ -567,5 +621,93 @@ mod tests {
             serde_json::from_str(json).expect("deserializes default split_mode");
         assert_eq!(plan.split_mode, SplitMode::Layer);
         assert_eq!(plan.memory_plan.split_mode, SplitMode::Layer);
+    }
+
+    #[test]
+    fn layer_split_override_updates_memory_plan_stages_and_serialized_json() {
+        let devices = vec![
+            GpuDevice::new(0, "Coord", 8 << 30, 8 << 30),
+            GpuDevice::new(1, "Worker", 8 << 30, 8 << 30),
+        ];
+        let topology =
+            InterconnectTopology::homogeneous_mesh(&[0, 1], InterconnectType::HostBridge);
+        let model = ModelSpec::new_transformer("test-12l", 12, 256, 680, 4, 4, 4.0, 2048 * 256 * 8)
+            .with_vocab_size(2048);
+        let adapter = LoraAdapter::new(
+            "test-lora",
+            8,
+            16.0,
+            vec!["k_proj".into(), "embed_tokens".into()],
+        );
+
+        let plan = MultiGpuPlanner::plan_with_layer_split(
+            SplitMode::Layer,
+            &devices,
+            &topology,
+            &model,
+            2,
+            64,
+            None,
+            Some(&adapter),
+            Some(LoraApplyMode::Immediately),
+            Some(4),
+        )
+        .expect("override split should plan cleanly");
+
+        assert_eq!(plan.planned_layer_split(), Some(4));
+        assert_eq!(
+            plan.memory_plan.devices[0].assigned_layer_range,
+            Some((0, 3))
+        );
+        assert_eq!(
+            plan.memory_plan.devices[1].assigned_layer_range,
+            Some((4, 11))
+        );
+
+        let serialized = serde_json::to_string(&plan).expect("serialize");
+        let reparsed: MultiGpuExecutionPlan =
+            serde_json::from_str(&serialized).expect("deserialize");
+        assert_eq!(reparsed.planned_layer_split(), Some(4));
+        assert_eq!(
+            reparsed.memory_plan.devices[0].assigned_layer_range,
+            Some((0, 3))
+        );
+        assert_eq!(
+            reparsed.memory_plan.devices[1].assigned_layer_range,
+            Some((4, 11))
+        );
+
+        let lora = plan.lora_plan.expect("lora plan present");
+        assert!(lora
+            .resolutions
+            .iter()
+            .any(|r| r.tensor_name == "model.embed_tokens.weight"));
+    }
+
+    #[test]
+    fn layer_split_override_rejects_out_of_bounds_split() {
+        let devices = vec![
+            GpuDevice::new(0, "Coord", 8 << 30, 8 << 30),
+            GpuDevice::new(1, "Worker", 8 << 30, 8 << 30),
+        ];
+        let topology =
+            InterconnectTopology::homogeneous_mesh(&[0, 1], InterconnectType::HostBridge);
+        let model = ModelSpec::new_transformer("test-6l", 6, 128, 340, 4, 4, 4.0, 256 * 128 * 8);
+
+        for invalid in [0usize, 6usize] {
+            let res = MultiGpuPlanner::plan_with_layer_split(
+                SplitMode::Layer,
+                &devices,
+                &topology,
+                &model,
+                1,
+                32,
+                None,
+                None,
+                None,
+                Some(invalid),
+            );
+            assert!(res.is_err(), "split {invalid} must fail");
+        }
     }
 }

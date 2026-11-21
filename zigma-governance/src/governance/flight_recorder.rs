@@ -220,32 +220,33 @@ impl FlightRecorder {
     }
 
     /// Create or attach to an append-only JSON Lines file on disk.
+    /// Verifies the SHA-256 hash chain on load; callers with HMAC-signed logs must use
+    /// [`Self::from_file_with_signer`] to authenticate frame signatures as well.
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, FlightRecorderError> {
-        let path_buf = path.as_ref().to_path_buf();
-        let mut existing_entries = Vec::new();
+        Self::from_file_inner(path.as_ref(), None)
+    }
 
-        if path_buf.exists() {
-            let file = File::open(&path_buf)?;
-            let reader = BufReader::new(file);
-            for line in reader.lines() {
-                let l = line?;
-                if !l.trim().is_empty() {
-                    let entry: FlightRecordFrame = serde_json::from_str(&l)?;
-                    existing_entries.push(entry);
-                }
-            }
-        }
+    /// Create or attach to an HMAC-signed append-only JSON Lines file on disk,
+    /// immediately verifying both the SHA-256 hash chain and every frame's HMAC signature.
+    pub fn from_file_with_signer<P: AsRef<Path>>(
+        path: P,
+        signer: AuditSigner,
+    ) -> Result<Self, FlightRecorderError> {
+        Self::from_file_inner(path.as_ref(), Some(Arc::new(signer)))
+    }
 
+    fn from_file_inner(
+        path_buf: &Path,
+        audit_signer: Option<Arc<AuditSigner>>,
+    ) -> Result<Self, FlightRecorderError> {
+        let existing_entries = load_entries_from_file(path_buf)?;
         let recorder = Self {
-            storage_path: Some(path_buf),
+            storage_path: Some(path_buf.to_path_buf()),
             guardrail: SecretGuardrail::new(),
             entries: Arc::new(Mutex::new(existing_entries)),
-            audit_signer: None,
+            audit_signer,
         };
-
-        // Automatically verify chain integrity on attach
         recorder.verify_integrity()?;
-
         Ok(recorder)
     }
 
@@ -492,6 +493,22 @@ impl FlightRecorder {
     }
 }
 
+fn load_entries_from_file(path_buf: &Path) -> Result<Vec<FlightRecordFrame>, FlightRecorderError> {
+    let mut existing_entries = Vec::new();
+    if path_buf.exists() {
+        let file = File::open(path_buf)?;
+        let reader = BufReader::new(file);
+        for line in reader.lines() {
+            let l = line?;
+            if !l.trim().is_empty() {
+                let entry: FlightRecordFrame = serde_json::from_str(&l)?;
+                existing_entries.push(entry);
+            }
+        }
+    }
+    Ok(existing_entries)
+}
+
 fn chrono_or_fallback_timestamp() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
@@ -686,5 +703,75 @@ mod tests {
             "prev",
         );
         assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn from_file_with_signer_verifies_valid_and_rejects_tampered_or_unsigned_frames() {
+        let dir = std::env::temp_dir().join(format!("test_fr_signer_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let signed_path = dir.join("signed.jsonl");
+        let key = AuditSigner::generate_key_bytes();
+
+        {
+            let recorder =
+                FlightRecorder::from_file_with_signer(&signed_path, AuditSigner::new(&key))
+                    .expect("create signed recorder");
+            recorder
+                .record_turn(
+                    "t1",
+                    "a1",
+                    "s1",
+                    "Reasoning",
+                    &[],
+                    "ok",
+                    vec![],
+                    vec![],
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Valid reload with matching signer passes immediately
+        let reloaded = FlightRecorder::from_file_with_signer(&signed_path, AuditSigner::new(&key))
+            .expect("matching signer reloads cleanly");
+        assert_eq!(reloaded.len(), 1);
+
+        // Wrong key fails immediately on from_file_with_signer
+        let wrong_key = AuditSigner::generate();
+        let err = FlightRecorder::from_file_with_signer(&signed_path, wrong_key)
+            .err()
+            .expect("wrong signer must fail verification on load");
+        assert!(matches!(
+            err,
+            FlightRecorderError::SignatureVerificationFailed { index: 0, .. }
+        ));
+
+        // Unsigned log rejected when signer is attached on load
+        let unsigned_path = dir.join("unsigned.jsonl");
+        {
+            let unsigned = FlightRecorder::from_file(&unsigned_path).unwrap();
+            unsigned
+                .record_turn(
+                    "t1",
+                    "a1",
+                    "s1",
+                    "Reasoning",
+                    &[],
+                    "ok",
+                    vec![],
+                    vec![],
+                    None,
+                )
+                .unwrap();
+        }
+        let err = FlightRecorder::from_file_with_signer(&unsigned_path, AuditSigner::new(&key))
+            .err()
+            .expect("unsigned frame must fail when signer is required on load");
+        assert!(matches!(
+            err,
+            FlightRecorderError::MissingSignature { index: 0, .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

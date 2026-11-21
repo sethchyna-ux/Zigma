@@ -148,6 +148,23 @@ fn test_ephemeral_memory_zeroization_on_session_drop_and_eviction() {
     assert_eq!(terminated_ctx.state, TenantLifecycleState::Terminated);
     assert_eq!(manager.kv_cache().tenant_entry_count(&ctx.tenant_id), 0);
 
+    // Pre-existing cloned TenantContext handles must be revoked immediately without waiting for re-fetch.
+    assert!(ctx.is_revoked());
+    assert!(matches!(
+        ctx.assert_active(),
+        Err(TenantSecurityError::TenantTerminated { .. })
+    ));
+    assert!(matches!(
+        manager.kv_cache().put(&ctx, "stale_put", b"DATA".to_vec()),
+        Err(TenantSecurityError::TenantTerminated { .. })
+    ));
+    assert!(matches!(
+        manager
+            .embedding_registry()
+            .register(&ctx, "stale_doc", vec![1.0]),
+        Err(TenantSecurityError::TenantTerminated { .. })
+    ));
+
     // Operations on terminated context must be refused
     let post_term_put = manager
         .kv_cache()

@@ -11,7 +11,8 @@ pub mod tokenizer;
 pub mod trainer;
 
 pub use checkpoint::{
-    BorrowedCheckpoint, CheckpointManager, CheckpointMetadata, TrainingCheckpoint,
+    BorrowedCheckpoint, CheckpointIntegrityReport, CheckpointManager, CheckpointMetadata,
+    TrainingCheckpoint,
 };
 pub use corpus_bpe::{CorpusBpeTokenizer, TokenizeReport, MAX_BINARY_VOCAB};
 pub use dataset::{
@@ -28,7 +29,9 @@ pub use distributed::{
 };
 pub use generator::{GenerationConfig, TextGenerator};
 pub use kv_cache::{LayerKvCache, ModelKvCache};
-pub use model::{CausalAttention, RmsNorm, SwiGluMlp, TransformerConfig, TransformerLm};
+pub use model::{
+    CausalAttention, PagedTransformerExecutor, RmsNorm, SwiGluMlp, TransformerConfig, TransformerLm,
+};
 pub use run_registry::{
     discover_runs, is_pid_alive, unix_timestamp_ms, ActiveRunManifest, RunRegistryWriter,
     TelemetryRecord,

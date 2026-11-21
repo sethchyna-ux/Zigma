@@ -112,6 +112,26 @@ pub struct CheckpointMetadata {
     pub tensors_sha256: Option<String>,
 }
 
+/// Result of verifying a checkpoint manifest and its binary tensor payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckpointIntegrityReport {
+    pub path: PathBuf,
+    pub step: usize,
+    pub version: u32,
+    pub parameters: usize,
+    pub timestamp_utc: String,
+    pub dataset_identity: Option<String>,
+    pub worker_snapshot_hash: Option<String>,
+    pub execution_plan_hash: Option<String>,
+    pub has_worker: bool,
+    pub tensors_file: Option<String>,
+    pub expected_tensors_sha256: Option<String>,
+    pub actual_tensors_sha256: Option<String>,
+    pub verified_ok: bool,
+    pub verification_detail: String,
+    pub bytes: u64,
+}
+
 /// Borrowed view used to stream a checkpoint to disk without cloning tensor maps.
 pub struct BorrowedCheckpoint<'a> {
     pub version: u32,
@@ -703,6 +723,185 @@ impl CheckpointManager {
             return Err(CheckpointError::NotFound(target_file.display().to_string()));
         }
         Ok(target_file)
+    }
+
+    /// Streams and hashes the checkpoint payload (if binary sidecar) or parses legacy JSON,
+    /// returning real verification status without silently assuming validity.
+    pub fn verify_integrity<P: AsRef<Path>>(
+        path: P,
+    ) -> Result<CheckpointIntegrityReport, CheckpointError> {
+        let target_file = Self::resolve_checkpoint_file(path.as_ref())?;
+        let display_path = path.as_ref().to_path_buf();
+        let file_len = fs::metadata(&target_file)?.len();
+
+        if file_len <= COMPACT_METADATA_MAX_BYTES {
+            let meta = Self::load_metadata(&target_file)?;
+            let mut bytes = file_len;
+            if let Some(rel) = meta.tensors_file.clone() {
+                if !is_safe_relative_tensor_name(&rel) {
+                    return Ok(CheckpointIntegrityReport {
+                        path: display_path,
+                        step: meta.step,
+                        version: meta.version,
+                        parameters: meta.config.parameter_count(),
+                        timestamp_utc: meta.timestamp_utc,
+                        dataset_identity: meta.dataset_identity,
+                        worker_snapshot_hash: meta.worker_snapshot_hash,
+                        execution_plan_hash: meta.execution_plan_hash,
+                        has_worker: meta.has_worker,
+                        tensors_file: meta.tensors_file,
+                        expected_tensors_sha256: meta.tensors_sha256,
+                        actual_tensors_sha256: None,
+                        verified_ok: false,
+                        verification_detail: format!("Unsafe tensor sidecar filename '{rel}'"),
+                        bytes,
+                    });
+                }
+                let ckpt_dir = target_file.parent().ok_or_else(|| {
+                    CheckpointError::CorruptedCheckpoint(
+                        "checkpoint file has no parent directory".into(),
+                    )
+                })?;
+                let tensors_path = ckpt_dir.join(&rel);
+                let mut bin_file = match File::open(&tensors_path) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        return Ok(CheckpointIntegrityReport {
+                            path: display_path,
+                            step: meta.step,
+                            version: meta.version,
+                            parameters: meta.config.parameter_count(),
+                            timestamp_utc: meta.timestamp_utc,
+                            dataset_identity: meta.dataset_identity,
+                            worker_snapshot_hash: meta.worker_snapshot_hash,
+                            execution_plan_hash: meta.execution_plan_hash,
+                            has_worker: meta.has_worker,
+                            tensors_file: meta.tensors_file,
+                            expected_tensors_sha256: meta.tensors_sha256,
+                            actual_tensors_sha256: None,
+                            verified_ok: false,
+                            verification_detail: format!(
+                                "Missing or unreadable tensor sidecar {}: {err}",
+                                tensors_path.display()
+                            ),
+                            bytes,
+                        });
+                    }
+                };
+                if let Ok(bin_meta) = bin_file.metadata() {
+                    bytes = bytes.saturating_add(bin_meta.len());
+                }
+                let mut hasher = Sha256::new();
+                let mut buf = [0u8; 64 * 1024];
+                let mut magic_prefix = [0u8; ZCKP_MAGIC.len()];
+                let mut magic_len = 0usize;
+                loop {
+                    let n = match bin_file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(err) => {
+                            return Ok(CheckpointIntegrityReport {
+                                path: display_path,
+                                step: meta.step,
+                                version: meta.version,
+                                parameters: meta.config.parameter_count(),
+                                timestamp_utc: meta.timestamp_utc,
+                                dataset_identity: meta.dataset_identity,
+                                worker_snapshot_hash: meta.worker_snapshot_hash,
+                                execution_plan_hash: meta.execution_plan_hash,
+                                has_worker: meta.has_worker,
+                                tensors_file: meta.tensors_file,
+                                expected_tensors_sha256: meta.tensors_sha256,
+                                actual_tensors_sha256: None,
+                                verified_ok: false,
+                                verification_detail: format!(
+                                    "Failed reading tensor sidecar {}: {err}",
+                                    tensors_path.display()
+                                ),
+                                bytes,
+                            });
+                        }
+                    };
+                    if magic_len < ZCKP_MAGIC.len() {
+                        let copy_len = (ZCKP_MAGIC.len() - magic_len).min(n);
+                        magic_prefix[magic_len..magic_len + copy_len]
+                            .copy_from_slice(&buf[..copy_len]);
+                        magic_len += copy_len;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                let actual = format!("sha256:{:x}", hasher.finalize());
+                let (verified_ok, verification_detail) =
+                    if magic_len < ZCKP_MAGIC.len() || &magic_prefix != ZCKP_MAGIC {
+                        (
+                            false,
+                            format!(
+                                "Invalid binary tensor header in {} (expected ZCKP0001)",
+                                rel
+                            ),
+                        )
+                    } else {
+                        match meta.tensors_sha256.as_deref() {
+                            Some(expected) if expected == actual => {
+                                (true, format!("Verified binary payload SHA-256 ({actual})"))
+                            }
+                            Some(expected) => (
+                                false,
+                                format!(
+                                    "SHA-256 mismatch for {}: expected {}, actual {}",
+                                    rel, expected, actual
+                                ),
+                            ),
+                            None => (
+                                false,
+                                format!("Manifest for {rel} is missing tensors_sha256 digest"),
+                            ),
+                        }
+                    };
+                return Ok(CheckpointIntegrityReport {
+                    path: display_path,
+                    step: meta.step,
+                    version: meta.version,
+                    parameters: meta.config.parameter_count(),
+                    timestamp_utc: meta.timestamp_utc,
+                    dataset_identity: meta.dataset_identity,
+                    worker_snapshot_hash: meta.worker_snapshot_hash,
+                    execution_plan_hash: meta.execution_plan_hash,
+                    has_worker: meta.has_worker,
+                    tensors_file: meta.tensors_file,
+                    expected_tensors_sha256: meta.tensors_sha256,
+                    actual_tensors_sha256: Some(actual),
+                    verified_ok,
+                    verification_detail,
+                    bytes,
+                });
+            }
+        }
+
+        let full = Self::load(&target_file)?;
+        let verified_ok = !full.weights.is_empty();
+        let verification_detail = if verified_ok {
+            "Legacy inline JSON checkpoint parsed with non-empty weights (no binary SHA-256 sidecar)".into()
+        } else {
+            "Legacy inline JSON checkpoint has empty weights".into()
+        };
+        Ok(CheckpointIntegrityReport {
+            path: display_path,
+            step: full.step,
+            version: full.resume.version,
+            parameters: full.config.parameter_count(),
+            timestamp_utc: full.timestamp_utc,
+            dataset_identity: full.resume.dataset_identity,
+            worker_snapshot_hash: full.resume.worker_snapshot_hash,
+            execution_plan_hash: full.resume.execution_plan_hash,
+            has_worker: full.resume.worker.is_some(),
+            tensors_file: None,
+            expected_tensors_sha256: None,
+            actual_tensors_sha256: None,
+            verified_ok,
+            verification_detail,
+            bytes: file_len,
+        })
     }
 
     /// Reads compact checkpoint metadata without loading weight or optimizer tensors.
@@ -1437,6 +1636,64 @@ mod tests {
         assert!((meta.loss - 1.125).abs() < 1e-6);
         assert_eq!(meta.timestamp_utc, "2026-11-10T12:34:56Z");
         assert!(meta.tensors_file.is_none());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn verify_integrity_passes_for_valid_checkpoint_and_fails_on_single_flipped_tensor_byte() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_ckpt_verify_{}", uuid::Uuid::new_v4()));
+        let manager = CheckpointManager::new(&temp_dir).expect("Create manager");
+
+        let cfg = TransformerConfig::micro_config();
+        let mut weights = HashMap::new();
+        weights.insert("token_embeddings".into(), vec![0.1, -0.2, 0.3, 0.4]);
+
+        let ckpt = TrainingCheckpoint {
+            resume: ResumeState::default(),
+            step: 7,
+            epoch: 1,
+            loss: 1.5,
+            validation_loss: None,
+            learning_rate: 1e-3,
+            dataset_cursor: 16,
+            config: cfg,
+            weights,
+            optimizer_m: HashMap::new(),
+            optimizer_v: HashMap::new(),
+            timestamp_utc: "2026-11-20T00:00:00Z".into(),
+        };
+
+        let saved_json = manager.save(&ckpt).expect("save checkpoint");
+        let step_dir = saved_json.parent().expect("step dir").to_path_buf();
+
+        let ok_report = CheckpointManager::verify_integrity(&step_dir).expect("verify intact");
+        assert!(ok_report.verified_ok);
+        assert_eq!(
+            ok_report.expected_tensors_sha256,
+            ok_report.actual_tensors_sha256
+        );
+
+        let tensors_path = step_dir.join(
+            ok_report
+                .tensors_file
+                .as_deref()
+                .expect("tensors file recorded"),
+        );
+        let mut raw = fs::read(&tensors_path).expect("read .zbin");
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        fs::write(&tensors_path, raw).expect("write tampered .zbin");
+
+        let bad_report =
+            CheckpointManager::verify_integrity(&step_dir).expect("verify tampered checkpoint");
+        assert!(!bad_report.verified_ok);
+        assert!(bad_report.verification_detail.contains("SHA-256 mismatch"));
+        assert_ne!(
+            bad_report.expected_tensors_sha256,
+            bad_report.actual_tensors_sha256
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

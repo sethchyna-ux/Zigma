@@ -14,7 +14,7 @@ fn default_workflow_mode() -> String {
     "t2i".into()
 }
 fn default_motion_module_path() -> String {
-    "models/mm_sd_v15_v2.safetensors".into()
+    String::new()
 }
 fn default_num_frames() -> String {
     "16".into()
@@ -163,7 +163,7 @@ impl Default for ProfileStore {
                     steps: "24".into(),
                     cfg_scale: "6.5".into(),
                     denoise: "1.00".into(),
-                    sampler: "dpmpp_2m_sde".into(),
+                    sampler: "unipc".into(),
                     scheduler: "karras".into(),
                     seed: "42".into(),
                     execution_target: "split-auto-fit".into(),
@@ -680,7 +680,7 @@ pub fn remove_studio_node(state: &mut UiState, node_id: usize) {
     }
 }
 
-fn add_node_palette_items() -> [(&'static str, StudioNodeKind); 12] {
+fn add_node_palette_items() -> [(&'static str, StudioNodeKind); 11] {
     [
         (
             "📦 Load Safetensors Checkpoint",
@@ -688,22 +688,21 @@ fn add_node_palette_items() -> [(&'static str, StudioNodeKind); 12] {
         ),
         ("🧩 LoRA Adapter Patcher", StudioNodeKind::LoraPatcher),
         (
-            "🎞 Motion Module (AnimateDiff / SVD)",
-            StudioNodeKind::MotionModuleLoader,
-        ),
-        (
             "✨ Zigma LLM Prompt Expander",
             StudioNodeKind::ZigmaLlmExpander,
         ),
         ("🟢 CLIP Text Encode (+)", StudioNodeKind::ClipTextEncodePos),
         ("🔴 CLIP Text Encode (-)", StudioNodeKind::ClipTextEncodeNeg),
         ("🖼 Empty Latent Image", StudioNodeKind::EmptyLatentImage),
-        ("🎬 Load I2V Anchor Image", StudioNodeKind::LoadI2vImage),
+        (
+            "🎬 Load Source Image (2D Motion Anchor)",
+            StudioNodeKind::LoadI2vImage,
+        ),
         ("⚡ KSampler (CubeCL/WGPU)", StudioNodeKind::KSampler),
         ("🎨 VAE Decode (Tiled FP32)", StudioNodeKind::VaeDecode),
         ("💾 Preview & SQLite Save", StudioNodeKind::SavePreviewImage),
         (
-            "🎥 Video Combine (GIF / MP4)",
+            "🎥 2D Camera Motion Export (GIF / MP4)",
             StudioNodeKind::VideoCombineSave,
         ),
     ]
@@ -867,13 +866,26 @@ pub fn draw(
 
         ui.separator();
         ui.label("Mode:");
-        for (mode_id, mode_label) in [
-            ("t2i", "🖼 T2I (Image)"),
-            ("t2v", "🎬 T2V (Text-to-Video)"),
-            ("i2v", "🎞 I2V (Image-to-Video)"),
+        for (mode_id, mode_label, hover) in [
+            ("t2i", "🖼 T2I (Image)", "Stable Diffusion single-image graph"),
+            (
+                "t2v",
+                "🎬 T2I + 2D Motion (GIF/MP4)",
+                "Stable Diffusion keyframe followed by 2D bilinear camera pan/zoom export (no neural motion module)",
+            ),
+            (
+                "i2v",
+                "🎞 Image -> 2D Motion (GIF/MP4)",
+                "Apply 2D bilinear camera pan/zoom to an existing image file",
+            ),
         ] {
             let selected = state.image_studio.workflow_mode == mode_id;
-            if ui.selectable_label(selected, mode_label).clicked() && !selected {
+            if ui
+                .selectable_label(selected, mode_label)
+                .on_hover_text(hover)
+                .clicked()
+                && !selected
+            {
                 state.image_studio.workflow_mode = mode_id.into();
                 if mode_id == "t2i" {
                     state.image_studio.nodes = default_comfy_graph_nodes();
@@ -908,24 +920,12 @@ pub fn draw(
         }
 
         ui.separator();
-        ui.label("Engine:");
-        egui::ComboBox::from_id_salt("img-studio-engine-mode")
-            .selected_text(match state.image_studio.diffusion_engine_mode.as_str() {
-                "zigma-micro-dit" => "Option B: Zigma Micro-DiT (Native Patch Transformer)",
-                _ => "Option A: Safetensors Diffusion (Candle / WGPU)",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    &mut state.image_studio.diffusion_engine_mode,
-                    "safetensors-candle".into(),
-                    "Option A: Safetensors Diffusion (Candle / WGPU)",
-                );
-                ui.selectable_value(
-                    &mut state.image_studio.diffusion_engine_mode,
-                    "zigma-micro-dit".into(),
-                    "Option B: Zigma Micro-DiT (Native Patch Transformer)",
-                );
-            });
+        state.image_studio.diffusion_engine_mode = "safetensors-candle".into();
+        ui.label(
+            RichText::new("Engine: Safetensors (Candle)")
+                .small()
+                .color(Color32::from_rgb(130, 200, 255)),
+        );
 
         ui.separator();
         ui.label("Target:");
@@ -1620,8 +1620,11 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
 
         let footer_text = match node.kind {
             StudioNodeKind::KSampler => format!(
-                "{} steps | CFG {} | {}",
-                state.image_studio.steps, state.image_studio.cfg_scale, state.image_studio.sampler
+                "{} steps | CFG {} | {} / {}",
+                state.image_studio.steps,
+                state.image_studio.cfg_scale,
+                state.image_studio.sampler,
+                state.image_studio.scheduler
             ),
             StudioNodeKind::EmptyLatentImage => format!(
                 "{}x{} latent",
@@ -1883,19 +1886,42 @@ fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut UiState) {
                         Some("D:"),
                     );
                 });
-                ui.label("Sampler / Seed");
+                ui.label("Sampler / Sched / Seed");
                 ui.horizontal(|ui| {
+                    let prev_sampler = state.image_studio.sampler.clone();
                     egui::ComboBox::from_id_salt("comfy-sampler")
-                        .width(115.0)
+                        .width(110.0)
                         .selected_text(&state.image_studio.sampler)
                         .show_ui(ui, |ui| {
-                            for s in [
-                                "euler_ancestral",
-                                "dpmpp_2m_sde",
-                                "flow_match_euler",
-                                "ddim",
-                            ] {
+                            for s in ["euler_ancestral", "ddim", "unipc"] {
                                 ui.selectable_value(&mut state.image_studio.sampler, s.into(), s);
+                            }
+                        });
+                    if state.image_studio.sampler != prev_sampler {
+                        let valid_for_sampler: &[&str] = if state.image_studio.sampler == "unipc" {
+                            &["karras", "exponential", "normal", "linspace"]
+                        } else {
+                            &["normal", "trailing", "linspace", "cosine", "linear"]
+                        };
+                        if !valid_for_sampler.contains(&state.image_studio.scheduler.as_str()) {
+                            state.image_studio.scheduler = valid_for_sampler[0].into();
+                        }
+                    }
+                    let schedulers: &[&str] = if state.image_studio.sampler == "unipc" {
+                        &["karras", "exponential", "normal", "linspace"]
+                    } else {
+                        &["normal", "trailing", "linspace", "cosine", "linear"]
+                    };
+                    egui::ComboBox::from_id_salt("comfy-scheduler")
+                        .width(88.0)
+                        .selected_text(&state.image_studio.scheduler)
+                        .show_ui(ui, |ui| {
+                            for sched in schedulers {
+                                ui.selectable_value(
+                                    &mut state.image_studio.scheduler,
+                                    (*sched).into(),
+                                    *sched,
+                                );
                             }
                         });
                     drag_num(
@@ -2348,6 +2374,26 @@ fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
         )
     });
 
+    let compiled = match crate::image_graph::compile_image_graph(
+        &state.image_studio.nodes,
+        &state.image_studio.edges,
+        &bypassed,
+    ) {
+        Ok(graph) => graph,
+        Err(err) => {
+            state.last_error = Some(format!("Image graph error: {err}"));
+            state.image_studio.status_line = format!("Graph invalid: {err}");
+            return;
+        }
+    };
+
+    if compiled.i2v_anchor_mode && state.image_studio.i2v_source_image_path.trim().is_empty() {
+        let msg = "LoadI2vImage node requires an I2V Source PNG path".to_string();
+        state.last_error = Some(msg.clone());
+        state.image_studio.status_line = msg;
+        return;
+    }
+
     let mut base_seed = state.image_studio.seed.parse::<u64>().unwrap_or(42);
     match seed_mode.as_str() {
         "random" => {
@@ -2389,17 +2435,14 @@ fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
     let cfg_scale = state.image_studio.cfg_scale.parse::<f32>().unwrap_or(6.5);
     let lora_scale = state.image_studio.lora_scale.parse::<f32>().unwrap_or(0.85);
 
-    let lora_node_active = state
-        .image_studio
-        .nodes
-        .iter()
-        .any(|n| n.kind == StudioNodeKind::LoraPatcher && !bypassed.contains(&n.id));
-    let llm_node_active = state
-        .image_studio
-        .nodes
-        .iter()
-        .any(|n| n.kind == StudioNodeKind::ZigmaLlmExpander && !bypassed.contains(&n.id))
-        && state.image_studio.use_llm_expander;
+    let lora_node_active = compiled.lora_node_id.is_some();
+    let llm_node_active =
+        compiled.llm_expander_node_id.is_some() && state.image_studio.use_llm_expander;
+    let negative_prompt = if compiled.clip_neg_node_id.is_some() {
+        state.image_studio.negative_prompt.clone()
+    } else {
+        String::new()
+    };
 
     let fb = load_learned_feedback();
     let mut effective_prompt = state.image_studio.prompt.clone();
@@ -2423,27 +2466,32 @@ fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
     state.image_studio.total_steps = steps;
     state.image_studio.video_frames_png.clear();
     state.image_studio.active_video_frame_idx = 0;
-    state.image_studio.status_line = if state.image_studio.workflow_mode == "t2i" {
+    state.image_studio.status_line = if !compiled.export_2d_camera_motion {
         if batch_count > 1 {
-            format!("Dispatching {batch_count}x batch node graph to background worker...")
+            format!("Dispatching {batch_count}x compiled node graph to background worker...")
         } else {
-            "Dispatching node graph to background worker...".into()
+            "Dispatching compiled node graph to background worker...".into()
         }
+    } else if compiled.i2v_anchor_mode {
+        format!(
+            "Dispatching {}x Image -> 2D Camera Motion workflow ({} frames @ {} FPS)...",
+            batch_count, state.image_studio.num_frames, state.image_studio.fps
+        )
     } else {
         format!(
-            "Dispatching {}x {} video workflow ({} frames @ {} FPS)...",
-            batch_count,
-            state.image_studio.workflow_mode.to_uppercase(),
-            state.image_studio.num_frames,
-            state.image_studio.fps
+            "Dispatching {}x T2I + 2D Motion workflow ({} frames @ {} FPS)...",
+            batch_count, state.image_studio.num_frames, state.image_studio.fps
         )
     };
 
     let workflow_json = serde_json::json!({
         "workflow_mode": state.image_studio.workflow_mode,
-        "nodes": state.image_studio.nodes.len(),
-        "edges": state.image_studio.edges.len(),
-        "bypassed": bypassed,
+        "nodes": &state.image_studio.nodes,
+        "edges": &state.image_studio.edges,
+        "bypassed": &bypassed,
+        "compiled": &compiled,
+        "sampler": &state.image_studio.sampler,
+        "scheduler": &state.image_studio.scheduler,
         "batch_count": batch_count,
         "target": state.image_studio.execution_target,
     })
@@ -2492,10 +2540,8 @@ fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
         ImageWorkflowLaunch {
             workflow_mode: state.image_studio.workflow_mode.clone(),
             prompt: effective_prompt,
-            negative_prompt: state.image_studio.negative_prompt.clone(),
+            negative_prompt,
             model_path: state.image_studio.model_path.clone(),
-            motion_module_path: (!state.image_studio.motion_module_path.trim().is_empty())
-                .then(|| state.image_studio.motion_module_path.trim().to_string()),
             i2v_source_image_path: (!state.image_studio.i2v_source_image_path.trim().is_empty())
                 .then(|| PathBuf::from(state.image_studio.i2v_source_image_path.trim())),
             lora_path: (lora_node_active && !state.image_studio.lora_path.trim().is_empty())
@@ -2519,6 +2565,7 @@ fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
             worker_endpoint,
             workflow_json,
             batch_count,
+            compiled,
         },
     )));
 }

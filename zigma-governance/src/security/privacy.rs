@@ -184,6 +184,27 @@ impl PrivacyBudgetManager {
         budget.try_consume(tenant_id, epsilon, delta)
     }
 
+    /// Restores persisted privacy budget counters for `tenant_id` (e.g., from SQLite).
+    pub fn hydrate_budget(
+        &self,
+        tenant_id: &TenantId,
+        max_epsilon: f64,
+        consumed_epsilon: f64,
+        max_delta: f64,
+        consumed_delta: f64,
+    ) {
+        let mut guard = self.budgets.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            tenant_id.clone(),
+            PrivacyBudget {
+                max_epsilon: max_epsilon.max(0.0),
+                consumed_epsilon: consumed_epsilon.max(0.0),
+                max_delta: max_delta.max(0.0),
+                consumed_delta: consumed_delta.max(0.0),
+            },
+        );
+    }
+
     /// Resets the budget for a tenant (e.g. at the start of a new billing/audit cycle).
     pub fn reset_budget(&self, tenant_id: &TenantId) {
         let mut guard = self.budgets.write().unwrap_or_else(|e| e.into_inner());
@@ -206,6 +227,7 @@ pub struct SanitizationReport {
 pub struct PrivacyFilter {
     email_regex: Regex,
     ssn_regex: Regex,
+    contextual_ssn_regex: Regex,
     credit_card_regex: Regex,
     phone_regex: Regex,
     ipv4_regex: Regex,
@@ -225,11 +247,15 @@ impl PrivacyFilter {
         Self {
             email_regex: Regex::new(r"(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
                 .expect("Valid regex"),
-            ssn_regex: Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").expect("Valid regex"),
+            ssn_regex: Regex::new(r"\b(\d{3})-(\d{2})-(\d{4})\b").expect("Valid regex"),
+            contextual_ssn_regex: Regex::new(
+                r"(?i)\b(?:ssn|social\s+security(?:\s+number)?)\s*[:=#-]?\s*(\d{9})\b",
+            )
+            .expect("Valid regex"),
             // Matches 13-19 digit credit card candidates (with optional hyphens or spaces)
             credit_card_regex: Regex::new(r"\b(?:\d[ -]*?){13,19}\b").expect("Valid regex"),
             phone_regex: Regex::new(
-                r"(?:\+?1[-. ]?)?(?:\([0-9]{3}\)|[0-9]{3})[-. ]?[0-9]{3}[-. ]?[0-9]{4}\b",
+                r"(?:\+1[-. ]?(?:\([2-9][0-9]{2}\)|[2-9][0-9]{2})[-. ]?[0-9]{3}[-. ]?[0-9]{4}|\([2-9][0-9]{2}\)[-. ]?[0-9]{3}[-. ]?[0-9]{4}|(?:1[-. ])?[2-9][0-9]{2}[-. ][0-9]{3}[-. ][0-9]{4})\b",
             )
             .expect("Valid regex"),
             ipv4_regex: Regex::new(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b").expect("Valid regex"),
@@ -269,24 +295,42 @@ impl PrivacyFilter {
             });
         }
 
-        // 3. Social Security Numbers
-        for m in self.ssn_regex.find_iter(text) {
-            detections.push(DetectedPii {
-                kind: PiiKind::SocialSecurityNumber,
-                start: m.start(),
-                end: m.end(),
-                preview: "[SSN_***-**-****]".into(),
-            });
+        // 3. Social Security Numbers (dashed and explicitly contextualized undashed 9-digit forms)
+        for caps in self.ssn_regex.captures_iter(text) {
+            if let (Some(full), Some(area), Some(group), Some(serial)) =
+                (caps.get(0), caps.get(1), caps.get(2), caps.get(3))
+            {
+                if is_valid_ssn_digits(area.as_str(), group.as_str(), serial.as_str()) {
+                    detections.push(DetectedPii {
+                        kind: PiiKind::SocialSecurityNumber,
+                        start: full.start(),
+                        end: full.end(),
+                        preview: "[SSN_***-**-****]".into(),
+                    });
+                }
+            }
+        }
+        for caps in self.contextual_ssn_regex.captures_iter(text) {
+            if let Some(digits) = caps.get(1) {
+                let raw = digits.as_str();
+                if is_valid_ssn_digits(&raw[0..3], &raw[3..5], &raw[5..9]) {
+                    detections.push(DetectedPii {
+                        kind: PiiKind::SocialSecurityNumber,
+                        start: digits.start(),
+                        end: digits.end(),
+                        preview: "[SSN_***-**-****]".into(),
+                    });
+                }
+            }
         }
 
-        // 4. Credit Cards (IIN prefix & Luhn algorithm validated to avoid false positives)
+        // 4. Credit Cards (IIN prefix including 2-series Mastercard 2221-2720 + Luhn algorithm)
         for m in self.credit_card_regex.find_iter(text) {
             let candidate = m.as_str();
             let digits_only: String = candidate.chars().filter(|c| c.is_ascii_digit()).collect();
-            let valid_iin = matches!(digits_only.chars().next(), Some('3' | '4' | '5' | '6'));
-            if valid_iin
-                && digits_only.len() >= 13
+            if digits_only.len() >= 13
                 && digits_only.len() <= 19
+                && is_valid_card_iin(&digits_only)
                 && is_valid_luhn(&digits_only)
             {
                 detections.push(DetectedPii {
@@ -298,14 +342,24 @@ impl PrivacyFilter {
             }
         }
 
-        // 5. Phone Numbers
+        // 5. Formatted Phone Numbers (skipping bare 10-digit numbers and spans inside credit cards)
+        let text_bytes = text.as_bytes();
         for m in self.phone_regex.find_iter(text) {
-            detections.push(DetectedPii {
-                kind: PiiKind::PhoneNumber,
-                start: m.start(),
-                end: m.end(),
-                preview: "[PHONE_***-***-****]".into(),
+            let prev_is_digit = m.start() > 0 && text_bytes[m.start() - 1].is_ascii_digit();
+            let next_is_digit = m.end() < text_bytes.len() && text_bytes[m.end()].is_ascii_digit();
+            let inside_card = detections.iter().any(|d| {
+                matches!(d.kind, PiiKind::CreditCardNumber)
+                    && m.start() >= d.start
+                    && m.end() <= d.end
             });
+            if !prev_is_digit && !next_is_digit && !inside_card {
+                detections.push(DetectedPii {
+                    kind: PiiKind::PhoneNumber,
+                    start: m.start(),
+                    end: m.end(),
+                    preview: "[PHONE_***-***-****]".into(),
+                });
+            }
         }
 
         // 6. IPv4 Addresses
@@ -364,32 +418,16 @@ impl PrivacyFilter {
         detections
     }
 
-    /// Sanitizes an input text string according to the chosen `MaskingStrategy`.
-    /// Generates replacement pseudonyms or redaction tags, returning a detailed `SanitizationReport`.
-    pub fn sanitize(
-        &self,
-        tenant_id: &TenantId,
-        text: &str,
-        strategy: &MaskingStrategy,
-        epsilon_cost: f64,
-    ) -> Result<SanitizationReport, PrivacyError> {
-        if !epsilon_cost.is_finite() || epsilon_cost < 0.0 {
-            return Err(PrivacyError::InvalidParameter(
-                "Privacy budget epsilon cost must be finite and non-negative".into(),
-            ));
-        }
-        // Enforce differential privacy / privacy budget accounting
-        if epsilon_cost > 0.0 {
-            self.budget_manager.consume(tenant_id, epsilon_cost, 0.0)?;
-        }
-
+    /// Deterministically redacts or pseudonymizes detected PII without claiming or charging
+    /// differential-privacy noise. Use [`Self::add_laplace_noise_to_vector`] for DP perturbation.
+    pub fn redact_text(&self, text: &str, strategy: &MaskingStrategy) -> SanitizationReport {
         let detections = self.scan(text);
         if detections.is_empty() {
-            return Ok(SanitizationReport {
+            return SanitizationReport {
                 sanitized_text: text.to_string(),
                 detected_pii: Vec::new(),
                 pseudonym_map: HashMap::new(),
-            });
+            };
         }
 
         let mut output = String::with_capacity(text.len());
@@ -449,11 +487,32 @@ impl PrivacyFilter {
             output.push_str(&text[last_idx..]);
         }
 
-        Ok(SanitizationReport {
+        SanitizationReport {
             sanitized_text: output,
             detected_pii: detections,
             pseudonym_map,
-        })
+        }
+    }
+
+    /// Charges an optional tenant privacy budget and applies deterministic regex/Luhn redaction.
+    /// Note: text masking is deterministic (no Laplace noise is added to strings; call
+    /// [`Self::add_laplace_noise_to_vector`] for formal $(\epsilon, 0)$ differential privacy).
+    pub fn sanitize(
+        &self,
+        tenant_id: &TenantId,
+        text: &str,
+        strategy: &MaskingStrategy,
+        epsilon_cost: f64,
+    ) -> Result<SanitizationReport, PrivacyError> {
+        if !epsilon_cost.is_finite() || epsilon_cost < 0.0 {
+            return Err(PrivacyError::InvalidParameter(
+                "Privacy budget epsilon cost must be finite and non-negative".into(),
+            ));
+        }
+        if epsilon_cost > 0.0 {
+            self.budget_manager.consume(tenant_id, epsilon_cost, 0.0)?;
+        }
+        Ok(self.redact_text(text, strategy))
     }
 
     /// Adds calibrated Laplace differential privacy noise to a vector of float values (e.g. embeddings or metrics).
@@ -543,6 +602,22 @@ fn sample_laplace(rng: &mut impl RngCore, scale: f64) -> f64 {
 
     let sgn = if u < 0.0 { -1.0 } else { 1.0 };
     -scale * sgn * (1.0 - 2.0 * u.abs()).ln()
+}
+
+fn is_valid_card_iin(digits_only: &str) -> bool {
+    if matches!(digits_only.chars().next(), Some('3' | '4' | '5' | '6')) {
+        return true;
+    }
+    if digits_only.len() == 16 && digits_only.starts_with('2') {
+        if let Ok(prefix) = digits_only[..4].parse::<u16>() {
+            return (2221..=2720).contains(&prefix);
+        }
+    }
+    false
+}
+
+fn is_valid_ssn_digits(area: &str, group: &str, serial: &str) -> bool {
+    area != "000" && area != "666" && group != "00" && serial != "0000"
 }
 
 fn redact_preview(s: &str) -> String {
@@ -755,5 +830,62 @@ mod tests {
             budget.try_consume(&tenant, 1.0, 0.5e-5),
             Err(PrivacyError::BudgetExhausted { .. })
         ));
+    }
+
+    #[test]
+    fn two_series_mastercard_and_contextual_ssn_hardening() {
+        let filter = PrivacyFilter::default();
+
+        // Luhn-valid 2-series Mastercards within BIN range 2221-2720 must be detected,
+        // whereas 2100... outside BIN range or non-Luhn numbers must not.
+        let text = "Card A: 2221 0000 0000 0009, Card B: 2720-0000-0000-0005, Bad BIN: 2100 0000 0000 0001.";
+        let report = filter.redact_text(text, &MaskingStrategy::Redact);
+        assert_eq!(
+            report.sanitized_text,
+            "Card A: [REDACTED_CREDIT_CARD], Card B: [REDACTED_CREDIT_CARD], Bad BIN: 2100 0000 0000 0001."
+        );
+        assert_eq!(report.detected_pii.len(), 2);
+        assert!(report
+            .detected_pii
+            .iter()
+            .all(|d| d.kind == PiiKind::CreditCardNumber));
+
+        // Contextual undashed SSNs are redacted while bare 9-digit tokens and invalid SSN prefixes (000/666) are left alone.
+        let ssn_text =
+            "SSN: 123456789, invalid: 000-12-3456, area666: 666-12-3456, order 123456789.";
+        let ssn_report = filter.redact_text(ssn_text, &MaskingStrategy::Redact);
+        assert_eq!(
+            ssn_report.sanitized_text,
+            "SSN: [REDACTED_SSN], invalid: 000-12-3456, area666: 666-12-3456, order 123456789."
+        );
+        assert_eq!(ssn_report.detected_pii.len(), 1);
+        assert_eq!(
+            ssn_report.detected_pii[0].kind,
+            PiiKind::SocialSecurityNumber
+        );
+    }
+
+    #[test]
+    fn tightened_phone_regex_ignores_bare_ten_digit_numbers() {
+        let filter = PrivacyFilter::default();
+        let text = "Epoch 1700000000 and ID 9876543210 stay intact; call (555) 867-5309 or +1-555-234-5678 or 555-234-5678.";
+        let report = filter.redact_text(text, &MaskingStrategy::Redact);
+        assert_eq!(
+            report.sanitized_text,
+            "Epoch 1700000000 and ID 9876543210 stay intact; call [REDACTED_PHONE] or [REDACTED_PHONE] or [REDACTED_PHONE]."
+        );
+        assert_eq!(report.detected_pii.len(), 3);
+    }
+
+    #[test]
+    fn redact_text_does_not_mutate_privacy_budget() {
+        let filter = PrivacyFilter::new(2.0, 1e-5);
+        let tenant = TenantId::new("tenant-unbilled");
+        let before = filter.budget_manager().get_budget(&tenant);
+        let out = filter.redact_text("Contact a@b.com", &MaskingStrategy::Redact);
+        let after = filter.budget_manager().get_budget(&tenant);
+        assert_eq!(out.sanitized_text, "Contact [REDACTED_EMAIL]");
+        assert_eq!(before.consumed_epsilon, 0.0);
+        assert_eq!(after.consumed_epsilon, 0.0);
     }
 }

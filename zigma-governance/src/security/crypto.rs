@@ -423,10 +423,16 @@ impl AuditSigner {
         }
     }
 
-    /// Generates a cryptographically strong random signing key.
-    pub fn generate() -> Self {
+    /// Generates a cryptographically strong random 256-bit HMAC signing key.
+    pub fn generate_key_bytes() -> [u8; 32] {
         let mut key = [0u8; 32];
         OsRng.fill_bytes(&mut key);
+        key
+    }
+
+    /// Generates a cryptographically strong random signing key.
+    pub fn generate() -> Self {
+        let key = Self::generate_key_bytes();
         Self::new(&key)
     }
 

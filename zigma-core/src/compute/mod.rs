@@ -27,9 +27,9 @@ pub use buffer_accounting::{
 };
 pub use interconnect::{InterconnectLink, InterconnectTopology, InterconnectType, TopologyWarning};
 pub use lora::{
-    apply_static_patch, runtime_activation_delta, LoraAdapter, LoraApplicationPlan,
-    LoraDiagnosticWarning, LoraMathError, LoraPatch, LoraTensorAction, LoraTensorResolution,
-    TensorMetadata,
+    apply_static_patch, canonical_lora_tensor_key, runtime_activation_delta, LoraAdapter,
+    LoraApplicationPlan, LoraDiagnosticWarning, LoraMathError, LoraPatch, LoraTensorAction,
+    LoraTensorResolution, ResolvedLoraPatches, TensorMetadata,
 };
 pub use paged_tensor::{PagedTensorError, PagedTensorStore};
 pub use planner::{
@@ -41,6 +41,61 @@ pub use split_mode::{LoraApplyMode, SplitMode};
 pub use tensor_parallel::{
     row_parallel_matmul, row_parallel_matmul_for_plan, shard_ranges, TensorParallelError,
 };
+
+/// Queries process GPU/Metal allocated memory bytes when GPU execution is active.
+/// Returns `None` on CPU-only runs or when backend memory telemetry is unavailable,
+/// distinguishing unavailable metrics from an explicit `0`.
+pub fn query_process_vram_bytes(gpu_active: bool) -> Option<u64> {
+    if !gpu_active {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_metal::MTLDevice as _;
+        objc2_metal::MTLCreateSystemDefaultDevice()
+            .map(|dev| dev.currentAllocatedSize() as u64)
+            .filter(|&bytes| bytes > 0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let output = std::process::Command::new("nvidia-smi")
+            .args([
+                "--query-compute-apps=pid,used_gpu_memory",
+                "--format=csv,noheader,nounits",
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_nvidia_smi_pid_bytes(&stdout, std::process::id())
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn parse_nvidia_smi_pid_bytes(stdout: &str, pid: u32) -> Option<u64> {
+    let mut total_mib: u64 = 0;
+    let mut found = false;
+    for line in stdout.lines() {
+        let mut parts = line.split(',');
+        let Some(line_pid) = parts.next().and_then(|s| s.trim().parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(used_mib) = parts.next().and_then(|s| s.trim().parse::<u64>().ok()) else {
+            continue;
+        };
+        if line_pid == pid {
+            total_mib = total_mib.saturating_add(used_mib);
+            found = true;
+        }
+    }
+    if found && total_mib > 0 {
+        total_mib.checked_mul(1024 * 1024)
+    } else {
+        None
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -265,5 +320,21 @@ mod tests {
         assert_eq!(plan.split_mode, SplitMode::Row);
         assert!(plan.memory_plan.conservative_accounting_applied);
         assert!(!plan.execution_stages.is_empty());
+    }
+
+    #[test]
+    fn query_process_vram_bytes_returns_none_when_gpu_inactive() {
+        assert_eq!(query_process_vram_bytes(false), None);
+    }
+
+    #[test]
+    fn parses_nvidia_smi_pid_memory_rows() {
+        let sample = "101, 512\n4242, 1024\n4242, 256\n";
+        assert_eq!(
+            parse_nvidia_smi_pid_bytes(sample, 4242),
+            Some(1280 * 1024 * 1024)
+        );
+        assert_eq!(parse_nvidia_smi_pid_bytes(sample, 9999), None);
+        assert_eq!(parse_nvidia_smi_pid_bytes("4242, 0\n", 4242), None);
     }
 }
