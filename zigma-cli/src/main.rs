@@ -215,6 +215,10 @@ struct Args {
     #[arg(long, default_value_t = 0.0)]
     grad_clip: f64,
 
+    /// Optimizer learning rate (default: 3e-4)
+    #[arg(long, alias = "lr", default_value_t = 3e-4)]
+    learning_rate: f64,
+
     /// Override model embedding dimension d_model
     #[arg(long)]
     d_model: Option<usize>,
@@ -1517,6 +1521,7 @@ async fn main() -> anyhow::Result<()> {
         let effective_backend = if loaded_resume.is_some() && !cli_provided("training_backend") {
             saved_trainer
                 .map(|t| t.backend.clone())
+                .filter(|b| !b.trim().is_empty())
                 .unwrap_or_else(|| args.training_backend.clone())
         } else {
             args.training_backend.clone()
@@ -1541,6 +1546,17 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|| args.micro_batches.max(1))
         } else {
             args.micro_batches.max(1)
+        };
+        anyhow::ensure!(
+            args.learning_rate.is_finite() && args.learning_rate > 0.0,
+            "--learning-rate must be finite and positive"
+        );
+        let effective_learning_rate = if loaded_resume.is_some() && !cli_provided("learning_rate") {
+            saved_trainer
+                .map(|t| t.learning_rate)
+                .unwrap_or(defaults.learning_rate)
+        } else {
+            args.learning_rate
         };
         let effective_grad_clip = if loaded_resume.is_some() && !cli_provided("grad_clip") {
             saved_trainer
@@ -1593,9 +1609,7 @@ async fn main() -> anyhow::Result<()> {
 
         let train_cfg = TrainerConfig {
             backend: effective_backend,
-            learning_rate: saved_trainer
-                .map(|t| t.learning_rate)
-                .unwrap_or(defaults.learning_rate),
+            learning_rate: effective_learning_rate,
             weight_decay: saved_trainer
                 .map(|t| t.weight_decay)
                 .unwrap_or(defaults.weight_decay),

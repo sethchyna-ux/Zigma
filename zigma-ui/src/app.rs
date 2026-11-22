@@ -293,9 +293,26 @@ impl ZigmaApp {
                 UiEvent::GenerationFinished => self.state.inference_running = false,
                 UiEvent::ArenaReport(report) => self.state.arena_report = Some(*report),
                 UiEvent::KernelReport(value) => self.state.inference_kernel_report = value,
-                UiEvent::Planner { report, plan } => {
+                UiEvent::Planner {
+                    report,
+                    plan,
+                    source_path,
+                } => {
                     self.state.planner_output = report;
-                    self.state.planner_plan = *plan;
+                    if let Some(ref loaded) = *plan {
+                        self.state
+                            .hydrate_planner_from_plan(loaded, source_path.as_deref());
+                        self.state.planner_plan = Some(loaded.clone());
+                        if self.state.apply_loaded_plan_to_training {
+                            self.state.apply_loaded_plan_to_training = false;
+                            views::planner::apply_plan_to_training_studio(&mut self.state);
+                        } else {
+                            self.state.to_persisted().save();
+                        }
+                    } else {
+                        self.state.planner_plan = None;
+                        self.state.apply_loaded_plan_to_training = false;
+                    }
                 }
                 UiEvent::Security(value) => self.state.security_output = value,
                 UiEvent::SecurityAudits(rows) => self.state.security_audit_history = rows,
@@ -1017,8 +1034,13 @@ fn parse_pipeline_telemetry(line: &str) -> Option<(f64, f64)> {
 
 fn command_line(state: &UiState) -> String {
     let t = &state.training;
+    let lr = if t.learning_rate.trim().is_empty() {
+        "3e-4"
+    } else {
+        t.learning_rate.trim()
+    };
     let mut command = format!(
-        "cargo run -p zigma-cli -- --train --training-backend {} --model-size {} --tokenizer {} --vocab-size {} --split-mode {} --seq-len {} --batch-size {} --micro-batches {} --steps {} --checkpoint-interval {} --keep-checkpoints {} --eval-interval {} --eval-steps {} --checkpoint-dir {}",
+        "cargo run -p zigma-cli -- --train --training-backend {} --model-size {} --tokenizer {} --vocab-size {} --split-mode {} --seq-len {} --batch-size {} --micro-batches {} --learning-rate {} --steps {} --checkpoint-interval {} --keep-checkpoints {} --eval-interval {} --eval-steps {} --checkpoint-dir {}",
         t.backend,
         t.model_size,
         t.tokenizer,
@@ -1027,6 +1049,7 @@ fn command_line(state: &UiState) -> String {
         t.seq_len,
         t.batch_size,
         t.micro_batches,
+        lr,
         t.steps,
         t.interval,
         t.keep,
@@ -1057,6 +1080,12 @@ fn command_line(state: &UiState) -> String {
         }
         if !t.worker.trim().is_empty() {
             command.push_str(&format!(" --arch-worker {}", t.worker.trim()));
+            let boundary_dtype = if t.boundary_dtype.trim() == "f32" {
+                "f32"
+            } else {
+                "bf16"
+            };
+            command.push_str(&format!(" --boundary-dtype {boundary_dtype}"));
         }
     }
     if !t.resume.trim().is_empty() {
@@ -1127,6 +1156,8 @@ mod tests {
         state.training.distributed = true;
         assert!(command_line(&state).contains("--tensor-split 1,1"));
         assert!(command_line(&state).contains("--arch-worker http://127.0.0.1:50052"));
+        assert!(command_line(&state).contains("--boundary-dtype bf16"));
+        assert!(command_line(&state).contains("--learning-rate 3e-4"));
 
         state.training.split_mode = "layer".into();
         state.training.stage_split_layer = "3".into();

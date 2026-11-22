@@ -104,6 +104,32 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
             })
             .response
             .on_hover_text("Tokenization mode: byte (256), char, or BPE (tokenizer.json / GPT-2)");
+        ui.label("Boundary");
+        let prev_boundary = state.training.boundary_dtype.clone();
+        egui::ComboBox::from_id_salt("training-boundary-dtype")
+            .selected_text(match state.training.boundary_dtype.as_str() {
+                "f32" => "FP32 (exact)",
+                _ => "BF16 (2x smaller)",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut state.training.boundary_dtype,
+                    "bf16".into(),
+                    "BF16 (2x smaller)",
+                );
+                ui.selectable_value(
+                    &mut state.training.boundary_dtype,
+                    "f32".into(),
+                    "FP32 (exact)",
+                );
+            })
+            .response
+            .on_hover_text(
+                "Precision for distributed gRPC pipeline boundary activations and gradients (--boundary-dtype)",
+            );
+        if state.training.boundary_dtype != prev_boundary {
+            state.to_persisted().save();
+        }
         let dist_changed = ui
             .checkbox(&mut state.training.distributed, "Distributed pipeline")
             .on_hover_text("Split layers or tensor rows between this coordinator and a remote zigma-node gRPC worker")
@@ -337,14 +363,22 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
             }
 
             ui.label("Execution plan");
-            path_with_browse(
+            if path_with_browse(
                 ui,
                 &mut state.training.execution_plan,
                 275.0,
                 "optional plans/split_plan.json",
                 "Choose execution plan JSON",
                 false,
-            );
+            ) {
+                let plan_path = state.training.execution_plan.trim().to_string();
+                state.to_persisted().save();
+                if !plan_path.is_empty() {
+                    state.planner_plan_path = plan_path.clone();
+                    state.apply_loaded_plan_to_training = true;
+                    bridge.send(BridgeCommand::LoadPlan(PathBuf::from(plan_path)));
+                }
+            }
             ui.end_row();
 
             ui.label("Exact resume");
@@ -575,7 +609,28 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
                     ui.colored_label(Color32::RED, "Invalid dimensions");
                 }
             }
-            ui.label("");
+            ui.label("Learning rate");
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.training.learning_rate)
+                            .desired_width(68.0)
+                            .hint_text("3e-4"),
+                    )
+                    .on_hover_text(
+                        "Optimizer learning rate (--learning-rate / --lr), e.g. 3e-4 or 1e-4",
+                    )
+                    .changed()
+                {
+                    state.to_persisted().save();
+                }
+                for preset in ["1e-4", "3e-4", "1e-3"] {
+                    if ui.small_button(preset).clicked() {
+                        state.training.learning_rate = preset.into();
+                        state.to_persisted().save();
+                    }
+                }
+            });
             ui.end_row();
         });
 
@@ -911,12 +966,68 @@ fn config_from_form(form: &crate::state::TrainingForm) -> Result<TransformerConf
 }
 
 fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm_start: bool) {
+    let parse = |value: &str| value.parse::<usize>().unwrap_or(0);
+    let learning_rate = match state
+        .training
+        .learning_rate
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|lr| lr.is_finite() && *lr > 0.0)
+    {
+        Some(lr) => lr,
+        None => {
+            state.last_error = Some(format!(
+                "Invalid learning rate '{}': expected a positive finite number such as 3e-4",
+                state.training.learning_rate.trim()
+            ));
+            return;
+        }
+    };
+    let mut allow_resume_overrides = false;
     if exact_resume && !state.training.resume.trim().is_empty() {
+        let user_lr = state.training.learning_rate.clone();
+        let user_backend = state.training.backend.clone();
+        let user_steps = state.training.steps.clone();
+        let user_interval = state.training.interval.clone();
+        let user_keep = state.training.keep.clone();
+        let user_micro = state.training.micro_batches.clone();
+        let user_batch = state.training.batch_size.clone();
+        let user_seq = state.training.seq_len.clone();
         let raw = state.training.resume.clone();
+        if let Ok(resolved) =
+            zigma_core::training::CheckpointManager::resolve_checkpoint_file(std::path::Path::new(
+                raw.trim(),
+            ))
+        {
+            if let Ok(meta) = zigma_core::training::CheckpointManager::load_metadata(&resolved) {
+                if let Some(ref trainer) = meta.trainer {
+                    allow_resume_overrides = (learning_rate - trainer.learning_rate).abs() > 1e-12
+                        || parse(&user_batch).max(1) != trainer.batch_size.max(1)
+                        || parse(&user_micro).max(1)
+                            != trainer.gradient_accumulation_steps.max(1)
+                        || (trainer.seq_len > 0 && parse(&user_seq) != trainer.seq_len);
+                }
+            }
+        }
         state.populate_from_checkpoint_path(&raw, true);
+        state.training.learning_rate = user_lr;
+        state.training.backend = user_backend;
+        state.training.steps = user_steps;
+        state.training.interval = user_interval;
+        state.training.keep = user_keep;
+        state.training.micro_batches = user_micro;
+        state.training.batch_size = user_batch;
+        state.training.seq_len = user_seq;
     } else if warm_start && !state.training.warm_start.trim().is_empty() {
+        let user_lr = state.training.learning_rate.clone();
+        let user_backend = state.training.backend.clone();
+        let user_steps = state.training.steps.clone();
         let raw = state.training.warm_start.clone();
         state.populate_from_checkpoint_path(&raw, false);
+        state.training.learning_rate = user_lr;
+        state.training.backend = user_backend;
+        state.training.steps = user_steps;
     }
     if state.training.distributed && state.training.worker.trim().is_empty() {
         state.last_error = Some(
@@ -931,7 +1042,6 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
             return;
         }
     };
-    let parse = |value: &str| value.parse::<usize>().unwrap_or(0);
     let steps = parse(&state.training.steps);
     let sanitize_ckpt = |val: &str| -> Option<PathBuf> {
         let trimmed = val.trim();
@@ -948,6 +1058,9 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
     let launch = TrainingLaunch {
         model_size: state.training.model_size.clone(),
         backend: state.training.backend.clone(),
+        boundary_dtype: state.training.boundary_dtype.clone(),
+        learning_rate,
+        allow_resume_overrides,
         tokenizer: state.training.tokenizer.clone(),
         tokenizer_path: (!state.training.tokenizer_path.trim().is_empty())
             .then(|| PathBuf::from(state.training.tokenizer_path.trim())),

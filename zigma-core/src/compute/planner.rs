@@ -59,6 +59,12 @@ pub struct MultiGpuExecutionPlan {
     pub auto_fit_plan: Option<AutoFitPlan>,
     #[serde(default)]
     pub execution_stages: Vec<ExecutionOp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_spec: Option<ModelSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_len: Option<usize>,
 }
 
 /// Memory budget entry for an individual GPU adapter in planning specifications.
@@ -533,6 +539,9 @@ impl MultiGpuPlanner {
             lora_plan,
             auto_fit_plan: None,
             execution_stages,
+            model_spec: Some(model.clone()),
+            batch_size: Some(batch_size),
+            seq_len: Some(seq_len),
         })
     }
 

@@ -118,11 +118,19 @@ pub struct PersistedWorkspaceState {
     pub recent_checkpoint_dirs: Vec<String>,
     pub model_size: String,
     pub backend: String,
+    #[serde(default = "default_boundary_dtype")]
+    pub boundary_dtype: String,
+    #[serde(default = "default_learning_rate")]
+    pub learning_rate: String,
     pub split_mode: String,
     #[serde(default = "default_stage_split_layer")]
     pub stage_split_layer: String,
     #[serde(default = "default_tensor_split")]
     pub tensor_split: String,
+    #[serde(default)]
+    pub planner_plan_path: String,
+    #[serde(default)]
+    pub execution_plan: String,
     pub ema_alpha: f32,
     pub plot_log_y: bool,
     #[serde(default)]
@@ -155,6 +163,30 @@ fn default_stage_split_layer() -> String {
     "1".into()
 }
 
+fn default_boundary_dtype() -> String {
+    "bf16".into()
+}
+
+fn default_learning_rate() -> String {
+    "3e-4".into()
+}
+
+pub fn format_learning_rate(lr: f64) -> String {
+    if !lr.is_finite() || lr <= 0.0 {
+        return default_learning_rate();
+    }
+    if !(0.01..100.0).contains(&lr) {
+        let sci = format!("{lr:.4e}");
+        if let Some((mantissa, exp)) = sci.split_once('e') {
+            let trimmed = mantissa.trim_end_matches('0').trim_end_matches('.');
+            return format!("{trimmed}e{exp}");
+        }
+        sci
+    } else {
+        format!("{lr}")
+    }
+}
+
 fn default_tensor_split() -> String {
     "1,1".into()
 }
@@ -169,9 +201,13 @@ impl Default for PersistedWorkspaceState {
             recent_checkpoint_dirs: Vec::new(),
             model_size: "micro".into(),
             backend: "cpu".into(),
+            boundary_dtype: default_boundary_dtype(),
+            learning_rate: default_learning_rate(),
             split_mode: "layer".into(),
             stage_split_layer: "1".into(),
             tensor_split: "1,1".into(),
+            planner_plan_path: "./zigma-execution-plan.json".into(),
+            execution_plan: String::new(),
             ema_alpha: 0.6,
             plot_log_y: false,
             lock_x_to_max_steps: false,
@@ -213,6 +249,8 @@ impl PersistedWorkspaceState {
 pub struct TrainingForm {
     pub model_size: String,
     pub backend: String,
+    pub boundary_dtype: String,
+    pub learning_rate: String,
     pub tokenizer: String,
     pub tokenizer_path: String,
     pub distributed: bool,
@@ -248,6 +286,8 @@ impl Default for TrainingForm {
         Self {
             model_size: "micro".into(),
             backend: "cpu".into(),
+            boundary_dtype: default_boundary_dtype(),
+            learning_rate: default_learning_rate(),
             tokenizer: "byte".into(),
             tokenizer_path: String::new(),
             distributed: false,
@@ -425,6 +465,7 @@ pub struct UiState {
     pub planner_output: String,
     pub planner_plan: Option<MultiGpuExecutionPlan>,
     pub planner_applied_status: Option<String>,
+    pub apply_loaded_plan_to_training: bool,
     pub security_input: String,
     pub security_audit_payload: String,
     pub security_tenant: String,
@@ -569,6 +610,7 @@ impl Default for UiState {
             planner_output: String::new(),
             planner_plan: None,
             planner_applied_status: None,
+            apply_loaded_plan_to_training: false,
             security_input: String::new(),
             security_audit_payload: String::new(),
             security_tenant: "zigma-ui".into(),
@@ -635,6 +677,12 @@ impl UiState {
         if !persisted.backend.trim().is_empty() {
             self.training.backend = persisted.backend;
         }
+        if !persisted.boundary_dtype.trim().is_empty() {
+            self.training.boundary_dtype = persisted.boundary_dtype;
+        }
+        if !persisted.learning_rate.trim().is_empty() {
+            self.training.learning_rate = persisted.learning_rate;
+        }
         if !persisted.split_mode.trim().is_empty() {
             self.training.split_mode = persisted.split_mode;
         }
@@ -643,6 +691,12 @@ impl UiState {
         }
         if !persisted.tensor_split.trim().is_empty() {
             self.training.tensor_split = persisted.tensor_split;
+        }
+        if !persisted.planner_plan_path.trim().is_empty() {
+            self.planner_plan_path = persisted.planner_plan_path;
+        }
+        if !persisted.execution_plan.trim().is_empty() {
+            self.training.execution_plan = persisted.execution_plan;
         }
         self.ema_alpha = persisted.ema_alpha.clamp(0.0, 0.99);
         self.plot_log_y = persisted.plot_log_y;
@@ -660,9 +714,13 @@ impl UiState {
             recent_checkpoint_dirs: self.recent_checkpoint_dirs.clone(),
             model_size: self.training.model_size.clone(),
             backend: self.training.backend.clone(),
+            boundary_dtype: self.training.boundary_dtype.clone(),
+            learning_rate: self.training.learning_rate.clone(),
             split_mode: self.training.split_mode.clone(),
             stage_split_layer: self.training.stage_split_layer.clone(),
             tensor_split: self.training.tensor_split.clone(),
+            planner_plan_path: self.planner_plan_path.clone(),
+            execution_plan: self.training.execution_plan.clone(),
             ema_alpha: self.ema_alpha,
             plot_log_y: self.plot_log_y,
             lock_x_to_max_steps: self.lock_x_to_max_steps,
@@ -772,6 +830,7 @@ impl UiState {
             if !trainer.backend.trim().is_empty() {
                 self.training.backend = trainer.backend;
             }
+            self.training.learning_rate = format_learning_rate(trainer.learning_rate);
             self.training.seq_len = if trainer.seq_len > 0 {
                 trainer.seq_len
             } else {
@@ -812,6 +871,105 @@ impl UiState {
         }
         self.current_step = meta.step;
         true
+    }
+
+    /// Populates Compute Planner fields from a loaded or newly generated execution plan.
+    pub fn hydrate_planner_from_plan(
+        &mut self,
+        plan: &MultiGpuExecutionPlan,
+        source_path: Option<&Path>,
+    ) {
+        if let Some(path) = source_path {
+            self.planner_plan_path = path.display().to_string();
+        }
+        if !plan.model_name.trim().is_empty() {
+            self.planner_model = plan.model_name.clone();
+        }
+        self.planner_split_mode = match plan.split_mode {
+            zigma_core::compute::SplitMode::Layer => "layer".into(),
+            zigma_core::compute::SplitMode::Row => "row".into(),
+        };
+        if let Some(split_layer) = plan.planned_layer_split() {
+            self.planner_split_layer = split_layer.to_string();
+        }
+        if let Some(fractions) = plan.planned_tensor_split() {
+            self.planner_tensor_split = fractions
+                .iter()
+                .map(|f| format!("{:.2}", f))
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+        if let Some(ref spec) = plan.model_spec {
+            self.planner_layers = spec.num_layers.to_string();
+            self.planner_heads = spec.num_attention_heads.to_string();
+            self.planner_kv_heads = spec.num_kv_heads.to_string();
+            self.planner_hidden = spec.hidden_dim.to_string();
+            self.planner_ff = spec.intermediate_dim.to_string();
+            if let Some(vocab_size) = spec.vocab_size {
+                self.planner_vocab_size = vocab_size.to_string();
+            }
+        } else if let Some(total_layers) = plan
+            .memory_plan
+            .devices
+            .iter()
+            .filter_map(|d| d.assigned_layer_range.map(|(_, end)| end))
+            .max()
+        {
+            if total_layers > 0 {
+                self.planner_layers = total_layers.to_string();
+            }
+        }
+        if let Some(batch) = plan.batch_size {
+            self.planner_batch = batch.to_string();
+        }
+        if let Some(seq) = plan.seq_len {
+            self.planner_seq = seq.to_string();
+        }
+        let mib = 1024 * 1024;
+        if let Some(coord) = plan.memory_plan.devices.first() {
+            let free_mib = coord.available_free_bytes / mib;
+            if free_mib > 0 {
+                self.planner_coordinator_free = free_mib.to_string();
+                if self
+                    .planner_coordinator_vram
+                    .trim()
+                    .parse::<u64>()
+                    .is_ok_and(|total| total < free_mib)
+                {
+                    self.planner_coordinator_vram = free_mib.to_string();
+                }
+            }
+        }
+        if let Some(worker) = plan.memory_plan.devices.get(1) {
+            let free_mib = worker.available_free_bytes / mib;
+            if free_mib > 0 {
+                self.planner_worker_free = free_mib.to_string();
+                if self
+                    .planner_worker_vram
+                    .trim()
+                    .parse::<u64>()
+                    .is_ok_and(|total| total < free_mib)
+                {
+                    self.planner_worker_vram = free_mib.to_string();
+                }
+            }
+            if !worker.device_name.trim().is_empty() {
+                self.planner_worker_adapter = worker.device_name.clone();
+            }
+        }
+        if let Some(link) = plan.topology.links.values().next() {
+            self.planner_link_bandwidth = format!("{}", link.bandwidth_gbps);
+            self.planner_link_latency = format!("{}", link.latency_us);
+            self.planner_link_p2p = link.p2p_supported;
+        }
+        if let Some(ref lp) = plan.lora_plan {
+            self.planner_lora_mode = match lp.requested_mode {
+                zigma_core::compute::LoraApplyMode::Immediately => "immediately".into(),
+                zigma_core::compute::LoraApplyMode::Runtime => "runtime".into(),
+            };
+        } else {
+            self.planner_lora_rank = "0".into();
+        }
     }
 
     /// Hydrates `TrainingForm`, planner inputs, and worker/checkpoint fields from an argv vector.
@@ -860,6 +1018,18 @@ impl UiState {
                 "--training-backend" | "--backend" => {
                     let value = take_val(&mut index)?;
                     self.training.backend = value;
+                    applied_flags += 1;
+                }
+                "--learning-rate" | "--lr" => {
+                    let value = take_val(&mut index)?;
+                    self.training.learning_rate = value;
+                    applied_flags += 1;
+                }
+                "--boundary-dtype" => {
+                    let value = take_val(&mut index)?.trim().to_ascii_lowercase();
+                    if matches!(value.as_str(), "bf16" | "f32") {
+                        self.training.boundary_dtype = value;
+                    }
                     applied_flags += 1;
                 }
                 "--model-size" | "--preset" => {
@@ -1768,10 +1938,12 @@ mod tests {
     #[test]
     fn hydrates_training_state_from_cli_command_string() {
         let mut state = UiState::default();
-        let cmd = r#"cargo run -p zigma-cli -- --train --training-backend wgpu --model-size 50m --tokenizer-path ./tok.json --seq-len 128 --batch-size 8 --steps 10000 --checkpoint-dir "/tmp/zigma/checkpoints/run 1" --arch-worker http://127.0.0.1:50052"#;
+        let cmd = r#"cargo run -p zigma-cli -- --train --training-backend wgpu --boundary-dtype f32 --learning-rate 1e-4 --model-size 50m --tokenizer-path ./tok.json --seq-len 128 --batch-size 8 --steps 10000 --checkpoint-dir "/tmp/zigma/checkpoints/run 1" --arch-worker http://127.0.0.1:50052"#;
         let parsed = state.hydrate_from_command_str(cmd).expect("parse cmd");
-        assert!(parsed >= 7);
+        assert!(parsed >= 9);
         assert_eq!(state.training.backend, "wgpu");
+        assert_eq!(state.training.boundary_dtype, "f32");
+        assert_eq!(state.training.learning_rate, "1e-4");
         assert_eq!(state.training.model_size, "50m");
         assert_eq!(state.training.tokenizer_path, "./tok.json");
         assert_eq!(state.inference_tokenizer_path, "./tok.json");
@@ -1786,6 +1958,58 @@ mod tests {
             state.training.checkpoint_dir,
             "/tmp/zigma/checkpoints/run 1"
         );
+
+        let cmd_alias = r#"zigma-cli --train --lr 5e-5"#;
+        state
+            .hydrate_from_command_str(cmd_alias)
+            .expect("parse lr alias");
+        assert_eq!(state.training.learning_rate, "5e-5");
+    }
+
+    #[test]
+    fn hydrates_planner_form_from_execution_plan() {
+        use zigma_core::compute::{
+            GpuDevice, InterconnectTopology, ModelSpec, MultiGpuPlanner, SplitMode,
+        };
+        let devices = vec![
+            GpuDevice::new(0, "M4", 16 * 1024 * 1024 * 1024, 12 * 1024 * 1024 * 1024),
+            GpuDevice::new(1, "GTX 1070", 8 * 1024 * 1024 * 1024, 7 * 1024 * 1024 * 1024),
+        ];
+        let topology = InterconnectTopology::homogeneous_mesh(
+            &[0, 1],
+            zigma_core::compute::InterconnectType::HostBridge,
+        );
+        let spec = ModelSpec::new_transformer("50m-test", 12, 512, 2048, 8, 8, 4.0, 1024)
+            .with_vocab_size(8192);
+        let plan = MultiGpuPlanner::plan_with_layer_split(
+            SplitMode::Layer,
+            &devices,
+            &topology,
+            &spec,
+            4,
+            256,
+            None,
+            None,
+            None,
+            Some(5),
+        )
+        .expect("build plan");
+
+        let mut state = UiState::default();
+        let src = std::path::Path::new("/tmp/plans/test_plan.json");
+        state.hydrate_planner_from_plan(&plan, Some(src));
+        assert_eq!(state.planner_plan_path, "/tmp/plans/test_plan.json");
+        assert_eq!(state.planner_model, "50m-test");
+        assert_eq!(state.planner_split_mode, "layer");
+        assert_eq!(state.planner_split_layer, "5");
+        assert_eq!(state.planner_layers, "12");
+        assert_eq!(state.planner_heads, "8");
+        assert_eq!(state.planner_kv_heads, "8");
+        assert_eq!(state.planner_hidden, "512");
+        assert_eq!(state.planner_ff, "2048");
+        assert_eq!(state.planner_vocab_size, "8192");
+        assert_eq!(state.planner_batch, "4");
+        assert_eq!(state.planner_seq, "256");
     }
 
     #[test]

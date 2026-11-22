@@ -129,7 +129,7 @@ impl Default for ProfileStore {
                     seed: "42".into(),
                     execution_target: "split-auto-fit".into(),
                     auto_fit_enabled: true,
-                    use_llm_expander: true,
+                    use_llm_expander: false,
                     llm_checkpoint: String::new(),
                     prompt:
                         "cinematic portrait, natural skin texture, 35mm film photography, 8k uhd"
@@ -168,7 +168,7 @@ impl Default for ProfileStore {
                     seed: "42".into(),
                     execution_target: "split-auto-fit".into(),
                     auto_fit_enabled: true,
-                    use_llm_expander: true,
+                    use_llm_expander: false,
                     llm_checkpoint: String::new(),
                     prompt: "anamorphic cinema shot, volumetric lighting, ultra-detailed, 8k"
                         .into(),
@@ -955,11 +955,35 @@ pub fn draw(
 
         ui.checkbox(&mut state.image_studio.auto_fit_enabled, "Auto-Fit")
             .on_hover_text("Automatically tier weights across Apple M4 Unified RAM and GTX 1070 VRAM");
-        ui.checkbox(
-            &mut state.image_studio.use_llm_expander,
-            "Zigma LLM Expander",
-        )
-        .on_hover_text("Expand short prompts using a Zigma LLM checkpoint and learned style modifiers before CLIP encoding");
+        if ui
+            .checkbox(
+                &mut state.image_studio.use_llm_expander,
+                "Zigma LLM Expander",
+            )
+            .on_hover_text("Expand short prompts using a Zigma LLM checkpoint and learned style modifiers before CLIP encoding")
+            .changed()
+        {
+            let enabled = state.image_studio.use_llm_expander;
+            let expander_ids: Vec<usize> = state
+                .image_studio
+                .nodes
+                .iter()
+                .filter(|n| n.kind == StudioNodeKind::ZigmaLlmExpander)
+                .map(|n| n.id)
+                .collect();
+            let snap = capture_profile_from_state(state, "⚡ Last Used (Auto-Saved)", false);
+            with_profile_store(|store| {
+                store.bypassed_nodes.retain(|id| !expander_ids.contains(id));
+                if !enabled {
+                    store.bypassed_nodes.extend(expander_ids);
+                }
+                store.last_used = Some(snap);
+                save_profile_store_to_disk(store);
+            });
+            if !enabled {
+                state.image_studio.expanded_prompt.clear();
+            }
+        }
     });
 
     // --- ROW 2: PROFILE & FAVORITES BAR + WORKFLOW JSON IMPORT/EXPORT ---
@@ -1448,9 +1472,13 @@ fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
                     } else {
                         store.bypassed_nodes.push(node.id);
                     }
+                    save_profile_store_to_disk(store);
                 });
                 if node.kind == StudioNodeKind::ZigmaLlmExpander {
                     state.image_studio.use_llm_expander = is_bypassed;
+                    if !is_bypassed {
+                        state.image_studio.expanded_prompt.clear();
+                    }
                 }
                 ui.close_menu();
             }
@@ -2475,6 +2503,7 @@ fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
     }
 
     state.image_studio.is_generating = true;
+    state.image_studio.expanded_prompt.clear();
     state.image_studio.current_step = 0;
     state.image_studio.total_steps = steps;
     state.image_studio.video_frames_png.clear();
@@ -2551,7 +2580,6 @@ fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
 
     bridge.send(BridgeCommand::QueueImageWorkflow(Box::new(
         ImageWorkflowLaunch {
-            workflow_mode: state.image_studio.workflow_mode.clone(),
             prompt: effective_prompt,
             negative_prompt,
             model_path: state.image_studio.model_path.clone(),

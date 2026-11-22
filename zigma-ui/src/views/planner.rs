@@ -348,7 +348,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     );
                 }
                 if let Some(path) = crate::file_dialog::take("planner.open_plan") {
+                    state.planner_applied_status = None;
                     state.planner_plan_path = path.display().to_string();
+                    state.to_persisted().save();
+                    bridge.send(BridgeCommand::LoadPlan(path));
                 }
                 if ui.button("Save as…").clicked() {
                     crate::file_dialog::save_file(
@@ -359,7 +362,20 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     );
                 }
                 if let Some(path) = crate::file_dialog::take("planner.save_plan") {
+                    state.planner_applied_status = None;
                     state.planner_plan_path = path.display().to_string();
+                    state.to_persisted().save();
+                    if let Some(ref existing_plan) = state.planner_plan {
+                        bridge.send(BridgeCommand::SavePlan {
+                            path,
+                            plan: Box::new(existing_plan.clone()),
+                        });
+                    } else {
+                        bridge.send(BridgeCommand::Plan(Box::new(build_plan_launch(
+                            state,
+                            Some(path),
+                        ))));
+                    }
                 }
             });
 
@@ -367,58 +383,44 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("▶ Run live planner & save").clicked() {
                     state.planner_applied_status = None;
-                    bridge.send(BridgeCommand::Plan(Box::new(PlanLaunch {
-                        model: state.planner_model.clone(),
-                        split_mode: if state.planner_split_mode == "row" {
-                            SplitMode::Row
-                        } else {
-                            SplitMode::Layer
-                        },
-                        layers: state.planner_layers.parse().unwrap_or(1),
-                        heads: state.planner_heads.parse().unwrap_or(1),
-                        kv_heads: state.planner_kv_heads.parse().unwrap_or(1),
-                        hidden: state.planner_hidden.parse().unwrap_or(64),
-                        ff: state.planner_ff.parse().unwrap_or(160),
-                        vocab_size: state.planner_vocab_size.parse().unwrap_or(256),
-                        batch: state.planner_batch.parse().unwrap_or(1),
-                        seq: state.planner_seq.parse().unwrap_or(64),
-                        coordinator_vram_mib: state
-                            .planner_coordinator_vram
-                            .parse()
-                            .unwrap_or(8192),
-                        coordinator_free_mib: state
-                            .planner_coordinator_free
-                            .parse()
-                            .unwrap_or(7168),
-                        worker_vram_mib: state.planner_worker_vram.parse().unwrap_or(8192),
-                        worker_free_mib: state.planner_worker_free.parse().unwrap_or(6144),
-                        worker_adapter: state.planner_worker_adapter.clone(),
-                        link_bandwidth_gbps: state.planner_link_bandwidth.parse().unwrap_or(1.0),
-                        link_latency_us: state.planner_link_latency.parse().unwrap_or(1000.0),
-                        link_p2p: state.planner_link_p2p,
-                        lora_rank,
-                        lora_alpha: state.planner_lora_alpha.parse().unwrap_or(16.0),
-                        lora_targets: state.planner_lora_targets.clone(),
-                        lora_mode: state.planner_lora_mode.clone(),
-                        stage_split_layer: if state.planner_split_mode == "layer" {
-                            state.planner_split_layer.parse().ok()
-                        } else {
-                            None
-                        },
-                        tensor_split: if state.planner_split_mode == "row" {
-                            crate::state::parse_tensor_split(&state.planner_tensor_split)
-                        } else {
-                            None
-                        },
-                        output: (!state.planner_plan_path.trim().is_empty())
-                            .then(|| std::path::PathBuf::from(state.planner_plan_path.trim())),
-                    })));
+                    if state.planner_plan_path.trim().is_empty() {
+                        let slug = state
+                            .planner_model
+                            .trim()
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect::<String>();
+                        let slug = if slug.is_empty() { "model" } else { slug.as_str() };
+                        state.planner_plan_path = format!("plans/{slug}_plan.json");
+                    }
+                    state.to_persisted().save();
+                    let out_path =
+                        std::path::PathBuf::from(state.planner_plan_path.trim());
+                    bridge.send(BridgeCommand::Plan(Box::new(build_plan_launch(
+                        state,
+                        Some(out_path),
+                    ))));
                 }
                 if ui.button("📂 Load plan JSON").clicked() {
                     state.planner_applied_status = None;
-                    bridge.send(BridgeCommand::LoadPlan(std::path::PathBuf::from(
-                        state.planner_plan_path.trim(),
-                    )));
+                    if state.planner_plan_path.trim().is_empty() {
+                        crate::file_dialog::pick_file(
+                            ui.ctx(),
+                            "planner.open_plan",
+                            Some("Choose execution plan JSON"),
+                            &[],
+                        );
+                    } else {
+                        bridge.send(BridgeCommand::LoadPlan(std::path::PathBuf::from(
+                            state.planner_plan_path.trim(),
+                        )));
+                    }
                 }
                 if ui
                     .add_enabled(
@@ -705,7 +707,12 @@ fn estimate_placement(state: &UiState) -> HeuristicEstimate {
         let w_mib = ((w_layers as f64 * bytes_per_layer) / (1024.0 * 1024.0)) as f32;
         (c_layers, w_layers, c_mib, w_mib)
     };
-    let boundary_bytes = batch * seq * hidden * 4.0;
+    let boundary_elem_bytes = if state.training.boundary_dtype == "bf16" {
+        2.0
+    } else {
+        4.0
+    };
+    let boundary_bytes = batch * seq * hidden * boundary_elem_bytes;
     let boundary_kib = boundary_bytes / 1024.0;
     let transfer_ms = (boundary_bytes / (bw * 1_000_000_000.0)) * 1000.0;
     let rpc_ms = transfer_ms * 2.0 + (lat_us / 1000.0) * 2.0;
@@ -752,7 +759,56 @@ fn extract_ram_gib(summary: &str) -> Option<f64> {
     None
 }
 
-fn apply_plan_to_training_studio(state: &mut UiState) {
+fn build_plan_launch(state: &UiState, output: Option<std::path::PathBuf>) -> PlanLaunch {
+    let lora_rank = state.planner_lora_rank.trim().parse::<usize>().unwrap_or(0);
+    PlanLaunch {
+        model: state.planner_model.clone(),
+        split_mode: if state.planner_split_mode == "row" {
+            SplitMode::Row
+        } else {
+            SplitMode::Layer
+        },
+        layers: state.planner_layers.parse().unwrap_or(1),
+        heads: state.planner_heads.parse().unwrap_or(1),
+        kv_heads: state.planner_kv_heads.parse().unwrap_or(1),
+        hidden: state.planner_hidden.parse().unwrap_or(64),
+        ff: state.planner_ff.parse().unwrap_or(160),
+        vocab_size: state.planner_vocab_size.parse().unwrap_or(256),
+        batch: state.planner_batch.parse().unwrap_or(1),
+        seq: state.planner_seq.parse().unwrap_or(64),
+        coordinator_vram_mib: state
+            .planner_coordinator_vram
+            .parse()
+            .unwrap_or(8192),
+        coordinator_free_mib: state
+            .planner_coordinator_free
+            .parse()
+            .unwrap_or(7168),
+        worker_vram_mib: state.planner_worker_vram.parse().unwrap_or(8192),
+        worker_free_mib: state.planner_worker_free.parse().unwrap_or(6144),
+        worker_adapter: state.planner_worker_adapter.clone(),
+        link_bandwidth_gbps: state.planner_link_bandwidth.parse().unwrap_or(1.0),
+        link_latency_us: state.planner_link_latency.parse().unwrap_or(1000.0),
+        link_p2p: state.planner_link_p2p,
+        lora_rank,
+        lora_alpha: state.planner_lora_alpha.parse().unwrap_or(16.0),
+        lora_targets: state.planner_lora_targets.clone(),
+        lora_mode: state.planner_lora_mode.clone(),
+        stage_split_layer: if state.planner_split_mode == "layer" {
+            state.planner_split_layer.parse().ok()
+        } else {
+            None
+        },
+        tensor_split: if state.planner_split_mode == "row" {
+            crate::state::parse_tensor_split(&state.planner_tensor_split)
+        } else {
+            None
+        },
+        output,
+    }
+}
+
+pub fn apply_plan_to_training_studio(state: &mut UiState) {
     let Some(plan) = state.planner_plan.as_ref() else {
         return;
     };
@@ -790,5 +846,6 @@ fn apply_plan_to_training_studio(state: &mut UiState) {
         plan.split_mode,
         plan.memory_plan.devices.len()
     ));
+    state.to_persisted().save();
     state.view = View::Training;
 }

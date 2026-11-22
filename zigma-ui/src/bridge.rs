@@ -31,6 +31,9 @@ use zigma_core::training::{
 pub struct TrainingLaunch {
     pub model_size: String,
     pub backend: String,
+    pub boundary_dtype: String,
+    pub learning_rate: f64,
+    pub allow_resume_overrides: bool,
     pub tokenizer: String,
     pub tokenizer_path: Option<PathBuf>,
     pub data: Option<PathBuf>,
@@ -151,6 +154,10 @@ pub enum BridgeCommand {
     RunArenaComparison(ArenaLaunch),
     Plan(Box<PlanLaunch>),
     LoadPlan(PathBuf),
+    SavePlan {
+        path: PathBuf,
+        plan: Box<zigma_core::compute::MultiGpuExecutionPlan>,
+    },
     ScanSecrets(PathBuf),
     ScanSecretText(String),
     RedactPii {
@@ -228,7 +235,6 @@ pub enum BridgeCommand {
 
 #[derive(Debug, Clone)]
 pub struct ImageWorkflowLaunch {
-    pub workflow_mode: String,
     pub prompt: String,
     pub negative_prompt: String,
     pub model_path: String,
@@ -296,6 +302,7 @@ pub enum UiEvent {
     Planner {
         report: String,
         plan: Box<Option<zigma_core::compute::MultiGpuExecutionPlan>>,
+        source_path: Option<PathBuf>,
     },
     Security(String),
     SecurityAudits(Vec<SecurityAuditRow>),
@@ -742,60 +749,114 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
             key_hex,
         } => verify_envelope(envelope_json, key_id, key_hex, tx),
         BridgeCommand::InspectCheckpoint(path) => inspect_checkpoint(path, tx),
-        BridgeCommand::LoadPlan(path) => match std::fs::read(&path) {
-            Ok(bytes) => {
-                if let Ok(plan) =
-                    serde_json::from_slice::<zigma_core::compute::MultiGpuExecutionPlan>(&bytes)
-                {
-                    let _ = tx.send(UiEvent::Planner {
-                        report: format!(
-                            "Loaded executable plan from {}\n\n{}",
-                            path.display(),
-                            plan
-                        ),
-                        plan: Box::new(Some(plan)),
-                    });
-                } else if let Ok(input) =
-                    serde_json::from_slice::<zigma_core::compute::PlanningInput>(&bytes)
-                {
-                    match input.to_execution_plan() {
-                        Ok(plan) => {
+        BridgeCommand::LoadPlan(path) => {
+            if path.as_os_str().is_empty() {
+                let _ = tx.send(UiEvent::Error(
+                    "Select or enter a plan JSON path first.".into(),
+                ));
+            } else {
+                let resolved = if path.is_file() {
+                    path
+                } else {
+                    resolve_workspace_path(&path)
+                };
+                match std::fs::read(&resolved) {
+                    Ok(bytes) => {
+                        if let Ok(plan) = serde_json::from_slice::<
+                            zigma_core::compute::MultiGpuExecutionPlan,
+                        >(&bytes)
+                        {
                             let _ = tx.send(UiEvent::Planner {
                                 report: format!(
-                                    "Generated executable plan from planning specification {}\n\n{}",
-                                    path.display(),
+                                    "Loaded executable plan from {}\n\n{}",
+                                    resolved.display(),
                                     plan
                                 ),
                                 plan: Box::new(Some(plan)),
+                                source_path: Some(resolved),
                             });
-                        }
-                        Err(plan_err) => {
+                        } else if let Ok(input) =
+                            serde_json::from_slice::<zigma_core::compute::PlanningInput>(&bytes)
+                        {
+                            match input.to_execution_plan() {
+                                Ok(plan) => {
+                                    let _ = tx.send(UiEvent::Planner {
+                                        report: format!(
+                                            "Generated executable plan from planning specification {}\n\n{}",
+                                            resolved.display(),
+                                            plan
+                                        ),
+                                        plan: Box::new(Some(plan)),
+                                        source_path: Some(resolved),
+                                    });
+                                }
+                                Err(plan_err) => {
+                                    let _ = tx.send(UiEvent::Error(format!(
+                                        "compute plan from {}: {plan_err}",
+                                        resolved.display()
+                                    )));
+                                }
+                            }
+                        } else {
+                            let serde_err = serde_json::from_slice::<
+                                zigma_core::compute::MultiGpuExecutionPlan,
+                            >(&bytes)
+                            .err()
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| "unknown syntax error".into());
                             let _ = tx.send(UiEvent::Error(format!(
-                                "compute plan from {}: {plan_err}",
-                                path.display()
+                                "load planner JSON {}: {serde_err}",
+                                resolved.display()
                             )));
                         }
                     }
-                } else {
-                    let serde_err = serde_json::from_slice::<
-                        zigma_core::compute::MultiGpuExecutionPlan,
-                    >(&bytes)
-                    .err()
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "unknown syntax error".into());
-                    let _ = tx.send(UiEvent::Error(format!(
-                        "load planner JSON {}: {serde_err}",
-                        path.display()
-                    )));
+                    Err(error) => {
+                        let _ = tx.send(UiEvent::Error(format!(
+                            "read planner JSON {}: {error}",
+                            resolved.display()
+                        )));
+                    }
                 }
             }
-            Err(error) => {
-                let _ = tx.send(UiEvent::Error(format!(
-                    "read planner JSON {}: {error}",
-                    path.display()
-                )));
+        }
+        BridgeCommand::SavePlan { path, plan } => {
+            if path.as_os_str().is_empty() {
+                let _ = tx.send(UiEvent::Error(
+                    "Select or enter a destination plan JSON path first.".into(),
+                ));
+            } else {
+                let resolved = resolve_workspace_path(&path);
+                let write_res = serde_json::to_vec_pretty(&plan)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| {
+                        if let Some(parent) = resolved.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                            }
+                        }
+                        std::fs::write(&resolved, bytes).map_err(|e| e.to_string())
+                    });
+                match write_res {
+                    Ok(()) => {
+                        let _ = tx.send(UiEvent::Planner {
+                            report: format!(
+                                "Executable plan saved to {}\n\n{}",
+                                resolved.display(),
+                                plan
+                            ),
+                            plan: Box::new(Some(*plan)),
+                            source_path: Some(resolved),
+                        });
+                    }
+                    Err(error) => {
+                        let _ = tx.send(UiEvent::Error(format!(
+                            "save planner JSON {}: {error}",
+                            resolved.display()
+                        )));
+                    }
+                }
             }
-        },
+        }
         BridgeCommand::RunCubeclProbe => run_cubecl_probe(tx),
         BridgeCommand::RunKernelProbe => run_kernel_probe(tx),
         BridgeCommand::RunDeterministicSuite => run_deterministic_suite(tx),
@@ -2031,23 +2092,48 @@ fn run_planner(req: PlanLaunch, tx: mpsc::Sender<UiEvent>) {
     ) {
         Ok(plan) => {
             let mut report = plan.to_string();
-            if let Some(path) = req.output {
-                match serde_json::to_vec_pretty(&plan)
+            let mut saved_path: Option<PathBuf> = None;
+            let mut save_error: Option<String> = None;
+            if let Some(raw_path) = req.output {
+                let resolved = resolve_workspace_path(&raw_path);
+                let write_res = serde_json::to_vec_pretty(&plan)
                     .map_err(|error| error.to_string())
                     .and_then(|bytes| {
-                        std::fs::write(&path, bytes).map_err(|error| error.to_string())
-                    }) {
+                        if let Some(parent) = resolved.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                std::fs::create_dir_all(parent)
+                                    .map_err(|error| error.to_string())?;
+                            }
+                        }
+                        std::fs::write(&resolved, bytes).map_err(|error| error.to_string())
+                    });
+                match write_res {
                     Ok(()) => {
-                        report.push_str(&format!("\n\nExecutable plan saved to {}", path.display()))
+                        report.push_str(&format!(
+                            "\n\nExecutable plan saved to {}",
+                            resolved.display()
+                        ));
+                        saved_path = Some(resolved);
                     }
                     Err(error) => {
-                        report.push_str(&format!("\n\nFailed to save executable plan: {error}"))
+                        report.push_str(&format!(
+                            "\n\nFailed to save executable plan to {}: {error}",
+                            resolved.display()
+                        ));
+                        save_error = Some(format!(
+                            "save planner JSON {}: {error}",
+                            resolved.display()
+                        ));
                     }
                 }
+            }
+            if let Some(err) = save_error {
+                let _ = tx.send(UiEvent::Error(err));
             }
             let _ = tx.send(UiEvent::Planner {
                 report,
                 plan: Box::new(Some(plan)),
+                source_path: saved_path,
             });
         }
         Err(error) => {
@@ -3116,6 +3202,14 @@ fn workspace_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+fn resolve_workspace_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace_root().join(path)
+    }
+}
+
 fn cli_path() -> PathBuf {
     if let Some(explicit) = std::env::var_os("ZIGMA_CLI_BIN") {
         let p = PathBuf::from(explicit);
@@ -3231,6 +3325,8 @@ fn run_cli(
         .arg(launch.batch_size.to_string())
         .arg("--micro-batches")
         .arg(launch.micro_batches.to_string())
+        .arg("--learning-rate")
+        .arg(format!("{}", launch.learning_rate))
         .arg("--eval-interval")
         .arg(launch.eval_interval.to_string())
         .arg("--eval-steps")
@@ -3245,6 +3341,9 @@ fn run_cli(
         .arg(&launch.checkpoint_dir)
         .arg("--seed")
         .arg(launch.seed.to_string());
+    if launch.resume.is_some() && launch.allow_resume_overrides {
+        command.arg("--allow-resume-overrides");
+    }
     if launch.loss_spike_multiplier > 0.0 {
         command
             .arg("--loss-spike-multiplier")
@@ -3282,7 +3381,16 @@ fn run_cli(
         command.arg("--val-data").arg(val_data);
     }
     if let Some(worker) = launch.worker {
-        command.arg("--arch-worker").arg(worker);
+        let boundary_dtype = if launch.boundary_dtype.trim() == "f32" {
+            "f32"
+        } else {
+            "bf16"
+        };
+        command
+            .arg("--arch-worker")
+            .arg(worker)
+            .arg("--boundary-dtype")
+            .arg(boundary_dtype);
     }
     if let Some(resume) = launch.resume {
         command.arg("--resume").arg(resume);
@@ -4262,6 +4370,7 @@ fn run_image_workflow(
 
     // Optional Zigma / Cora LLM Prompt Expander node (only when wired & active in graph)
     let mut final_prompt = launch.prompt.clone();
+    let mut prompt_was_expanded = false;
     let model_is_cora_llm = zigma_core::inference::model_loader::is_llm_safetensors(Path::new(
         launch.model_path.trim(),
     ));
@@ -4271,7 +4380,7 @@ fn run_image_workflow(
         launch.llm_checkpoint.clone()
     };
     if let Some(llm_node_id) = compiled.llm_expander_node_id {
-        if launch.use_llm_expander || model_is_cora_llm {
+        if launch.use_llm_expander {
             let t_llm = Instant::now();
             let _ = tx.send(UiEvent::ImageNodeProgress {
                 node_id: Some(llm_node_id),
@@ -4356,6 +4465,7 @@ fn run_image_workflow(
                     launch.prompt.trim()
                 );
             }
+            prompt_was_expanded = true;
             record_node_timing(llm_node_id, t_llm.elapsed().as_secs_f64() * 1000.0);
         }
     }
@@ -4393,7 +4503,7 @@ fn run_image_workflow(
                 anchor_rgba.height(),
                 launch.num_frames.clamp(4, 64)
             ),
-            expanded_prompt: Some(final_prompt.clone()),
+            expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
             preview_png: None,
         });
         (anchor_rgba, anchor_ms.max(0.01), "2D-Anchor".to_string())
@@ -4469,7 +4579,8 @@ fn run_image_workflow(
                                 total_steps,
                                 ms_per_step: 0.0,
                                 status,
-                                expanded_prompt: Some(final_prompt.clone()),
+                                expanded_prompt: prompt_was_expanded
+                                    .then(|| final_prompt.clone()),
                                 preview_png: None,
                             });
                         }
@@ -4522,7 +4633,8 @@ fn run_image_workflow(
                                     tot,
                                     step_ms
                                 ),
-                                expanded_prompt: Some(final_prompt.clone()),
+                                expanded_prompt: prompt_was_expanded
+                                    .then(|| final_prompt.clone()),
                                 preview_png,
                             });
                         }
@@ -4539,7 +4651,8 @@ fn run_image_workflow(
                                 status: format!(
                                     "Worker fallback -> {active_device_banner}: {reason}"
                                 ),
-                                expanded_prompt: Some(final_prompt.clone()),
+                                expanded_prompt: prompt_was_expanded
+                                    .then(|| final_prompt.clone()),
                                 preview_png: None,
                             });
                         }
@@ -4664,7 +4777,11 @@ fn run_image_workflow(
     let row = zigma_core::db::ImageGenerationRow {
         job_id,
         prompt: launch.prompt,
-        expanded_prompt: final_prompt,
+        expanded_prompt: if prompt_was_expanded {
+            final_prompt
+        } else {
+            String::new()
+        },
         negative_prompt: launch.negative_prompt,
         model_path: launch.model_path,
         lora_path: compiled.lora_node_id.and(launch.lora_path),

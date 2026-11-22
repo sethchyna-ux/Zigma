@@ -105,49 +105,7 @@ impl DifferentiableModel {
         self.p("token_embeddings").select(0, ids)
     }
     fn norm(&self, x: Tensor<2>, name: &str) -> Tensor<2> {
-        let inv = ((x.clone() * x.clone()).mean_dim(1) + self.config.rms_norm_eps)
-            .sqrt()
-            .recip();
-        x * inv * self.p(name)
-    }
-    fn rope_tables(&self, batch_size: usize, seq: usize) -> (Tensor<4>, Tensor<4>) {
-        let heads = self.config.num_heads;
-        let pairs = self.config.d_model / heads / 2;
-        // Keep two trigonometric buffers and two views regardless of model width.
-        // Per-column tensors caused fusion kernels to exceed Metal's binding limit.
-        let mut cos = Vec::with_capacity(seq * pairs);
-        let mut sin = Vec::with_capacity(seq * pairs);
-        for pos in 0..seq {
-            for pair in 0..pairs {
-                let theta = self.config.rope_theta.powf(-(pair as f32) / pairs as f32);
-                let (s, c) = (pos as f32 * theta).sin_cos();
-                cos.push(c);
-                sin.push(s);
-            }
-        }
-        let cos = Tensor::<4>::from_data(TensorData::new(cos, [seq, 1, pairs, 1]), &self.device);
-        let sin = Tensor::<4>::from_data(TensorData::new(sin, [seq, 1, pairs, 1]), &self.device);
-        if batch_size > 1 {
-            (cos.repeat_dim(0, batch_size), sin.repeat_dim(0, batch_size))
-        } else {
-            (cos, sin)
-        }
-    }
-    fn apply_rope_cached(
-        &self,
-        x: Tensor<2>,
-        total_rows: usize,
-        cos: &Tensor<4>,
-        sin: &Tensor<4>,
-    ) -> Tensor<2> {
-        let heads = self.config.num_heads;
-        let pairs = self.config.d_model / heads / 2;
-        let x = x.reshape([total_rows, heads, pairs, 2]);
-        let even = x.clone().slice([0..total_rows, 0..heads, 0..pairs, 0..1]);
-        let odd = x.slice([0..total_rows, 0..heads, 0..pairs, 1..2]);
-        let rotated_even = even.clone() * cos.clone() - odd.clone() * sin.clone();
-        let rotated_odd = even * sin.clone() + odd * cos.clone();
-        Tensor::cat(vec![rotated_even, rotated_odd], 3).reshape([total_rows, self.config.d_model])
+        run_norm(x, self.p(name), self.config.rms_norm_eps)
     }
     pub fn layers(&self, x: Tensor<2>, start: usize, end: usize) -> Tensor<2> {
         let [seq, _dm] = x.dims();
@@ -155,66 +113,25 @@ impl DifferentiableModel {
     }
     pub fn layers_batched(
         &self,
-        mut x: Tensor<2>,
+        x: Tensor<2>,
         batch_size: usize,
         seq: usize,
         start: usize,
         end: usize,
     ) -> Tensor<2> {
-        let [total_rows, dm] = x.dims();
-        debug_assert_eq!(total_rows, batch_size * seq);
-        let hd = dm / self.config.num_heads;
-        let (cos, sin) = self.rope_tables(batch_size, seq);
-        let mask_data: Vec<f32> = (0..seq * seq)
-            .map(|i| {
-                if i % seq > i / seq {
-                    f32::NEG_INFINITY
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        let mask =
-            Tensor::<4>::from_data(TensorData::new(mask_data, [1, 1, seq, seq]), &self.device);
-        let scale = (hd as f32).sqrt();
-        for layer in start..end {
-            let prefix = format!("layer_{layer}");
-            let z = self.norm(x.clone(), &format!("{prefix}.norm1.gamma"));
-            let q = self.apply_rope_cached(
-                z.clone().matmul(self.p(&format!("{prefix}.attn.w_q"))),
-                total_rows,
-                &cos,
-                &sin,
-            );
-            let k = self.apply_rope_cached(
-                z.clone().matmul(self.p(&format!("{prefix}.attn.w_k"))),
-                total_rows,
-                &cos,
-                &sin,
-            );
-            let v = z.matmul(self.p(&format!("{prefix}.attn.w_v")));
-            let q = q
-                .reshape([batch_size, seq, self.config.num_heads, hd])
-                .swap_dims(1, 2);
-            let k = k
-                .reshape([batch_size, seq, self.config.num_heads, hd])
-                .swap_dims(1, 2);
-            let v = v
-                .reshape([batch_size, seq, self.config.num_heads, hd])
-                .swap_dims(1, 2);
-            let scores = q.matmul(k.transpose()) / scale + mask.clone();
-            let attention = activation::softmax(scores, 3)
-                .matmul(v)
-                .swap_dims(1, 2)
-                .reshape([total_rows, dm]);
-            x = x + attention.matmul(self.p(&format!("{prefix}.attn.w_out")));
-            let z = self.norm(x.clone(), &format!("{prefix}.norm2.gamma"));
-            let gate = z.clone().matmul(self.p(&format!("{prefix}.mlp.w_gate")));
-            let up = z.matmul(self.p(&format!("{prefix}.mlp.w_up")));
-            let hidden = gate.clone() * activation::sigmoid(gate) * up;
-            x = x + hidden.matmul(self.p(&format!("{prefix}.mlp.w_down")));
+        match forward_layers_with::<std::convert::Infallible>(
+            &self.config,
+            &self.device,
+            x,
+            batch_size,
+            seq,
+            start,
+            end,
+            &|name| Ok(self.p(name)),
+        ) {
+            Ok(out) => out,
+            Err(never) => match never {},
         }
-        x
     }
     pub fn head(&self, x: Tensor<2>) -> Tensor<2> {
         self.norm(x, "final_norm.gamma").matmul(self.p("lm_head"))
@@ -229,6 +146,64 @@ impl DifferentiableModel {
         )
         .unsqueeze_dim::<2>(1);
         -activation::log_softmax(logits, 1).gather(1, ids).sum() / targets.len() as f32
+    }
+    /// Runs stage forward evaluation on the non-autodiff inner device without
+    /// constructing a temporary `DifferentiableModel` or triggering pool cleanup.
+    pub fn forward_stage_loss_no_grad(
+        &self,
+        activations: &[f32],
+        target_tokens: &[u32],
+        seq_len: usize,
+        start: usize,
+        end: usize,
+    ) -> Result<f32, String> {
+        if seq_len == 0
+            || seq_len > self.config.max_seq_len
+            || activations.len() != seq_len * self.config.d_model
+            || target_tokens.len() != seq_len
+            || target_tokens
+                .iter()
+                .any(|&token| token as usize >= self.config.vocab_size)
+        {
+            return Err("Invalid evaluation batch".into());
+        }
+        let eval_device = self.device.clone().inner();
+        let param = |name: &str| -> Result<Tensor<2>, String> {
+            self.params
+                .get(name)
+                .ok_or_else(|| format!("Missing parameter {name}"))
+                .map(|t| t.clone().without_autodiff())
+        };
+        let x = Tensor::<2>::from_data(
+            TensorData::new(activations.to_vec(), [seq_len, self.config.d_model]),
+            &eval_device,
+        );
+        let hidden = forward_layers_with(
+            &self.config,
+            &eval_device,
+            x,
+            1,
+            seq_len,
+            start,
+            end,
+            &param,
+        )?;
+        let normed = run_norm(hidden, param("final_norm.gamma")?, self.config.rms_norm_eps);
+        let logits = normed.matmul(param("lm_head")?);
+        let ids = Tensor::<1, Int>::from_data(
+            TensorData::new(
+                target_tokens.iter().map(|&t| t as i64).collect::<Vec<_>>(),
+                [target_tokens.len()],
+            ),
+            &eval_device,
+        )
+        .unsqueeze_dim::<2>(1);
+        let loss =
+            -activation::log_softmax(logits, 1).gather(1, ids).sum() / target_tokens.len() as f32;
+        values(loss)?
+            .first()
+            .copied()
+            .ok_or_else(|| "Missing scalar loss".into())
     }
     pub fn gradients(&self, loss: Tensor<1>) -> Result<Weights, String> {
         let mut grads = loss.backward();
@@ -256,6 +231,438 @@ impl Drop for DifferentiableModel {
     }
 }
 
+fn run_norm(x: Tensor<2>, gamma: Tensor<2>, eps: f32) -> Tensor<2> {
+    let inv = ((x.clone() * x.clone()).mean_dim(1) + eps).sqrt().recip();
+    x * inv * gamma
+}
+
+fn build_rope_tables(
+    config: &TransformerConfig,
+    device: &Device,
+    batch_size: usize,
+    seq: usize,
+) -> (Tensor<4>, Tensor<4>) {
+    let heads = config.num_heads;
+    let pairs = config.d_model / heads / 2;
+    // Keep two trigonometric buffers and two views regardless of model width.
+    // Per-column tensors caused fusion kernels to exceed Metal's binding limit.
+    let mut cos = Vec::with_capacity(seq * pairs);
+    let mut sin = Vec::with_capacity(seq * pairs);
+    for pos in 0..seq {
+        for pair in 0..pairs {
+            let theta = config.rope_theta.powf(-(pair as f32) / pairs as f32);
+            let (s, c) = (pos as f32 * theta).sin_cos();
+            cos.push(c);
+            sin.push(s);
+        }
+    }
+    let cos = Tensor::<4>::from_data(TensorData::new(cos, [seq, 1, pairs, 1]), device);
+    let sin = Tensor::<4>::from_data(TensorData::new(sin, [seq, 1, pairs, 1]), device);
+    if batch_size > 1 {
+        (cos.repeat_dim(0, batch_size), sin.repeat_dim(0, batch_size))
+    } else {
+        (cos, sin)
+    }
+}
+
+fn build_causal_mask(device: &Device, seq: usize) -> Tensor<4> {
+    let mask_data: Vec<f32> = (0..seq * seq)
+        .map(|i| {
+            if i % seq > i / seq {
+                f32::NEG_INFINITY
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    Tensor::<4>::from_data(TensorData::new(mask_data, [1, 1, seq, seq]), device)
+}
+
+fn run_apply_rope_cached(
+    config: &TransformerConfig,
+    x: Tensor<2>,
+    total_rows: usize,
+    cos: &Tensor<4>,
+    sin: &Tensor<4>,
+) -> Tensor<2> {
+    let heads = config.num_heads;
+    let pairs = config.d_model / heads / 2;
+    let x = x.reshape([total_rows, heads, pairs, 2]);
+    let even = x.clone().slice([0..total_rows, 0..heads, 0..pairs, 0..1]);
+    let odd = x.slice([0..total_rows, 0..heads, 0..pairs, 1..2]);
+    let rotated_even = even.clone() * cos.clone() - odd.clone() * sin.clone();
+    let rotated_odd = even * sin.clone() + odd * cos.clone();
+    Tensor::cat(vec![rotated_even, rotated_odd], 3).reshape([total_rows, config.d_model])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_layers_with<E>(
+    config: &TransformerConfig,
+    device: &Device,
+    mut x: Tensor<2>,
+    batch_size: usize,
+    seq: usize,
+    start: usize,
+    end: usize,
+    param: &dyn Fn(&str) -> Result<Tensor<2>, E>,
+) -> Result<Tensor<2>, E> {
+    if start >= end {
+        return Ok(x);
+    }
+    let [total_rows, dm] = x.dims();
+    debug_assert_eq!(total_rows, batch_size * seq);
+    let hd = dm / config.num_heads;
+    let (cos, sin) = build_rope_tables(config, device, batch_size, seq);
+    let mask = build_causal_mask(device, seq);
+    let scale = (hd as f32).sqrt();
+    for layer in start..end {
+        let prefix = format!("layer_{layer}");
+        let z = run_norm(
+            x.clone(),
+            param(&format!("{prefix}.norm1.gamma"))?,
+            config.rms_norm_eps,
+        );
+        let q = run_apply_rope_cached(
+            config,
+            z.clone().matmul(param(&format!("{prefix}.attn.w_q"))?),
+            total_rows,
+            &cos,
+            &sin,
+        );
+        let k = run_apply_rope_cached(
+            config,
+            z.clone().matmul(param(&format!("{prefix}.attn.w_k"))?),
+            total_rows,
+            &cos,
+            &sin,
+        );
+        let v = z.matmul(param(&format!("{prefix}.attn.w_v"))?);
+        let q = q
+            .reshape([batch_size, seq, config.num_heads, hd])
+            .swap_dims(1, 2);
+        let k = k
+            .reshape([batch_size, seq, config.num_heads, hd])
+            .swap_dims(1, 2);
+        let v = v
+            .reshape([batch_size, seq, config.num_heads, hd])
+            .swap_dims(1, 2);
+        let scores = q.matmul(k.transpose()) / scale + mask.clone();
+        let attention = activation::softmax(scores, 3)
+            .matmul(v)
+            .swap_dims(1, 2)
+            .reshape([total_rows, dm]);
+        x = x + attention.matmul(param(&format!("{prefix}.attn.w_out"))?);
+        let z = run_norm(
+            x.clone(),
+            param(&format!("{prefix}.norm2.gamma"))?,
+            config.rms_norm_eps,
+        );
+        let gate = z.clone().matmul(param(&format!("{prefix}.mlp.w_gate"))?);
+        let up = z.matmul(param(&format!("{prefix}.mlp.w_up"))?);
+        let hidden = gate.clone() * activation::sigmoid(gate) * up;
+        x = x + hidden.matmul(param(&format!("{prefix}.mlp.w_down"))?);
+    }
+    Ok(x)
+}
+
+fn cat_1d_bounded(mut tensors: Vec<Tensor<1>>) -> Result<Tensor<1>, String> {
+    if tensors.is_empty() {
+        return Err("Cannot concatenate empty tensor list".into());
+    }
+    // Bound per-cat arity so Metal/Vulkan shaders stay well under storage-buffer binding caps.
+    const MAX_CAT_ARITY: usize = 8;
+    while tensors.len() > 1 {
+        let mut next = Vec::with_capacity(tensors.len().div_ceil(MAX_CAT_ARITY));
+        let mut iter = tensors.into_iter();
+        loop {
+            let chunk: Vec<Tensor<1>> = iter.by_ref().take(MAX_CAT_ARITY).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            if chunk.len() == 1 {
+                next.extend(chunk);
+            } else {
+                next.push(Tensor::cat(chunk, 0));
+            }
+        }
+        tensors = next;
+    }
+    tensors
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Missing concatenated tensor".into())
+}
+
+/// Device-resident training stage keeping weights, optimizer moments, and
+/// accumulated gradients on-device across micro-batches and optimizer steps.
+pub struct DeviceResidentStage {
+    pub base_device: Device,
+    pub model: DifferentiableModel,
+    pub pending_gradients: HashMap<String, Tensor<2>>,
+    pub optimizer_m: HashMap<String, Tensor<2>>,
+    pub optimizer_v: HashMap<String, Tensor<2>>,
+    pub host_synced: bool,
+}
+
+impl DeviceResidentStage {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_stage(
+        config: &TransformerConfig,
+        weights: &Weights,
+        host_optimizer_m: &Weights,
+        host_optimizer_v: &Weights,
+        base_device: Device,
+        layer_range: std::ops::Range<usize>,
+        include_embeddings: bool,
+        include_head: bool,
+    ) -> Result<Self, String> {
+        let base_device = base_device.inner();
+        let model = DifferentiableModel::new_for_stage(
+            config,
+            weights,
+            base_device.clone(),
+            layer_range,
+            include_embeddings,
+            include_head,
+        )?;
+        let mut optimizer_m = HashMap::with_capacity(model.params.len());
+        let mut optimizer_v = HashMap::with_capacity(model.params.len());
+        for (name, param) in &model.params {
+            let [rows, cols] = param.dims();
+            let expected_len = rows
+                .checked_mul(cols)
+                .ok_or_else(|| format!("Dimension overflow for {name}"))?;
+            if let Some(m_vec) = host_optimizer_m.get(name) {
+                if m_vec.len() != expected_len
+                    || !crate::compute::zig_kernels::check_finite_f32(m_vec)
+                {
+                    return Err(format!("Invalid optimizer_m buffer for {name}"));
+                }
+                optimizer_m.insert(
+                    name.clone(),
+                    Tensor::from_data(TensorData::new(m_vec.clone(), [rows, cols]), &base_device),
+                );
+            }
+            if let Some(v_vec) = host_optimizer_v.get(name) {
+                if v_vec.len() != expected_len
+                    || !crate::compute::zig_kernels::check_finite_f32(v_vec)
+                {
+                    return Err(format!("Invalid optimizer_v buffer for {name}"));
+                }
+                optimizer_v.insert(
+                    name.clone(),
+                    Tensor::from_data(TensorData::new(v_vec.clone(), [rows, cols]), &base_device),
+                );
+            }
+        }
+        let param_count = model.params.len();
+        Ok(Self {
+            base_device,
+            model,
+            pending_gradients: HashMap::with_capacity(param_count),
+            optimizer_m,
+            optimizer_v,
+            host_synced: true,
+        })
+    }
+
+    pub fn accumulate_gradients(&mut self, step_grads: HashMap<String, Tensor<2>>) {
+        for (name, grad) in step_grads {
+            let grad = grad.without_autodiff();
+            if let Some(existing) = self.pending_gradients.remove(&name) {
+                self.pending_gradients.insert(name, existing + grad);
+            } else {
+                self.pending_gradients.insert(name, grad);
+            }
+        }
+    }
+
+    pub fn average_pending_gradients(&mut self, divisor: f32) {
+        if (divisor - 1.0).abs() <= f32::EPSILON {
+            return;
+        }
+        let drained = std::mem::take(&mut self.pending_gradients);
+        for (name, grad) in drained {
+            self.pending_gradients
+                .insert(name, grad.div_scalar(divisor));
+        }
+    }
+
+    pub fn pending_grad_norm_sq_checked(&self) -> Result<(bool, f64), String> {
+        if self.pending_gradients.is_empty() {
+            return Ok((false, f64::NAN));
+        }
+        let mut names: Vec<&String> = self.pending_gradients.keys().collect();
+        names.sort_unstable();
+        let mut sq_sums = Vec::with_capacity(names.len());
+        for name in names {
+            let g = &self.pending_gradients[name];
+            sq_sums.push((g.clone() * g.clone()).sum());
+        }
+        let combined = cat_1d_bounded(sq_sums)?;
+        let per_param_sq = values(combined)?;
+        for value in &per_param_sq {
+            if !value.is_finite() {
+                return Ok((false, f64::NAN));
+            }
+        }
+        let total: f64 = per_param_sq.iter().map(|&v| f64::from(v)).sum();
+        if total.is_finite() {
+            Ok((true, total))
+        } else {
+            Ok((false, f64::NAN))
+        }
+    }
+
+    pub fn clear_pending_gradients(&mut self) {
+        self.pending_gradients.clear();
+    }
+
+    pub fn flush_memory(&self) {
+        let _ = self.base_device.sync();
+        self.base_device.memory_cleanup();
+    }
+
+    pub fn adamw_step(
+        &mut self,
+        config: &TrainerConfig,
+        step: usize,
+        scale: f32,
+    ) -> Result<(), String> {
+        if self.pending_gradients.is_empty()
+            || !scale.is_finite()
+            || scale <= 0.0
+            || !config.learning_rate.is_finite()
+            || config.learning_rate <= 0.0
+            || !(0.0..1.0).contains(&config.beta1)
+            || !(0.0..1.0).contains(&config.beta2)
+            || !config.eps.is_finite()
+            || config.eps <= 0.0
+            || !config.weight_decay.is_finite()
+            || config.weight_decay < 0.0
+        {
+            return Err("Invalid optimizer configuration or empty gradients".into());
+        }
+        for (name, grad) in &self.pending_gradients {
+            let Some(param) = self.model.params.get(name) else {
+                return Err(format!("Unknown parameter {name}"));
+            };
+            if grad.dims() != param.dims() {
+                return Err(format!("Gradient dimension mismatch for {name}"));
+            }
+            if let Some(m_t) = self.optimizer_m.get(name) {
+                if m_t.dims() != param.dims() {
+                    return Err(format!("optimizer_m dimension mismatch for {name}"));
+                }
+            }
+            if let Some(v_t) = self.optimizer_v.get(name) {
+                if v_t.dims() != param.dims() {
+                    return Err(format!("optimizer_v dimension mismatch for {name}"));
+                }
+            }
+        }
+
+        let b1 = config.beta1 as f32;
+        let b2 = config.beta2 as f32;
+        let one_minus_b1 = 1.0 - b1;
+        let one_minus_b2 = 1.0 - b2;
+        let inv_c1 = 1.0 / (1.0 - b1.powf((step + 1) as f32));
+        let inv_c2 = 1.0 / (1.0 - b2.powf((step + 1) as f32));
+        let lr = config.learning_rate as f32;
+        let wd = config.weight_decay as f32;
+        let eps = config.eps as f32;
+        let apply_scale = (scale - 1.0).abs() > f32::EPSILON;
+        let checkpoint_strategy = self.model.device.gradient_checkpointing_strategy();
+
+        let pending = std::mem::take(&mut self.pending_gradients);
+        for (name, raw_grad) in pending {
+            let param = self
+                .model
+                .params
+                .remove(&name)
+                .ok_or_else(|| format!("Unknown parameter {name}"))?;
+            let w_inner = param.without_autodiff();
+            let g = if apply_scale {
+                raw_grad.mul_scalar(scale)
+            } else {
+                raw_grad
+            };
+            let g_scaled = g.clone().mul_scalar(one_minus_b1);
+            let new_m = match self.optimizer_m.remove(&name) {
+                Some(prev_m) => prev_m.mul_scalar(b1) + g_scaled,
+                None => g_scaled,
+            };
+            let g_sq_scaled = (g.clone() * g).mul_scalar(one_minus_b2);
+            let new_v = match self.optimizer_v.remove(&name) {
+                Some(prev_v) => prev_v.mul_scalar(b2) + g_sq_scaled,
+                None => g_sq_scaled,
+            };
+            let denom = new_v.clone().mul_scalar(inv_c2).sqrt().add_scalar(eps);
+            let adam_term = new_m.clone().mul_scalar(inv_c1) / denom;
+            let update = if wd != 0.0 {
+                adam_term + w_inner.clone().mul_scalar(wd)
+            } else {
+                adam_term
+            };
+            let new_w = w_inner - update.mul_scalar(lr);
+            let mut next_param = new_w.autodiff();
+            if let Some(strategy) = checkpoint_strategy {
+                next_param = next_param.with_gradient_checkpointing_strategy(strategy);
+            }
+            self.model
+                .params
+                .insert(name.clone(), next_param.require_grad());
+            self.optimizer_m.insert(name.clone(), new_m);
+            self.optimizer_v.insert(name, new_v);
+        }
+        self.host_synced = false;
+        Ok(())
+    }
+
+    pub fn export_weights(&self) -> Result<Weights, String> {
+        let mut weights = Weights::with_capacity(self.model.params.len());
+        for (name, tensor) in &self.model.params {
+            weights.insert(name.clone(), values(tensor.clone().without_autodiff())?);
+        }
+        Ok(weights)
+    }
+
+    pub fn export_optimizer_state(&self) -> Result<(Weights, Weights), String> {
+        let mut m = Weights::with_capacity(self.optimizer_m.len());
+        for (name, tensor) in &self.optimizer_m {
+            m.insert(name.clone(), values(tensor.clone())?);
+        }
+        let mut v = Weights::with_capacity(self.optimizer_v.len());
+        for (name, tensor) in &self.optimizer_v {
+            v.insert(name.clone(), values(tensor.clone())?);
+        }
+        Ok((m, v))
+    }
+
+    pub fn evaluate_stage_loss(
+        &self,
+        activations: &[f32],
+        target_tokens: &[u32],
+        seq_len: usize,
+        start: usize,
+        end: usize,
+    ) -> Result<f32, String> {
+        self.model
+            .forward_stage_loss_no_grad(activations, target_tokens, seq_len, start, end)
+    }
+}
+
+impl Drop for DeviceResidentStage {
+    fn drop(&mut self) {
+        self.pending_gradients.clear();
+        self.optimizer_m.clear();
+        self.optimizer_v.clear();
+        self.model.params.clear();
+        let _ = self.base_device.sync();
+        self.base_device.memory_cleanup();
+    }
+}
+
 pub fn validate_batch(
     config: &TransformerConfig,
     tokens: &[u32],
@@ -280,6 +687,26 @@ pub fn grad_norm_sq(gradients: &Weights) -> f64 {
         .values()
         .map(|v| crate::compute::zig_kernels::grad_norm_sq_f64(v))
         .sum::<f64>()
+}
+
+/// Single-pass finiteness and squared L2 norm computation over CPU gradients.
+/// Returns `None` when `gradients` is empty or any element / squared term is non-finite.
+pub fn checked_grad_norm_sq(gradients: &Weights) -> Option<f64> {
+    if gradients.is_empty() {
+        return None;
+    }
+    let mut total = 0.0_f64;
+    for vals in gradients.values() {
+        for &v in vals {
+            let sq_f32 = v * v;
+            if !v.is_finite() || !sq_f32.is_finite() {
+                return None;
+            }
+            let vf = f64::from(v);
+            total += vf * vf;
+        }
+    }
+    total.is_finite().then_some(total)
 }
 
 /// Checks that `gradients` is non-empty and every element and its square are finite.
