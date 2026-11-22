@@ -1,0 +1,362 @@
+{
+  "split_mode": "layer",
+  "model_name": "150+",
+  "memory_plan": {
+    "split_mode": "layer",
+    "devices": [
+      {
+        "device_id": 0,
+        "device_name": "Apple M4",
+        "weight_bytes": 669470720,
+        "scratch_buffer_bytes": 41943040,
+        "communication_buffer_bytes": 0,
+        "safety_reserve_bytes": 536870912,
+        "total_accounted_bytes": 1248284672,
+        "available_free_bytes": 15837691904,
+        "remaining_headroom_bytes": 14589407232,
+        "is_oom": false,
+        "assigned_layer_range": [
+          0,
+          4
+        ],
+        "row_split_fraction": null
+      },
+      {
+        "device_id": 1,
+        "device_name": "validated-gtx1070 (idle)",
+        "weight_bytes": 773283840,
+        "scratch_buffer_bytes": 41943040,
+        "communication_buffer_bytes": 104857600,
+        "safety_reserve_bytes": 536870912,
+        "total_accounted_bytes": 1456955392,
+        "available_free_bytes": 7516192768,
+        "remaining_headroom_bytes": 6059237376,
+        "is_oom": false,
+        "assigned_layer_range": [
+          5,
+          19
+        ],
+        "row_split_fraction": null
+      }
+    ],
+    "total_weights_bytes": 1442754560,
+    "total_allocated_bytes": 2705240064,
+    "fits_in_vram": true,
+    "conservative_accounting_applied": false
+  },
+  "topology": {
+    "links": {
+      "0->1": {
+        "source_gpu_id": 0,
+        "target_gpu_id": 1,
+        "link_type": "HostBridge",
+        "bandwidth_gbps": 1.0,
+        "p2p_supported": true,
+        "latency_us": 1000.0
+      },
+      "1->0": {
+        "source_gpu_id": 1,
+        "target_gpu_id": 0,
+        "link_type": "HostBridge",
+        "bandwidth_gbps": 1.0,
+        "p2p_supported": true,
+        "latency_us": 1000.0
+      }
+    },
+    "min_bandwidth_gbps": 1.0,
+    "min_latency_us": 1000.0,
+    "all_pairs_p2p": true
+  },
+  "topology_warnings": [],
+  "lora_plan": {
+    "requested_mode": "runtime",
+    "split_mode": "layer",
+    "adapter_name": "zircon-planner-lora",
+    "scaling_factor": 1.0,
+    "resolutions": [
+      {
+        "tensor_name": "model.layers.0.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.0.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.1.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.1.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.2.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.2.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.3.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.3.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.4.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.4.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.5.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.5.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.6.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.6.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.7.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.7.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.8.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.8.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.9.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.9.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.10.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.10.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.11.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.11.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.12.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.12.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.13.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.13.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.14.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.14.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.15.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.15.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.16.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.16.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.17.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.17.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.18.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.18.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.19.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      },
+      {
+        "tensor_name": "model.layers.19.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "EvaluatedAtRuntime",
+        "effective_mode": "runtime"
+      }
+    ],
+    "warnings": [],
+    "static_patches_count": 0,
+    "runtime_evaluations_count": 40,
+    "skipped_count": 0
+  },
+  "auto_fit_plan": null,
+  "execution_stages": [
+    {
+      "SequentialLayerBlock": {
+        "device_id": 0,
+        "start_layer": 0,
+        "end_layer": 4
+      }
+    },
+    {
+      "ResidualTransfer": {
+        "from_device_id": 0,
+        "to_device_id": 1,
+        "bytes": 104857600
+      }
+    },
+    {
+      "SequentialLayerBlock": {
+        "device_id": 1,
+        "start_layer": 5,
+        "end_layer": 19
+      }
+    }
+  ],
+  "model_spec": {
+    "model_name": "150+",
+    "num_layers": 20,
+    "hidden_dim": 1024,
+    "intermediate_dim": 3000,
+    "num_attention_heads": 16,
+    "num_kv_heads": 12,
+    "bytes_per_param": 4.0,
+    "vocab_size": 50257,
+    "non_layer_weights_bytes": 411709440,
+    "bytes_per_layer": 51552256,
+    "single_layer_scratch_bytes": 41943040
+  },
+  "batch_size": 32,
+  "seq_len": 800
+}

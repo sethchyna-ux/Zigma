@@ -180,6 +180,8 @@ fn select_llm_device(preferred_half: DType) -> (Device, DType, String) {
             return (dev, preferred_half, label.to_string());
         }
     }
+    #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+    let _ = preferred_half;
     (Device::Cpu, DType::F32, "CPU (FP32)".to_string())
 }
 
