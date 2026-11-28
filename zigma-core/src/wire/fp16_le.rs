@@ -1,7 +1,7 @@
 // FP16 little‑endian packing/unpacking helpers used for wire tensor transport.
 // The functions reject non‑finite values and clamp to the IEEE‑754 half‑precision range.
 
-use byteorder::{LittleEndian, WriteBytesExt, ReadBytesExt};
+use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 
 use half::f16;
 
