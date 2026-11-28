@@ -1,32 +1,54 @@
 use super::codec::{
     decode_snapshot, decode_wire_tensor, encode_snapshot, encode_wire_tensor,
     pack_f32_to_bf16_bytes, unpack_weights_bin, validate_optimizer_moment_map, validate_weights,
+    IMAGE_LORA_STREAM_CHUNK_BYTES,
 };
 use super::diffusion_worker::{
-    default_allowed_model_dirs, init_diffusion_worker_session, step_diffusion_unet_session,
-    DiffusionWorkerSession,
+    default_allowed_model_dirs, init_diffusion_worker_session, resolve_worker_safetensors_path,
+    step_diffusion_unet_session, DiffusionWorkerSession,
 };
 use super::stage_worker::DistributedStageWorker;
-use super::DistributedError;
+use super::{
+    detect_local_worker_capability, negotiate_wire_dtype, validate_remote_sdxl_policy,
+    DistributedError, WorkerHardwareCapability,
+};
+use crate::training::image_lora::{
+    detect_safetensors_is_sdxl, train_sd15_image_lora, ImageLoraConfig, ImageLoraEvent,
+    ImageLoraSummary,
+};
 use crate::training::model::TransformerConfig;
 use crate::zgeneration::distributed_training_service_server::DistributedTrainingService;
 use crate::zgeneration::{
-    CheckpointChunk, CommitPipelineGradientsRequest, CommitPipelineGradientsResponse,
+    CancelImageLoraRequest, CancelImageLoraResponse, CheckpointChunk,
+    CommitPipelineGradientsRequest, CommitPipelineGradientsResponse,
     DiscardPipelineGradientsRequest, DiscardPipelineGradientsResponse, EvaluatePipelineRequest,
-    EvaluatePipelineResponse, InitDiffusionWorkerRequest, InitDiffusionWorkerResponse,
-    InitSessionRequest, InitSessionResponse, PipelineStepRequest, PipelineStepResponse,
-    PreparePipelineCommitRequest, PreparePipelineCommitResponse, ProbeWorkerRequest,
-    ProbeWorkerResponse, StepDiffusionUnetRequest, StepDiffusionUnetResponse,
+    EvaluatePipelineResponse, ImageLoraEventKind, InitDiffusionWorkerRequest,
+    InitDiffusionWorkerResponse, InitSessionRequest, InitSessionResponse, PipelineStepRequest,
+    PipelineStepResponse, PreparePipelineCommitRequest, PreparePipelineCommitResponse,
+    ProbeWorkerRequest, ProbeWorkerResponse, StepDiffusionUnetRequest, StepDiffusionUnetResponse,
     StreamCheckpointRequest, TensorParallelMatmulRequest, TensorParallelMatmulResponse,
     TensorWireDtype, TerminateDiffusionWorkerRequest, TerminateDiffusionWorkerResponse,
-    TerminateSessionRequest, TerminateSessionResponse, WorkerSaveCheckpointRequest,
-    WorkerSaveCheckpointResponse,
+    TerminateSessionRequest, TerminateSessionResponse, TrainImageLoraEvent, TrainImageLoraRequest,
+    WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
 };
 use futures::Stream;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
+};
 use tonic::{Request, Response, Status};
+
+pub type ImageLoraRunner = Arc<
+    dyn Fn(
+            ImageLoraConfig,
+            Box<dyn FnMut(ImageLoraEvent) + Send>,
+        ) -> Result<ImageLoraSummary, String>
+        + Send
+        + Sync,
+>;
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
@@ -48,6 +70,9 @@ pub struct DistributedTrainingWorkerService {
     pub diffusion_worker: Arc<tokio::sync::Mutex<Option<DiffusionWorkerSession>>>,
     auth_token: Option<String>,
     allowed_model_dirs: Vec<std::path::PathBuf>,
+    hardware_capability: WorkerHardwareCapability,
+    active_image_lora_jobs: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    image_lora_runner: Option<ImageLoraRunner>,
 }
 
 impl DistributedTrainingWorkerService {
@@ -59,6 +84,9 @@ impl DistributedTrainingWorkerService {
             diffusion_worker: Arc::new(tokio::sync::Mutex::new(None)),
             auth_token: None,
             allowed_model_dirs: default_allowed_model_dirs(),
+            hardware_capability: detect_local_worker_capability(),
+            active_image_lora_jobs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            image_lora_runner: None,
         }
     }
 
@@ -86,6 +114,16 @@ impl DistributedTrainingWorkerService {
         self
     }
 
+    pub fn with_hardware_capability(mut self, capability: WorkerHardwareCapability) -> Self {
+        self.hardware_capability = capability;
+        self
+    }
+
+    pub fn with_image_lora_runner(mut self, runner: ImageLoraRunner) -> Self {
+        self.image_lora_runner = Some(runner);
+        self
+    }
+
     fn authorize<T>(&self, request: &Request<T>) -> Result<(), Status> {
         let Some(ref expected) = self.auth_token else {
             return Ok(());
@@ -110,6 +148,8 @@ impl DistributedTrainingWorkerService {
 impl DistributedTrainingService for DistributedTrainingWorkerService {
     type StreamCheckpointChunkStream =
         Pin<Box<dyn Stream<Item = Result<CheckpointChunk, Status>> + Send + 'static>>;
+    type TrainImageLoraStream =
+        Pin<Box<dyn Stream<Item = Result<TrainImageLoraEvent, Status>> + Send + 'static>>;
 
     async fn probe_worker(
         &self,
@@ -127,6 +167,9 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             session_active,
             step,
             payload: request.into_inner().payload,
+            gpu_arch: self.hardware_capability.gpu_arch.clone(),
+            supports_native_bf16: self.hardware_capability.supports_native_bf16,
+            vram_bytes: self.hardware_capability.vram_bytes,
         }))
     }
 
@@ -168,6 +211,20 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             };
             let allocated_layers = req.stage_end_layer.saturating_sub(req.stage_start_layer);
             let backend = format!("Burn autodiff / {effective_backend}");
+            let requested_wire = if req.requested_wire_dtype != 0 {
+                TensorWireDtype::try_from(req.requested_wire_dtype).map_err(|_| {
+                    Status::invalid_argument(format!(
+                        "unsupported requested_wire_dtype: {}",
+                        req.requested_wire_dtype
+                    ))
+                })?
+            } else if req.use_bf16_boundary {
+                TensorWireDtype::TensorWireBf16Le
+            } else {
+                TensorWireDtype::TensorWireF32Le
+            };
+            let (negotiated_wire, wire_dtype_warning) =
+                negotiate_wire_dtype(requested_wire, &service.hardware_capability);
 
             // Check if this is an incremental optimizer chunk upload for an already-initialized session
             if !req.resume_snapshot_json.is_empty()
@@ -243,6 +300,10 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                         backend,
                         allocated_layers,
                         bf16_boundary_enabled: existing.use_bf16_boundary,
+                        negotiated_wire_dtype: existing.boundary_wire_dtype as i32,
+                        wire_dtype_warning: String::new(),
+                        gpu_arch: service.hardware_capability.gpu_arch.clone(),
+                        supports_native_bf16: service.hardware_capability.supports_native_bf16,
                         message: format!(
                             "Worker '{}' optimizer chunk loaded ({}/{} m, {}/{} v)",
                             service.node_id,
@@ -290,7 +351,9 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             );
             stage_worker.gpu = service.gpu.clone();
             stage_worker.training_backend = effective_backend.to_string();
-            stage_worker.use_bf16_boundary = req.use_bf16_boundary;
+            stage_worker.boundary_wire_dtype = negotiated_wire;
+            stage_worker.use_bf16_boundary = negotiated_wire == TensorWireDtype::TensorWireBf16Le;
+            stage_worker.freeze_llm = req.freeze_llm;
             if !req.optimizer_config_json.is_empty() {
                 stage_worker.optimizer_config = serde_json::from_str(&req.optimizer_config_json)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -369,12 +432,16 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
 
             let is_resident = stage_worker.is_device_resident();
             let bf16_enabled = stage_worker.use_bf16_boundary;
+            let negotiated_wire_dtype = stage_worker.boundary_wire_dtype as i32;
+            let freeze_llm = stage_worker.freeze_llm;
             tracing::info!(
                 node_id = %service.node_id,
                 session_id = %stage_worker.session_id,
                 backend = effective_backend,
                 device_resident = is_resident,
                 bf16_boundary = bf16_enabled,
+                negotiated_wire_dtype,
+                freeze_llm,
                 allocated_layers,
                 "Initialized distributed training worker session"
             );
@@ -387,9 +454,13 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 backend,
                 allocated_layers,
                 bf16_boundary_enabled: bf16_enabled,
+                negotiated_wire_dtype,
+                wire_dtype_warning: wire_dtype_warning.unwrap_or_default(),
+                gpu_arch: service.hardware_capability.gpu_arch.clone(),
+                supports_native_bf16: service.hardware_capability.supports_native_bf16,
                 message: format!(
-                    "Worker '{}' initialized with {} pipeline layers (backend: {}, device_resident: {})",
-                    service.node_id, allocated_layers, effective_backend, is_resident
+                    "Worker '{}' initialized with {} pipeline layers (backend: {}, device_resident: {}, freeze_llm: {})",
+                    service.node_id, allocated_layers, effective_backend, is_resident, freeze_llm
                 ),
             }))
         })
@@ -406,19 +477,33 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             let req = request.into_inner();
             let seq = req.seq_len as usize;
             let hidden_dim = req.hidden_dim as usize;
-            if seq == 0 || hidden_dim == 0 || req.target_tokens.len() != seq {
+            if seq == 0 || hidden_dim == 0 {
                 return Err(Status::invalid_argument(
                     "invalid pipeline tensor dimensions or target tokens",
                 ));
             }
+            let masked_targets: Vec<i64> = if !req.masked_target_tokens.is_empty() {
+                if req.masked_target_tokens.len() != seq {
+                    return Err(Status::invalid_argument(
+                        "masked_target_tokens length must match seq_len",
+                    ));
+                }
+                req.masked_target_tokens
+            } else {
+                if req.target_tokens.len() != seq {
+                    return Err(Status::invalid_argument(
+                        "invalid pipeline tensor dimensions or target tokens",
+                    ));
+                }
+                req.target_tokens.into_iter().map(i64::from).collect()
+            };
             let expected_elems = seq
                 .checked_mul(hidden_dim)
                 .ok_or_else(|| Status::invalid_argument("pipeline tensor size overflow"))?;
             let req_used_legacy_bf16 =
                 req.activations_bin.is_empty() && !req.activations_bf16.is_empty();
-            let req_bf16 = (!req.activations_bin.is_empty()
-                && req.wire_dtype == TensorWireDtype::TensorWireBf16Le as i32)
-                || req_used_legacy_bf16;
+            let req_wire = TensorWireDtype::try_from(req.wire_dtype)
+                .unwrap_or(TensorWireDtype::TensorWireF32Le);
             let activations = decode_wire_tensor(
                 &req.activations_bin,
                 req.wire_dtype,
@@ -427,9 +512,8 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 expected_elems,
                 "pipeline boundary activations",
             )?;
-            let target_tokens = req.target_tokens;
 
-            let (loss, grad_activations, respond_bf16) = {
+            let (loss, grad_activations, resp_wire_dtype) = {
                 let mut lock = service.worker.lock().await;
                 let worker = lock.as_mut().ok_or_else(|| {
                     Status::failed_precondition(
@@ -440,23 +524,30 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 if req.session_id != worker.session_id || req.step != worker.step as u64 {
                     return Err(Status::failed_precondition("session/step mismatch; restore the last complete checkpoint after transport failure"));
                 }
-                if seq > worker.config.max_seq_len
-                    || hidden_dim != worker.config.d_model
-                    || target_tokens
-                        .iter()
-                        .any(|&t| t as usize >= worker.config.vocab_size)
-                {
+                if seq > worker.config.max_seq_len || hidden_dim != worker.config.d_model {
                     return Err(Status::invalid_argument(
                         "invalid pipeline tensor dimensions, tokens, or values",
                     ));
                 }
-                let respond_bf16 = worker.use_bf16_boundary || req_bf16;
+                let resp_wire_dtype =
+                    if worker.boundary_wire_dtype != TensorWireDtype::TensorWireF32Le {
+                        worker.boundary_wire_dtype
+                    } else if !req.activations_bin.is_empty()
+                        && req_wire != TensorWireDtype::TensorWireF32Le
+                    {
+                        req_wire
+                    } else if req_used_legacy_bf16 {
+                        TensorWireDtype::TensorWireBf16Le
+                    } else {
+                        TensorWireDtype::TensorWireF32Le
+                    };
                 let (loss, grad_activations) = worker
-                    .step_async_with_commit_inner(
+                    .step_async_masked_with_commit_inner(
                         &activations,
-                        &target_tokens,
+                        &masked_targets,
                         seq,
                         req.commit_update,
+                        req.freeze_weights,
                         true,
                     )
                     .await
@@ -464,20 +555,22 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                         DistributedError::NonFinite(msg) => {
                             Status::failed_precondition(format!("NON_FINITE: {msg}"))
                         }
+                        DistributedError::Worker(msg) if msg.contains("invalid training batch") => {
+                            Status::invalid_argument(msg)
+                        }
                         other => Status::internal(other.to_string()),
                     })?;
-                (loss, grad_activations, respond_bf16)
+                (loss, grad_activations, resp_wire_dtype)
             };
 
-            let wire_dtype = if respond_bf16 {
-                TensorWireDtype::TensorWireBf16Le
-            } else {
-                TensorWireDtype::TensorWireF32Le
-            };
             let (grad_activations_bf16, grad_activations_bin) = if req_used_legacy_bf16 {
                 (pack_f32_to_bf16_bytes(&grad_activations), Vec::new())
             } else {
-                (Vec::new(), encode_wire_tensor(&grad_activations, wire_dtype))
+                (
+                    Vec::new(),
+                    encode_wire_tensor(&grad_activations, resp_wire_dtype)
+                        .map_err(|e| Status::failed_precondition(format!("NON_FINITE: {e}")))?,
+                )
             };
 
             Ok(Response::new(PipelineStepResponse {
@@ -485,7 +578,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 grad_activations: Vec::new(),
                 grad_activations_bf16,
                 grad_activations_bin,
-                wire_dtype: wire_dtype as i32,
+                wire_dtype: resp_wire_dtype as i32,
                 step: req.step,
             }))
         })
@@ -502,11 +595,26 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             let req = request.into_inner();
             let seq = req.seq_len as usize;
             let hidden_dim = req.hidden_dim as usize;
-            if seq == 0 || hidden_dim == 0 || req.target_tokens.len() != seq {
+            if seq == 0 || hidden_dim == 0 {
                 return Err(Status::invalid_argument(
                     "invalid evaluation tensor dimensions or target tokens",
                 ));
             }
+            let masked_targets: Vec<i64> = if !req.masked_target_tokens.is_empty() {
+                if req.masked_target_tokens.len() != seq {
+                    return Err(Status::invalid_argument(
+                        "masked_target_tokens length must match seq_len",
+                    ));
+                }
+                req.masked_target_tokens
+            } else {
+                if req.target_tokens.len() != seq {
+                    return Err(Status::invalid_argument(
+                        "invalid evaluation tensor dimensions or target tokens",
+                    ));
+                }
+                req.target_tokens.into_iter().map(i64::from).collect()
+            };
             let expected_elems = seq
                 .checked_mul(hidden_dim)
                 .ok_or_else(|| Status::invalid_argument("evaluation tensor size overflow"))?;
@@ -518,7 +626,6 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 expected_elems,
                 "evaluation boundary activations",
             )?;
-            let target_tokens = req.target_tokens;
 
             let loss = {
                 let lock = service.worker.lock().await;
@@ -536,7 +643,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     ));
                 }
                 worker
-                    .evaluate_batch_inner(&activations, &target_tokens, seq, true)
+                    .evaluate_batch_masked_inner(&activations, &masked_targets, seq, true)
                     .map_err(|error| Status::invalid_argument(error.to_string()))?
             };
             Ok(Response::new(EvaluatePipelineResponse { loss }))
@@ -692,7 +799,8 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             } else {
                 TensorWireDtype::TensorWireF32Le
             };
-            let partial_output_bin = encode_wire_tensor(&partial, wire_dtype);
+            let partial_output_bin = encode_wire_tensor(&partial, wire_dtype)
+                .map_err(|e| Status::failed_precondition(format!("NON_FINITE: {e}")))?;
             Ok(Response::new(TensorParallelMatmulResponse {
                 partial_output: Vec::new(),
                 partial_output_bin,
@@ -877,6 +985,451 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             Ok(Response::new(TerminateDiffusionWorkerResponse { ok: true }))
         })
         .await
+    }
+
+    async fn train_image_lora(
+        &self,
+        request: Request<TrainImageLoraRequest>,
+    ) -> Result<Response<Self::TrainImageLoraStream>, Status> {
+        self.authorize(&request)?;
+        let req = request.into_inner();
+        let job_id = if req.job_id.trim().is_empty() {
+            format!("lora-{}", uuid::Uuid::new_v4())
+        } else {
+            req.job_id.trim().to_string()
+        };
+        if req.steps == 0
+            || req.rank == 0
+            || req.resolution == 0
+            || !req.resolution.is_multiple_of(8)
+        {
+            return Err(Status::invalid_argument(
+                "invalid TrainImageLora parameters (steps, rank, resolution)",
+            ));
+        }
+        if !req.learning_rate.is_finite()
+            || req.learning_rate <= 0.0
+            || !req.alpha.is_finite()
+            || req.alpha <= 0.0
+        {
+            return Err(Status::invalid_argument(
+                "TrainImageLora learning_rate and alpha must be finite and positive",
+            ));
+        }
+
+        let resolved_model =
+            resolve_worker_safetensors_path(&req.model_path, &self.allowed_model_dirs).ok_or_else(
+                || {
+                    Status::not_found(format!(
+                        "Safetensors checkpoint '{}' not found in allowed worker directories",
+                        req.model_path
+                    ))
+                },
+            )?;
+
+        let is_sdxl = detect_safetensors_is_sdxl(&resolved_model)
+            .unwrap_or_else(|_| req.model_path.to_ascii_lowercase().contains("sdxl"));
+        validate_remote_sdxl_policy(is_sdxl, req.allow_cuda_sdxl, &self.hardware_capability)
+            .map_err(Status::failed_precondition)?;
+
+        let job_dir =
+            std::env::temp_dir().join(format!("zigma_worker_lora_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&job_dir)
+            .map_err(|e| Status::internal(format!("Failed creating worker temp dir: {e}")))?;
+        let mut temp_guard = TempJobDirGuard(Some(job_dir.clone()));
+
+        let effective_image_dir = if !req.inline_samples.is_empty() {
+            let ds_dir = job_dir.join("dataset");
+            std::fs::create_dir_all(&ds_dir).map_err(|e| {
+                Status::internal(format!("Failed creating dataset staging dir: {e}"))
+            })?;
+            for (idx, entry) in req.inline_samples.iter().enumerate() {
+                let raw_name = Path::new(&entry.file_name)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("sample_{idx:04}.png"));
+                let img_path = ds_dir.join(&raw_name);
+                std::fs::write(&img_path, &entry.image_bytes)
+                    .map_err(|e| Status::internal(format!("Failed writing inline image: {e}")))?;
+                if !entry.caption.trim().is_empty() {
+                    let txt_path = img_path.with_extension("txt");
+                    std::fs::write(&txt_path, entry.caption.trim()).map_err(|e| {
+                        Status::internal(format!("Failed writing inline caption: {e}"))
+                    })?;
+                }
+            }
+            ds_dir
+        } else {
+            resolve_worker_allowed_dir(&req.image_dir, &self.allowed_model_dirs).ok_or_else(
+                || {
+                    Status::invalid_argument(format!(
+                        "Image directory '{}' not found in allowed worker directories",
+                        req.image_dir
+                    ))
+                },
+            )?
+        };
+
+        let staged_output_path = if req.stream_artifact || req.output_path.trim().is_empty() {
+            job_dir.join("output_lora.safetensors")
+        } else {
+            resolve_worker_output_safetensors_path(&req.output_path, &self.allowed_model_dirs)
+                .ok_or_else(|| {
+                    Status::invalid_argument(format!(
+                        "Output path '{}' must reside inside allowed worker directories",
+                        req.output_path
+                    ))
+                })?
+        };
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut jobs = self.active_image_lora_jobs.lock().await;
+            jobs.insert(job_id.clone(), Arc::clone(&cancel_flag));
+        }
+
+        let cfg = ImageLoraConfig {
+            model_path: resolved_model,
+            image_dir: effective_image_dir,
+            output_path: staged_output_path.clone(),
+            default_caption: if req.default_caption.trim().is_empty() {
+                "photo".into()
+            } else {
+                req.default_caption.clone()
+            },
+            resolution: req.resolution as usize,
+            micro_batches: req.micro_batches.max(1) as usize,
+            steps: req.steps as usize,
+            learning_rate: req.learning_rate,
+            grad_clip_norm: req.grad_clip_norm,
+            warmup_steps: req.warmup_steps as usize,
+            rank: req.rank as usize,
+            alpha: req.alpha,
+            min_snr_gamma: (req.min_snr_gamma > 0.0).then_some(req.min_snr_gamma),
+            caption_dropout: req.caption_dropout,
+            random_flip: req.random_flip,
+            aspect_bucketing: req.aspect_bucketing,
+            base_storage_f16: req.base_storage_f16,
+            resume_lora: (!req.resume_lora.trim().is_empty())
+                .then(|| {
+                    resolve_worker_safetensors_path(&req.resume_lora, &self.allowed_model_dirs)
+                })
+                .flatten(),
+            preview_interval: req.preview_interval as usize,
+            preview_prompt: (!req.preview_prompt.trim().is_empty()).then_some(req.preview_prompt),
+            preview_dir: Some(job_dir.join("previews")),
+            prefer_cuda_sdxl: req.allow_cuda_sdxl,
+            seed: req.seed,
+            cancel_flag: Some(Arc::clone(&cancel_flag)),
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<TrainImageLoraEvent, Status>>(64);
+        let jobs_map = Arc::clone(&self.active_image_lora_jobs);
+        let custom_runner = self.image_lora_runner.clone();
+        let stream_artifact = req.stream_artifact;
+        let requested_output = req.output_path;
+        let job_id_task = job_id.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let _cleanup = temp_guard.take();
+            let job_id_cb = job_id_task.clone();
+            let tx_cb = tx.clone();
+            let last_tensor_count = Arc::new(AtomicUsize::new(0));
+            let last_tensor_count_cb = Arc::clone(&last_tensor_count);
+
+            let callback = Box::new(move |ev: ImageLoraEvent| match ev {
+                ImageLoraEvent::Stage { status } => {
+                    let _ = tx_cb.blocking_send(Ok(TrainImageLoraEvent {
+                        job_id: job_id_cb.clone(),
+                        kind: ImageLoraEventKind::ImageLoraEventStage as i32,
+                        status,
+                        ..Default::default()
+                    }));
+                }
+                ImageLoraEvent::DatasetLoaded { image_count } => {
+                    let _ = tx_cb.blocking_send(Ok(TrainImageLoraEvent {
+                        job_id: job_id_cb.clone(),
+                        kind: ImageLoraEventKind::ImageLoraEventDatasetLoaded as i32,
+                        image_count: image_count as u32,
+                        ..Default::default()
+                    }));
+                }
+                ImageLoraEvent::Step {
+                    step,
+                    total_steps,
+                    loss,
+                    lr,
+                    step_ms,
+                } => {
+                    let _ = tx_cb.blocking_send(Ok(TrainImageLoraEvent {
+                        job_id: job_id_cb.clone(),
+                        kind: ImageLoraEventKind::ImageLoraEventStep as i32,
+                        step: step as u32,
+                        total_steps: total_steps as u32,
+                        loss,
+                        learning_rate: lr,
+                        step_ms,
+                        ..Default::default()
+                    }));
+                }
+                ImageLoraEvent::Preview {
+                    step, png_bytes, ..
+                } => {
+                    send_chunked_lora_event(
+                        &tx_cb,
+                        &job_id_cb,
+                        ImageLoraEventKind::ImageLoraEventPreview,
+                        step as u32,
+                        &png_bytes,
+                    );
+                }
+                ImageLoraEvent::Saved {
+                    output_path,
+                    tensor_count,
+                } => {
+                    last_tensor_count_cb.store(tensor_count, Ordering::Relaxed);
+                    let _ = tx_cb.blocking_send(Ok(TrainImageLoraEvent {
+                        job_id: job_id_cb.clone(),
+                        kind: ImageLoraEventKind::ImageLoraEventStage as i32,
+                        status: format!(
+                            "Exported {tensor_count} Kohya LoRA tensors at {}",
+                            output_path.display()
+                        ),
+                        tensor_count: tensor_count as u32,
+                        ..Default::default()
+                    }));
+                }
+            });
+
+            let run_result = match custom_runner {
+                Some(runner) => runner(cfg.clone(), callback),
+                None => train_sd15_image_lora(&cfg, callback),
+            };
+
+            match run_result {
+                Ok(summary) => {
+                    if stream_artifact {
+                        match std::fs::read(&summary.output_path) {
+                            Ok(bytes) => {
+                                send_chunked_lora_event(
+                                    &tx,
+                                    &job_id_task,
+                                    ImageLoraEventKind::ImageLoraEventArtifactChunk,
+                                    summary.steps_completed as u32,
+                                    &bytes,
+                                );
+                            }
+                            Err(err) => {
+                                let _ = tx.blocking_send(Ok(TrainImageLoraEvent {
+                                    job_id: job_id_task.clone(),
+                                    kind: ImageLoraEventKind::ImageLoraEventError as i32,
+                                    status: format!("Failed reading staged LoRA artifact: {err}"),
+                                    ..Default::default()
+                                }));
+                                cleanup_active_job(&jobs_map, &job_id_task);
+                                return;
+                            }
+                        }
+                    }
+                    let reported_out = if requested_output.trim().is_empty() {
+                        summary.output_path.display().to_string()
+                    } else {
+                        requested_output
+                    };
+                    let _ = tx.blocking_send(Ok(TrainImageLoraEvent {
+                        job_id: job_id_task.clone(),
+                        kind: ImageLoraEventKind::ImageLoraEventCompleted as i32,
+                        step: summary.steps_completed as u32,
+                        total_steps: cfg.steps as u32,
+                        loss: summary.final_loss,
+                        image_count: summary.image_count as u32,
+                        output_path: reported_out,
+                        tensor_count: last_tensor_count.load(Ordering::Relaxed) as u32,
+                        lora_layers: summary.lora_layers as u32,
+                        device_label: summary.device_label,
+                        status: "completed".into(),
+                        ..Default::default()
+                    }));
+                }
+                Err(err) => {
+                    let _ = tx.blocking_send(Ok(TrainImageLoraEvent {
+                        job_id: job_id_task.clone(),
+                        kind: ImageLoraEventKind::ImageLoraEventError as i32,
+                        status: err,
+                        ..Default::default()
+                    }));
+                }
+            }
+            cleanup_active_job(&jobs_map, &job_id_task);
+        });
+
+        let stream = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn cancel_image_lora(
+        &self,
+        request: Request<CancelImageLoraRequest>,
+    ) -> Result<Response<CancelImageLoraResponse>, Status> {
+        self.authorize(&request)?;
+        let req = request.into_inner();
+        let jobs = self.active_image_lora_jobs.lock().await;
+        if let Some(flag) = jobs.get(req.job_id.trim()) {
+            flag.store(true, Ordering::SeqCst);
+            Ok(Response::new(CancelImageLoraResponse {
+                cancelled: true,
+                message: format!("Cancellation signalled for job '{}'", req.job_id),
+            }))
+        } else {
+            Ok(Response::new(CancelImageLoraResponse {
+                cancelled: false,
+                message: format!("No active TrainImageLora job '{}'", req.job_id),
+            }))
+        }
+    }
+}
+
+struct TempJobDirGuard(Option<PathBuf>);
+
+impl TempJobDirGuard {
+    fn take(&mut self) -> Self {
+        Self(self.0.take())
+    }
+}
+
+impl Drop for TempJobDirGuard {
+    fn drop(&mut self) {
+        if let Some(ref dir) = self.0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn cleanup_active_job(
+    jobs: &Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    job_id: &str,
+) {
+    if let Ok(mut guard) = jobs.try_lock() {
+        guard.remove(job_id);
+    } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let jobs = Arc::clone(jobs);
+        let id = job_id.to_string();
+        handle.spawn(async move {
+            jobs.lock().await.remove(&id);
+        });
+    }
+}
+
+fn send_chunked_lora_event(
+    tx: &tokio::sync::mpsc::Sender<Result<TrainImageLoraEvent, Status>>,
+    job_id: &str,
+    kind: ImageLoraEventKind,
+    step: u32,
+    bytes: &[u8],
+) {
+    let total_size = bytes.len() as u64;
+    let chunk_count = bytes.len().div_ceil(IMAGE_LORA_STREAM_CHUNK_BYTES).max(1);
+    for idx in 0..chunk_count {
+        let start = (idx * IMAGE_LORA_STREAM_CHUNK_BYTES).min(bytes.len());
+        let end = ((idx + 1) * IMAGE_LORA_STREAM_CHUNK_BYTES).min(bytes.len());
+        let _ = tx.blocking_send(Ok(TrainImageLoraEvent {
+            job_id: job_id.to_string(),
+            kind: kind as i32,
+            step,
+            chunk_data: bytes[start..end].to_vec(),
+            chunk_offset: start as u64,
+            chunk_total_size: total_size,
+            chunk_eof: idx + 1 == chunk_count,
+            ..Default::default()
+        }));
+    }
+}
+
+fn resolve_worker_allowed_dir(raw: &str, allowed_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let raw_path = Path::new(trimmed);
+    if raw_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let allowed_roots: Vec<PathBuf> = allowed_dirs
+        .iter()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok().filter(|p| p.is_dir()))
+        .collect();
+    if allowed_roots.is_empty() {
+        return None;
+    }
+    let validate = |candidate: &Path| -> Option<PathBuf> {
+        let canon = std::fs::canonicalize(candidate).ok()?;
+        if canon.is_dir() && allowed_roots.iter().any(|root| canon.starts_with(root)) {
+            Some(canon)
+        } else {
+            None
+        }
+    };
+    if raw_path.is_absolute() {
+        return validate(raw_path);
+    }
+    if raw_path.is_dir() {
+        if let Some(ok) = validate(raw_path) {
+            return Some(ok);
+        }
+    }
+    for root in &allowed_roots {
+        if let Some(ok) = validate(&root.join(raw_path)) {
+            return Some(ok);
+        }
+    }
+    None
+}
+
+fn resolve_worker_output_safetensors_path(raw: &str, allowed_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let raw_path = Path::new(trimmed);
+    if raw_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let is_st = raw_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"));
+    if !is_st {
+        return None;
+    }
+    let allowed_roots: Vec<PathBuf> = allowed_dirs
+        .iter()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok().filter(|p| p.is_dir()))
+        .collect();
+    let target = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        allowed_roots.first()?.join(raw_path)
+    };
+    let parent = target.parent()?;
+    let _ = std::fs::create_dir_all(parent);
+    let canon_parent = std::fs::canonicalize(parent).ok()?;
+    if allowed_roots
+        .iter()
+        .any(|root| canon_parent.starts_with(root))
+    {
+        Some(canon_parent.join(target.file_name()?))
+    } else {
+        None
     }
 }
 

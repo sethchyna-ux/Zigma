@@ -272,11 +272,11 @@ pub(crate) struct Args {
     pub(crate) reshard_output: Option<PathBuf>,
 
     /// Network address of the remote Arch Linux NVIDIA worker (e.g. http://127.0.0.1:50051)
-    #[arg(long, value_name = "ADDR")]
+    #[arg(long, alias = "worker", value_name = "ADDR")]
     pub(crate) arch_worker: Option<String>,
 
-    /// Data type used for distributed pipeline boundary activations/gradients: 'f32' or 'bf16'
-    #[arg(long, default_value = "f32", value_parser = ["f32", "bf16"])]
+    /// Data type used for distributed pipeline boundary activations/gradients: 'f32', 'fp16', or 'bf16'
+    #[arg(long, default_value = "f32", value_parser = ["f32", "fp16", "bf16"])]
     pub(crate) boundary_dtype: String,
 
     /// Maximum in-flight pipeline micro-batch depth for distributed training (1..=16)

@@ -244,9 +244,39 @@ impl PersistedWorkspaceState {
     }
 }
 
+fn default_training_mode() -> String {
+    "text".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_vision_image_size() -> String {
+    "112".into()
+}
+
+fn default_vision_patch_size() -> String {
+    "16".into()
+}
+
+fn default_vision_dim() -> String {
+    "256".into()
+}
+
+fn default_vision_layers() -> String {
+    "4".into()
+}
+
+fn default_vision_heads() -> String {
+    "4".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrainingForm {
+    #[serde(default = "default_training_mode")]
+    pub training_mode: String,
     pub model_size: String,
     pub backend: String,
     pub boundary_dtype: String,
@@ -279,11 +309,34 @@ pub struct TrainingForm {
     pub resume: String,
     pub warm_start: String,
     pub expected_data_sha256: String,
+    #[serde(default)]
+    pub vision_data: String,
+    #[serde(default)]
+    pub val_vision_data: String,
+    #[serde(default)]
+    pub vision_checkpoint: String,
+    #[serde(default = "default_true")]
+    pub freeze_llm: bool,
+    #[serde(default)]
+    pub vision_lr: String,
+    #[serde(default)]
+    pub llm_lr: String,
+    #[serde(default = "default_vision_image_size")]
+    pub vision_image_size: String,
+    #[serde(default = "default_vision_patch_size")]
+    pub vision_patch_size: String,
+    #[serde(default = "default_vision_dim")]
+    pub vision_dim: String,
+    #[serde(default = "default_vision_layers")]
+    pub vision_layers: String,
+    #[serde(default = "default_vision_heads")]
+    pub vision_heads: String,
 }
 
 impl Default for TrainingForm {
     fn default() -> Self {
         Self {
+            training_mode: default_training_mode(),
             model_size: "micro".into(),
             backend: "cpu".into(),
             boundary_dtype: default_boundary_dtype(),
@@ -316,6 +369,17 @@ impl Default for TrainingForm {
             resume: String::new(),
             warm_start: String::new(),
             expected_data_sha256: String::new(),
+            vision_data: String::new(),
+            val_vision_data: String::new(),
+            vision_checkpoint: String::new(),
+            freeze_llm: true,
+            vision_lr: String::new(),
+            llm_lr: String::new(),
+            vision_image_size: default_vision_image_size(),
+            vision_patch_size: default_vision_patch_size(),
+            vision_dim: default_vision_dim(),
+            vision_layers: default_vision_layers(),
+            vision_heads: default_vision_heads(),
         }
     }
 }
@@ -417,6 +481,9 @@ pub struct UiState {
     pub inference_running: bool,
     pub inference_checkpoint: String,
     pub inference_tokenizer_path: String,
+    pub inference_image_path: String,
+    pub inference_vision_checkpoint: String,
+    pub inference_image_preview_bytes: Option<Vec<u8>>,
     pub inference_prompt: String,
     pub inference_output: String,
     pub inference_custom: bool,
@@ -562,6 +629,9 @@ impl Default for UiState {
             inference_running: false,
             inference_checkpoint: String::new(),
             inference_tokenizer_path: String::new(),
+            inference_image_path: String::new(),
+            inference_vision_checkpoint: String::new(),
+            inference_image_preview_bytes: None,
             inference_prompt: "In the beginning".into(),
             inference_output: String::new(),
             inference_custom: true,
@@ -1013,6 +1083,56 @@ impl UiState {
 
             match flag {
                 "--train" => {
+                    self.training.training_mode = "text".into();
+                    applied_flags += 1;
+                }
+                "--train-vision" => {
+                    self.training.training_mode = "vlm".into();
+                    applied_flags += 1;
+                }
+                "--vision-data" => {
+                    self.training.vision_data = take_val(&mut index)?;
+                    self.training.training_mode = "vlm".into();
+                    applied_flags += 1;
+                }
+                "--val-vision-data" => {
+                    self.training.val_vision_data = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--vision-checkpoint" => {
+                    self.training.vision_checkpoint = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--freeze-llm" => {
+                    self.training.freeze_llm = true;
+                    applied_flags += 1;
+                }
+                "--vision-lr" => {
+                    self.training.vision_lr = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--llm-lr" => {
+                    self.training.llm_lr = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--vision-image-size" => {
+                    self.training.vision_image_size = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--vision-patch-size" => {
+                    self.training.vision_patch_size = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--vision-dim" => {
+                    self.training.vision_dim = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--vision-layers" => {
+                    self.training.vision_layers = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--vision-heads" => {
+                    self.training.vision_heads = take_val(&mut index)?;
                     applied_flags += 1;
                 }
                 "--training-backend" | "--backend" => {
@@ -1027,7 +1147,7 @@ impl UiState {
                 }
                 "--boundary-dtype" => {
                     let value = take_val(&mut index)?.trim().to_ascii_lowercase();
-                    if matches!(value.as_str(), "bf16" | "f32") {
+                    if matches!(value.as_str(), "bf16" | "fp16" | "f32") {
                         self.training.boundary_dtype = value;
                     }
                     applied_flags += 1;
@@ -1087,7 +1207,7 @@ impl UiState {
                     self.record_recent_checkpoint_dir(&value);
                     applied_flags += 1;
                 }
-                "--arch-worker" => {
+                "--arch-worker" | "--worker" => {
                     let value = take_val(&mut index)?;
                     self.training.distributed = true;
                     self.training.worker = value.clone();
@@ -1496,7 +1616,72 @@ pub struct GraphEdge {
 }
 
 #[derive(Debug, Clone)]
+pub struct ImageLoraTrainerState {
+    pub model_path: String,
+    pub image_dir: String,
+    pub output_path: String,
+    pub default_caption: String,
+    pub resolution: String,
+    pub rank: String,
+    pub alpha: String,
+    pub steps: String,
+    pub micro_batches: String,
+    pub learning_rate: String,
+    pub min_snr_gamma: String,
+    pub preview_interval: String,
+    pub preview_prompt: String,
+    pub base_storage_f16: bool,
+    pub allow_cuda_sdxl: bool,
+    pub execution_target: String,
+    pub worker_endpoint: String,
+    pub is_training: bool,
+    pub current_step: usize,
+    pub total_steps: usize,
+    pub current_lr: f64,
+    pub status_line: String,
+    pub loss_points: Vec<[f64; 2]>,
+    pub preview_png_bytes: Option<Vec<u8>>,
+    pub preview_step: Option<usize>,
+    pub finished_lora_path: Option<String>,
+}
+
+impl Default for ImageLoraTrainerState {
+    fn default() -> Self {
+        Self {
+            model_path: "models/CyberRealistic_FINAL_FP16.safetensors".into(),
+            image_dir: "data/images".into(),
+            output_path: "models/trained_image_lora.safetensors".into(),
+            default_caption: "photo".into(),
+            resolution: "512".into(),
+            rank: "8".into(),
+            alpha: "8.0".into(),
+            steps: "200".into(),
+            micro_batches: "1".into(),
+            learning_rate: "1e-4".into(),
+            min_snr_gamma: "5.0".into(),
+            preview_interval: "50".into(),
+            preview_prompt: "studio portrait, soft lighting".into(),
+            base_storage_f16: false,
+            allow_cuda_sdxl: false,
+            execution_target: "local".into(),
+            worker_endpoint: String::new(),
+            is_training: false,
+            current_step: 0,
+            total_steps: 200,
+            current_lr: 1e-4,
+            status_line: "Ready to train Kohya SD 1.5 / SDXL LoRA adapter".into(),
+            loss_points: Vec::new(),
+            preview_png_bytes: None,
+            preview_step: None,
+            finished_lora_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ImageStudioState {
+    pub active_tab: String,
+    pub lora_trainer: ImageLoraTrainerState,
     pub nodes: Vec<StudioNode>,
     pub edges: Vec<GraphEdge>,
     pub selected_node: Option<usize>,
@@ -1566,6 +1751,11 @@ impl Default for ImageStudioState {
             .unwrap_or_else(|| "models/sdxl_base_1.0.safetensors".to_string());
 
         Self {
+            active_tab: "graph".into(),
+            lora_trainer: ImageLoraTrainerState {
+                model_path: default_model.clone(),
+                ..Default::default()
+            },
             nodes: default_comfy_graph_nodes(),
             edges: default_comfy_graph_edges(),
             selected_node: Some(6),
@@ -1929,6 +2119,149 @@ pub fn default_comfy_video_graph_nodes(is_i2v: bool) -> Vec<StudioNode> {
 
 pub fn default_comfy_video_graph_edges() -> Vec<GraphEdge> {
     default_comfy_graph_edges()
+}
+
+/// Injects a trained `.safetensors` LoRA path into the Image Studio graph's `LoraPatcher` node,
+/// creating and wiring one if absent, unbypassing it if disabled, and focusing the node graph.
+pub fn load_lora_into_patcher(
+    state: &mut UiState,
+    lora_path: &str,
+    bypassed_nodes: &mut Vec<usize>,
+) -> Result<usize, String> {
+    let trimmed = lora_path.trim();
+    if trimmed.is_empty() {
+        return Err("LoRA artifact path is empty".into());
+    }
+    state.image_studio.lora_path = trimmed.to_string();
+
+    let existing_id = state
+        .image_studio
+        .nodes
+        .iter()
+        .find(|n| n.kind == StudioNodeKind::LoraPatcher)
+        .map(|n| n.id);
+
+    let lora_id = if let Some(id) = existing_id {
+        id
+    } else {
+        let next_id = state
+            .image_studio
+            .nodes
+            .iter()
+            .map(|n| n.id)
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0);
+        state.image_studio.nodes.push(StudioNode {
+            id: next_id,
+            title: "LoRA Adapter Patcher".into(),
+            kind: StudioNodeKind::LoraPatcher,
+            pos: [285.0, 20.0],
+            size: [215.0, 110.0],
+            placement_badge: "Dynamic / Static".into(),
+            inputs: vec![
+                GraphPort {
+                    name: "model".into(),
+                    port_type: PortType::Model,
+                },
+                GraphPort {
+                    name: "clip".into(),
+                    port_type: PortType::Clip,
+                },
+            ],
+            outputs: vec![
+                GraphPort {
+                    name: "MODEL".into(),
+                    port_type: PortType::Model,
+                },
+                GraphPort {
+                    name: "CLIP".into(),
+                    port_type: PortType::Clip,
+                },
+            ],
+            last_ms: None,
+        });
+        if let Some(ckpt_id) = state
+            .image_studio
+            .nodes
+            .iter()
+            .find(|n| n.kind == StudioNodeKind::CheckpointLoader)
+            .map(|n| n.id)
+        {
+            if let Some(sampler_id) = state
+                .image_studio
+                .nodes
+                .iter()
+                .find(|n| n.kind == StudioNodeKind::KSampler)
+                .map(|n| n.id)
+            {
+                state
+                    .image_studio
+                    .edges
+                    .retain(|e| !(e.to_node == sampler_id && e.to_input == 0));
+                state.image_studio.edges.push(GraphEdge {
+                    from_node: ckpt_id,
+                    from_output: 0,
+                    to_node: next_id,
+                    to_input: 0,
+                    port_type: PortType::Model,
+                });
+                state.image_studio.edges.push(GraphEdge {
+                    from_node: next_id,
+                    from_output: 0,
+                    to_node: sampler_id,
+                    to_input: 0,
+                    port_type: PortType::Model,
+                });
+            }
+            let clip_neg_id = state
+                .image_studio
+                .nodes
+                .iter()
+                .find(|n| n.kind == StudioNodeKind::ClipTextEncodeNeg)
+                .map(|n| n.id);
+            let clip_pos_id = state
+                .image_studio
+                .nodes
+                .iter()
+                .find(|n| n.kind == StudioNodeKind::ClipTextEncodePos)
+                .map(|n| n.id);
+            if clip_pos_id.is_some() || clip_neg_id.is_some() {
+                state.image_studio.edges.push(GraphEdge {
+                    from_node: ckpt_id,
+                    from_output: 1,
+                    to_node: next_id,
+                    to_input: 1,
+                    port_type: PortType::Clip,
+                });
+            }
+            for target_clip_id in [clip_pos_id, clip_neg_id].into_iter().flatten() {
+                state
+                    .image_studio
+                    .edges
+                    .retain(|e| !(e.to_node == target_clip_id && e.to_input == 0));
+                state.image_studio.edges.push(GraphEdge {
+                    from_node: next_id,
+                    from_output: 1,
+                    to_node: target_clip_id,
+                    to_input: 0,
+                    port_type: PortType::Clip,
+                });
+            }
+        }
+        next_id
+    };
+
+    bypassed_nodes.retain(|&id| id != lora_id);
+    state.image_studio.selected_node = Some(lora_id);
+    state.image_studio.active_tab = "graph".into();
+    let short_name = Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(trimmed);
+    state.image_studio.status_line =
+        format!("Loaded LoRA '{short_name}' into LoraPatcher #{lora_id}");
+    Ok(lora_id)
 }
 
 #[cfg(test)]

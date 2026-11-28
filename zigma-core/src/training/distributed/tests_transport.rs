@@ -427,3 +427,599 @@ async fn binary_wire_rpc_rejects_non_finite_and_handles_tp_matmul_and_parity() {
         unpack_f32_le_bytes(&leg1.grad_activations_bin).unwrap()
     );
 }
+
+mod phase4_tests {
+    use crate::training::autodiff::DifferentiableModel;
+    use crate::training::distributed::{
+        distributed_vision_train_step_accumulated, pack_f32_to_fp16_bytes, pack_weights_bin,
+        unpack_fp16_bytes_to_f32, validate_remote_sdxl_policy, ChunkedBlobAssembler,
+        DistributedCoordinatorClient, DistributedTrainingWorkerService, DistributedVlmStepConfig,
+        WorkerHardwareCapability, IMAGE_LORA_STREAM_CHUNK_BYTES,
+    };
+    use crate::training::image_lora::{ImageLoraEvent, ImageLoraSummary};
+    use crate::training::model::{TransformerConfig, TransformerLm};
+    use crate::training::trainer::TrainerConfig;
+    use crate::training::vision::{
+        init_vision_weights, VisionConfig, VisionEncoderModel, VlmMicroBatch,
+    };
+    use crate::zgeneration::distributed_training_service_server::{
+        DistributedTrainingService, DistributedTrainingServiceServer,
+    };
+    use crate::zgeneration::{
+        ImageLoraDatasetEntry, ImageLoraEventKind, InitSessionRequest, TensorWireDtype,
+        TrainImageLoraRequest,
+    };
+    use burn::tensor::Device;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tonic::Request;
+
+    fn tiny_vlm_llm_config() -> TransformerConfig {
+        TransformerConfig {
+            vocab_size: 64,
+            d_model: 32,
+            num_layers: 2,
+            num_heads: 2,
+            num_kv_heads: 2,
+            d_ff: 64,
+            max_seq_len: 32,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+        }
+    }
+
+    async fn spawn_loopback_service(
+        service: DistributedTrainingWorkerService,
+    ) -> DistributedCoordinatorClient {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback port");
+        let addr = listener.local_addr().expect("loopback local addr");
+        drop(listener);
+
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(
+                    DistributedTrainingServiceServer::new(service)
+                        .max_decoding_message_size(64 * 1024 * 1024)
+                        .max_encoding_message_size(64 * 1024 * 1024),
+                )
+                .serve(addr)
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        for _ in 0..30 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            if let Ok(client) =
+                DistributedCoordinatorClient::connect_with_auth(&endpoint, None).await
+            {
+                return client;
+            }
+        }
+        panic!("timed out connecting to loopback worker service at {endpoint}");
+    }
+
+    #[tokio::test]
+    async fn fp16_wire_codec_roundtrip_clamp_and_pascal_fallback() {
+        let input = vec![0.0_f32, -1.25, 3.5, 100_000.0, -90_000.0];
+        let packed = pack_f32_to_fp16_bytes(&input).expect("pack finite fp16");
+        assert_eq!(packed.len(), input.len() * 2);
+        let unpacked = unpack_fp16_bytes_to_f32(&packed).expect("unpack fp16");
+        assert_eq!(unpacked.len(), input.len());
+        assert!((unpacked[0] - 0.0).abs() < 1e-4);
+        assert!((unpacked[1] - (-1.25)).abs() < 1e-2);
+        assert!((unpacked[2] - 3.5).abs() < 1e-2);
+        assert_eq!(unpacked[3], 65504.0);
+        assert_eq!(unpacked[4], -65504.0);
+
+        assert!(pack_f32_to_fp16_bytes(&[1.0, f32::NAN]).is_err());
+        assert!(pack_f32_to_fp16_bytes(&[1.0, f32::INFINITY]).is_err());
+        assert!(pack_f32_to_fp16_bytes(&[1.0, f32::NEG_INFINITY]).is_err());
+
+        let pascal_cap = WorkerHardwareCapability {
+            gpu_arch: "sm_61".into(),
+            supports_native_bf16: false,
+            vram_bytes: 8 * 1024 * 1024 * 1024,
+        };
+        assert!(validate_remote_sdxl_policy(true, false, &pascal_cap).is_err());
+        assert!(validate_remote_sdxl_policy(true, true, &pascal_cap).is_ok());
+
+        let cfg = tiny_vlm_llm_config();
+        let weights = TransformerLm::new(cfg.clone()).export_weights();
+        let pascal_svc = DistributedTrainingWorkerService::new("pascal-test")
+            .with_hardware_capability(pascal_cap);
+        let resp = pascal_svc
+            .init_training_session(Request::new(InitSessionRequest {
+                session_id: "pascal-fallback-sess".into(),
+                config_json: serde_json::to_string(&cfg).expect("serialize config"),
+                stage_start_layer: 1,
+                stage_end_layer: 2,
+                learning_rate: 1e-3,
+                weight_decay: 0.0,
+                initial_weights_bin: pack_weights_bin(&weights),
+                optimizer_config_json: serde_json::to_string(&TrainerConfig::default())
+                    .expect("serialize trainer config"),
+                requested_wire_dtype: TensorWireDtype::TensorWireBf16Le as i32,
+                freeze_llm: false,
+                ..Default::default()
+            }))
+            .await
+            .expect("init pascal fallback session")
+            .into_inner();
+        assert_eq!(
+            resp.negotiated_wire_dtype,
+            TensorWireDtype::TensorWireFp16Le as i32
+        );
+        assert!(!resp.wire_dtype_warning.is_empty());
+        assert_eq!(resp.gpu_arch, "sm_61");
+        assert!(!resp.supports_native_bf16);
+    }
+
+    #[tokio::test]
+    async fn loopback_distributed_vlm_stage_split_frozen_and_unfrozen() {
+        let llm_cfg = tiny_vlm_llm_config();
+        let vision_cfg = VisionConfig {
+            image_size: 8,
+            patch_size: 4,
+            in_channels: 3,
+            vision_dim: 16,
+            vision_layers: 1,
+            vision_heads: 2,
+            llm_d_model: llm_cfg.d_model,
+            rms_norm_eps: 1e-5,
+        };
+        let trainer_cfg = TrainerConfig {
+            learning_rate: 1e-2,
+            weight_decay: 0.0,
+            ..Default::default()
+        };
+
+        let init_llm = TransformerLm::new(llm_cfg.clone()).export_weights();
+        let init_vision = init_vision_weights(&vision_cfg, 123).expect("init vision weights");
+
+        let service = DistributedTrainingWorkerService::new("vlm-worker");
+        let worker_handle = Arc::clone(&service.worker);
+        let mut client = spawn_loopback_service(service).await;
+
+        let init_frozen = client
+            .init_session_state_with_options(
+                "vlm-frozen",
+                &llm_cfg,
+                1,
+                2,
+                1e-2,
+                0.0,
+                Some(&init_llm),
+                None,
+                &trainer_cfg,
+                TensorWireDtype::TensorWireFp16Le,
+                true,
+            )
+            .await
+            .expect("init frozen vlm session");
+        let wire_dtype =
+            TensorWireDtype::try_from(init_frozen.negotiated_wire_dtype).expect("valid dtype");
+
+        let dev = Device::flex();
+        let mut vision_model =
+            VisionEncoderModel::new(&vision_cfg, &init_vision, dev.clone(), true)
+                .expect("vision model");
+        let mut llm_stage1 =
+            DifferentiableModel::new_for_stage(&llm_cfg, &init_llm, dev.clone(), 0..1, true, false)
+                .expect("llm stage1");
+
+        let mut vision_weights = init_vision.clone();
+        let mut vision_m = HashMap::new();
+        let mut vision_v = HashMap::new();
+        let mut llm_weights = init_llm.clone();
+        let mut llm_m = HashMap::new();
+        let mut llm_v = HashMap::new();
+
+        let stage2_before = worker_handle
+            .lock()
+            .await
+            .as_ref()
+            .expect("worker initialized")
+            .export_weights();
+        let stage1_before: HashMap<String, Vec<f32>> = llm_weights
+            .iter()
+            .filter(|(k, _)| k.as_str() == "token_embeddings" || k.starts_with("layer_0."))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        let n_patches = vision_cfg.num_patches();
+        let patch_dim = vision_cfg.patch_dim();
+        let patches: Vec<f32> = (0..n_patches * patch_dim)
+            .map(|i| ((i % 7) as f32 - 3.0) * 0.15)
+            .collect();
+        let caption_tokens = [1u32, 5, 9, 13, 17, 21];
+        let batches = [VlmMicroBatch {
+            patches: &patches,
+            caption_tokens: &caption_tokens,
+            prompt_mask_len: 1,
+        }];
+
+        let mut frozen_losses = Vec::new();
+        for step in 0..5usize {
+            let step_cfg = DistributedVlmStepConfig {
+                session_id: "vlm-frozen",
+                split_layer: 1,
+                trainer_cfg: &trainer_cfg,
+                vision_lr: Some(2e-2),
+                llm_lr: Some(2e-2),
+                step,
+                freeze_llm: true,
+                wire_dtype,
+            };
+            let out = distributed_vision_train_step_accumulated(
+                &mut client,
+                &mut vision_model,
+                &mut llm_stage1,
+                &mut vision_weights,
+                &mut vision_m,
+                &mut vision_v,
+                &mut llm_weights,
+                &mut llm_m,
+                &mut llm_v,
+                &batches,
+                &step_cfg,
+            )
+            .await
+            .expect("frozen vlm step");
+            assert!(out.loss.is_finite());
+            frozen_losses.push(out.loss);
+        }
+        assert!(
+            frozen_losses.last() < frozen_losses.first(),
+            "expected frozen VLM loss to decrease: {frozen_losses:?}"
+        );
+        assert_ne!(
+            vision_weights.get("vision.patch_proj"),
+            init_vision.get("vision.patch_proj")
+        );
+        assert_ne!(
+            vision_weights.get("vision.mm_proj_1"),
+            init_vision.get("vision.mm_proj_1")
+        );
+        assert_ne!(
+            vision_weights.get("vision.mm_proj_2"),
+            init_vision.get("vision.mm_proj_2")
+        );
+
+        for (k, before) in &stage1_before {
+            let after = llm_weights.get(k).expect("stage1 key present");
+            assert_eq!(
+                before.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                after.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "Stage 1 LLM weight {k} mutated while freeze_llm=true"
+            );
+        }
+        let stage2_after = worker_handle
+            .lock()
+            .await
+            .as_ref()
+            .expect("worker present")
+            .export_weights();
+        for (k, before) in &stage2_before {
+            let after = stage2_after.get(k).expect("stage2 key present");
+            assert_eq!(
+                before.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                after.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "Stage 2 LLM weight {k} mutated while freeze_llm=true"
+            );
+        }
+
+        // Now verify Stage 2 joint unfrozen training (`freeze_llm = false`).
+        client
+            .init_session_state_with_options(
+                "vlm-unfrozen",
+                &llm_cfg,
+                1,
+                2,
+                1e-2,
+                0.0,
+                Some(&init_llm),
+                None,
+                &trainer_cfg,
+                TensorWireDtype::TensorWireF32Le,
+                false,
+            )
+            .await
+            .expect("init unfrozen vlm session");
+        let mut vision_model_u =
+            VisionEncoderModel::new(&vision_cfg, &init_vision, dev.clone(), true)
+                .expect("vision model u");
+        let mut llm_stage1_u =
+            DifferentiableModel::new_for_stage(&llm_cfg, &init_llm, dev, 0..1, true, false)
+                .expect("llm stage1 u");
+        let mut vision_w_u = init_vision.clone();
+        let mut vision_mu = HashMap::new();
+        let mut vision_vu = HashMap::new();
+        let mut llm_w_u = init_llm.clone();
+        let mut llm_mu = HashMap::new();
+        let mut llm_vu = HashMap::new();
+
+        let mut unfrozen_losses = Vec::new();
+        for step in 0..4usize {
+            let step_cfg = DistributedVlmStepConfig {
+                session_id: "vlm-unfrozen",
+                split_layer: 1,
+                trainer_cfg: &trainer_cfg,
+                vision_lr: Some(2e-2),
+                llm_lr: Some(2e-2),
+                step,
+                freeze_llm: false,
+                wire_dtype: TensorWireDtype::TensorWireF32Le,
+            };
+            let out = distributed_vision_train_step_accumulated(
+                &mut client,
+                &mut vision_model_u,
+                &mut llm_stage1_u,
+                &mut vision_w_u,
+                &mut vision_mu,
+                &mut vision_vu,
+                &mut llm_w_u,
+                &mut llm_mu,
+                &mut llm_vu,
+                &batches,
+                &step_cfg,
+            )
+            .await
+            .expect("unfrozen vlm step");
+            assert!(out.loss.is_finite());
+            unfrozen_losses.push(out.loss);
+        }
+        assert!(
+            unfrozen_losses.last() < unfrozen_losses.first(),
+            "expected unfrozen VLM loss to decrease: {unfrozen_losses:?}"
+        );
+        assert_ne!(
+            vision_w_u.get("vision.mm_proj_2"),
+            init_vision.get("vision.mm_proj_2")
+        );
+        assert_ne!(
+            llm_w_u.get("token_embeddings"),
+            init_llm.get("token_embeddings")
+        );
+        let stage2_unfrozen_after = worker_handle
+            .lock()
+            .await
+            .as_ref()
+            .expect("worker present")
+            .export_weights();
+        assert_ne!(
+            stage2_unfrozen_after.get("lm_head"),
+            stage2_before.get("lm_head")
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_train_image_lora_streaming_chunks_and_cancel() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "zigma_lora_rpc_test_{}_{}",
+            std::process::id(),
+            crate::db::now_ms()
+        ));
+        std::fs::create_dir_all(&temp_root).expect("create temp test dir");
+        let ckpt_path = temp_root.join("sd15_dummy.safetensors");
+        // Tiny valid non-SDXL safetensors header so `detect_safetensors_is_sdxl` inspects cleanly.
+        let header_json = br#"{"model.diffusion_model.time_embed.0.weight":{"dtype":"F16","shape":[1,1],"data_offsets":[0,2]}}"#;
+        let mut dummy_st = Vec::with_capacity(8 + header_json.len() + 2);
+        dummy_st.extend_from_slice(&(header_json.len() as u64).to_le_bytes());
+        dummy_st.extend_from_slice(header_json);
+        dummy_st.extend_from_slice(&[0u8, 0u8]);
+        std::fs::write(&ckpt_path, &dummy_st).expect("write dummy safetensors");
+
+        let expected_artifact: Vec<u8> = (0..4_500_000usize)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let artifact_for_runner = expected_artifact.clone();
+        let preview_png = vec![137u8, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4];
+        let preview_for_runner = preview_png.clone();
+
+        let preview_root = temp_root.clone();
+        let service = DistributedTrainingWorkerService::new("lora-stream-node")
+            .with_allowed_model_dirs(vec![temp_root.clone()])
+            .with_image_lora_runner(Arc::new(move |cfg, mut emit| {
+                emit(ImageLoraEvent::DatasetLoaded { image_count: 2 });
+                emit(ImageLoraEvent::Step {
+                    step: 1,
+                    total_steps: cfg.steps,
+                    loss: 0.42,
+                    lr: cfg.learning_rate,
+                    step_ms: 12.5,
+                });
+                emit(ImageLoraEvent::Preview {
+                    step: 1,
+                    png_path: preview_root.join("preview_1.png"),
+                    png_bytes: preview_for_runner.clone(),
+                });
+                emit(ImageLoraEvent::Step {
+                    step: 2,
+                    total_steps: cfg.steps,
+                    loss: 0.19,
+                    lr: cfg.learning_rate,
+                    step_ms: 11.0,
+                });
+                if let Some(parent) = cfg.output_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(&cfg.output_path, &artifact_for_runner)
+                    .map_err(|e| e.to_string())?;
+                Ok(ImageLoraSummary {
+                    output_path: cfg.output_path,
+                    image_count: 2,
+                    steps_completed: 2,
+                    final_loss: 0.19,
+                    lora_layers: 16,
+                    device_label: "test-cuda-pascal".into(),
+                })
+            }));
+
+        let mut client = spawn_loopback_service(service).await;
+        let out_lora = temp_root.join("worker_out.safetensors");
+        let mut stream = client
+            .train_image_lora(TrainImageLoraRequest {
+                job_id: "job-stream-1".into(),
+                model_path: ckpt_path.display().to_string(),
+                image_dir: String::new(),
+                output_path: out_lora.display().to_string(),
+                default_caption: "photo".into(),
+                resolution: 512,
+                micro_batches: 1,
+                steps: 2,
+                learning_rate: 1e-4,
+                grad_clip_norm: 1.0,
+                warmup_steps: 0,
+                rank: 4,
+                alpha: 4.0,
+                min_snr_gamma: 5.0,
+                preview_interval: 1,
+                stream_artifact: true,
+                inline_samples: vec![ImageLoraDatasetEntry {
+                    file_name: "sample.png".into(),
+                    caption: "a red apple".into(),
+                    image_bytes: preview_png.clone(),
+                }],
+                ..Default::default()
+            })
+            .await
+            .expect("start train_image_lora stream");
+
+        let mut steps_seen = Vec::new();
+        let mut preview_asm = ChunkedBlobAssembler::new(1024 * 1024);
+        let mut artifact_asm = ChunkedBlobAssembler::new(32 * 1024 * 1024);
+        let mut artifact_chunk_count = 0usize;
+        let mut completed_seen = false;
+
+        while let Some(ev) = stream.message().await.expect("read lora stream event") {
+            match ImageLoraEventKind::try_from(ev.kind).expect("known event kind") {
+                ImageLoraEventKind::ImageLoraEventStep => {
+                    steps_seen.push((ev.step, ev.loss));
+                }
+                ImageLoraEventKind::ImageLoraEventPreview => {
+                    preview_asm
+                        .push(
+                            ev.chunk_offset,
+                            ev.chunk_total_size,
+                            &ev.chunk_data,
+                            ev.chunk_eof,
+                        )
+                        .expect("push preview chunk");
+                }
+                ImageLoraEventKind::ImageLoraEventArtifactChunk => {
+                    assert!(ev.chunk_data.len() <= IMAGE_LORA_STREAM_CHUNK_BYTES);
+                    artifact_chunk_count += 1;
+                    artifact_asm
+                        .push(
+                            ev.chunk_offset,
+                            ev.chunk_total_size,
+                            &ev.chunk_data,
+                            ev.chunk_eof,
+                        )
+                        .expect("push artifact chunk");
+                }
+                ImageLoraEventKind::ImageLoraEventCompleted => {
+                    completed_seen = true;
+                    assert_eq!(ev.lora_layers, 16);
+                    assert_eq!(ev.device_label, "test-cuda-pascal");
+                }
+                ImageLoraEventKind::ImageLoraEventError => {
+                    panic!("unexpected LoRA error event: {}", ev.status);
+                }
+                _ => {}
+            }
+        }
+        assert!(completed_seen);
+        assert_eq!(steps_seen.len(), 2);
+        assert_eq!(preview_asm.finish().expect("finish preview"), preview_png);
+        assert!(artifact_chunk_count >= 3);
+        assert_eq!(
+            artifact_asm.finish().expect("finish artifact"),
+            expected_artifact
+        );
+
+        // Now test remote cancellation (`CancelImageLora`).
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+        let cancel_svc = DistributedTrainingWorkerService::new("lora-cancel-node")
+            .with_allowed_model_dirs(vec![temp_root.clone()])
+            .with_image_lora_runner(Arc::new(move |cfg, _emit| {
+                if let Some(tx) = started_tx.lock().expect("lock started").take() {
+                    let _ = tx.send(());
+                }
+                let flag = cfg.cancel_flag.expect("runner has cancel_flag");
+                for _ in 0..200 {
+                    if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err("cancelled by remote coordinator".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err("cancel signal was not delivered in time".into())
+            }));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind cancel port");
+        let cancel_addr = listener.local_addr().expect("cancel local addr");
+        drop(listener);
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(DistributedTrainingServiceServer::new(cancel_svc))
+                .serve(cancel_addr)
+                .await;
+        });
+
+        let endpoint = format!("http://{cancel_addr}");
+        let mut c1 = loop {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if let Ok(c) = DistributedCoordinatorClient::connect_with_auth(&endpoint, None).await {
+                break c;
+            }
+        };
+        let mut c2 = DistributedCoordinatorClient::connect_with_auth(&endpoint, None)
+            .await
+            .expect("second cancel client");
+
+        let mut cancel_stream = c1
+            .train_image_lora(TrainImageLoraRequest {
+                job_id: "job-cancel-1".into(),
+                model_path: ckpt_path.display().to_string(),
+                image_dir: temp_root.display().to_string(),
+                output_path: temp_root
+                    .join("cancelled.safetensors")
+                    .display()
+                    .to_string(),
+                resolution: 512,
+                micro_batches: 1,
+                steps: 10,
+                learning_rate: 1e-4,
+                rank: 4,
+                alpha: 4.0,
+                ..Default::default()
+            })
+            .await
+            .expect("start cancellable train_image_lora");
+
+        let _ = started_rx.await;
+        let cancel_resp = c2
+            .cancel_image_lora("job-cancel-1")
+            .await
+            .expect("send cancel_image_lora");
+        assert!(cancel_resp.cancelled);
+
+        let mut saw_error = false;
+        while let Some(ev) = cancel_stream
+            .message()
+            .await
+            .expect("drain cancelled stream")
+        {
+            if ImageLoraEventKind::try_from(ev.kind).ok()
+                == Some(ImageLoraEventKind::ImageLoraEventError)
+            {
+                saw_error = true;
+                assert!(ev.status.contains("cancelled"));
+            }
+        }
+        assert!(saw_error, "expected ImageLoraEventError after cancellation");
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+}

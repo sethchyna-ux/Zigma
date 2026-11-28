@@ -61,6 +61,38 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
     // --- ROW 1: Top-level Mode & Preset Bar ---
     let is_custom_arch = state.training.model_size == "custom";
     ui.horizontal_wrapped(|ui| {
+        ui.label("Mode");
+        let prev_mode = state.training.training_mode.clone();
+        egui::ComboBox::from_id_salt("training-mode-selector")
+            .selected_text(if state.training.training_mode == "vlm" {
+                "Vision (VLM)"
+            } else {
+                "Text LLM"
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.training.training_mode, "text".into(), "Text LLM");
+                ui.selectable_value(&mut state.training.training_mode, "vlm".into(), "Vision (VLM)");
+            })
+            .response
+            .on_hover_text("Select Text LLM pretraining or Multimodal Vision-Language (VLM) stage-split training");
+        if state.training.training_mode != prev_mode {
+            state.to_persisted().save();
+        }
+        if state.training.training_mode == "vlm" {
+            let prev_freeze = state.training.freeze_llm;
+            ui.checkbox(&mut state.training.freeze_llm, "Stage 1 (--freeze-llm)")
+                .on_hover_text("Stage 1: freeze LLM weights and train ViT + mm_proj only; uncheck for Stage 2 joint fine-tuning");
+            if state.training.freeze_llm != prev_freeze {
+                state.to_persisted().save();
+            }
+            if ui.button("📈 Load VLM Curve").clicked() {
+                bridge.send(BridgeCommand::LoadLatestDbRun {
+                    preset: "vlm".into(),
+                });
+            }
+        }
+        ui.separator();
+
         ui.label("Preset");
         egui::ComboBox::from_id_salt("model-preset")
             .selected_text(&state.training.model_size)
@@ -109,6 +141,7 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
         egui::ComboBox::from_id_salt("training-boundary-dtype")
             .selected_text(match state.training.boundary_dtype.as_str() {
                 "f32" => "FP32 (exact)",
+                "fp16" => "FP16 (Pascal wire)",
                 _ => "BF16 (2x smaller)",
             })
             .show_ui(ui, |ui| {
@@ -116,6 +149,11 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
                     &mut state.training.boundary_dtype,
                     "bf16".into(),
                     "BF16 (2x smaller)",
+                );
+                ui.selectable_value(
+                    &mut state.training.boundary_dtype,
+                    "fp16".into(),
+                    "FP16 (Pascal wire)",
                 );
                 ui.selectable_value(
                     &mut state.training.boundary_dtype,
@@ -322,26 +360,112 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
         .num_columns(4)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
-            ui.label("Training data");
-            path_with_browse(
-                ui,
-                &mut state.training.data,
-                275.0,
-                "data/train.txt or .bin",
-                "Choose training data",
-                false,
-            );
+            if state.training.training_mode == "vlm" {
+                ui.label("Vision data");
+                path_with_browse(
+                    ui,
+                    &mut state.training.vision_data,
+                    275.0,
+                    "data/vision folder or captions.jsonl",
+                    "Choose VLM vision dataset folder or manifest",
+                    false,
+                );
 
-            ui.label("Validation data");
-            path_with_browse(
-                ui,
-                &mut state.training.val_data,
-                275.0,
-                "optional data/val.txt",
-                "Choose validation data",
-                false,
-            );
-            ui.end_row();
+                ui.label("Val vision data");
+                path_with_browse(
+                    ui,
+                    &mut state.training.val_vision_data,
+                    275.0,
+                    "optional val vision folder or .jsonl",
+                    "Choose validation VLM dataset",
+                    false,
+                );
+                ui.end_row();
+
+                ui.label("Vision ckpt dir");
+                path_with_browse(
+                    ui,
+                    &mut state.training.vision_checkpoint,
+                    275.0,
+                    "./checkpoints/vision_lora",
+                    "Choose Vision/mm_proj checkpoint dir",
+                    true,
+                );
+
+                ui.label("Vision LR / LLM LR");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut state.training.vision_lr)
+                            .desired_width(110.0)
+                            .hint_text("1e-4 (vision)"),
+                    );
+                    ui.label("/");
+                    ui.add(
+                        TextEdit::singleline(&mut state.training.llm_lr)
+                            .desired_width(110.0)
+                            .hint_text("2e-5 (llm)"),
+                    );
+                });
+                ui.end_row();
+
+                ui.label("ViT geometry");
+                ui.horizontal(|ui| {
+                    ui.label("img");
+                    ui.add(
+                        TextEdit::singleline(&mut state.training.vision_image_size)
+                            .desired_width(44.0),
+                    );
+                    ui.label("patch");
+                    ui.add(
+                        TextEdit::singleline(&mut state.training.vision_patch_size)
+                            .desired_width(36.0),
+                    );
+                    ui.label("dim");
+                    ui.add(
+                        TextEdit::singleline(&mut state.training.vision_dim).desired_width(48.0),
+                    );
+                    ui.label("L");
+                    ui.add(
+                        TextEdit::singleline(&mut state.training.vision_layers).desired_width(32.0),
+                    );
+                    ui.label("H");
+                    ui.add(
+                        TextEdit::singleline(&mut state.training.vision_heads).desired_width(32.0),
+                    );
+                });
+                ui.label("");
+                ui.label(
+                    RichText::new(if state.training.freeze_llm {
+                        "Stage 1: ViT + mm_proj update; LLM weights frozen"
+                    } else {
+                        "Stage 2: Joint ViT + mm_proj + LLM fine-tuning"
+                    })
+                    .small()
+                    .color(Color32::from_gray(195)),
+                );
+                ui.end_row();
+            } else {
+                ui.label("Training data");
+                path_with_browse(
+                    ui,
+                    &mut state.training.data,
+                    275.0,
+                    "data/train.txt or .bin",
+                    "Choose training data",
+                    false,
+                );
+
+                ui.label("Validation data");
+                path_with_browse(
+                    ui,
+                    &mut state.training.val_data,
+                    275.0,
+                    "optional data/val.txt",
+                    "Choose validation data",
+                    false,
+                );
+                ui.end_row();
+            }
 
             ui.label("Checkpoint dir");
             if path_with_browse(
@@ -1052,7 +1176,15 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
         Some(p)
     };
 
+    let vision_lr = (!state.training.vision_lr.trim().is_empty())
+        .then(|| state.training.vision_lr.trim().parse::<f64>().ok())
+        .flatten();
+    let llm_lr = (!state.training.llm_lr.trim().is_empty())
+        .then(|| state.training.llm_lr.trim().parse::<f64>().ok())
+        .flatten();
+
     let launch = TrainingLaunch {
+        training_mode: state.training.training_mode.clone(),
         model_size: state.training.model_size.clone(),
         backend: state.training.backend.clone(),
         boundary_dtype: state.training.boundary_dtype.clone(),
@@ -1112,6 +1244,20 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
             .flatten(),
         expected_data_sha256: (!state.training.expected_data_sha256.trim().is_empty())
             .then(|| state.training.expected_data_sha256.trim().to_string()),
+        vision_data: (!state.training.vision_data.trim().is_empty())
+            .then(|| PathBuf::from(state.training.vision_data.trim())),
+        val_vision_data: (!state.training.val_vision_data.trim().is_empty())
+            .then(|| PathBuf::from(state.training.val_vision_data.trim())),
+        vision_checkpoint: (!state.training.vision_checkpoint.trim().is_empty())
+            .then(|| PathBuf::from(state.training.vision_checkpoint.trim())),
+        freeze_llm: state.training.freeze_llm,
+        vision_lr,
+        llm_lr,
+        vision_image_size: parse(&state.training.vision_image_size).max(16),
+        vision_patch_size: parse(&state.training.vision_patch_size).max(4),
+        vision_dim: parse(&state.training.vision_dim).max(32),
+        vision_layers: parse(&state.training.vision_layers).max(1),
+        vision_heads: parse(&state.training.vision_heads).max(1),
     };
     state.record_recent_checkpoint_dir(&state.training.checkpoint_dir.clone());
     state.to_persisted().save();

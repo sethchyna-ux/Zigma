@@ -15,6 +15,7 @@ zigma-db = { path = "../zigma-db" }
 tokio = { version = "1", features = ["full"] }
 wgpu = "30"
 bytemuck = "1"
+half = "2.7"
 tonic = { version = "0.11", features = ["transport", "tls"] }
 prost = "0.12"
 # Hybrid ML stack – Burn provides high‑level model handling, Candle gives raw tensor ops.

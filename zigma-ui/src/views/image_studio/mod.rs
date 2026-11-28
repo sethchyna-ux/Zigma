@@ -1,5 +1,6 @@
 mod canvas;
 mod inspector;
+mod lora_trainer;
 mod profiles;
 mod viewport;
 
@@ -52,7 +53,26 @@ pub fn draw(
     state: &mut UiState,
     bridge: &Bridge,
     preview_texture: Option<&egui::TextureHandle>,
+    lora_preview_texture: Option<&egui::TextureHandle>,
 ) {
+    ui.horizontal(|ui| {
+        ui.selectable_value(
+            &mut state.image_studio.active_tab,
+            "graph".to_string(),
+            "🎨 Node Graph",
+        );
+        ui.selectable_value(
+            &mut state.image_studio.active_tab,
+            "lora_trainer".to_string(),
+            "🎓 LoRA Trainer",
+        );
+    });
+    ui.separator();
+
+    if state.image_studio.active_tab == "lora_trainer" {
+        lora_trainer::draw(ui, state, bridge, lora_preview_texture);
+        return;
+    }
     let auto_restore_profile = profiles::with_profile_store(|store| {
         if !store.auto_restored_once {
             store.auto_restored_once = true;

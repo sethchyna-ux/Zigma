@@ -11745,6 +11745,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures",
+ "half",
  "image",
  "libc",
  "naga 30.0.1",

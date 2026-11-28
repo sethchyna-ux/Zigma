@@ -26,18 +26,23 @@ pub use dataset::{
     TokenizedTextStream,
 };
 pub use distributed::{
-    configured_grpc_max_message_bytes, pack_f32_le_bytes, pack_f32_to_bf16_bytes,
-    unpack_bf16_bytes_to_f32, unpack_f32_le_bytes, DistributedCoordinatorClient, DistributedError,
-    DistributedStageWorker, DistributedTrainingServiceServer, DistributedTrainingSpec,
-    DistributedTrainingWorkerService, NodeHardwareProfile, TrainingNodeRole,
-    DEFAULT_GRPC_MAX_MESSAGE_BYTES, MAX_GRPC_MESSAGE_BYTES,
+    boundary_dtype_label, configured_grpc_max_message_bytes, detect_local_worker_capability,
+    distributed_vision_eval_loss, distributed_vision_train_step_accumulated, negotiate_wire_dtype,
+    pack_f32_le_bytes, pack_f32_to_bf16_bytes, pack_f32_to_fp16_bytes, parse_boundary_dtype,
+    unpack_bf16_bytes_to_f32, unpack_f32_le_bytes, unpack_fp16_bytes_to_f32,
+    validate_remote_sdxl_policy, ChunkedBlobAssembler, DistributedCoordinatorClient,
+    DistributedError, DistributedStageWorker, DistributedTrainingServiceServer,
+    DistributedTrainingSpec, DistributedTrainingWorkerService, DistributedVlmStepConfig,
+    DistributedVlmStepOutcome, NodeHardwareProfile, TrainingNodeRole, WorkerHardwareCapability,
+    DEFAULT_GRPC_MAX_MESSAGE_BYTES, FP16_MAX_FINITE, IMAGE_LORA_STREAM_CHUNK_BYTES,
+    MAX_GRPC_MESSAGE_BYTES,
 };
 pub use generator::{GenerationConfig, TextGenerator};
 pub use image_lora::{
-    collect_image_samples, compute_aspect_bucket, load_preprocessed_image_tensor, min_snr_weight,
-    scheduled_lr, train_sd15_image_lora, train_sd15_image_lora as train_image_lora,
-    unet_key_to_kohya_base, ImageLoraConfig, ImageLoraEvent, ImageLoraSummary, ImageTrainingSample,
-    LoraAdamW,
+    collect_image_samples, compute_aspect_bucket, detect_safetensors_is_sdxl,
+    load_preprocessed_image_tensor, min_snr_weight, scheduled_lr, train_sd15_image_lora,
+    train_sd15_image_lora as train_image_lora, unet_key_to_kohya_base, ImageLoraConfig,
+    ImageLoraEvent, ImageLoraSummary, ImageTrainingSample, LoraAdamW,
 };
 pub use kv_cache::{LayerKvCache, ModelKvCache};
 pub use lora_unet::{LoraHandle, LoraLinear, LoraUNet2DConditionModel};

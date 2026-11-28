@@ -26,6 +26,8 @@ service DistributedTrainingService {
   rpc InitDiffusionWorker (InitDiffusionWorkerRequest) returns (InitDiffusionWorkerResponse);
   rpc StepDiffusionUnet (StepDiffusionUnetRequest) returns (StepDiffusionUnetResponse);
   rpc TerminateDiffusionWorker (TerminateDiffusionWorkerRequest) returns (TerminateDiffusionWorkerResponse);
+  rpc TrainImageLora (TrainImageLoraRequest) returns (stream TrainImageLoraEvent);
+  rpc CancelImageLora (CancelImageLoraRequest) returns (CancelImageLoraResponse);
 }
 
 message ProbeWorkerRequest {
@@ -40,6 +42,9 @@ message ProbeWorkerResponse {
   uint64 step = 4;
   // Echoes the request payload so the coordinator can measure usable gRPC throughput.
   bytes payload = 5;
+  string gpu_arch = 6;
+  bool supports_native_bf16 = 7;
+  uint64 vram_bytes = 8;
 }
 
 message GenerateRequest {
@@ -86,6 +91,8 @@ message InitSessionRequest {
   string optimizer_config_json = 10;
   string training_backend = 11;
   bool use_bf16_boundary = 12;
+  TensorWireDtype requested_wire_dtype = 13;
+  bool freeze_llm = 14;
 }
 
 message InitSessionResponse {
@@ -94,11 +101,16 @@ message InitSessionResponse {
   uint32 allocated_layers = 3;
   string message = 4;
   bool bf16_boundary_enabled = 5;
+  TensorWireDtype negotiated_wire_dtype = 6;
+  string wire_dtype_warning = 7;
+  string gpu_arch = 8;
+  bool supports_native_bf16 = 9;
 }
 
 enum TensorWireDtype {
   TENSOR_WIRE_F32_LE = 0;
   TENSOR_WIRE_BF16_LE = 1;
+  TENSOR_WIRE_FP16_LE = 2;
 }
 
 message PipelineStepRequest {
@@ -113,6 +125,8 @@ message PipelineStepRequest {
   bytes activations_bf16 = 8;
   bytes activations_bin = 9;
   TensorWireDtype wire_dtype = 10;
+  repeated int64 masked_target_tokens = 11;
+  bool freeze_weights = 12;
 }
 
 message PipelineStepResponse {
@@ -134,6 +148,7 @@ message EvaluatePipelineRequest {
   bytes activations_bf16 = 7;
   bytes activations_bin = 8;
   TensorWireDtype wire_dtype = 9;
+  repeated int64 masked_target_tokens = 10;
 }
 
 message EvaluatePipelineResponse {
@@ -270,5 +285,78 @@ message TerminateDiffusionWorkerRequest {
 
 message TerminateDiffusionWorkerResponse {
   bool ok = 1;
+}
+
+message ImageLoraDatasetEntry {
+  string file_name = 1;
+  string caption = 2;
+  bytes image_bytes = 3;
+}
+
+message TrainImageLoraRequest {
+  string job_id = 1;
+  string model_path = 2;
+  string image_dir = 3;
+  string output_path = 4;
+  string default_caption = 5;
+  uint32 resolution = 6;
+  uint32 micro_batches = 7;
+  uint32 steps = 8;
+  double learning_rate = 9;
+  double grad_clip_norm = 10;
+  uint32 warmup_steps = 11;
+  uint32 rank = 12;
+  float alpha = 13;
+  double min_snr_gamma = 14;
+  double caption_dropout = 15;
+  bool random_flip = 16;
+  bool aspect_bucketing = 17;
+  bool base_storage_f16 = 18;
+  string resume_lora = 19;
+  uint32 preview_interval = 20;
+  string preview_prompt = 21;
+  bool allow_cuda_sdxl = 22;
+  uint64 seed = 23;
+  repeated ImageLoraDatasetEntry inline_samples = 24;
+  bool stream_artifact = 25;
+}
+
+enum ImageLoraEventKind {
+  IMAGE_LORA_EVENT_STAGE = 0;
+  IMAGE_LORA_EVENT_DATASET_LOADED = 1;
+  IMAGE_LORA_EVENT_STEP = 2;
+  IMAGE_LORA_EVENT_PREVIEW = 3;
+  IMAGE_LORA_EVENT_ARTIFACT_CHUNK = 4;
+  IMAGE_LORA_EVENT_COMPLETED = 5;
+  IMAGE_LORA_EVENT_ERROR = 6;
+}
+
+message TrainImageLoraEvent {
+  string job_id = 1;
+  ImageLoraEventKind kind = 2;
+  string status = 3;
+  uint32 image_count = 4;
+  uint32 step = 5;
+  uint32 total_steps = 6;
+  float loss = 7;
+  double learning_rate = 8;
+  double step_ms = 9;
+  bytes chunk_data = 10;
+  uint64 chunk_offset = 11;
+  uint64 chunk_total_size = 12;
+  bool chunk_eof = 13;
+  string output_path = 14;
+  uint32 tensor_count = 15;
+  uint32 lora_layers = 16;
+  string device_label = 17;
+}
+
+message CancelImageLoraRequest {
+  string job_id = 1;
+}
+
+message CancelImageLoraResponse {
+  bool cancelled = 1;
+  string message = 2;
 }
 

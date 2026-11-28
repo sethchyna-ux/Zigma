@@ -4,7 +4,20 @@ use crate::state::{TokenSampleTelemetry, UiState};
 use eframe::egui::{self, RichText, TextEdit};
 use std::path::PathBuf;
 
-pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+pub fn draw(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    bridge: &Bridge,
+    attached_image_texture: Option<&egui::TextureHandle>,
+) {
+    if let Some(path) = crate::file_dialog::take("inference_image_path") {
+        let display = path.display().to_string();
+        state.inference_image_preview_bytes = std::fs::read(&path).ok();
+        state.inference_image_path = display;
+    }
+    if let Some(path) = crate::file_dialog::take("inference_vision_checkpoint") {
+        state.inference_vision_checkpoint = path.display().to_string();
+    }
     ui.heading("Inference playground & WGSL kernel lab");
     ui.add_space(4.0);
 
@@ -231,6 +244,68 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         .unwrap_or(0.95);
     let seed = state.inference_seed.parse().unwrap_or(42);
 
+    // --- MULTIMODAL VQA / IMAGE ATTACHMENT ---
+    egui::Frame::group(ui.style())
+        .inner_margin(8.0)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Vision Attachment (VLM / VQA)").strong());
+                if ui.button("🖼 Attach Image…").clicked() {
+                    crate::file_dialog::pick_file(
+                        ui.ctx(),
+                        "inference_image_path",
+                        Some("Select Image for Multimodal VLM Inference"),
+                        &[("Images", &["png", "jpg", "jpeg", "webp"])],
+                    );
+                }
+                ui.add(
+                    TextEdit::singleline(&mut state.inference_image_path)
+                        .desired_width(240.0)
+                        .hint_text("optional image.png/jpg for VLM"),
+                );
+                if !state.inference_image_path.trim().is_empty() && ui.button("✕ Clear").clicked()
+                {
+                    state.inference_image_path.clear();
+                    state.inference_image_preview_bytes = None;
+                }
+                ui.separator();
+                ui.label("Vision Ckpt Dir");
+                ui.add(
+                    TextEdit::singleline(&mut state.inference_vision_checkpoint)
+                        .desired_width(200.0)
+                        .hint_text("defaults to checkpoint parent dir"),
+                );
+                if ui.button("📂").clicked() {
+                    crate::file_dialog::pick_folder(
+                        ui.ctx(),
+                        "inference_vision_checkpoint",
+                        Some("Select Vision Checkpoint Directory"),
+                    );
+                }
+            });
+            if let Some(tex) = attached_image_texture {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let size = tex.size_vec2();
+                    let scale = (96.0 / size.x.max(1.0))
+                        .min(96.0 / size.y.max(1.0))
+                        .min(1.0);
+                    ui.image((tex.id(), size * scale));
+                    ui.label(
+                        RichText::new(format!(
+                            "Attached: {} ({:.0}×{:.0})",
+                            state.inference_image_path.trim(),
+                            size.x,
+                            size.y
+                        ))
+                        .small()
+                        .color(egui::Color32::from_gray(200)),
+                    );
+                });
+            }
+        });
+    ui.add_space(4.0);
+
     // --- ROW 3: Full-Width Prompt Input & Generate Button ---
     ui.label(RichText::new("Prompt").strong());
     ui.add(
@@ -258,6 +333,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 state.inference_output.clear();
                 state.inference_token_heatmap.clear();
                 state.inference_running = true;
+                let image_path = (!state.inference_image_path.trim().is_empty())
+                    .then(|| PathBuf::from(state.inference_image_path.trim()));
+                let vision_checkpoint = (!state.inference_vision_checkpoint.trim().is_empty())
+                    .then(|| PathBuf::from(state.inference_vision_checkpoint.trim()));
+                if let Some(ref img_p) = image_path {
+                    if state.inference_image_preview_bytes.is_none() {
+                        state.inference_image_preview_bytes = std::fs::read(img_p).ok();
+                    }
+                }
                 let stop_sequence = if state.inference_stop_on_double_newline {
                     let raw = if state.inference_stop_sequence.is_empty() {
                         r"\n\n"
@@ -281,6 +365,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     } else {
                         None
                     },
+                    image_path,
+                    vision_checkpoint,
                     prompt: state.inference_prompt.clone(),
                     tokens,
                     custom: state.inference_kernel_backend != "cpu",

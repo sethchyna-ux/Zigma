@@ -8,8 +8,9 @@ use std::time::Instant;
 use zigma_core::compute::{GpuModelSession, WgpuEngine};
 use zigma_core::db::ZirconDb;
 use zigma_core::training::{
-    resolve_inference_tokenizer, CheckpointManager, InferenceTokenizerSpec, ModelKvCache,
-    Tokenizer, TransformerLm,
+    generate_vision_caption, load_vision_checkpoint, resolve_inference_tokenizer,
+    select_vision_device, CheckpointManager, InferenceTokenizerSpec, ModelKvCache, Tokenizer,
+    TransformerLm, VisionCaptionRequest,
 };
 
 struct SeededRng {
@@ -394,6 +395,95 @@ pub(super) fn execute_model_generation<F: FnMut(&str)>(
 }
 
 pub(super) fn run_generation(launch: GenerationLaunch, tx: mpsc::Sender<UiEvent>) {
+    if let Some(ref image_path) = launch.image_path {
+        let started = Instant::now();
+        let result = (|| -> Result<(), String> {
+            if !image_path.is_file() {
+                return Err(format!(
+                    "Attached image not found: {}",
+                    image_path.display()
+                ));
+            }
+            let vision_dir = if let Some(ref explicit) = launch.vision_checkpoint {
+                if !explicit.join("vision_meta.json").is_file() {
+                    return Err(format!(
+                        "Vision checkpoint directory {} is missing vision_meta.json",
+                        explicit.display()
+                    ));
+                }
+                explicit.clone()
+            } else {
+                let mut cands = vec![launch.checkpoint.join("vision")];
+                if let Some(parent) = launch.checkpoint.parent() {
+                    cands.push(parent.join("vision"));
+                    if let Some(grand) = parent.parent() {
+                        cands.push(grand.join("vision"));
+                    }
+                }
+                cands.push(PathBuf::from("./checkpoints/vision"));
+                cands
+                    .into_iter()
+                    .find(|d| d.join("vision_meta.json").is_file())
+                    .ok_or_else(|| {
+                        format!(
+                            "Could not locate a vision checkpoint for {}; select a Vision Ckpt directory",
+                            launch.checkpoint.display()
+                        )
+                    })?
+            };
+
+            let (vision_config, vision_weights, v_step, _) = load_vision_checkpoint(&vision_dir)?;
+            let ckpt = CheckpointManager::load(&launch.checkpoint).map_err(|e| e.to_string())?;
+            if vision_config.llm_d_model != ckpt.config.d_model {
+                return Err(format!(
+                    "Vision checkpoint llm_d_model ({}) does not match LLM d_model ({})",
+                    vision_config.llm_d_model, ckpt.config.d_model
+                ));
+            }
+            let ckpt_trainer = ckpt.resume.trainer.as_ref();
+            let tokenizer = resolve_inference_tokenizer(&InferenceTokenizerSpec {
+                explicit_path: launch.tokenizer_path.as_deref(),
+                explicit_strategy: None,
+                checkpoint_path: Some(&launch.checkpoint),
+                model_vocab_size: ckpt.config.vocab_size,
+                checkpoint_tokenizer_id: ckpt_trainer.and_then(|t| t.tokenizer_id.as_deref()),
+                checkpoint_tokenizer_sha256: ckpt_trainer
+                    .and_then(|t| t.tokenizer_sha256.as_deref()),
+            })?;
+            let backend = if launch.custom { "wgpu" } else { "cpu" };
+            let device = select_vision_device(backend)?;
+            let _ = tx.send(UiEvent::Generation(format!(
+                "=== Multimodal VLM Captioning (Vision step {v_step}, {}x{} image, {} patches) ===\nImage: {}\nPrompt: {}\n\nAnswer: ",
+                vision_config.image_size,
+                vision_config.image_size,
+                vision_config.num_patches(),
+                image_path.display(),
+                launch.prompt
+            )));
+            let answer = generate_vision_caption(&VisionCaptionRequest {
+                vision_config: &vision_config,
+                vision_weights: &vision_weights,
+                llm_config: &ckpt.config,
+                llm_weights: &ckpt.weights,
+                tokenizer: tokenizer.as_ref(),
+                image_path,
+                prompt: &launch.prompt,
+                max_new_tokens: launch.tokens,
+                device,
+            })?;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let _ = tx.send(UiEvent::Generation(format!(
+                "{answer}\n\n[VLM completed in {elapsed_ms:.1} ms on {backend}]\n"
+            )));
+            Ok(())
+        })();
+        if let Err(err) = result {
+            let _ = tx.send(UiEvent::Error(format!("multimodal generation: {err}")));
+        }
+        let _ = tx.send(UiEvent::GenerationFinished);
+        return;
+    }
+
     let is_safetensors = launch
         .checkpoint
         .extension()

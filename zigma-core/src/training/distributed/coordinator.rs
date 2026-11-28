@@ -6,14 +6,15 @@ use super::{configured_grpc_max_message_bytes, DistributedError};
 use crate::training::model::TransformerConfig;
 use crate::zgeneration::distributed_training_service_client::DistributedTrainingServiceClient;
 use crate::zgeneration::{
-    CommitPipelineGradientsRequest, CommitPipelineGradientsResponse,
-    DiscardPipelineGradientsRequest, DiscardPipelineGradientsResponse, EvaluatePipelineRequest,
-    InitDiffusionWorkerRequest, InitDiffusionWorkerResponse, InitSessionRequest,
-    InitSessionResponse, PipelineStepRequest, PreparePipelineCommitRequest,
-    PreparePipelineCommitResponse, ProbeWorkerRequest, ProbeWorkerResponse,
-    StepDiffusionUnetRequest, StepDiffusionUnetResponse, StreamCheckpointRequest,
-    TensorParallelMatmulRequest, TensorWireDtype, TerminateDiffusionWorkerRequest,
-    TerminateSessionRequest, WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
+    CancelImageLoraRequest, CancelImageLoraResponse, CommitPipelineGradientsRequest,
+    CommitPipelineGradientsResponse, DiscardPipelineGradientsRequest,
+    DiscardPipelineGradientsResponse, EvaluatePipelineRequest, InitDiffusionWorkerRequest,
+    InitDiffusionWorkerResponse, InitSessionRequest, InitSessionResponse, PipelineStepRequest,
+    PreparePipelineCommitRequest, PreparePipelineCommitResponse, ProbeWorkerRequest,
+    ProbeWorkerResponse, StepDiffusionUnetRequest, StepDiffusionUnetResponse,
+    StreamCheckpointRequest, TensorParallelMatmulRequest, TensorWireDtype,
+    TerminateDiffusionWorkerRequest, TerminateSessionRequest, TrainImageLoraEvent,
+    TrainImageLoraRequest, WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -196,8 +197,45 @@ impl DistributedCoordinatorClient {
         optimizer: &crate::training::trainer::TrainerConfig,
         use_bf16_boundary: bool,
     ) -> Result<InitSessionResponse, DistributedError> {
+        let requested_wire = if use_bf16_boundary {
+            TensorWireDtype::TensorWireBf16Le
+        } else {
+            TensorWireDtype::TensorWireF32Le
+        };
+        self.init_session_state_with_options(
+            session_id,
+            config,
+            stage_start_layer,
+            stage_end_layer,
+            learning_rate,
+            weight_decay,
+            initial_weights,
+            snapshot,
+            optimizer,
+            requested_wire,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn init_session_state_with_options(
+        &mut self,
+        session_id: &str,
+        config: &TransformerConfig,
+        stage_start_layer: usize,
+        stage_end_layer: usize,
+        learning_rate: f64,
+        weight_decay: f64,
+        initial_weights: Option<&HashMap<String, Vec<f32>>>,
+        snapshot: Option<&crate::training::checkpoint::WorkerSnapshot>,
+        optimizer: &crate::training::trainer::TrainerConfig,
+        requested_wire_dtype: TensorWireDtype,
+        freeze_llm: bool,
+    ) -> Result<InitSessionResponse, DistributedError> {
         let config_json = serde_json::to_string(config)?;
         let optimizer_config_json = serde_json::to_string(optimizer)?;
+        let use_bf16_boundary = requested_wire_dtype == TensorWireDtype::TensorWireBf16Le;
 
         if let Some(snap) = snapshot {
             let total_floats: usize = snap
@@ -223,6 +261,8 @@ impl DistributedCoordinatorClient {
                     optimizer_config_json: optimizer_config_json.clone(),
                     training_backend: optimizer.backend.clone(),
                     use_bf16_boundary,
+                    requested_wire_dtype: requested_wire_dtype as i32,
+                    freeze_llm,
                 })?;
                 let mut last_resp = self
                     .client
@@ -303,6 +343,8 @@ impl DistributedCoordinatorClient {
                         optimizer_config_json: optimizer_config_json.clone(),
                         training_backend: optimizer.backend.clone(),
                         use_bf16_boundary,
+                        requested_wire_dtype: requested_wire_dtype as i32,
+                        freeze_llm,
                     })?;
                     last_resp = self
                         .client
@@ -337,6 +379,8 @@ impl DistributedCoordinatorClient {
             optimizer_config_json,
             training_backend: optimizer.backend.clone(),
             use_bf16_boundary,
+            requested_wire_dtype: requested_wire_dtype as i32,
+            freeze_llm,
         })?;
         let resp = self.client.init_training_session(req).await?.into_inner();
         Ok(resp)
@@ -385,7 +429,33 @@ impl DistributedCoordinatorClient {
         } else {
             TensorWireDtype::TensorWireF32Le
         };
-        let activations_bin = encode_wire_tensor(&activations, wire_dtype);
+        self.step_pipeline_with_wire_dtype(
+            session_id,
+            step,
+            seq_len,
+            hidden_dim,
+            activations,
+            target_tokens,
+            commit_update,
+            wire_dtype,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn step_pipeline_with_wire_dtype(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        seq_len: usize,
+        hidden_dim: usize,
+        activations: Vec<f32>,
+        target_tokens: Vec<u32>,
+        commit_update: bool,
+        wire_dtype: TensorWireDtype,
+    ) -> Result<(f32, Vec<f32>, usize, usize), DistributedError> {
+        let activations_bin =
+            encode_wire_tensor(&activations, wire_dtype).map_err(DistributedError::NonFinite)?;
         let sent_wire_bytes = activations_bin.len();
         let req = self.authorized_request(PipelineStepRequest {
             session_id: session_id.to_string(),
@@ -397,6 +467,55 @@ impl DistributedCoordinatorClient {
             activations_bin,
             wire_dtype: wire_dtype as i32,
             target_tokens,
+            masked_target_tokens: Vec::new(),
+            freeze_weights: false,
+            commit_update,
+        })?;
+        let resp = self.client.step_pipeline(req).await?.into_inner();
+        let (grad_activations, recv_wire_bytes) = decode_wire_tensor_response(
+            &resp.grad_activations_bin,
+            resp.wire_dtype,
+            &resp.grad_activations_bf16,
+            &resp.grad_activations,
+            "boundary gradients",
+        )?;
+        Ok((
+            resp.loss,
+            grad_activations,
+            sent_wire_bytes,
+            recv_wire_bytes,
+        ))
+    }
+
+    /// Executes a pipeline step with `IGNORE_INDEX` (`-100`) masked targets and optional weight freeze.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn step_pipeline_masked(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        seq_len: usize,
+        hidden_dim: usize,
+        activations: Vec<f32>,
+        masked_target_tokens: Vec<i64>,
+        commit_update: bool,
+        freeze_weights: bool,
+        wire_dtype: TensorWireDtype,
+    ) -> Result<(f32, Vec<f32>, usize, usize), DistributedError> {
+        let activations_bin =
+            encode_wire_tensor(&activations, wire_dtype).map_err(DistributedError::NonFinite)?;
+        let sent_wire_bytes = activations_bin.len();
+        let req = self.authorized_request(PipelineStepRequest {
+            session_id: session_id.to_string(),
+            step,
+            seq_len: seq_len as u32,
+            hidden_dim: hidden_dim as u32,
+            activations: Vec::new(),
+            activations_bf16: Vec::new(),
+            activations_bin,
+            wire_dtype: wire_dtype as i32,
+            target_tokens: Vec::new(),
+            masked_target_tokens,
+            freeze_weights,
             commit_update,
         })?;
         let resp = self.client.step_pipeline(req).await?.into_inner();
@@ -575,7 +694,31 @@ impl DistributedCoordinatorClient {
         } else {
             TensorWireDtype::TensorWireF32Le
         };
-        let activations_bin = encode_wire_tensor(&activations, wire_dtype);
+        self.evaluate_pipeline_with_wire_dtype(
+            session_id,
+            step,
+            seq_len,
+            hidden_dim,
+            activations,
+            target_tokens,
+            wire_dtype,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn evaluate_pipeline_with_wire_dtype(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        seq_len: usize,
+        hidden_dim: usize,
+        activations: Vec<f32>,
+        target_tokens: Vec<u32>,
+        wire_dtype: TensorWireDtype,
+    ) -> Result<f32, DistributedError> {
+        let activations_bin =
+            encode_wire_tensor(&activations, wire_dtype).map_err(DistributedError::NonFinite)?;
         let req = self.authorized_request(EvaluatePipelineRequest {
             session_id: session_id.to_string(),
             step,
@@ -583,6 +726,36 @@ impl DistributedCoordinatorClient {
             hidden_dim: hidden_dim as u32,
             activations: Vec::new(),
             target_tokens,
+            masked_target_tokens: Vec::new(),
+            activations_bf16: Vec::new(),
+            activations_bin,
+            wire_dtype: wire_dtype as i32,
+        })?;
+        let response = self.client.evaluate_pipeline(req).await?.into_inner();
+        Ok(response.loss)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn evaluate_pipeline_masked(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        seq_len: usize,
+        hidden_dim: usize,
+        activations: Vec<f32>,
+        masked_target_tokens: Vec<i64>,
+        wire_dtype: TensorWireDtype,
+    ) -> Result<f32, DistributedError> {
+        let activations_bin =
+            encode_wire_tensor(&activations, wire_dtype).map_err(DistributedError::NonFinite)?;
+        let req = self.authorized_request(EvaluatePipelineRequest {
+            session_id: session_id.to_string(),
+            step,
+            seq_len: seq_len as u32,
+            hidden_dim: hidden_dim as u32,
+            activations: Vec::new(),
+            target_tokens: Vec::new(),
+            masked_target_tokens,
             activations_bf16: Vec::new(),
             activations_bin,
             wire_dtype: wire_dtype as i32,
@@ -822,5 +995,23 @@ impl DistributedCoordinatorClient {
             .await?
             .into_inner();
         Ok(resp.ok)
+    }
+
+    pub async fn train_image_lora(
+        &mut self,
+        request: TrainImageLoraRequest,
+    ) -> Result<tonic::Streaming<TrainImageLoraEvent>, DistributedError> {
+        let req = self.authorized_request(request)?;
+        Ok(self.client.train_image_lora(req).await?.into_inner())
+    }
+
+    pub async fn cancel_image_lora(
+        &mut self,
+        job_id: &str,
+    ) -> Result<CancelImageLoraResponse, DistributedError> {
+        let req = self.authorized_request(CancelImageLoraRequest {
+            job_id: job_id.to_string(),
+        })?;
+        Ok(self.client.cancel_image_lora(req).await?.into_inner())
     }
 }

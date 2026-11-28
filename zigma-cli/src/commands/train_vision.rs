@@ -2,20 +2,25 @@ use crate::args::Args;
 use crate::commands::cli_provided;
 use crate::telemetry::{CliTelemetrySink, StepTelemetryInput, TelemetryRunMeta};
 use clap::ArgMatches;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 use std::time::Instant;
+use zigma_core::training::distributed::decode_snapshot;
 use zigma_core::training::{
+    boundary_dtype_label, distributed_vision_eval_loss, distributed_vision_train_step_accumulated,
     init_vision_weights, load_and_patchify_image, load_vision_checkpoint_state,
-    resolve_training_tokenizer, save_vision_checkpoint_state, select_vision_device,
-    vision_eval_loss, vision_train_step_accumulated, CheckpointManager, DifferentiableModel,
-    ResumeOverridePolicy, Tokenizer, Trainer, TrainerConfig, TransformerConfig, TransformerLm,
-    VisionCaptionDataset, VisionCheckpointState, VisionConfig, VisionEncoderModel,
-    VlmAccumulatedStepConfig, VlmMicroBatch, VlmTrainState, Weights,
+    parse_boundary_dtype, resolve_training_tokenizer, save_vision_checkpoint_state,
+    select_vision_device, vision_eval_loss, vision_train_step_accumulated, CheckpointManager,
+    ChunkedBlobAssembler, DifferentiableModel, DistributedCoordinatorClient,
+    DistributedVlmStepConfig, ResumeOverridePolicy, Tokenizer, Trainer, TrainerConfig,
+    TransformerConfig, TransformerLm, VisionCaptionDataset, VisionCheckpointState, VisionConfig,
+    VisionEncoderModel, VlmAccumulatedStepConfig, VlmMicroBatch, VlmTrainState, Weights,
 };
+use zigma_core::zgeneration::TensorWireDtype;
 
 pub(crate) struct VlmRunReport {
     pub(crate) final_step: usize,
@@ -148,11 +153,22 @@ fn evaluate_vlm_validation(
     Ok((sum / count as f64) as f32)
 }
 
-pub(crate) fn execute_vlm_training(
-    args: &Args,
-    matches: &ArgMatches,
-    cancel_flag: Arc<AtomicBool>,
-) -> anyhow::Result<VlmRunReport> {
+struct PreparedVlmRun {
+    dataset: VisionCaptionDataset,
+    val_dataset: Option<VisionCaptionDataset>,
+    ckpt_dir: PathBuf,
+    vision_output_dir: PathBuf,
+    tokenizer: Arc<dyn Tokenizer>,
+    trainer: Trainer,
+    v_cfg: VisionConfig,
+    v_weights: Weights,
+    vm: Weights,
+    vv: Weights,
+    start_step: usize,
+    total_steps: usize,
+}
+
+fn prepare_vlm_run(args: &Args, matches: &ArgMatches) -> anyhow::Result<PreparedVlmRun> {
     let vision_data_path = args
         .vision_data
         .as_deref()
@@ -199,7 +215,7 @@ pub(crate) fn execute_vlm_training(
     .map_err(anyhow::Error::msg)?;
 
     let is_resume = loaded_resume.is_some();
-    let mut trainer = if let Some(snapshot) = loaded_resume {
+    let trainer = if let Some(snapshot) = loaded_resume {
         anyhow::ensure!(
             tokenizer.vocab_size() <= snapshot.config.vocab_size,
             "Tokenizer '{}' (vocab_size={}) exceeds checkpoint vocab_size ({})",
@@ -297,7 +313,7 @@ pub(crate) fn execute_vlm_training(
         &ckpt_dir,
         args.resume.as_deref().or(args.warm_start.as_deref()),
     );
-    let (v_cfg, mut v_weights, mut vm, mut vv) = match existing_vision_dir {
+    let (v_cfg, v_weights, vm, vv) = match existing_vision_dir {
         Some(ref dir) if dir.join("vision_meta.json").is_file() => {
             let loaded_v = load_vision_checkpoint_state(dir).map_err(anyhow::Error::msg)?;
             anyhow::ensure!(
@@ -409,6 +425,46 @@ pub(crate) fn execute_vlm_training(
     } else {
         args.steps
     };
+
+    Ok(PreparedVlmRun {
+        dataset,
+        val_dataset,
+        ckpt_dir,
+        vision_output_dir,
+        tokenizer,
+        trainer,
+        v_cfg,
+        v_weights,
+        vm,
+        vv,
+        start_step,
+        total_steps,
+    })
+}
+
+pub(crate) fn execute_vlm_training(
+    args: &Args,
+    matches: &ArgMatches,
+    cancel_flag: Arc<AtomicBool>,
+) -> anyhow::Result<VlmRunReport> {
+    let vision_data_path = args
+        .vision_data
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("--train-vision requires --vision-data DIR"))?;
+    let PreparedVlmRun {
+        mut dataset,
+        val_dataset,
+        ckpt_dir,
+        vision_output_dir,
+        tokenizer,
+        mut trainer,
+        v_cfg,
+        mut v_weights,
+        mut vm,
+        mut vv,
+        start_step,
+        total_steps,
+    } = prepare_vlm_run(args, matches)?;
 
     let device = select_vision_device(&args.training_backend).map_err(anyhow::Error::msg)?;
     let mut vision_model = VisionEncoderModel::new(&v_cfg, &v_weights, device.clone(), true)
@@ -643,6 +699,326 @@ pub(crate) fn execute_vlm_training(
     })
 }
 
+pub(crate) async fn execute_vlm_training_distributed(
+    args: &Args,
+    matches: &ArgMatches,
+    arch_addr: &str,
+    cancel_flag: Arc<AtomicBool>,
+) -> anyhow::Result<VlmRunReport> {
+    let _ = ChunkedBlobAssembler::new(0);
+    let vision_data_path = args
+        .vision_data
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("--train-vision requires --vision-data DIR"))?;
+    let PreparedVlmRun {
+        mut dataset,
+        val_dataset,
+        ckpt_dir,
+        vision_output_dir,
+        tokenizer,
+        mut trainer,
+        v_cfg,
+        mut v_weights,
+        mut vm,
+        mut vv,
+        start_step,
+        total_steps,
+    } = prepare_vlm_run(args, matches)?;
+
+    let num_layers = trainer.model.config.num_layers;
+    anyhow::ensure!(
+        num_layers >= 2,
+        "Distributed VLM training requires at least 2 LLM layers"
+    );
+    let split_layer = args
+        .stage_split_layer
+        .or_else(|| trainer.worker_snapshot.as_ref().map(|s| s.start_layer))
+        .unwrap_or(num_layers / 2);
+    anyhow::ensure!(
+        split_layer > 0 && split_layer < num_layers,
+        "Invalid VLM --stage-split-layer {split_layer} for {num_layers}-layer LLM"
+    );
+
+    let requested_wire = parse_boundary_dtype(&args.boundary_dtype).map_err(anyhow::Error::msg)?;
+    let mut client = DistributedCoordinatorClient::connect(arch_addr.to_string()).await?;
+    let probe = client.probe_worker().await?;
+    println!(
+        "[ZIGMA VLM PREFLIGHT] Worker {} reachable (arch={}, native_bf16={})",
+        probe.node_id, probe.gpu_arch, probe.supports_native_bf16
+    );
+
+    let session_id = "zigma-vision-session";
+    let init_weights = trainer.model.export_weights();
+    let init_resp = client
+        .init_session_state_with_options(
+            session_id,
+            &trainer.model.config,
+            split_layer,
+            num_layers,
+            args.llm_lr.unwrap_or(trainer.config.learning_rate),
+            trainer.config.weight_decay,
+            Some(&init_weights),
+            trainer.worker_snapshot.as_ref(),
+            &trainer.config,
+            requested_wire,
+            args.freeze_llm,
+        )
+        .await?;
+    let effective_wire =
+        TensorWireDtype::try_from(init_resp.negotiated_wire_dtype).unwrap_or(requested_wire);
+    if !init_resp.wire_dtype_warning.is_empty() {
+        eprintln!("[ZIGMA WIRE WARN] {}", init_resp.wire_dtype_warning);
+    }
+    println!(
+        "[ZIGMA VLM CLUSTER] {} | Stage 1 (0..{split_layer}) <-> Stage 2 ({split_layer}..{num_layers}) | wire={} | freeze_llm={}",
+        init_resp.message,
+        boundary_dtype_label(effective_wire),
+        args.freeze_llm
+    );
+
+    let device = select_vision_device(&args.training_backend).map_err(anyhow::Error::msg)?;
+    let mut vision_model = VisionEncoderModel::new(&v_cfg, &v_weights, device.clone(), true)
+        .map_err(anyhow::Error::msg)?;
+    let mut l_weights = trainer.model.export_weights();
+    let mut llm_stage1 = DifferentiableModel::new_for_stage(
+        &trainer.model.config,
+        &l_weights,
+        device,
+        0..split_layer,
+        true,
+        false,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let mut lm = std::mem::take(&mut trainer.optimizer_m);
+    let mut lv = std::mem::take(&mut trainer.optimizer_v);
+
+    let data_label = vision_data_path.display().to_string();
+    let val_label = args
+        .val_vision_data
+        .as_ref()
+        .map(|p| p.display().to_string());
+    let mut telemetry_sink = CliTelemetrySink::start_with_meta(
+        args,
+        &TelemetryRunMeta {
+            preset: "vlm",
+            backend: &args.training_backend,
+            split_mode: "layer",
+            data_path: &data_label,
+            val_data_path: val_label.as_deref(),
+        },
+        &ckpt_dir,
+        total_steps,
+        (v_cfg.num_patches() + args.seq_len) as u64,
+    );
+    let telemetry_path = telemetry_sink.telemetry_path().map(Path::to_path_buf);
+    let manifest_path = telemetry_sink.manifest_path().map(Path::to_path_buf);
+
+    let mut final_loss = trainer.last_loss;
+    let mut latest_val_loss = trainer.validation_loss;
+    let mut completed_step = start_step;
+    let mut paused = false;
+    let micro_batches = args.micro_batches.max(1);
+
+    for step in start_step..total_steps {
+        if cancel_flag.load(Ordering::SeqCst) {
+            paused = true;
+            break;
+        }
+        let t0 = Instant::now();
+        let mut owned_samples = Vec::with_capacity(micro_batches);
+        let mut step_text_tokens = 0usize;
+        for _ in 0..micro_batches {
+            let (patches, caption) = {
+                let sample = dataset.next_sample();
+                let patches = load_and_patchify_image(&sample.image_path, &v_cfg)
+                    .map_err(anyhow::Error::msg)?;
+                (patches, sample.caption.clone())
+            };
+            let tokens = tokenizer
+                .encode_checked(&caption)
+                .map_err(anyhow::Error::msg)?;
+            step_text_tokens += tokens.len().saturating_sub(1);
+            owned_samples.push((patches, tokens));
+        }
+
+        let batch_views: Vec<VlmMicroBatch<'_>> = owned_samples
+            .iter()
+            .map(|(patches, tokens)| VlmMicroBatch {
+                patches,
+                caption_tokens: tokens,
+                prompt_mask_len: 0,
+            })
+            .collect();
+
+        let outcome = match distributed_vision_train_step_accumulated(
+            &mut client,
+            &mut vision_model,
+            &mut llm_stage1,
+            &mut v_weights,
+            &mut vm,
+            &mut vv,
+            &mut l_weights,
+            &mut lm,
+            &mut lv,
+            &batch_views,
+            &DistributedVlmStepConfig {
+                session_id,
+                split_layer,
+                trainer_cfg: &trainer.config,
+                vision_lr: args.vision_lr,
+                llm_lr: args.llm_lr,
+                step,
+                freeze_llm: args.freeze_llm,
+                wire_dtype: effective_wire,
+            },
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                telemetry_sink.finish("Failed", "failed", completed_step);
+                let _ = client.terminate_session(session_id).await;
+                return Err(anyhow::anyhow!("{err}"));
+            }
+        };
+
+        completed_step = step + 1;
+        final_loss = outcome.loss;
+        let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let tok_count = (micro_batches * v_cfg.num_patches() + step_text_tokens) as f64;
+        let tok_per_sec = if step_ms > 0.0 {
+            tok_count * 1000.0 / step_ms
+        } else {
+            0.0
+        };
+        let boundary_kib = outcome
+            .sent_wire_bytes
+            .saturating_add(outcome.recv_wire_bytes) as f64
+            / 1024.0;
+        let rpc_ms = outcome.rpc_ms / micro_batches.max(1) as f64;
+
+        let eval_due = args.eval_interval > 0 && completed_step.is_multiple_of(args.eval_interval);
+        let val_loss = if eval_due {
+            if let Some(ref val_ds) = val_dataset {
+                let count = args.eval_steps.max(1).min(val_ds.len());
+                let mut sum = 0.0f64;
+                for idx in 0..count {
+                    let sample = val_ds
+                        .sample_at(idx)
+                        .ok_or_else(|| anyhow::anyhow!("Missing validation sample at {idx}"))?;
+                    let patches = load_and_patchify_image(&sample.image_path, &v_cfg)
+                        .map_err(anyhow::Error::msg)?;
+                    let tokens = tokenizer
+                        .encode_checked(&sample.caption)
+                        .map_err(anyhow::Error::msg)?;
+                    let l = distributed_vision_eval_loss(
+                        &mut client,
+                        session_id,
+                        completed_step as u64,
+                        split_layer,
+                        &vision_model,
+                        &llm_stage1,
+                        &patches,
+                        &tokens,
+                        0,
+                        effective_wire,
+                    )
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                    sum += f64::from(l);
+                }
+                let mean = (sum / count as f64) as f32;
+                latest_val_loss = Some(mean);
+                Some(mean)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let reported_lr = args.vision_lr.unwrap_or(trainer.config.learning_rate);
+        telemetry_sink.record_step(StepTelemetryInput {
+            step: completed_step,
+            max_steps: total_steps,
+            train_loss: outcome.loss,
+            val_loss,
+            tok_per_sec,
+            step_time_ms: step_ms,
+            learning_rate: reported_lr,
+            gradient_norm: outcome.global_grad_norm,
+            boundary_kib,
+            rpc_ms,
+        });
+
+        if let Some(eval) = val_loss {
+            println!("[VLM EVAL step {completed_step:05}] val_loss: {eval:.4}");
+        }
+        if completed_step == 1 || completed_step.is_multiple_of(10) || completed_step == total_steps
+        {
+            println!(
+                "[VLM STEP {completed_step:05}/{total_steps}] loss: {:.4} | {tok_per_sec:.1} tok/s | {step_ms:.1} ms | lr {reported_lr:.3e} | grad {:.4} | boundary {boundary_kib:.1} KiB | rpc {rpc_ms:.1} ms",
+                outcome.loss, outcome.global_grad_norm
+            );
+        }
+
+        let ckpt_due = (args.checkpoint_interval > 0
+            && completed_step.is_multiple_of(args.checkpoint_interval))
+            || completed_step == total_steps
+            || cancel_flag.load(Ordering::SeqCst);
+        if ckpt_due {
+            let snap_bytes = client
+                .stream_checkpoint_snapshot(session_id, completed_step as u64)
+                .await?;
+            let snapshot = decode_snapshot(&snap_bytes).map_err(anyhow::Error::msg)?;
+            trainer.model.load_weights(&l_weights);
+            trainer.model.load_weights(&snapshot.weights);
+            trainer.worker_snapshot = Some(snapshot);
+            trainer.worker_snapshot_hash =
+                Some(format!("sha256:{:x}", Sha256::digest(&snap_bytes)));
+            trainer.optimizer_m = lm.clone();
+            trainer.optimizer_v = lv.clone();
+            trainer.step = completed_step;
+            trainer.last_loss = final_loss;
+            trainer.validation_loss = latest_val_loss;
+            trainer.save_state_with_retention(
+                dataset.cursor() as u64,
+                final_loss,
+                args.keep_checkpoints,
+            )?;
+            save_vision_checkpoint_state(
+                &vision_output_dir,
+                &VisionCheckpointState {
+                    config: v_cfg.clone(),
+                    weights: v_weights.clone(),
+                    optimizer_m: vm.clone(),
+                    optimizer_v: vv.clone(),
+                    step: completed_step,
+                    dataset_cursor: dataset.cursor(),
+                    loss: final_loss,
+                },
+            )
+            .map_err(anyhow::Error::msg)?;
+        }
+    }
+
+    let _ = client.terminate_session(session_id).await;
+    if paused {
+        telemetry_sink.finish("Paused", "paused", completed_step);
+    } else {
+        telemetry_sink.finish("Completed", "completed", completed_step);
+    }
+
+    Ok(VlmRunReport {
+        final_step: completed_step,
+        final_loss,
+        val_loss: latest_val_loss,
+        vision_checkpoint_dir: vision_output_dir,
+        telemetry_path,
+        manifest_path,
+    })
+}
+
 pub(crate) async fn run(args: &Args, matches: &ArgMatches) -> anyhow::Result<bool> {
     if !args.train_vision {
         return Ok(false);
@@ -662,7 +1038,11 @@ pub(crate) async fn run(args: &Args, matches: &ArgMatches) -> anyhow::Result<boo
     });
 
     let paused_flag = Arc::clone(&cancel_flag);
-    let report = execute_vlm_training(args, matches, cancel_flag)?;
+    let report = if let Some(ref worker_addr) = args.arch_worker {
+        execute_vlm_training_distributed(args, matches, worker_addr, cancel_flag).await?
+    } else {
+        execute_vlm_training(args, matches, cancel_flag)?
+    };
     println!(
         "[ZIGMA VLM] {} at step {} (loss: {:.4}) | vision ckpt: {}",
         if paused_flag.load(Ordering::SeqCst) {

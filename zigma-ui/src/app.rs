@@ -12,6 +12,9 @@ pub struct ZigmaApp {
     pub selected_discovered_run_idx: usize,
     pub logo_texture: Option<egui::TextureHandle>,
     pub studio_preview_texture: Option<egui::TextureHandle>,
+    pub inference_image_texture: Option<egui::TextureHandle>,
+    pub inference_image_loaded_key: Option<(String, usize)>,
+    pub lora_preview_texture: Option<egui::TextureHandle>,
 }
 
 impl ZigmaApp {
@@ -43,6 +46,9 @@ impl ZigmaApp {
             selected_discovered_run_idx: 0,
             logo_texture: None,
             studio_preview_texture: None,
+            inference_image_texture: None,
+            inference_image_loaded_key: None,
+            lora_preview_texture: None,
         }
     }
 
@@ -378,6 +384,62 @@ impl ZigmaApp {
                 UiEvent::ImageHistoryLoaded(rows) => {
                     self.state.image_studio.history = rows;
                 }
+                UiEvent::ImageLoraProgress {
+                    step,
+                    total_steps,
+                    loss,
+                    lr,
+                    status,
+                    preview_png,
+                    preview_step,
+                } => {
+                    let lt = &mut self.state.image_studio.lora_trainer;
+                    lt.current_step = step;
+                    if total_steps > 0 {
+                        lt.total_steps = total_steps;
+                    }
+                    if let Some(loss_val) = loss {
+                        lt.loss_points.push([step as f64, f64::from(loss_val)]);
+                    }
+                    if let Some(lr_val) = lr {
+                        lt.current_lr = lr_val;
+                    }
+                    lt.status_line = status;
+                    if let Some(png) = preview_png {
+                        lt.preview_png_bytes = Some(png);
+                        lt.preview_step = preview_step;
+                        self.lora_preview_texture = None;
+                    }
+                }
+                UiEvent::ImageLoraFinished {
+                    output_path,
+                    steps_completed,
+                    final_loss,
+                    lora_layers,
+                    device_label,
+                } => {
+                    let lt = &mut self.state.image_studio.lora_trainer;
+                    lt.is_training = false;
+                    lt.current_step = steps_completed;
+                    lt.finished_lora_path = Some(output_path.clone());
+                    lt.status_line = format!(
+                        "Finished {steps_completed} steps on {device_label} ({lora_layers} LoRA layers, final loss {final_loss:.4}) -> {output_path}"
+                    );
+                }
+                UiEvent::ImageLoraError(err) => {
+                    let lt = &mut self.state.image_studio.lora_trainer;
+                    lt.is_training = false;
+                    lt.status_line = format!("LoRA error: {err}");
+                    self.state.last_error = Some(err);
+                }
+                UiEvent::ImageLoraHistoryLoaded(curve) => {
+                    let lt = &mut self.state.image_studio.lora_trainer;
+                    lt.loss_points = curve;
+                    lt.status_line = format!(
+                        "Loaded {} point(s) from ZirconDb image_lora run.",
+                        lt.loss_points.len()
+                    );
+                }
                 UiEvent::Error(value) => {
                     if self.state.image_studio.is_generating {
                         self.state.image_studio.is_generating = false;
@@ -553,10 +615,56 @@ impl eframe::App for ZigmaApp {
             }
         }
 
+        let desired_inf_key = self
+            .state
+            .inference_image_preview_bytes
+            .as_ref()
+            .map(|b| (self.state.inference_image_path.clone(), b.len()));
+        if self.inference_image_loaded_key != desired_inf_key {
+            self.inference_image_loaded_key = desired_inf_key;
+            self.inference_image_texture = self
+                .state
+                .inference_image_preview_bytes
+                .as_ref()
+                .and_then(|bytes| image::load_from_memory(bytes).ok())
+                .map(|img| {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                        [w as usize, h as usize],
+                        &rgba.into_raw(),
+                    );
+                    ctx.load_texture(
+                        "inference_attached_image",
+                        color_image,
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+        }
+
+        if self.lora_preview_texture.is_none() {
+            if let Some(ref png_bytes) = self.state.image_studio.lora_trainer.preview_png_bytes {
+                if let Ok(img) = image::load_from_memory(png_bytes) {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                        [w as usize, h as usize],
+                        &rgba.into_raw(),
+                    );
+                    self.lora_preview_texture = Some(ctx.load_texture(
+                        "lora_preview",
+                        color_image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        }
+
         let is_active = self.state.training_running
             || self.state.attached_process.is_some()
             || self.state.inference_running
             || self.state.image_studio.is_generating
+            || self.state.image_studio.lora_trainer.is_training
             || self.state.probe_in_flight
             || self.state.terminal_is_running;
         let repaint_ms = if is_active { 100 } else { 1000 };
@@ -952,12 +1060,18 @@ impl eframe::App for ZigmaApp {
             View::Training => views::training::draw(ui, &mut self.state, &self.bridge),
             View::Checkpoints => views::checkpoints::draw(ui, &mut self.state, &self.bridge),
             View::Datasets => views::datasets::draw(ui, &mut self.state, &self.bridge),
-            View::Inference => views::inference::draw(ui, &mut self.state, &self.bridge),
+            View::Inference => views::inference::draw(
+                ui,
+                &mut self.state,
+                &self.bridge,
+                self.inference_image_texture.as_ref(),
+            ),
             View::ImageStudio => views::image_studio::draw(
                 ui,
                 &mut self.state,
                 &self.bridge,
                 self.studio_preview_texture.as_ref(),
+                self.lora_preview_texture.as_ref(),
             ),
             View::Planner => views::planner::draw(ui, &mut self.state, &self.bridge),
             View::Security => views::security::draw(ui, &mut self.state, &self.bridge),
@@ -976,7 +1090,10 @@ pub fn status_dot(ui: &mut egui::Ui, color: egui::Color32, pulse_ring: bool) {
 }
 
 fn parse_loss(line: &str) -> Option<(usize, f32)> {
-    let step_start = line.find("[STEP ")? + 6;
+    let step_start = line
+        .find("[STEP ")
+        .map(|i| i + 6)
+        .or_else(|| line.find("[VLM STEP ").map(|i| i + 10))?;
     let step_end = line[step_start..].find('/')? + step_start;
     let step = line[step_start..step_end].trim().parse().ok()?;
     let loss_start = line.find("loss:")? + 5;
@@ -986,10 +1103,15 @@ fn parse_loss(line: &str) -> Option<(usize, f32)> {
 }
 
 fn parse_eval(line: &str) -> Option<(usize, f32)> {
-    let step_start = line.find("[EVAL step ")? + 11;
+    let (step_start, loss_label) = if let Some(i) = line.find("[EVAL step ") {
+        (i + 11, "validation loss:")
+    } else {
+        let i = line.find("[VLM EVAL step ")?;
+        (i + 15, "val_loss:")
+    };
     let step_end = line[step_start..].find(']')? + step_start;
     let step = line[step_start..step_end].trim().parse().ok()?;
-    let loss_start = line.find("validation loss:")? + "validation loss:".len();
+    let loss_start = line.find(loss_label)? + loss_label.len();
     let loss = line[loss_start..].split_whitespace().next()?.parse().ok()?;
     Some((step, loss))
 }
@@ -1039,8 +1161,13 @@ fn command_line(state: &UiState) -> String {
     } else {
         t.learning_rate.trim()
     };
+    let mode_flag = if t.training_mode == "vlm" {
+        "--train-vision"
+    } else {
+        "--train"
+    };
     let mut command = format!(
-        "cargo run -p zigma-cli -- --train --training-backend {} --model-size {} --tokenizer {} --vocab-size {} --split-mode {} --seq-len {} --batch-size {} --micro-batches {} --learning-rate {} --steps {} --checkpoint-interval {} --keep-checkpoints {} --eval-interval {} --eval-steps {} --checkpoint-dir {}",
+        "cargo run -p zigma-cli -- {mode_flag} --training-backend {} --model-size {} --tokenizer {} --vocab-size {} --split-mode {} --seq-len {} --batch-size {} --micro-batches {} --learning-rate {} --steps {} --checkpoint-interval {} --keep-checkpoints {} --eval-interval {} --eval-steps {} --checkpoint-dir {}",
         t.backend,
         t.model_size,
         t.tokenizer,
@@ -1060,14 +1187,46 @@ fn command_line(state: &UiState) -> String {
     if !t.tokenizer_path.trim().is_empty() {
         command.push_str(&format!(" --tokenizer-path {}", t.tokenizer_path));
     }
-    if !t.data.trim().is_empty() {
-        command.push_str(&format!(" --data {}", t.data));
+    if t.training_mode == "vlm" {
+        if !t.vision_data.trim().is_empty() {
+            command.push_str(&format!(" --vision-data {}", t.vision_data.trim()));
+        }
+        if !t.val_vision_data.trim().is_empty() {
+            command.push_str(&format!(" --val-vision-data {}", t.val_vision_data.trim()));
+        }
+        if !t.vision_checkpoint.trim().is_empty() {
+            command.push_str(&format!(
+                " --vision-checkpoint {}",
+                t.vision_checkpoint.trim()
+            ));
+        }
+        if t.freeze_llm {
+            command.push_str(" --freeze-llm");
+        }
+        if !t.vision_lr.trim().is_empty() {
+            command.push_str(&format!(" --vision-lr {}", t.vision_lr.trim()));
+        }
+        if !t.llm_lr.trim().is_empty() {
+            command.push_str(&format!(" --llm-lr {}", t.llm_lr.trim()));
+        }
+        command.push_str(&format!(
+            " --vision-image-size {} --vision-patch-size {} --vision-dim {} --vision-layers {} --vision-heads {}",
+            t.vision_image_size.trim(),
+            t.vision_patch_size.trim(),
+            t.vision_dim.trim(),
+            t.vision_layers.trim(),
+            t.vision_heads.trim(),
+        ));
+    } else {
+        if !t.data.trim().is_empty() {
+            command.push_str(&format!(" --data {}", t.data));
+        }
+        if !t.val_data.trim().is_empty() {
+            command.push_str(&format!(" --val-data {}", t.val_data));
+        }
     }
     if !t.execution_plan.trim().is_empty() {
         command.push_str(&format!(" --from-plan {}", t.execution_plan));
-    }
-    if !t.val_data.trim().is_empty() {
-        command.push_str(&format!(" --val-data {}", t.val_data));
     }
     if t.distributed {
         if t.split_mode == "layer" && !t.stage_split_layer.trim().is_empty() {
@@ -1080,10 +1239,10 @@ fn command_line(state: &UiState) -> String {
         }
         if !t.worker.trim().is_empty() {
             command.push_str(&format!(" --arch-worker {}", t.worker.trim()));
-            let boundary_dtype = if t.boundary_dtype.trim() == "f32" {
-                "f32"
-            } else {
-                "bf16"
+            let boundary_dtype = match t.boundary_dtype.trim() {
+                "f32" => "f32",
+                "fp16" | "f16" => "fp16",
+                _ => "bf16",
             };
             command.push_str(&format!(" --boundary-dtype {boundary_dtype}"));
         }
@@ -1172,5 +1331,101 @@ mod tests {
         assert_eq!(logo_img.width(), 1024);
         let icon_img = image::load_from_memory(icon_bytes).expect("decode icon");
         assert_eq!(icon_img.width(), 1024);
+    }
+
+    #[test]
+    fn parses_vlm_telemetry_and_commands_and_wires_lora_patcher() {
+        assert_eq!(
+            parse_loss("[VLM STEP 00004/20] loss: 1.8765 | 120.0 tok/s"),
+            Some((4, 1.8765))
+        );
+        assert_eq!(
+            parse_eval("[VLM EVAL step 00004] val_loss: 1.9123"),
+            Some((4, 1.9123))
+        );
+
+        let mut state = UiState::default();
+        state.training.training_mode = "vlm".into();
+        state.training.vision_data = "./data/vlm".into();
+        state.training.freeze_llm = true;
+        state.training.vision_lr = "1e-4".into();
+        state.training.distributed = true;
+        state.training.worker = "http://10.0.0.2:50051".into();
+        state.training.boundary_dtype = "fp16".into();
+
+        let cmd = command_line(&state);
+        assert!(cmd.contains("--train-vision"));
+        assert!(cmd.contains("--vision-data ./data/vlm"));
+        assert!(cmd.contains("--freeze-llm"));
+        assert!(cmd.contains("--vision-lr 1e-4"));
+        assert!(cmd.contains("--boundary-dtype fp16"));
+
+        let mut hydrated = UiState::default();
+        let argv = vec![
+            "zigma-cli".to_string(),
+            "--train-vision".to_string(),
+            "--vision-data".to_string(),
+            "./data/vlm_cap".to_string(),
+            "--freeze-llm".to_string(),
+            "--worker".to_string(),
+            "http://192.168.1.9:50051".to_string(),
+            "--boundary-dtype".to_string(),
+            "fp16".to_string(),
+        ];
+        hydrated.hydrate_from_argv(&argv).expect("hydrate vlm argv");
+        assert_eq!(hydrated.training.training_mode, "vlm");
+        assert_eq!(hydrated.training.vision_data, "./data/vlm_cap");
+        assert!(hydrated.training.freeze_llm);
+        assert_eq!(hydrated.training.worker, "http://192.168.1.9:50051");
+        assert_eq!(hydrated.training.boundary_dtype, "fp16");
+
+        let mut studio_state = UiState::default();
+        let existing_id = studio_state
+            .image_studio
+            .nodes
+            .iter()
+            .find(|n| n.kind == crate::state::StudioNodeKind::LoraPatcher)
+            .map(|n| n.id)
+            .expect("default graph has LoraPatcher");
+        let mut bypassed = vec![existing_id];
+        let injected_id = crate::state::load_lora_into_patcher(
+            &mut studio_state,
+            "models/my_lora.safetensors",
+            &mut bypassed,
+        )
+        .expect("inject into existing LoraPatcher");
+        assert_eq!(injected_id, existing_id);
+        assert!(!bypassed.contains(&existing_id));
+        assert_eq!(
+            studio_state.image_studio.lora_path,
+            "models/my_lora.safetensors"
+        );
+
+        // Remove LoraPatcher and verify load_lora_into_patcher creates and wires one cleanly.
+        studio_state
+            .image_studio
+            .nodes
+            .retain(|n| n.kind != crate::state::StudioNodeKind::LoraPatcher);
+        studio_state
+            .image_studio
+            .edges
+            .retain(|e| e.from_node != existing_id && e.to_node != existing_id);
+        let spawned_id = crate::state::load_lora_into_patcher(
+            &mut studio_state,
+            "models/spawned_lora.safetensors",
+            &mut bypassed,
+        )
+        .expect("spawn and wire LoraPatcher");
+        let compiled = crate::image_graph::compile_image_graph(
+            &studio_state.image_studio.nodes,
+            &studio_state.image_studio.edges,
+            &bypassed,
+        )
+        .expect("compile graph after spawning LoraPatcher");
+        assert_eq!(compiled.lora_node_id, Some(spawned_id));
+        assert_eq!(
+            studio_state.image_studio.lora_path,
+            "models/spawned_lora.safetensors"
+        );
     }
 }

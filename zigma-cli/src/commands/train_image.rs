@@ -5,7 +5,11 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use zigma_core::training::{train_sd15_image_lora, ImageLoraConfig, ImageLoraEvent};
+use zigma_core::training::{
+    collect_image_samples, train_sd15_image_lora, ChunkedBlobAssembler,
+    DistributedCoordinatorClient, ImageLoraConfig, ImageLoraEvent,
+};
+use zigma_core::zgeneration::{ImageLoraDatasetEntry, ImageLoraEventKind, TrainImageLoraRequest};
 
 pub(crate) fn build_image_lora_config(args: &Args) -> anyhow::Result<ImageLoraConfig> {
     let defaults = ImageLoraConfig::default();
@@ -96,7 +100,11 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
         &TelemetryRunMeta {
             preset: "image_lora",
             backend: &args.training_backend,
-            split_mode: "single",
+            split_mode: if args.arch_worker.is_some() {
+                "remote"
+            } else {
+                "single"
+            },
             data_path: &data_label,
             val_data_path: None,
         },
@@ -105,7 +113,10 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
         cfg.micro_batches as u64,
     );
 
-    let lr = cfg.learning_rate;
+    if let Some(ref worker_addr) = args.arch_worker {
+        return run_remote_image_lora(&cfg, worker_addr, cancel_flag, telemetry_sink).await;
+    }
+
     let total_target_steps = cfg.steps;
     let stop_check = Arc::clone(&cancel_flag);
     let (result, mut telemetry_sink) = tokio::task::spawn_blocking(move || {
@@ -121,6 +132,7 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
                 step,
                 total_steps,
                 loss,
+                lr,
                 step_ms,
             } => {
                 last_step = step;
@@ -143,6 +155,12 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
                         step, total_steps, loss, step_ms, lr
                     );
                 }
+            }
+            ImageLoraEvent::Preview { step, png_path, .. } => {
+                println!(
+                    "[IMAGE LORA] Preview PNG step {step}: {}",
+                    png_path.display()
+                );
             }
             ImageLoraEvent::Saved {
                 output_path,
@@ -191,4 +209,227 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
             Err(anyhow::anyhow!("{err}"))
         }
     }
+}
+
+async fn run_remote_image_lora(
+    cfg: &ImageLoraConfig,
+    worker_addr: &str,
+    cancel_flag: Arc<AtomicBool>,
+    mut telemetry_sink: CliTelemetrySink,
+) -> anyhow::Result<bool> {
+    println!("Connecting to remote diffusion LoRA worker at {worker_addr}...");
+    let mut client = DistributedCoordinatorClient::connect(worker_addr.to_string()).await?;
+    let probe = client.probe_worker().await?;
+    println!(
+        "[IMAGE LORA WORKER] {} (arch={}, native_bf16={}, vram={:.2} GiB)",
+        probe.node_id,
+        probe.gpu_arch,
+        probe.supports_native_bf16,
+        probe.vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+
+    let inline_samples = if cfg.image_dir.is_dir() {
+        let samples = collect_image_samples(&cfg.image_dir, &cfg.default_caption)
+            .map_err(anyhow::Error::msg)?;
+        let mut entries = Vec::with_capacity(samples.len());
+        for s in samples {
+            let file_name = s
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("sample.png")
+                .to_string();
+            let image_bytes = std::fs::read(&s.path)?;
+            entries.push(ImageLoraDatasetEntry {
+                file_name,
+                caption: s.caption,
+                image_bytes,
+            });
+        }
+        entries
+    } else {
+        Vec::new()
+    };
+
+    let job_id = format!("cli-lora-{}", std::process::id());
+    let mut cancel_client = client.clone();
+    let cancel_job_id = job_id.clone();
+    let cancel_watch = Arc::clone(&cancel_flag);
+    let cancel_done = Arc::new(AtomicBool::new(false));
+    let cancel_done_task = Arc::clone(&cancel_done);
+    tokio::spawn(async move {
+        while !cancel_done_task.load(Ordering::Relaxed) {
+            if cancel_watch.load(Ordering::SeqCst) {
+                let _ = cancel_client.cancel_image_lora(&cancel_job_id).await;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    });
+
+    let mut stream = client
+        .train_image_lora(TrainImageLoraRequest {
+            job_id: job_id.clone(),
+            model_path: cfg.model_path.display().to_string(),
+            image_dir: cfg.image_dir.display().to_string(),
+            output_path: cfg.output_path.display().to_string(),
+            default_caption: cfg.default_caption.clone(),
+            resolution: cfg.resolution as u32,
+            micro_batches: cfg.micro_batches as u32,
+            steps: cfg.steps as u32,
+            learning_rate: cfg.learning_rate,
+            grad_clip_norm: cfg.grad_clip_norm,
+            warmup_steps: cfg.warmup_steps as u32,
+            rank: cfg.rank as u32,
+            alpha: cfg.alpha,
+            min_snr_gamma: cfg.min_snr_gamma.unwrap_or(0.0),
+            caption_dropout: cfg.caption_dropout,
+            random_flip: cfg.random_flip,
+            aspect_bucketing: cfg.aspect_bucketing,
+            base_storage_f16: cfg.base_storage_f16,
+            resume_lora: cfg
+                .resume_lora
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            preview_interval: cfg.preview_interval as u32,
+            preview_prompt: cfg.preview_prompt.clone().unwrap_or_default(),
+            allow_cuda_sdxl: cfg.prefer_cuda_sdxl,
+            seed: cfg.seed,
+            inline_samples,
+            stream_artifact: true,
+        })
+        .await?;
+
+    let mut last_step = 0usize;
+    let mut final_loss = 0.0f32;
+    let mut artifact_asm: Option<ChunkedBlobAssembler> = None;
+    let mut preview_asm: Option<(u32, ChunkedBlobAssembler)> = None;
+    let mut completed_msg: Option<(u32, u32, String)> = None;
+
+    while let Some(ev) = stream.message().await? {
+        let kind = ImageLoraEventKind::try_from(ev.kind)
+            .unwrap_or(ImageLoraEventKind::ImageLoraEventStage);
+        match kind {
+            ImageLoraEventKind::ImageLoraEventStage => {
+                println!("[REMOTE LORA] {}", ev.status);
+            }
+            ImageLoraEventKind::ImageLoraEventDatasetLoaded => {
+                println!(
+                    "[REMOTE LORA] Dataset ready on worker: {} image(s)",
+                    ev.image_count
+                );
+            }
+            ImageLoraEventKind::ImageLoraEventStep => {
+                last_step = ev.step as usize;
+                final_loss = ev.loss;
+                let samples_per_sec = if ev.step_ms > 0.0 {
+                    1000.0 / ev.step_ms
+                } else {
+                    0.0
+                };
+                telemetry_sink.record_step(StepTelemetryInput {
+                    step: last_step,
+                    max_steps: ev.total_steps as usize,
+                    train_loss: ev.loss,
+                    val_loss: None,
+                    tok_per_sec: samples_per_sec,
+                    step_time_ms: ev.step_ms,
+                    learning_rate: ev.learning_rate,
+                    gradient_norm: 0.0,
+                    boundary_kib: 0.0,
+                    rpc_ms: 0.0,
+                });
+                if last_step == 1
+                    || last_step.is_multiple_of(10)
+                    || last_step == ev.total_steps as usize
+                {
+                    println!(
+                        "[REMOTE LORA STEP {:05}/{}] loss: {:.4} | {:.1} ms | lr {:.3e}",
+                        last_step, ev.total_steps, ev.loss, ev.step_ms, ev.learning_rate
+                    );
+                }
+            }
+            ImageLoraEventKind::ImageLoraEventPreview => {
+                let (_, ref mut asm) = preview_asm
+                    .get_or_insert_with(|| (ev.step, ChunkedBlobAssembler::new(64 * 1024 * 1024)));
+                asm.push(
+                    ev.chunk_offset,
+                    ev.chunk_total_size,
+                    &ev.chunk_data,
+                    ev.chunk_eof,
+                )
+                .map_err(anyhow::Error::msg)?;
+                if ev.chunk_eof {
+                    if let Some((p_step, finished)) = preview_asm.take() {
+                        let bytes = finished.finish().map_err(anyhow::Error::msg)?;
+                        let pdir = cfg.preview_dir.clone().unwrap_or_else(|| {
+                            cfg.output_path
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .unwrap_or_else(|| Path::new("."))
+                                .join("previews")
+                        });
+                        std::fs::create_dir_all(&pdir)?;
+                        let ppath = pdir.join(format!("preview_step_{p_step:05}.png"));
+                        std::fs::write(&ppath, bytes)?;
+                        println!(
+                            "[REMOTE LORA] Saved streamed preview PNG: {}",
+                            ppath.display()
+                        );
+                    }
+                }
+            }
+            ImageLoraEventKind::ImageLoraEventArtifactChunk => {
+                let asm = artifact_asm
+                    .get_or_insert_with(|| ChunkedBlobAssembler::new(2000 * 1024 * 1024));
+                asm.push(
+                    ev.chunk_offset,
+                    ev.chunk_total_size,
+                    &ev.chunk_data,
+                    ev.chunk_eof,
+                )
+                .map_err(anyhow::Error::msg)?;
+                if ev.chunk_eof {
+                    if let Some(finished) = artifact_asm.take() {
+                        let bytes = finished.finish().map_err(anyhow::Error::msg)?;
+                        if let Some(parent) = cfg.output_path.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                        }
+                        std::fs::write(&cfg.output_path, &bytes)?;
+                        println!(
+                            "[REMOTE LORA] Wrote streamed Kohya .safetensors ({} bytes) to {}",
+                            bytes.len(),
+                            cfg.output_path.display()
+                        );
+                    }
+                }
+            }
+            ImageLoraEventKind::ImageLoraEventCompleted => {
+                completed_msg = Some((ev.step, ev.lora_layers, ev.device_label));
+            }
+            ImageLoraEventKind::ImageLoraEventError => {
+                cancel_done.store(true, Ordering::Relaxed);
+                telemetry_sink.finish("Failed", "failed", last_step);
+                anyhow::bail!("Remote image LoRA worker error: {}", ev.status);
+            }
+        }
+    }
+
+    cancel_done.store(true, Ordering::Relaxed);
+    let stopped_early = cancel_flag.load(Ordering::SeqCst) || last_step < cfg.steps;
+    telemetry_sink.finish(
+        if stopped_early { "Paused" } else { "Completed" },
+        if stopped_early { "paused" } else { "completed" },
+        last_step,
+    );
+    if let Some((steps_done, layers, dev)) = completed_msg {
+        println!(
+            "[REMOTE IMAGE LORA] Completed {steps_done} step(s) (final loss: {final_loss:.4}, layers={layers}, device={dev}) -> {}",
+            cfg.output_path.display()
+        );
+    }
+    Ok(true)
 }

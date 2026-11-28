@@ -3,6 +3,7 @@ pub mod coordinator;
 pub mod diffusion_worker;
 pub mod service;
 pub mod stage_worker;
+pub mod vlm;
 
 #[cfg(test)]
 mod tests;
@@ -11,13 +12,19 @@ mod tests_transport;
 
 pub use crate::zgeneration::distributed_training_service_server::DistributedTrainingServiceServer;
 pub use codec::{
-    decode_snapshot, encode_snapshot, pack_f32_le_bytes, pack_f32_to_bf16_bytes, pack_weights_bin,
-    unpack_bf16_bytes_to_f32, unpack_f32_le_bytes, unpack_weights_bin,
+    decode_snapshot, encode_snapshot, pack_f32_le_bytes, pack_f32_to_bf16_bytes,
+    pack_f32_to_fp16_bytes, pack_weights_bin, unpack_bf16_bytes_to_f32, unpack_f32_le_bytes,
+    unpack_fp16_bytes_to_f32, unpack_weights_bin, ChunkedBlobAssembler, FP16_MAX_FINITE,
+    IMAGE_LORA_STREAM_CHUNK_BYTES,
 };
 pub use coordinator::DistributedCoordinatorClient;
 pub use diffusion_worker::{DiffusionBackend, DiffusionWorkerSession};
 pub use service::DistributedTrainingWorkerService;
 pub use stage_worker::{DistributedStageWorker, PreparedPipelineGradients};
+pub use vlm::{
+    distributed_vision_eval_loss, distributed_vision_train_step_accumulated,
+    DistributedVlmStepConfig, DistributedVlmStepOutcome,
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -167,4 +174,187 @@ pub fn configured_grpc_max_message_bytes() -> usize {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(DEFAULT_GRPC_MAX_MESSAGE_BYTES / (1024 * 1024));
     mib.clamp(1, MAX_GRPC_MESSAGE_BYTES / (1024 * 1024)) * 1024 * 1024
+}
+
+/// Hardware capability summary advertised by a remote worker during handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerHardwareCapability {
+    pub gpu_arch: String,
+    pub supports_native_bf16: bool,
+    pub vram_bytes: u64,
+}
+
+impl Default for WorkerHardwareCapability {
+    fn default() -> Self {
+        Self {
+            gpu_arch: "cpu".into(),
+            supports_native_bf16: true,
+            vram_bytes: 0,
+        }
+    }
+}
+
+impl WorkerHardwareCapability {
+    /// Returns true if the worker is an NVIDIA Pascal GPU (`sm_60`/`sm_61`) or lacks native BF16.
+    pub fn is_pascal_or_no_bf16(&self) -> bool {
+        let arch = self.gpu_arch.trim().to_ascii_lowercase();
+        !self.supports_native_bf16
+            || arch.starts_with("sm_6")
+            || arch.starts_with("6.")
+            || arch.contains("pascal")
+            || arch.contains("gtx 10")
+    }
+
+    /// Returns true when the worker targets CUDA with `< 12 GiB` VRAM (e.g. 8 GB GTX 1070).
+    pub fn is_constrained_cuda_pascal(&self) -> bool {
+        let arch = self.gpu_arch.trim().to_ascii_lowercase();
+        let is_cuda = arch.starts_with("sm_")
+            || arch.contains("cuda")
+            || arch.contains("pascal")
+            || arch.contains("gtx");
+        let under_12_gib = self.vram_bytes > 0 && self.vram_bytes < 12 * 1024 * 1024 * 1024;
+        self.is_pascal_or_no_bf16() && (is_cuda || under_12_gib) || (is_cuda && under_12_gib)
+    }
+}
+
+/// Detects the local worker GPU architecture and BF16 support (respecting `ZIGMA_WORKER_GPU_ARCH`
+/// and `ZIGMA_WORKER_VRAM_MIB` overrides when configured).
+pub fn detect_local_worker_capability() -> WorkerHardwareCapability {
+    let env_arch = std::env::var("ZIGMA_WORKER_GPU_ARCH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_vram = std::env::var("ZIGMA_WORKER_VRAM_MIB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|mib| mib.saturating_mul(1024 * 1024));
+
+    if let Some(arch) = env_arch {
+        let lower = arch.to_ascii_lowercase();
+        let supports_bf16 = !(lower.starts_with("sm_6")
+            || lower.starts_with("sm_7")
+            || lower.starts_with("6.")
+            || lower.starts_with("7.")
+            || lower.contains("pascal")
+            || lower.contains("gtx 10"));
+        return WorkerHardwareCapability {
+            gpu_arch: arch,
+            supports_native_bf16: supports_bf16,
+            vram_bytes: env_vram.unwrap_or(0),
+        };
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(output) = std::process::Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=compute_cap,memory.total",
+                "--format=csv,noheader,nounits",
+            ])
+            .output()
+        {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                if let Some(line) = text.lines().next() {
+                    let mut parts = line.split(',').map(str::trim);
+                    let cc = parts.next().unwrap_or("");
+                    let vram_mib = parts
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if !cc.is_empty() {
+                        let major = cc
+                            .split('.')
+                            .next()
+                            .and_then(|m| m.parse::<u32>().ok())
+                            .unwrap_or(0);
+                        let minor = cc
+                            .split('.')
+                            .nth(1)
+                            .and_then(|m| m.parse::<u32>().ok())
+                            .unwrap_or(0);
+                        return WorkerHardwareCapability {
+                            gpu_arch: format!("sm_{major}{minor}"),
+                            supports_native_bf16: major >= 8,
+                            vram_bytes: env_vram.unwrap_or_else(|| vram_mib * 1024 * 1024),
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        return WorkerHardwareCapability {
+            gpu_arch: "metal".into(),
+            supports_native_bf16: true,
+            vram_bytes: env_vram.unwrap_or(0),
+        };
+    }
+
+    #[allow(unreachable_code)]
+    WorkerHardwareCapability {
+        gpu_arch: "cpu".into(),
+        supports_native_bf16: true,
+        vram_bytes: env_vram.unwrap_or(0),
+    }
+}
+
+/// Negotiates the pipeline boundary wire dtype with the worker's hardware capability.
+/// Pascal (`sm_61`) and non-BF16 workers automatically fall back from `BF16` to `FP16` with a warning.
+pub fn negotiate_wire_dtype(
+    requested: crate::zgeneration::TensorWireDtype,
+    cap: &WorkerHardwareCapability,
+) -> (crate::zgeneration::TensorWireDtype, Option<String>) {
+    use crate::zgeneration::TensorWireDtype;
+    if requested == TensorWireDtype::TensorWireBf16Le && cap.is_pascal_or_no_bf16() {
+        let warning = format!(
+            "Worker '{}' lacks native BF16 support (supports_native_bf16={}); auto-falling back boundary wire dtype from bf16 to fp16 (upcast to F32 for compute)",
+            cap.gpu_arch, cap.supports_native_bf16
+        );
+        tracing::warn!("{warning}");
+        (TensorWireDtype::TensorWireFp16Le, Some(warning))
+    } else {
+        (requested, None)
+    }
+}
+
+/// Parses `--boundary-dtype` strings (`f32`, `fp16`, `bf16`).
+pub fn parse_boundary_dtype(raw: &str) -> Result<crate::zgeneration::TensorWireDtype, String> {
+    use crate::zgeneration::TensorWireDtype;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "f32" | "fp32" => Ok(TensorWireDtype::TensorWireF32Le),
+        "fp16" | "f16" => Ok(TensorWireDtype::TensorWireFp16Le),
+        "bf16" => Ok(TensorWireDtype::TensorWireBf16Le),
+        other => Err(format!(
+            "Unsupported boundary dtype '{other}'; expected f32, fp16, or bf16"
+        )),
+    }
+}
+
+/// Returns the canonical CLI/UI label for a wire dtype.
+pub fn boundary_dtype_label(dtype: crate::zgeneration::TensorWireDtype) -> &'static str {
+    use crate::zgeneration::TensorWireDtype;
+    match dtype {
+        TensorWireDtype::TensorWireF32Le => "f32",
+        TensorWireDtype::TensorWireBf16Le => "bf16",
+        TensorWireDtype::TensorWireFp16Le => "fp16",
+    }
+}
+
+/// Enforces the Pascal `< 12 GiB` CUDA SDXL LoRA safety gate unless `allow_cuda_sdxl` is set.
+pub fn validate_remote_sdxl_policy(
+    is_sdxl: bool,
+    allow_cuda_sdxl: bool,
+    cap: &WorkerHardwareCapability,
+) -> Result<(), String> {
+    if is_sdxl && !allow_cuda_sdxl && cap.is_constrained_cuda_pascal() {
+        return Err(format!(
+            "Refusing remote SDXL LoRA training on constrained Pascal/CUDA worker '{}' ({:.1} GiB VRAM); pass --allow-cuda-sdxl to override",
+            cap.gpu_arch,
+            cap.vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        ));
+    }
+    Ok(())
 }
