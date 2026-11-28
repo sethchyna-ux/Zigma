@@ -409,6 +409,38 @@ pub(crate) struct Args {
     /// Probability in [0.0, 1.0] of dropping captions to unconditional empty prompt during --train-image-lora
     #[arg(long, default_value_t = 0.0)]
     pub(crate) caption_dropout: f64,
+
+    /// Linear LR warmup steps for --train-image-lora (0 = auto warmup)
+    #[arg(long, default_value_t = 0)]
+    pub(crate) warmup_steps: usize,
+
+    /// Randomly horizontal-flip cached VAE latents during --train-image-lora
+    #[arg(long)]
+    pub(crate) random_flip: bool,
+
+    /// Disable aspect-ratio bucketing and center-crop all images to square --resolution
+    #[arg(long)]
+    pub(crate) no_aspect_bucketing: bool,
+
+    /// Store frozen LoRA base weights in FP16 and upcast on-the-fly in LoraLinear (saves VRAM)
+    #[arg(long)]
+    pub(crate) base_storage_f16: bool,
+
+    /// Generate periodic PNG preview samples every N steps during --train-image-lora (0 disables)
+    #[arg(long, default_value_t = 0)]
+    pub(crate) preview_interval: usize,
+
+    /// Prompt used when generating periodic --preview-interval validation PNGs
+    #[arg(long, value_name = "TEXT")]
+    pub(crate) preview_prompt: Option<String>,
+
+    /// Output directory for periodic --preview-interval PNGs
+    #[arg(long, value_name = "DIR")]
+    pub(crate) preview_dir: Option<PathBuf>,
+
+    /// Opt in to running SDXL LoRA training on CUDA (defaults to Mac M4 / CPU for sm_61 safety)
+    #[arg(long)]
+    pub(crate) allow_cuda_sdxl: bool,
 }
 
 impl Args {

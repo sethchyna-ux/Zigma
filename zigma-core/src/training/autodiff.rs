@@ -6,6 +6,7 @@ use burn::tensor::{activation, Device, Int, Tensor, TensorData};
 use std::collections::HashMap;
 
 pub type Weights = HashMap<String, Vec<f32>>;
+pub const IGNORE_INDEX: i64 = -100;
 
 pub struct DifferentiableModel {
     pub config: TransformerConfig,
@@ -170,6 +171,55 @@ impl DifferentiableModel {
         )
         .unsqueeze_dim::<2>(1);
         -activation::log_softmax(logits, 1).gather(1, ids).sum() / targets.len() as f32
+    }
+
+    /// Computes cross-entropy loss while ignoring positions marked `IGNORE_INDEX` (`-100`).
+    /// Returns an error if shapes mismatch, unmasked targets are out of vocabulary, or all
+    /// positions are masked (`valid_tokens == 0`).
+    pub fn loss_masked(&self, logits: Tensor<2>, targets: &[i64]) -> Result<Tensor<1>, String> {
+        let [seq_len, vocab_size] = logits.dims();
+        if seq_len != targets.len() {
+            return Err(format!(
+                "Logit sequence length ({seq_len}) does not match target length ({})",
+                targets.len()
+            ));
+        }
+        if vocab_size != self.config.vocab_size {
+            return Err(format!(
+                "Logit vocab width ({vocab_size}) does not match config vocab_size ({})",
+                self.config.vocab_size
+            ));
+        }
+        let mut valid_tokens = 0usize;
+        let mut safe_ids = Vec::with_capacity(targets.len());
+        let mut mask = Vec::with_capacity(targets.len());
+        for &target in targets {
+            if target == IGNORE_INDEX {
+                safe_ids.push(0i64);
+                mask.push(0.0f32);
+            } else {
+                if target < 0 || (target as usize) >= self.config.vocab_size {
+                    return Err(format!(
+                        "Target token {target} out of vocabulary [0, {})",
+                        self.config.vocab_size
+                    ));
+                }
+                valid_tokens += 1;
+                safe_ids.push(target);
+                mask.push(1.0f32);
+            }
+        }
+        if valid_tokens == 0 {
+            return Err(
+                "All target tokens are masked (-100); cannot compute cross-entropy loss".into(),
+            );
+        }
+        let ids = Tensor::<1, Int>::from_data(TensorData::new(safe_ids, [seq_len]), &self.device)
+            .unsqueeze_dim::<2>(1);
+        let mask_t = Tensor::<1>::from_data(TensorData::new(mask, [seq_len]), &self.device)
+            .unsqueeze_dim::<2>(1);
+        let nll = -activation::log_softmax(logits, 1).gather(1, ids);
+        Ok((nll * mask_t).sum() / valid_tokens as f32)
     }
     /// Runs stage forward evaluation on the non-autodiff inner device without
     /// constructing a temporary `DifferentiableModel` or triggering pool cleanup.

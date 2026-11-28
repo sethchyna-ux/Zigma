@@ -226,6 +226,18 @@ fn parses_and_validates_vision_and_image_lora_cli_flags() {
         "5.0",
         "--caption-dropout",
         "0.1",
+        "--warmup-steps",
+        "12",
+        "--random-flip",
+        "--no-aspect-bucketing",
+        "--base-storage-f16",
+        "--preview-interval",
+        "25",
+        "--preview-prompt",
+        "cinematic lighting",
+        "--preview-dir",
+        "/tmp/previews",
+        "--allow-cuda-sdxl",
     ])
     .expect("valid image lora flags");
     let lora_cfg = build_image_lora_config(&lora_args).expect("build image lora config");
@@ -234,6 +246,16 @@ fn parses_and_validates_vision_and_image_lora_cli_flags() {
     assert_eq!(lora_cfg.rank, 16);
     assert_eq!(lora_cfg.alpha, 16.0);
     assert_eq!(lora_cfg.steps, 50);
+    assert_eq!(lora_cfg.warmup_steps, 12);
+    assert!(lora_cfg.random_flip);
+    assert!(!lora_cfg.aspect_bucketing);
+    assert!(lora_cfg.base_storage_f16);
+    assert_eq!(lora_cfg.preview_interval, 25);
+    assert_eq!(
+        lora_cfg.preview_prompt.as_deref(),
+        Some("cinematic lighting")
+    );
+    assert!(lora_cfg.prefer_cuda_sdxl);
     assert_eq!(lora_cfg.min_snr_gamma, Some(5.0));
     assert!((lora_cfg.caption_dropout - 0.1).abs() < 1e-12);
 
@@ -424,7 +446,15 @@ fn tiny_synthetic_vlm_cli_smoke_writes_checkpoint_telemetry_and_generates() {
         .is_file());
     assert!(report
         .vision_checkpoint_dir
-        .join("vision_weights.bin")
+        .join("vision_weights.zbin")
+        .is_file());
+    assert!(report
+        .vision_checkpoint_dir
+        .join("vision_opt_m.zbin")
+        .is_file());
+    assert!(report
+        .vision_checkpoint_dir
+        .join("vision_opt_v.zbin")
         .is_file());
 
     let telemetry_path = report

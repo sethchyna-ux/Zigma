@@ -312,7 +312,7 @@ pub fn sdxl_unet_config(
     }
 }
 
-fn remap_sdxl_unet_key(ldm_key: &str) -> String {
+pub(crate) fn remap_sdxl_unet_key(ldm_key: &str) -> String {
     let k = ldm_key
         .strip_prefix("model.diffusion_model.")
         .unwrap_or(ldm_key);
@@ -322,6 +322,12 @@ fn remap_sdxl_unet_key(ldm_key: &str) -> String {
     }
     if let Some(rest) = k.strip_prefix("time_embed.2.") {
         return format!("time_embedding.linear_2.{rest}");
+    }
+    if let Some(rest) = k.strip_prefix("label_emb.0.0.") {
+        return format!("add_embedding.linear_1.{rest}");
+    }
+    if let Some(rest) = k.strip_prefix("label_emb.0.2.") {
+        return format!("add_embedding.linear_2.{rest}");
     }
     if let Some(rest) = k.strip_prefix("input_blocks.0.0.") {
         return format!("conv_in.{rest}");
@@ -400,7 +406,7 @@ fn remap_sdxl_unet_key(ldm_key: &str) -> String {
     remap_unet_inner(k)
 }
 
-fn insert_sdxl_clip2_tensor(
+pub(crate) fn insert_sdxl_clip2_tensor(
     map: &mut HashMap<String, Tensor>,
     raw_name: &str,
     t: Tensor,
@@ -785,6 +791,26 @@ pub(crate) fn remap_unet_key(ldm_key: &str) -> String {
     remap_unet_inner(k)
 }
 
+/// Maps a Kohya `lora_unet_*` base tensor prefix back to the Diffusers UNet weight key.
+pub fn kohya_base_to_unet_weight_key(base: &str) -> Option<String> {
+    let rest = base.strip_prefix("lora_unet_")?;
+    let candidate = rest
+        .replace("_resnets_", ".resnets.")
+        .replace("_attentions_", ".attentions.")
+        .replace("_transformer_blocks_", ".transformer_blocks.")
+        .replace("_downsamplers_0_", ".downsamplers.0.")
+        .replace("_upsamplers_0_", ".upsamplers.0.")
+        .replace("down_blocks_", "down_blocks.")
+        .replace("mid_block_", "mid_block.")
+        .replace("up_blocks_", "up_blocks.")
+        .replace("_attn1_", ".attn1.")
+        .replace("_attn2_", ".attn2.")
+        .replace("_ff_net_", ".ff.net.")
+        .replace(".to_out_0", ".to_out.0")
+        .replace("_to_out_0", ".to_out.0");
+    Some(format!("{candidate}.weight"))
+}
+
 fn apply_lora_to_maps(
     lora_path: &Path,
     scale: f32,
@@ -851,21 +877,7 @@ fn apply_lora_to_maps(
         };
 
         // Match Diffusers-style or LDM-style Kohya LoRA keys
-        let target_key = if let Some(rest) = base.strip_prefix("lora_unet_") {
-            let candidate = rest
-                .replace("_resnets_", ".resnets.")
-                .replace("_attentions_", ".attentions.")
-                .replace("_transformer_blocks_", ".transformer_blocks.")
-                .replace("_downsamplers_0_", ".downsamplers.0.")
-                .replace("_upsamplers_0_", ".upsamplers.0.")
-                .replace("down_blocks_", "down_blocks.")
-                .replace("mid_block_", "mid_block.")
-                .replace("up_blocks_", "up_blocks.")
-                .replace("_attn1_", ".attn1.")
-                .replace("_attn2_", ".attn2.")
-                .replace("_ff_net_", ".ff.net.")
-                .replace("_to_out_0", ".to_out.0");
-            let w_key = format!("{candidate}.weight");
+        let target_key = if let Some(w_key) = kohya_base_to_unet_weight_key(&base) {
             if unet_map.contains_key(&w_key) {
                 if let Some(orig) = unet_map.get_mut(&w_key) {
                     if orig.dims() == delta.dims() {

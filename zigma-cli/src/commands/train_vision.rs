@@ -9,11 +9,12 @@ use std::sync::{
 };
 use std::time::Instant;
 use zigma_core::training::{
-    init_vision_weights, load_and_patchify_image, load_vision_checkpoint,
-    resolve_training_tokenizer, save_vision_checkpoint, select_vision_device, vision_eval_loss,
-    vision_train_step, CheckpointManager, DifferentiableModel, ResumeOverridePolicy, Tokenizer,
-    Trainer, TrainerConfig, TransformerConfig, TransformerLm, VisionCaptionDataset, VisionConfig,
-    VisionEncoderModel, VlmTrainState, VlmTrainStepInput, Weights,
+    init_vision_weights, load_and_patchify_image, load_vision_checkpoint_state,
+    resolve_training_tokenizer, save_vision_checkpoint_state, select_vision_device,
+    vision_eval_loss, vision_train_step_accumulated, CheckpointManager, DifferentiableModel,
+    ResumeOverridePolicy, Tokenizer, Trainer, TrainerConfig, TransformerConfig, TransformerLm,
+    VisionCaptionDataset, VisionCheckpointState, VisionConfig, VisionEncoderModel,
+    VlmAccumulatedStepConfig, VlmMicroBatch, VlmTrainState, Weights,
 };
 
 pub(crate) struct VlmRunReport {
@@ -197,6 +198,7 @@ pub(crate) fn execute_vlm_training(
     )
     .map_err(anyhow::Error::msg)?;
 
+    let is_resume = loaded_resume.is_some();
     let mut trainer = if let Some(snapshot) = loaded_resume {
         anyhow::ensure!(
             tokenizer.vocab_size() <= snapshot.config.vocab_size,
@@ -211,6 +213,8 @@ pub(crate) fn execute_vlm_training(
             max_steps: args.steps,
             checkpoint_interval_steps: args.checkpoint_interval.max(1),
             seq_len: args.seq_len,
+            gradient_accumulation_steps: args.micro_batches.max(1),
+            grad_clip_norm: args.grad_clip,
             keep_checkpoints: args.keep_checkpoints,
             tokenizer_id: Some(tokenizer.identity()),
             ..TrainerConfig::default()
@@ -250,6 +254,8 @@ pub(crate) fn execute_vlm_training(
             max_steps: args.steps,
             checkpoint_interval_steps: args.checkpoint_interval.max(1),
             seq_len: model.config.max_seq_len,
+            gradient_accumulation_steps: args.micro_batches.max(1),
+            grad_clip_norm: args.grad_clip,
             keep_checkpoints: args.keep_checkpoints,
             tokenizer_id: Some(tokenizer.identity()),
             ..TrainerConfig::default()
@@ -277,6 +283,8 @@ pub(crate) fn execute_vlm_training(
             max_steps: args.steps,
             checkpoint_interval_steps: args.checkpoint_interval.max(1),
             seq_len: llm_cfg.max_seq_len,
+            gradient_accumulation_steps: args.micro_batches.max(1),
+            grad_clip_norm: args.grad_clip,
             keep_checkpoints: args.keep_checkpoints,
             tokenizer_id: Some(tokenizer.identity()),
             ..TrainerConfig::default()
@@ -289,23 +297,86 @@ pub(crate) fn execute_vlm_training(
         &ckpt_dir,
         args.resume.as_deref().or(args.warm_start.as_deref()),
     );
-    let (v_cfg, mut v_weights) = match existing_vision_dir {
+    let (v_cfg, mut v_weights, mut vm, mut vv) = match existing_vision_dir {
         Some(ref dir) if dir.join("vision_meta.json").is_file() => {
-            let (cfg, weights, loaded_step, loaded_loss) =
-                load_vision_checkpoint(dir).map_err(anyhow::Error::msg)?;
+            let loaded_v = load_vision_checkpoint_state(dir).map_err(anyhow::Error::msg)?;
             anyhow::ensure!(
-                cfg.llm_d_model == trainer.model.config.d_model,
+                loaded_v.config.llm_d_model == trainer.model.config.d_model,
                 "Vision checkpoint llm_d_model ({}) does not match LLM d_model ({})",
-                cfg.llm_d_model,
+                loaded_v.config.llm_d_model,
                 trainer.model.config.d_model
             );
-            println!(
-                "Loaded vision checkpoint: {} (step {loaded_step}, loss {loaded_loss:.4})",
-                dir.display()
-            );
-            (cfg, weights)
+            if is_resume {
+                if cli_provided(matches, "vision_image_size") {
+                    anyhow::ensure!(
+                        args.vision_image_size == loaded_v.config.image_size,
+                        "--vision-image-size ({}) conflicts with vision checkpoint image_size ({})",
+                        args.vision_image_size,
+                        loaded_v.config.image_size
+                    );
+                }
+                if cli_provided(matches, "vision_patch_size") {
+                    anyhow::ensure!(
+                        args.vision_patch_size == loaded_v.config.patch_size,
+                        "--vision-patch-size ({}) conflicts with vision checkpoint patch_size ({})",
+                        args.vision_patch_size,
+                        loaded_v.config.patch_size
+                    );
+                }
+                if cli_provided(matches, "vision_dim") {
+                    anyhow::ensure!(
+                        args.vision_dim == loaded_v.config.vision_dim,
+                        "--vision-dim ({}) conflicts with vision checkpoint vision_dim ({})",
+                        args.vision_dim,
+                        loaded_v.config.vision_dim
+                    );
+                }
+                if cli_provided(matches, "vision_layers") {
+                    anyhow::ensure!(
+                        args.vision_layers == loaded_v.config.vision_layers,
+                        "--vision-layers ({}) conflicts with vision checkpoint vision_layers ({})",
+                        args.vision_layers,
+                        loaded_v.config.vision_layers
+                    );
+                }
+                if cli_provided(matches, "vision_heads") {
+                    anyhow::ensure!(
+                        args.vision_heads == loaded_v.config.vision_heads,
+                        "--vision-heads ({}) conflicts with vision checkpoint vision_heads ({})",
+                        args.vision_heads,
+                        loaded_v.config.vision_heads
+                    );
+                }
+                dataset.set_cursor(loaded_v.dataset_cursor);
+                println!(
+                    "Resumed vision checkpoint: {} (step {}, cursor {}, loss {:.4})",
+                    dir.display(),
+                    loaded_v.step,
+                    loaded_v.dataset_cursor,
+                    loaded_v.loss
+                );
+                (
+                    loaded_v.config,
+                    loaded_v.weights,
+                    loaded_v.optimizer_m,
+                    loaded_v.optimizer_v,
+                )
+            } else {
+                println!(
+                    "Warm-started vision checkpoint: {} (step {}, loss {:.4})",
+                    dir.display(),
+                    loaded_v.step,
+                    loaded_v.loss
+                );
+                (
+                    loaded_v.config,
+                    loaded_v.weights,
+                    Weights::new(),
+                    Weights::new(),
+                )
+            }
         }
-        Some(ref explicit) if args.vision_checkpoint.is_some() && args.resume.is_some() => {
+        Some(ref explicit) if args.vision_checkpoint.is_some() && is_resume => {
             anyhow::bail!(
                 "Specified --vision-checkpoint {} does not contain vision_meta.json",
                 explicit.display()
@@ -318,7 +389,7 @@ pub(crate) fn execute_vlm_training(
                 trainer.model.config.rms_norm_eps,
             );
             let weights = init_vision_weights(&cfg, args.seed).map_err(anyhow::Error::msg)?;
-            (cfg, weights)
+            (cfg, weights, Weights::new(), Weights::new())
         }
     };
     v_cfg.validate().map_err(anyhow::Error::msg)?;
@@ -345,7 +416,6 @@ pub(crate) fn execute_vlm_training(
     let mut l_weights = trainer.model.export_weights();
     let mut llm_graph = DifferentiableModel::new(&trainer.model.config, &l_weights, device)
         .map_err(anyhow::Error::msg)?;
-    let (mut vm, mut vv) = (Weights::new(), Weights::new());
     let mut lm = std::mem::take(&mut trainer.optimizer_m);
     let mut lv = std::mem::take(&mut trainer.optimizer_v);
 
@@ -402,23 +472,38 @@ pub(crate) fn execute_vlm_training(
     let mut completed_step = start_step;
     let mut paused = false;
 
+    let micro_batches = args.micro_batches.max(1);
     for step in start_step..total_steps {
         if cancel_flag.load(Ordering::SeqCst) {
             paused = true;
             break;
         }
         let t0 = Instant::now();
-        let (patches, caption) = {
-            let sample = dataset.next_sample();
-            let patches =
-                load_and_patchify_image(&sample.image_path, &v_cfg).map_err(anyhow::Error::msg)?;
-            (patches, sample.caption.clone())
-        };
-        let tokens = tokenizer
-            .encode_checked(&caption)
-            .map_err(anyhow::Error::msg)?;
+        let mut owned_samples = Vec::with_capacity(micro_batches);
+        let mut step_text_tokens = 0usize;
+        for _ in 0..micro_batches {
+            let (patches, caption) = {
+                let sample = dataset.next_sample();
+                let patches = load_and_patchify_image(&sample.image_path, &v_cfg)
+                    .map_err(anyhow::Error::msg)?;
+                (patches, sample.caption.clone())
+            };
+            let tokens = tokenizer
+                .encode_checked(&caption)
+                .map_err(anyhow::Error::msg)?;
+            step_text_tokens += tokens.len().saturating_sub(1);
+            owned_samples.push((patches, tokens));
+        }
 
         let step_result = {
+            let batch_views: Vec<VlmMicroBatch<'_>> = owned_samples
+                .iter()
+                .map(|(patches, tokens)| VlmMicroBatch {
+                    patches,
+                    caption_tokens: tokens,
+                    prompt_mask_len: 0,
+                })
+                .collect();
             let mut state = VlmTrainState {
                 vision_model: &mut vision_model,
                 llm_graph: &mut llm_graph,
@@ -429,11 +514,10 @@ pub(crate) fn execute_vlm_training(
                 llm_m: &mut lm,
                 llm_v: &mut lv,
             };
-            vision_train_step(
+            vision_train_step_accumulated(
                 &mut state,
-                &VlmTrainStepInput {
-                    patches: &patches,
-                    caption_tokens: &tokens,
+                &batch_views,
+                &VlmAccumulatedStepConfig {
                     trainer_cfg: &trainer.config,
                     vision_lr: args.vision_lr,
                     llm_lr: args.llm_lr,
@@ -453,7 +537,7 @@ pub(crate) fn execute_vlm_training(
         completed_step = step + 1;
         final_loss = loss;
         let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let tok_count = (v_cfg.num_patches() + tokens.len().saturating_sub(1)) as f64;
+        let tok_count = (micro_batches * v_cfg.num_patches() + step_text_tokens) as f64;
         let tok_per_sec = if step_ms > 0.0 {
             tok_count * 1000.0 / step_ms
         } else {
@@ -515,16 +599,21 @@ pub(crate) fn execute_vlm_training(
             trainer.last_loss = final_loss;
             trainer.validation_loss = latest_val_loss;
             trainer.save_state_with_retention(
-                completed_step as u64,
+                dataset.cursor() as u64,
                 final_loss,
                 args.keep_checkpoints,
             )?;
-            save_vision_checkpoint(
+            save_vision_checkpoint_state(
                 &vision_output_dir,
-                &v_cfg,
-                &v_weights,
-                completed_step,
-                final_loss,
+                &VisionCheckpointState {
+                    config: v_cfg.clone(),
+                    weights: v_weights.clone(),
+                    optimizer_m: vm.clone(),
+                    optimizer_v: vv.clone(),
+                    step: completed_step,
+                    dataset_cursor: dataset.cursor(),
+                    loss: final_loss,
+                },
             )
             .map_err(anyhow::Error::msg)?;
         }

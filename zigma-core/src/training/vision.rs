@@ -4,14 +4,19 @@
 //! (`VisionEncoderModel`), projects them into the LLM's `d_model` space, and trains
 //! end-to-end (or with frozen LLM weights) against image-caption pairs.
 
-use super::autodiff::{adamw, values, DifferentiableModel, Weights};
+use super::autodiff::{
+    adamw, checked_grad_norm_sq, compute_grad_clip_scale, scale_gradients, values,
+    DifferentiableModel, Weights, IGNORE_INDEX,
+};
 use super::distributed::{pack_weights_bin, unpack_weights_bin};
 use super::model::TransformerConfig;
 use super::tokenizer::Tokenizer;
 use super::trainer::TrainerConfig;
+use super::write_file_atomic;
 use burn::tensor::{activation, Device, Tensor, TensorData};
 use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -223,6 +228,14 @@ impl VisionCaptionDataset {
 
     pub fn sample_at(&self, idx: usize) -> Option<&VisionSample> {
         self.samples.get(idx)
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn set_cursor(&mut self, cursor: usize) {
+        self.cursor = cursor;
     }
 }
 
@@ -481,6 +494,23 @@ pub struct VlmTrainState<'a> {
 pub struct VlmTrainStepInput<'a> {
     pub patches: &'a [f32],
     pub caption_tokens: &'a [u32],
+    pub prompt_mask_len: usize,
+    pub trainer_cfg: &'a TrainerConfig,
+    pub vision_lr: Option<f64>,
+    pub llm_lr: Option<f64>,
+    pub step: usize,
+    pub freeze_llm: bool,
+}
+
+/// One micro-batch sample inside an accumulated VLM optimizer step.
+pub struct VlmMicroBatch<'a> {
+    pub patches: &'a [f32],
+    pub caption_tokens: &'a [u32],
+    pub prompt_mask_len: usize,
+}
+
+/// Optimizer and step configuration for accumulated VLM training.
+pub struct VlmAccumulatedStepConfig<'a> {
     pub trainer_cfg: &'a TrainerConfig,
     pub vision_lr: Option<f64>,
     pub llm_lr: Option<f64>,
@@ -499,11 +529,28 @@ fn build_lr_cfg(base: &TrainerConfig, lr_override: Option<f64>) -> Result<Traine
     Ok(cfg)
 }
 
+/// Builds causal-prefix target IDs where the leading `num_visual_patches` positions and the
+/// first `prompt_mask_len` text target positions are masked with `IGNORE_INDEX` (`-100`).
+pub fn build_vlm_masked_targets(
+    num_visual_patches: usize,
+    target_tokens: &[u32],
+    prompt_mask_len: usize,
+) -> Vec<i64> {
+    let masked_text = prompt_mask_len.min(target_tokens.len());
+    let mut out = Vec::with_capacity(num_visual_patches + target_tokens.len());
+    out.resize(num_visual_patches + masked_text, IGNORE_INDEX);
+    for &tok in target_tokens.iter().skip(masked_text) {
+        out.push(i64::from(tok));
+    }
+    out
+}
+
 fn prepare_vlm_batch(
     vision_model: &VisionEncoderModel,
     llm_graph: &DifferentiableModel,
     patches: &[f32],
     caption_tokens: &[u32],
+    prompt_mask_len: usize,
 ) -> Result<Tensor<1>, String> {
     if caption_tokens.len() < 2 {
         return Err("Caption must tokenize to at least 2 tokens".into());
@@ -525,19 +572,25 @@ fn prepare_vlm_batch(
     let combined = Tensor::cat(vec![visual_embeds, text_embeds], 0);
     let hidden = llm_graph.layers(combined, 0, llm_graph.config.num_layers);
     let logits = llm_graph.head(hidden);
-    let total_seq = n_patches + input_tokens.len();
-    let text_logits = logits.slice([n_patches..total_seq, 0..llm_graph.config.vocab_size]);
-    Ok(llm_graph.loss(text_logits, target_tokens))
+    let masked_targets = build_vlm_masked_targets(n_patches, target_tokens, prompt_mask_len);
+    llm_graph.loss_masked(logits, &masked_targets)
 }
 
-/// Evaluates cross-entropy loss for one visual + caption sample without updating weights.
-pub fn vision_eval_loss(
+/// Evaluates cross-entropy loss with `-100` visual prefix (and optional prompt) masking.
+pub fn vision_eval_loss_masked(
     vision_model: &VisionEncoderModel,
     llm_graph: &DifferentiableModel,
     patches: &[f32],
     caption_tokens: &[u32],
+    prompt_mask_len: usize,
 ) -> Result<f32, String> {
-    let loss = prepare_vlm_batch(vision_model, llm_graph, patches, caption_tokens)?;
+    let loss = prepare_vlm_batch(
+        vision_model,
+        llm_graph,
+        patches,
+        caption_tokens,
+        prompt_mask_len,
+    )?;
     let loss_val = values(loss)?
         .first()
         .copied()
@@ -548,79 +601,176 @@ pub fn vision_eval_loss(
     Ok(loss_val)
 }
 
+/// Evaluates cross-entropy loss for one visual + caption sample without updating weights.
+pub fn vision_eval_loss(
+    vision_model: &VisionEncoderModel,
+    llm_graph: &DifferentiableModel,
+    patches: &[f32],
+    caption_tokens: &[u32],
+) -> Result<f32, String> {
+    vision_eval_loss_masked(vision_model, llm_graph, patches, caption_tokens, 0)
+}
+
+fn accumulate_grad_map(dst: &mut Weights, src: &Weights, label: &str) -> Result<(), String> {
+    for (name, grad) in src {
+        if !crate::compute::zig_kernels::check_grad_sq_finite_f32(grad) {
+            return Err(format!(
+                "Non-finite gradient detected in {label} parameter {name}; step aborted"
+            ));
+        }
+        match dst.get_mut(name) {
+            Some(acc) => {
+                if acc.len() != grad.len() {
+                    return Err(format!(
+                        "Gradient length mismatch for {label} parameter {name}"
+                    ));
+                }
+                for (a, &g) in acc.iter_mut().zip(grad.iter()) {
+                    *a += g;
+                }
+            }
+            None => {
+                dst.insert(name.clone(), grad.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs one gradient-accumulated Vision-Language optimizer step across `batches` with
+/// global L2 gradient clipping and non-finite loss/gradient circuit breakers.
+pub fn vision_train_step_accumulated(
+    state: &mut VlmTrainState<'_>,
+    batches: &[VlmMicroBatch<'_>],
+    cfg: &VlmAccumulatedStepConfig<'_>,
+) -> Result<(f32, f64), String> {
+    if batches.is_empty() {
+        return Err("VLM step requires at least one micro-batch".into());
+    }
+    let vision_cfg = build_lr_cfg(cfg.trainer_cfg, cfg.vision_lr)?;
+    let llm_cfg = build_lr_cfg(cfg.trainer_cfg, cfg.llm_lr)?;
+
+    let mut acc_v_grads = Weights::with_capacity(state.vision_model.params.len());
+    let mut acc_l_grads = Weights::new();
+    let mut loss_sum = 0.0f64;
+
+    for batch in batches {
+        let loss = prepare_vlm_batch(
+            state.vision_model,
+            state.llm_graph,
+            batch.patches,
+            batch.caption_tokens,
+            batch.prompt_mask_len,
+        )?;
+        let loss_val = values(loss.clone())?
+            .first()
+            .copied()
+            .ok_or_else(|| "Missing scalar VLM loss".to_string())?;
+        if !loss_val.is_finite() {
+            return Err(
+                "Non-finite VLM loss detected; step aborted without mutating weights".into(),
+            );
+        }
+        loss_sum += f64::from(loss_val);
+
+        let mut grads = loss.backward();
+        let mut v_grads = Weights::with_capacity(state.vision_model.params.len());
+        for (name, tensor) in &state.vision_model.params {
+            if let Some(g) = tensor.grad_remove(&mut grads) {
+                v_grads.insert(name.clone(), values(g)?);
+            }
+        }
+        let mut l_grads = Weights::new();
+        if !cfg.freeze_llm {
+            for (name, tensor) in &state.llm_graph.params {
+                if let Some(g) = tensor.grad_remove(&mut grads) {
+                    l_grads.insert(name.clone(), values(g)?);
+                }
+            }
+        }
+        drop(grads);
+
+        accumulate_grad_map(&mut acc_v_grads, &v_grads, "vision")?;
+        if !cfg.freeze_llm && !l_grads.is_empty() {
+            accumulate_grad_map(&mut acc_l_grads, &l_grads, "llm")?;
+        }
+    }
+
+    let inv_micro = 1.0f32 / batches.len() as f32;
+    scale_gradients(&mut acc_v_grads, inv_micro);
+    scale_gradients(&mut acc_l_grads, inv_micro);
+
+    let v_norm_sq = checked_grad_norm_sq(&acc_v_grads).ok_or_else(|| {
+        "Non-finite VLM vision gradient detected; step aborted without mutating weights".to_string()
+    })?;
+    let l_norm_sq = if !cfg.freeze_llm && !acc_l_grads.is_empty() {
+        checked_grad_norm_sq(&acc_l_grads).ok_or_else(|| {
+            "Non-finite VLM LLM gradient detected; step aborted without mutating weights"
+                .to_string()
+        })?
+    } else {
+        0.0
+    };
+    let global_norm = (v_norm_sq + l_norm_sq).sqrt();
+    if !global_norm.is_finite() {
+        return Err(
+            "Non-finite global VLM gradient norm; step aborted without mutating weights".into(),
+        );
+    }
+
+    let clip_scale = compute_grad_clip_scale(global_norm, cfg.trainer_cfg.grad_clip_norm);
+    scale_gradients(&mut acc_v_grads, clip_scale);
+    scale_gradients(&mut acc_l_grads, clip_scale);
+
+    adamw(
+        state.vision_weights,
+        &acc_v_grads,
+        state.vision_m,
+        state.vision_v,
+        &vision_cfg,
+        cfg.step,
+    )?;
+    state
+        .vision_model
+        .update_weights(state.vision_weights, true)?;
+
+    if !cfg.freeze_llm && !acc_l_grads.is_empty() {
+        adamw(
+            state.llm_weights,
+            &acc_l_grads,
+            state.llm_m,
+            state.llm_v,
+            &llm_cfg,
+            cfg.step,
+        )?;
+        state.llm_graph.update_weights(state.llm_weights)?;
+    }
+
+    Ok(((loss_sum / batches.len() as f64) as f32, global_norm))
+}
+
 /// Runs one Vision-Language training step (ViT + Multimodal Projector + Zigma LLM),
 /// updating ViT/projector weights (and optionally LLM weights unless `freeze_llm`).
 pub fn vision_train_step(
     state: &mut VlmTrainState<'_>,
     input: &VlmTrainStepInput<'_>,
 ) -> Result<(f32, f64), String> {
-    let vision_cfg = build_lr_cfg(input.trainer_cfg, input.vision_lr)?;
-    let llm_cfg = build_lr_cfg(input.trainer_cfg, input.llm_lr)?;
-    let loss = prepare_vlm_batch(
-        state.vision_model,
-        state.llm_graph,
-        input.patches,
-        input.caption_tokens,
-    )?;
-
-    let loss_val = values(loss.clone())?
-        .first()
-        .copied()
-        .ok_or_else(|| "Missing scalar VLM loss".to_string())?;
-    if !loss_val.is_finite() {
-        return Err("Non-finite VLM loss".into());
-    }
-
-    let mut grads = loss.backward();
-    let mut v_grads = Weights::with_capacity(state.vision_model.params.len());
-    for (name, tensor) in &state.vision_model.params {
-        if let Some(g) = tensor.grad_remove(&mut grads) {
-            v_grads.insert(name.clone(), values(g)?);
-        }
-    }
-    let mut l_grads = Weights::new();
-    if !input.freeze_llm {
-        for (name, tensor) in &state.llm_graph.params {
-            if let Some(g) = tensor.grad_remove(&mut grads) {
-                l_grads.insert(name.clone(), values(g)?);
-            }
-        }
-    }
-    drop(grads);
-
-    let grad_norm = v_grads
-        .values()
-        .chain(l_grads.values())
-        .flat_map(|v| v.iter())
-        .map(|&x| f64::from(x) * f64::from(x))
-        .sum::<f64>()
-        .sqrt();
-
-    adamw(
-        state.vision_weights,
-        &v_grads,
-        state.vision_m,
-        state.vision_v,
-        &vision_cfg,
-        input.step,
-    )?;
-    state
-        .vision_model
-        .update_weights(state.vision_weights, true)?;
-
-    if !input.freeze_llm && !l_grads.is_empty() {
-        adamw(
-            state.llm_weights,
-            &l_grads,
-            state.llm_m,
-            state.llm_v,
-            &llm_cfg,
-            input.step,
-        )?;
-        state.llm_graph.update_weights(state.llm_weights)?;
-    }
-
-    Ok((loss_val, grad_norm))
+    let batch = [VlmMicroBatch {
+        patches: input.patches,
+        caption_tokens: input.caption_tokens,
+        prompt_mask_len: input.prompt_mask_len,
+    }];
+    vision_train_step_accumulated(
+        state,
+        &batch,
+        &VlmAccumulatedStepConfig {
+            trainer_cfg: input.trainer_cfg,
+            vision_lr: input.vision_lr,
+            llm_lr: input.llm_lr,
+            step: input.step,
+            freeze_llm: input.freeze_llm,
+        },
+    )
 }
 
 /// Request parameters for multimodal image caption generation.
@@ -678,11 +828,141 @@ pub fn generate_vision_caption(req: &VisionCaptionRequest<'_>) -> Result<String,
     Ok(req.tokenizer.decode(&generated))
 }
 
+/// Complete resumable Vision-Language encoder checkpoint payload.
+pub struct VisionCheckpointState {
+    pub config: VisionConfig,
+    pub weights: Weights,
+    pub optimizer_m: Weights,
+    pub optimizer_v: Weights,
+    pub step: usize,
+    pub dataset_cursor: usize,
+    pub loss: f32,
+}
+
 #[derive(Serialize, Deserialize)]
 struct VisionCheckpointHeader {
+    #[serde(default)]
+    version: u32,
     config: VisionConfig,
     step: usize,
     loss: f32,
+    #[serde(default)]
+    dataset_cursor: usize,
+    #[serde(default)]
+    weights_file: String,
+    #[serde(default)]
+    weights_sha256: Option<String>,
+    #[serde(default)]
+    optimizer_m_file: Option<String>,
+    #[serde(default)]
+    optimizer_m_sha256: Option<String>,
+    #[serde(default)]
+    optimizer_v_file: Option<String>,
+    #[serde(default)]
+    optimizer_v_sha256: Option<String>,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn read_verified_bin(
+    dir: &Path,
+    file_name: &str,
+    expected_sha: Option<&str>,
+) -> Result<Weights, String> {
+    let path = dir.join(file_name);
+    let bin =
+        std::fs::read(&path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    if let Some(expected) = expected_sha {
+        let actual = sha256_hex(&bin);
+        if actual != expected {
+            return Err(format!(
+                "SHA-256 mismatch for {}: expected {expected}, got {actual}",
+                path.display()
+            ));
+        }
+    }
+    Ok(unpack_weights_bin(&bin))
+}
+
+/// Atomically persists VLM vision weights, AdamW optimizer moments (`m`/`v`),
+/// dataset cursor, and SHA-256 digests into `dir`.
+pub fn save_vision_checkpoint_state(
+    dir: &Path,
+    state: &VisionCheckpointState,
+) -> Result<PathBuf, String> {
+    state.config.validate()?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create vision ckpt dir {}: {e}", dir.display()))?;
+
+    let weights_file = "vision_weights.zbin";
+    let opt_m_file = "vision_opt_m.zbin";
+    let opt_v_file = "vision_opt_v.zbin";
+
+    let w_bytes = pack_weights_bin(&state.weights);
+    let m_bytes = pack_weights_bin(&state.optimizer_m);
+    let v_bytes = pack_weights_bin(&state.optimizer_v);
+
+    let w_sha = sha256_hex(&w_bytes);
+    let m_sha = sha256_hex(&m_bytes);
+    let v_sha = sha256_hex(&v_bytes);
+
+    write_file_atomic(&dir.join(weights_file), &w_bytes)?;
+    write_file_atomic(&dir.join(opt_m_file), &m_bytes)?;
+    write_file_atomic(&dir.join(opt_v_file), &v_bytes)?;
+
+    let header = VisionCheckpointHeader {
+        version: 2,
+        config: state.config.clone(),
+        step: state.step,
+        loss: state.loss,
+        dataset_cursor: state.dataset_cursor,
+        weights_file: weights_file.to_string(),
+        weights_sha256: Some(w_sha),
+        optimizer_m_file: Some(opt_m_file.to_string()),
+        optimizer_m_sha256: Some(m_sha),
+        optimizer_v_file: Some(opt_v_file.to_string()),
+        optimizer_v_sha256: Some(v_sha),
+    };
+    let meta_json = serde_json::to_string_pretty(&header).map_err(|e| e.to_string())?;
+    write_file_atomic(&dir.join("vision_meta.json"), meta_json.as_bytes())?;
+    Ok(dir.to_path_buf())
+}
+
+/// Loads and SHA-256-verifies a resumable VLM vision checkpoint from `dir`.
+pub fn load_vision_checkpoint_state(dir: &Path) -> Result<VisionCheckpointState, String> {
+    let meta_path = dir.join("vision_meta.json");
+    let meta_str = std::fs::read_to_string(&meta_path)
+        .map_err(|e| format!("Failed to read {}: {e}", meta_path.display()))?;
+    let header: VisionCheckpointHeader =
+        serde_json::from_str(&meta_str).map_err(|e| e.to_string())?;
+    header.config.validate()?;
+
+    let weights_file = if header.weights_file.is_empty() {
+        "vision_weights.bin"
+    } else {
+        header.weights_file.as_str()
+    };
+    let weights = read_verified_bin(dir, weights_file, header.weights_sha256.as_deref())?;
+    let optimizer_m = match header.optimizer_m_file.as_deref() {
+        Some(file) => read_verified_bin(dir, file, header.optimizer_m_sha256.as_deref())?,
+        None => Weights::new(),
+    };
+    let optimizer_v = match header.optimizer_v_file.as_deref() {
+        Some(file) => read_verified_bin(dir, file, header.optimizer_v_sha256.as_deref())?,
+        None => Weights::new(),
+    };
+
+    Ok(VisionCheckpointState {
+        config: header.config,
+        weights,
+        optimizer_m,
+        optimizer_v,
+        step: header.step,
+        dataset_cursor: header.dataset_cursor,
+        loss: header.loss,
+    })
 }
 
 pub fn save_vision_checkpoint(
@@ -692,32 +972,23 @@ pub fn save_vision_checkpoint(
     step: usize,
     loss: f32,
 ) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("Failed to create vision ckpt dir {}: {e}", dir.display()))?;
-    let meta_path = dir.join("vision_meta.json");
-    let bin_path = dir.join("vision_weights.bin");
-    let header = VisionCheckpointHeader {
-        config: config.clone(),
-        step,
-        loss,
-    };
-    let meta_json = serde_json::to_string_pretty(&header).map_err(|e| e.to_string())?;
-    std::fs::write(&meta_path, meta_json).map_err(|e| e.to_string())?;
-    std::fs::write(&bin_path, pack_weights_bin(weights)).map_err(|e| e.to_string())?;
-    Ok(dir.to_path_buf())
+    save_vision_checkpoint_state(
+        dir,
+        &VisionCheckpointState {
+            config: config.clone(),
+            weights: weights.clone(),
+            optimizer_m: Weights::new(),
+            optimizer_v: Weights::new(),
+            step,
+            dataset_cursor: 0,
+            loss,
+        },
+    )
 }
 
 pub fn load_vision_checkpoint(dir: &Path) -> Result<(VisionConfig, Weights, usize, f32), String> {
-    let meta_path = dir.join("vision_meta.json");
-    let bin_path = dir.join("vision_weights.bin");
-    let meta_str = std::fs::read_to_string(&meta_path)
-        .map_err(|e| format!("Failed to read {}: {e}", meta_path.display()))?;
-    let header: VisionCheckpointHeader =
-        serde_json::from_str(&meta_str).map_err(|e| e.to_string())?;
-    let bin = std::fs::read(&bin_path)
-        .map_err(|e| format!("Failed to read {}: {e}", bin_path.display()))?;
-    let weights = unpack_weights_bin(&bin);
-    Ok((header.config, weights, header.step, header.loss))
+    let state = load_vision_checkpoint_state(dir)?;
+    Ok((state.config, state.weights, state.step, state.loss))
 }
 
 /// Selects the Burn execution device for vision-language training or inference.
@@ -800,6 +1071,7 @@ mod tests {
             &VlmTrainStepInput {
                 patches: &patches,
                 caption_tokens: &tokens,
+                prompt_mask_len: 0,
                 trainer_cfg: &trainer_cfg,
                 vision_lr: None,
                 llm_lr: None,
@@ -813,6 +1085,7 @@ mod tests {
             &VlmTrainStepInput {
                 patches: &patches,
                 caption_tokens: &tokens,
+                prompt_mask_len: 0,
                 trainer_cfg: &trainer_cfg,
                 vision_lr: None,
                 llm_lr: None,
@@ -833,5 +1106,239 @@ mod tests {
         assert_eq!(step, 2);
         assert_eq!(loaded_w.len(), v_weights.len());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vlm_prefix_loss_masking_ignores_visual_and_prompt_positions_and_rejects_all_masked() {
+        let llm_cfg = TransformerConfig {
+            vocab_size: 16,
+            d_model: 16,
+            num_layers: 1,
+            num_heads: 2,
+            num_kv_heads: 2,
+            d_ff: 32,
+            max_seq_len: 32,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+        };
+        let v_cfg = VisionConfig {
+            image_size: 16,
+            patch_size: 8,
+            in_channels: 3,
+            vision_dim: 16,
+            vision_layers: 1,
+            vision_heads: 2,
+            llm_d_model: 16,
+            rms_norm_eps: 1e-5,
+        };
+        let dev = Device::flex();
+        let llm = TransformerLm::new_seeded(llm_cfg.clone(), 3);
+        let l_weights = llm.export_weights();
+        let l_graph = DifferentiableModel::new(&llm_cfg, &l_weights, dev.clone()).unwrap();
+
+        let targets = build_vlm_masked_targets(4, &[5, 6, 7], 1);
+        assert_eq!(
+            targets,
+            vec![
+                IGNORE_INDEX,
+                IGNORE_INDEX,
+                IGNORE_INDEX,
+                IGNORE_INDEX,
+                IGNORE_INDEX,
+                6,
+                7
+            ]
+        );
+
+        let base_logits_vec = vec![0.25f32; 7 * 16];
+        let mut perturbed_logits_vec = base_logits_vec.clone();
+        // Wildly perturb masked visual prefix + masked prompt logits (positions 0..5).
+        for row in 0..5 {
+            perturbed_logits_vec[row * 16 + 3] = 50.0;
+            perturbed_logits_vec[row * 16 + 9] = -40.0;
+        }
+        let base_logits = l_graph.tensor(&base_logits_vec, 7, 16);
+        let perturbed_logits = l_graph.tensor(&perturbed_logits_vec, 7, 16);
+
+        let loss_a = values(l_graph.loss_masked(base_logits, &targets).unwrap()).unwrap()[0];
+        let loss_b = values(l_graph.loss_masked(perturbed_logits, &targets).unwrap()).unwrap()[0];
+        assert!(
+            (loss_a - loss_b).abs() < 1e-6,
+            "Masked positions altered loss: {loss_a} vs {loss_b}"
+        );
+
+        // All-masked must return Err, never NaN.
+        let all_masked = vec![IGNORE_INDEX; 7];
+        let empty_logits = l_graph.tensor(&base_logits_vec, 7, 16);
+        assert!(l_graph.loss_masked(empty_logits, &all_masked).is_err());
+
+        // End-to-end vision_eval_loss_masked with prompt_mask_len covering entire text sequence fails cleanly.
+        let v_weights = init_vision_weights(&v_cfg, 9).unwrap();
+        let v_model = VisionEncoderModel::new(&v_cfg, &v_weights, dev, false).unwrap();
+        let patches = vec![0.1f32; v_cfg.num_patches() * v_cfg.patch_dim()];
+        assert!(vision_eval_loss_masked(&v_model, &l_graph, &patches, &[1, 2, 3], 2).is_err());
+    }
+
+    #[test]
+    fn vlm_atomic_checkpoint_roundtrips_moments_cursor_and_rejects_corruption() {
+        let v_cfg = VisionConfig {
+            image_size: 16,
+            patch_size: 8,
+            in_channels: 3,
+            vision_dim: 16,
+            vision_layers: 1,
+            vision_heads: 2,
+            llm_d_model: 16,
+            rms_norm_eps: 1e-5,
+        };
+        let weights = init_vision_weights(&v_cfg, 12).unwrap();
+        let mut opt_m = Weights::new();
+        let mut opt_v = Weights::new();
+        for (k, w) in &weights {
+            opt_m.insert(k.clone(), vec![0.01; w.len()]);
+            opt_v.insert(k.clone(), vec![0.002; w.len()]);
+        }
+
+        let dir = std::env::temp_dir().join(format!("zigma_vlm_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let state = VisionCheckpointState {
+            config: v_cfg.clone(),
+            weights: weights.clone(),
+            optimizer_m: opt_m,
+            optimizer_v: opt_v,
+            step: 5,
+            dataset_cursor: 17,
+            loss: 1.25,
+        };
+        save_vision_checkpoint_state(&dir, &state).unwrap();
+        assert!(dir.join("vision_meta.json").is_file());
+        assert!(dir.join("vision_weights.zbin").is_file());
+        assert!(dir.join("vision_opt_m.zbin").is_file());
+        assert!(dir.join("vision_opt_v.zbin").is_file());
+
+        let restored = load_vision_checkpoint_state(&dir).unwrap();
+        assert_eq!(restored.config, v_cfg);
+        assert_eq!(restored.step, 5);
+        assert_eq!(restored.dataset_cursor, 17);
+        assert_eq!(restored.weights.len(), weights.len());
+        assert_eq!(restored.optimizer_m.len(), weights.len());
+        assert_eq!(restored.optimizer_v.len(), weights.len());
+
+        // Flip 1 byte in vision_opt_m.zbin -> SHA-256 verification must reject it.
+        let opt_m_path = dir.join("vision_opt_m.zbin");
+        let mut bytes = std::fs::read(&opt_m_path).unwrap();
+        bytes[10] ^= 0xFF;
+        std::fs::write(&opt_m_path, bytes).unwrap();
+        let err = load_vision_checkpoint_state(&dir).err().unwrap();
+        assert!(err.contains("SHA-256 mismatch"), "unexpected err: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vlm_accumulated_step_updates_weights_and_aborts_on_nan() {
+        let llm_cfg = TransformerConfig {
+            vocab_size: 256,
+            d_model: 16,
+            num_layers: 1,
+            num_heads: 2,
+            num_kv_heads: 2,
+            d_ff: 32,
+            max_seq_len: 32,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+        };
+        let v_cfg = VisionConfig {
+            image_size: 16,
+            patch_size: 8,
+            in_channels: 3,
+            vision_dim: 16,
+            vision_layers: 1,
+            vision_heads: 2,
+            llm_d_model: 16,
+            rms_norm_eps: 1e-5,
+        };
+        let mut v_weights = init_vision_weights(&v_cfg, 5).unwrap();
+        let llm = TransformerLm::new_seeded(llm_cfg.clone(), 5);
+        let mut l_weights = llm.export_weights();
+        let dev = Device::flex();
+        let mut v_model = VisionEncoderModel::new(&v_cfg, &v_weights, dev.clone(), true).unwrap();
+        let mut l_graph = DifferentiableModel::new(&llm_cfg, &l_weights, dev).unwrap();
+        let (mut vm, mut vv, mut lm, mut lv) = (
+            Weights::new(),
+            Weights::new(),
+            Weights::new(),
+            Weights::new(),
+        );
+
+        let tok = ByteTokenizer;
+        let t0 = tok.encode("red tile");
+        let t1 = tok.encode("blue orb");
+        let p0 = vec![0.3f32; v_cfg.num_patches() * v_cfg.patch_dim()];
+        let p1 = vec![-0.4f32; v_cfg.num_patches() * v_cfg.patch_dim()];
+        let cfg = TrainerConfig {
+            learning_rate: 1e-3,
+            grad_clip_norm: 0.5,
+            ..Default::default()
+        };
+
+        let mut state = VlmTrainState {
+            vision_model: &mut v_model,
+            llm_graph: &mut l_graph,
+            vision_weights: &mut v_weights,
+            vision_m: &mut vm,
+            vision_v: &mut vv,
+            llm_weights: &mut l_weights,
+            llm_m: &mut lm,
+            llm_v: &mut lv,
+        };
+        let (loss, gnorm) = vision_train_step_accumulated(
+            &mut state,
+            &[
+                VlmMicroBatch {
+                    patches: &p0,
+                    caption_tokens: &t0,
+                    prompt_mask_len: 0,
+                },
+                VlmMicroBatch {
+                    patches: &p1,
+                    caption_tokens: &t1,
+                    prompt_mask_len: 0,
+                },
+            ],
+            &VlmAccumulatedStepConfig {
+                trainer_cfg: &cfg,
+                vision_lr: None,
+                llm_lr: None,
+                step: 0,
+                freeze_llm: false,
+            },
+        )
+        .unwrap();
+        assert!(loss.is_finite() && gnorm.is_finite() && gnorm > 0.0);
+
+        let before_v = state.vision_weights.clone();
+        let before_l = state.llm_weights.clone();
+        let mut nan_patches = p0.clone();
+        nan_patches[0] = f32::NAN;
+        let res = vision_train_step_accumulated(
+            &mut state,
+            &[VlmMicroBatch {
+                patches: &nan_patches,
+                caption_tokens: &t0,
+                prompt_mask_len: 0,
+            }],
+            &VlmAccumulatedStepConfig {
+                trainer_cfg: &cfg,
+                vision_lr: None,
+                llm_lr: None,
+                step: 1,
+                freeze_llm: false,
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(state.vision_weights, &before_v);
+        assert_eq!(state.llm_weights, &before_l);
     }
 }

@@ -6,13 +6,14 @@ pub mod distributed;
 pub mod generator;
 pub mod image_lora;
 pub mod kv_cache;
+pub mod lora_unet;
 pub mod model;
 pub mod run_registry;
 pub mod tokenizer;
 pub mod trainer;
 pub mod vision;
 
-pub use autodiff::{DifferentiableModel, Weights};
+pub use autodiff::{DifferentiableModel, Weights, IGNORE_INDEX};
 pub use checkpoint::{
     BorrowedCheckpoint, CheckpointIntegrityReport, CheckpointManager, CheckpointMetadata,
     TrainingCheckpoint,
@@ -33,10 +34,13 @@ pub use distributed::{
 };
 pub use generator::{GenerationConfig, TextGenerator};
 pub use image_lora::{
-    collect_image_samples, load_preprocessed_image_tensor, train_sd15_image_lora,
+    collect_image_samples, compute_aspect_bucket, load_preprocessed_image_tensor, min_snr_weight,
+    scheduled_lr, train_sd15_image_lora, train_sd15_image_lora as train_image_lora,
     unet_key_to_kohya_base, ImageLoraConfig, ImageLoraEvent, ImageLoraSummary, ImageTrainingSample,
+    LoraAdamW,
 };
 pub use kv_cache::{LayerKvCache, ModelKvCache};
+pub use lora_unet::{LoraHandle, LoraLinear, LoraUNet2DConditionModel};
 pub use model::{
     CausalAttention, PagedTransformerExecutor, RmsNorm, SwiGluMlp, TransformerConfig, TransformerLm,
 };
@@ -54,8 +58,86 @@ pub use trainer::{
     Trainer, TrainerConfig, TrainingTelemetry,
 };
 pub use vision::{
-    generate_vision_caption, init_vision_weights, load_and_patchify_image, load_vision_checkpoint,
-    patchify_rgb_bytes, save_vision_checkpoint, select_vision_device, vision_eval_loss,
-    vision_train_step, VisionCaptionDataset, VisionCaptionRequest, VisionConfig,
-    VisionEncoderModel, VisionSample, VlmTrainState, VlmTrainStepInput,
+    build_vlm_masked_targets, generate_vision_caption, init_vision_weights,
+    load_and_patchify_image, load_vision_checkpoint, load_vision_checkpoint_state,
+    patchify_rgb_bytes, save_vision_checkpoint, save_vision_checkpoint_state, select_vision_device,
+    vision_eval_loss, vision_eval_loss_masked, vision_train_step, vision_train_step_accumulated,
+    VisionCaptionDataset, VisionCaptionRequest, VisionCheckpointState, VisionConfig,
+    VisionEncoderModel, VisionSample, VlmAccumulatedStepConfig, VlmMicroBatch, VlmTrainState,
+    VlmTrainStepInput,
 };
+
+/// Stages a temporary file inside `target`'s parent directory, flushes + `sync_all`s it,
+/// replaces `target`, and cleans up on error (exFAT-safe on macOS).
+pub(crate) fn commit_temp_file_atomic(
+    tmp_path: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tmp_path)
+            .map_err(|e| format!("Failed to open staged file {}: {e}", tmp_path.display()))?;
+        if let Err(e) = file.sync_all() {
+            let _ = std::fs::remove_file(tmp_path);
+            return Err(format!(
+                "Failed to sync staged file {}: {e}",
+                tmp_path.display()
+            ));
+        }
+    }
+    if let Err(e) = std::fs::rename(tmp_path, target) {
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(format!(
+            "Failed to atomically rename {} -> {}: {e}",
+            tmp_path.display(),
+            target.display()
+        ));
+    }
+    // Directory fsync can return EINVAL on macOS exFAT volumes; treat as best-effort.
+    if let Ok(dir_handle) = std::fs::File::open(parent) {
+        let _ = dir_handle.sync_all();
+    }
+    Ok(())
+}
+
+/// Writes `bytes` to `target` using a same-directory temp file, `sync_all`, and atomic rename.
+pub(crate) fn write_file_atomic(target: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", uuid::Uuid::new_v4()));
+    {
+        let mut file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("Failed to create temp file {}: {e}", tmp_path.display()))?;
+        if let Err(e) = file.write_all(bytes) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to write temp file {}: {e}",
+                tmp_path.display()
+            ));
+        }
+        if let Err(e) = file.flush().and_then(|()| file.sync_all()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to sync temp file {}: {e}",
+                tmp_path.display()
+            ));
+        }
+    }
+    commit_temp_file_atomic(&tmp_path, target)
+}

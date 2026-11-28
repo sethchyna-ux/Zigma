@@ -30,10 +30,20 @@ pub(crate) fn build_image_lora_config(args: &Args) -> anyhow::Result<ImageLoraCo
         micro_batches: args.micro_batches.max(1),
         steps: args.steps,
         learning_rate: args.learning_rate,
+        grad_clip_norm: args.grad_clip,
+        warmup_steps: args.warmup_steps,
         rank: args.lora_rank,
         alpha: args.lora_alpha,
         min_snr_gamma,
         caption_dropout: args.caption_dropout,
+        random_flip: args.random_flip,
+        aspect_bucketing: !args.no_aspect_bucketing,
+        base_storage_f16: args.base_storage_f16,
+        resume_lora: args.resume.clone(),
+        preview_interval: args.preview_interval,
+        preview_prompt: args.preview_prompt.clone(),
+        preview_dir: args.preview_dir.clone(),
+        prefer_cuda_sdxl: args.allow_cuda_sdxl,
         seed: args.seed,
         cancel_flag: None,
     })
@@ -45,7 +55,7 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
     }
 
     println!("================================================================================");
-    println!("                   ZIGMA SD 1.5 DIFFUSION LORA TRAINING ENGINE                  ");
+    println!("                   ZIGMA SD 1.5 / SDXL LORA TRAINING ENGINE                     ");
     println!("================================================================================");
 
     let mut cfg = build_image_lora_config(args)?;
