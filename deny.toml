@@ -17,11 +17,28 @@ unmaintained = "none"
 ignore = [
     # tonic 0.11 / hyper 0.14 pins h2 ~0.3; low-severity unbounded empty data frames
     "RUSTSEC-2026-0258",
+    # tonic 0.11 / tokio-rustls 0.25 pins rustls 0.22.4 & rustls-webpki 0.102.8
+    "RUSTSEC-2026-0049",
+    "RUSTSEC-2026-0098",
+    "RUSTSEC-2026-0099",
+    "RUSTSEC-2026-0104",
+    "RUSTSEC-2026-0346",
+    "RUSTSEC-2026-0349",
+    "RUSTSEC-2026-0382",
+    # accesskit / zbus_xml via egui/eframe pins quick-xml 0.30.0
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+    # rfd / egui-winit pins url 2.5.8
+    "RUSTSEC-2026-0592",
     # candle-core 0.11.0 strictly pins zip 8.6.0; zip archive extraction is not exposed to untrusted user input
     "RUSTSEC-2026-0367",
     "RUSTSEC-2026-0368",
     "RUSTSEC-2026-0369",
     "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0546",
+    "RUSTSEC-2026-0547",
+    "RUSTSEC-2026-0548",
 ]
 
 [licenses]
@@ -32,13 +49,19 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-3-Clause",
     "BSD-2-Clause",
+    "BSL-1.0",
     "ISC",
+    "OFL-1.1",
     "Unicode-DFS-2016",
     "Unicode-3.0",
     "OpenSSL",
     "Zlib",
     "CC0-1.0",
     "MPL-2.0",
+]
+exceptions = [
+    # egui/eframe default font bundle uses LicenseRef-UFL-1.0 alongside MIT/Apache-2.0/OFL-1.1
+    { allow = ["LicenseRef-UFL-1.0"], crate = "epaint_default_fonts" },
 ]
 confidence-threshold = 0.8
 

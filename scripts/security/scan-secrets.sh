@@ -63,18 +63,51 @@ FORBIDDEN_FILES=(
 )
 
 VIOLATIONS_FOUND=0
+PORTABILITY_WARNINGS=0
 
 is_ignored_path() {
     local file="$1"
     if [[ "$file" =~ \.git/ ]] || [[ "$file" =~ target/ ]] || [[ "$file" =~ \.agentsroom/ ]] || \
        [[ "$file" =~ \.png$ ]] || [[ "$file" =~ \.jpg$ ]] || [[ "$file" =~ \.jpeg$ ]] || \
        [[ "$file" =~ \.m4a$ ]] || [[ "$file" =~ \.mp4$ ]] || [[ "$file" =~ \.icns$ ]] || \
-       [[ "$file" =~ Zigma\.app/ ]] || [[ "$file" =~ Cargo\.lock$ ]] || \
+       [[ "$file" =~ \.safetensors$ ]] || [[ "$file" =~ (^|/)\._ ]] || \
+       [[ "$file" =~ Zigma\.app/ ]] || [[ "$file" =~ Zircon\.app/ ]] || [[ "$file" =~ Cargo\.lock$ ]] || \
        [[ "$file" =~ tests/fixtures/ ]] || [[ "$file" =~ evals/ ]] || \
        [[ "$file" =~ tests/security/test_secret_gate\.sh$ ]]; then
         return 0
     fi
     return 1
+}
+
+is_portability_allowlisted() {
+    local file="$1"
+    if [[ "$file" =~ ^docs/ ]] || [[ "$file" =~ ^tests/ ]] || \
+       [[ "$file" =~ \.gitleaks\.toml$ ]] || [[ "$file" =~ scripts/security/scan-secrets\.sh$ ]]; then
+        return 0
+    fi
+    return 1
+}
+
+check_portability_paths() {
+    local file="$1"
+    local staged_mode="${2:-0}"
+    if is_portability_allowlisted "$file"; then
+        return
+    fi
+    local home_path_pattern='(/Users/|/home/)[A-Za-z0-9._-]+/'
+    local matches
+    if [ "$staged_mode" = "1" ]; then
+        matches=$(git diff --cached -U0 "$file" | grep '^[+]' | grep -v '^[+][+][+]' | grep -n -E -e "$home_path_pattern" || true)
+    else
+        matches=$(grep -n -E -e "$home_path_pattern" "$file" 2>/dev/null || true)
+    fi
+    if [ -n "$matches" ]; then
+        echo -e "${YELLOW}${BOLD}[PORTABILITY WARNING]${NC} Hardcoded home path in ${file}:"
+        while IFS= read -r match_line; do
+            echo -e "  ${YELLOW}${match_line:0:120}${NC}"
+        done <<< "$matches"
+        PORTABILITY_WARNINGS=$((PORTABILITY_WARNINGS + 1))
+    fi
 }
 
 check_forbidden_files() {
@@ -121,6 +154,7 @@ scan_file_content() {
 
     run_pattern_grep "$file" 0 "${PATTERNS[@]}"
     run_pattern_grep "$file" 1 "${CI_PATTERNS[@]}"
+    check_portability_paths "$file" 0
 }
 
 run_diff_grep() {
@@ -161,6 +195,7 @@ scan_staged() {
             check_forbidden_files "$file"
             run_diff_grep "$file" 0 "${PATTERNS[@]}"
             run_diff_grep "$file" 1 "${CI_PATTERNS[@]}"
+            check_portability_paths "$file" 1
         fi
     done <<< "$staged_files"
 }
@@ -208,6 +243,9 @@ if [ "$VIOLATIONS_FOUND" -gt 0 ]; then
     echo -e "  3. Remove the secret from staged index: git reset HEAD <file> and scrub the key."
     exit 1
 else
+    if [ "$PORTABILITY_WARNINGS" -gt 0 ]; then
+        echo -e "${YELLOW}${BOLD}[WARN] Detected ${PORTABILITY_WARNINGS} portability warning(s) for hardcoded user home paths.${NC}"
+    fi
     echo -e "${GREEN}${BOLD}[PASS] Day-Zero Security Gate Verified: 0 secrets detected.${NC}"
     exit 0
 fi

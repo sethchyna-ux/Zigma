@@ -128,7 +128,7 @@ impl SecretGuardrail {
                     .expect("Valid regex"),
                 require_alnum_boundary: false,
             },
-            // Database Connection URIs containing embedded passwords (e.g. postgres://user:password@host)
+            // Database Connection URIs containing embedded credentials (scheme + user + secret @ host)
             SecretPattern {
                 kind: SecretKind::DatabaseUrlWithCredentials,
                 regex: Regex::new(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^:\s]+:[^@\s]+@[a-zA-Z0-9.-]+")

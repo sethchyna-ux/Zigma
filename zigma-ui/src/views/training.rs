@@ -995,17 +995,14 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
         let user_batch = state.training.batch_size.clone();
         let user_seq = state.training.seq_len.clone();
         let raw = state.training.resume.clone();
-        if let Ok(resolved) =
-            zigma_core::training::CheckpointManager::resolve_checkpoint_file(std::path::Path::new(
-                raw.trim(),
-            ))
-        {
+        if let Ok(resolved) = zigma_core::training::CheckpointManager::resolve_checkpoint_file(
+            std::path::Path::new(raw.trim()),
+        ) {
             if let Ok(meta) = zigma_core::training::CheckpointManager::load_metadata(&resolved) {
                 if let Some(ref trainer) = meta.trainer {
                     allow_resume_overrides = (learning_rate - trainer.learning_rate).abs() > 1e-12
                         || parse(&user_batch).max(1) != trainer.batch_size.max(1)
-                        || parse(&user_micro).max(1)
-                            != trainer.gradient_accumulation_steps.max(1)
+                        || parse(&user_micro).max(1) != trainer.gradient_accumulation_steps.max(1)
                         || (trainer.seq_len > 0 && parse(&user_seq) != trainer.seq_len);
                 }
             }

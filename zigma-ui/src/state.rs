@@ -1973,7 +1973,12 @@ mod tests {
         };
         let devices = vec![
             GpuDevice::new(0, "M4", 16 * 1024 * 1024 * 1024, 12 * 1024 * 1024 * 1024),
-            GpuDevice::new(1, "GTX 1070", 8 * 1024 * 1024 * 1024, 7 * 1024 * 1024 * 1024),
+            GpuDevice::new(
+                1,
+                "GTX 1070",
+                8 * 1024 * 1024 * 1024,
+                7 * 1024 * 1024 * 1024,
+            ),
         ];
         let topology = InterconnectTopology::homogeneous_mesh(
             &[0, 1],

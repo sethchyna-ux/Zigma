@@ -57,7 +57,9 @@ checkpoint formats work for CPU, WGPU/Metal, and WGPU/Vulkan execution.
 
 | Crate or directory | Responsibility |
 | --- | --- |
-| `zigma-core` | Models, training, datasets, inference, distributed RPC, compute planning, security, governance, and evaluation |
+| `zigma-core` | Models, training, datasets, inference, distributed RPC, compute planning, and re-exports of `zigma-governance` and `zigma-db` |
+| `zigma-governance` | Security guardrails, tenant isolation, envelope encryption, PII privacy, MCP runtime, circuit breakers, and behavioral evaluation |
+| `zigma-db` | Local SQLite persistence for training runs, telemetry metrics, checkpoints, and security audit rows |
 | `zigma-cli` | Command-line entry point for planning, training, generation, probes, and checkpoint workflows |
 | `zigma-node` | gRPC worker process for distributed pipeline stages |
 | `zigma-cubecl-macros` | Compile-time helpers for the CubeCL/WGSL experimentation layer |
@@ -65,7 +67,8 @@ checkpoint formats work for CPU, WGPU/Metal, and WGPU/Vulkan execution.
 | `proto/` | Protobuf definitions used by distributed training services |
 | `docs/architecture/` | Design records for training, custom kernels, placement, security, and runtime behavior |
 | `docs/testing/` | Deterministic evaluation and test guidance |
-| `scripts/` | Security hooks, secret scanning, and distributed resume checks |
+| `scripts/` | macOS app bundling, security hooks, secret scanning, and distributed resume checks |
+| `.github/workflows/ci.yml` | GitHub Actions CI for formatting, strict Clippy, CPU workspace tests, secret scanning, and `cargo-deny` |
 
 ## Requirements
 
@@ -83,12 +86,11 @@ Build the workspace:
 cargo build --workspace
 ```
 
-On macOS, double-click `Zigma.app` in Finder for a normal app launch. The
-bundle is checked into the repository and launches the matching checkout. If
-Finder treats the bundle as a document, use the terminal launcher once:
+On macOS, build and populate `Zigma.app` from your local Cargo release build and
+then launch it:
 
 ```sh
-chmod +x Zigma.app/Contents/MacOS/Zigma Zigma.app/Contents/MacOS/zigma-ui scripts/launch-zircon.sh
+scripts/bundle-macos-app.sh
 open Zigma.app
 ```
 
@@ -197,18 +199,20 @@ cargo run -p zigma-cli -- \
 
 ## Distributed coordinator and worker
 
-Start a worker on the GPU host. Bind to all interfaces when the coordinator is
-on another machine:
+Start a worker on the GPU host. `zigma-node` defaults to worker mode (`--worker`
+is retained as a no-op compatibility flag). Non-loopback binds such as
+`0.0.0.0:50052` require bearer auth via `--auth-token` or `ZIGMA_RPC_TOKEN`, and
+TLS (`--tls-cert` / `--tls-key`) is recommended:
 
 ```sh
-cargo run -p zigma-node -- \
+ZIGMA_RPC_TOKEN="<bearer-token>" cargo run -p zigma-node -- \
   --worker --listen 0.0.0.0:50052 --node-id arch-worker-nvidia
 ```
 
 Then point the coordinator at the worker:
 
 ```sh
-cargo run -p zigma-cli -- \
+ZIGMA_RPC_TOKEN="<bearer-token>" cargo run -p zigma-cli -- \
   --train --training-backend wgpu --model-size 50m \
   --data /path/to/train.txt --seq-len 1024 --batch-size 4 \
   --steps 50000 --checkpoint-interval 2000 --keep-checkpoints 3 \
@@ -297,11 +301,11 @@ RMSNorm/RoPE kernels against deterministic CPU references.
 Zigma can dry-run memory placement before execution:
 
 ```sh
-cargo run -p zigma-cli -- --dry-run-plan --plan-input docs/examples/planning-input.json
+cargo run -p zigma-cli -- --dry-run-plan --plan-input docs/plans/planning-input.json
 
 # Save a reusable execution artifact
 cargo run -p zigma-cli -- --dry-run-plan \
-  --plan-input docs/examples/planning-input.json \
+  --plan-input docs/plans/planning-input.json \
   --plan-output ./plans/dual-gpu.json
 
 # Load and validate it before a distributed run
@@ -340,14 +344,30 @@ vulkaninfo --summary
 WGPU_BACKEND=vulkan cargo run -p zigma-cli -- --cubecl-probe
 ```
 
-Before committing, install the repository hooks and scan for secrets:
+Before committing, install the repository hooks and run the CI quality and
+security gates (mirrored in `.github/workflows/ci.yml`):
 
 ```sh
 scripts/security/install-hooks.sh
-scripts/security/scan-secrets.sh
+bash scripts/security/scan-secrets.sh --all
+bash tests/security/test_secret_gate.sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo deny check
 ```
+
+## Environment variables
+
+Common overrides for portable workspace, runtime, and worker configuration:
+
+- `ZIGMA_WORKSPACE_DIR`: Explicit workspace root for UI launchers, tokenizers, and helper scripts.
+- `ZIGMA_CLI_BIN`: Path to `zigma-cli` used by `zigma-ui` and `scripts/launch-zircon.sh`.
+- `ZIGMA_RPC_TOKEN`: Shared bearer token for coordinator/worker gRPC authentication.
+- `ZIGMA_TLS_CERT` / `ZIGMA_TLS_KEY`: PEM certificate and private key paths for `zigma-node` gRPC TLS.
+- `ZIGMA_CLIP_TOKENIZER_DIR`: Directory containing CLIP `vocab.json` and `merges.txt`.
+- `ZIGMA_DEFAULT_SD_MODEL`: Default `.safetensors` Stable Diffusion model path for `zigma-ui`.
+- `ZIGMA_CUDA_WORKER_SCRIPT` / `ZIGMA_PYTHON_BIN`: Overrides for `scripts/cuda_unet_worker.py` and the Python executable on CUDA workers.
 
 ## Important limitations
 
@@ -367,6 +387,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 - [Custom WGSL compiler and rollout](docs/architecture/custom-wgsl-compiler.md)
 - [Multi-GPU split mechanics](docs/architecture/multi-gpu-split-mode-mechanics.md)
 - [Automatic parameter placement](docs/architecture/auto-fit-parameter-placement-strategy.md)
-- [Security policy](docs/security/DAY_ZERO_SECURITY_POLICY.md)
+- [Tenant context isolation and memory zeroization](docs/architecture/tenant-context-isolation-and-memory-zeroization.md)
+- [Cryptographic envelope encryption and audit signing](docs/architecture/cryptographic-envelope-encryption-and-audit-signing.md)
+- [Real-time PII redaction and differential privacy](docs/architecture/real-time-pii-redaction-and-differential-privacy.md)
 - [Testing and deterministic evaluation](docs/testing/GOLDEN_TRAJECTORIES_AND_EVALUATION.md)
 - [Contributor and development instructions](CONTRIBUTING.md)

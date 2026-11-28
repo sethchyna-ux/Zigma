@@ -15,6 +15,7 @@
 Scaling multi-billion parameter diffusion pipelines (e.g., SDXL, Flux) and high-throughput LLM reasoning loops across heterogeneous consumer and workstation GPU topologies requires deterministic memory management and execution topology design. Interpreted multi-GPU orchestrations suffer from opaque CUDA Unified Memory paging stalls, non-deterministic driver-level out-of-memory (OOM) aborts, and interconnect saturation.
 
 This specification details the architecture, mathematical buffer accounting, and runtime dispatch mechanics for **Zigma's** native Multi-GPU execution platform:
+
 1. **Layer Split (`--split-mode layer`):** Pipeline-parallel sequential block partitioning across available VRAM headroom over standard PCIe interconnects.
 2. **Row Split (`--split-mode row`):** Tensor-parallel matrix multiplication row/column slicing across ultra-high-speed interconnects (NVLink / PCIe P2P).
 3. **Conservative GGML Row-Split Buffer Accounting:** Eliminates dynamic allocation OOMs by accounting 100% of the single-layer scratch and activation workspace buffer on *every* participating device.
@@ -38,10 +39,12 @@ This specification details the architecture, mathematical buffer accounting, and
 ## 3. Mathematical Buffer Accounting Model
 
 ### 3.1 Mandatory Safety Reserve
+
 All GPU memory calculations enforce a non-negotiable **512 MiB safety reserve** dedicated to backend scratch allocations, driver context allocations, and polymorphic kernel launches:
 $$VRAM_{\text{usable}}(dev_i) = VRAM_{\text{free}}(dev_i) - 512\text{ MiB}$$
 
 ### 3.2 Layer Split (`--split-mode layer`)
+
 Layer split assigns discrete transformer blocks $[L_{\text{start}}, L_{\text{end}}]$ across $N$ devices based on normalized usable headroom:
 $$H_i = \max(0, VRAM_{\text{usable}}(dev_i) - \mathbb{I}(i = 0) \times W_{\text{non\_layer}})$$
 $$\text{Layers}(dev_i) = \text{round}\left( \frac{H_i}{\sum_j H_j} \times N_{\text{layers}} \right)$$
@@ -49,10 +52,12 @@ $$\text{Layers}(dev_i) = \text{round}\left( \frac{H_i}{\sum_j H_j} \times N_{\te
 Total memory required per device:
 $$VRAM_{\text{req}}(dev_i) = W_{\text{assigned}}(dev_i) + B_{\text{scratch}}(1) + B_{\text{residual}} + 512\text{ MiB}$$
 Where:
+
 - $B_{\text{residual}} = \text{BatchSize} \times \text{SeqLen} \times d_{\text{model}} \times \text{sizeof}(\text{dtype})$
 - $B_{\text{scratch}}(1)$ is the peak scratch memory required for a single transformer block.
 
 ### 3.3 Conservative GGML Row-Split Buffer Accounting (`--split-mode row`)
+
 In tensor-parallel row-split configurations, weight matrices are sharded across devices:
 $$W_i = \frac{W_{\text{layer}}}{N_{\text{devices}}}$$
 
@@ -62,6 +67,7 @@ However, runtime memory allocators in GGML-derived architectures allocate scratc
 Managed memory budgets count a split buffer's full size on **each** participating device:
 $$VRAM_{\text{req}}(dev_i) = W_{\text{sharded}}(dev_i) + B_{\text{scratch, full}} + B_{\text{reduction}} + 512\text{ MiB}$$
 Where:
+
 - $B_{\text{scratch, full}}$ is the 100% full unpartitioned single-layer scratch buffer.
 - $B_{\text{reduction}} = \text{BatchSize} \times \text{SeqLen} \times d_{\text{model}} \times \text{sizeof}(\text{dtype})$ for cross-device All-Reduce staging.
 
@@ -73,6 +79,7 @@ Low-Rank Adaptation (LoRA) injects rank-decomposition matrices into targeted att
 $$W' = W + \Delta W = W + \frac{\alpha}{r} (B \cdot A)$$
 
 ### 4.1 Constraint on Row-Split Tensors
+
 When weights are row-split across multiple discrete GPU address spaces, tensor $W$ does not exist as a contiguous in-memory buffer. Attempting immediate static memory patching (`W = W + BA * scale`) across sharded physical buffers leads to memory corruption, out-of-bounds pointer writes, or synchronization races.
 
 ### 4.2 Resolution & Fallback Matrix
@@ -121,14 +128,16 @@ Cross-device reductions in row-split mode require sub-microsecond latency and ma
 ## 6. Implementation & Verification in Zigma
 
 The multi-GPU split-mode mechanics are implemented across the following core modules:
-- [`zigma_core::compute::split_mode`](file:///Users/yocan/Zigma/zigma-core/src/compute/split_mode.rs): Type-safe CLI/config enums for `SplitMode` and `LoraApplyMode`.
-- [`zigma_core::compute::buffer_accounting`](file:///Users/yocan/Zigma/zigma-core/src/compute/buffer_accounting.rs): VRAM headroom modeling, conservative GGML row-split buffer sizing, and 512 MiB safety reserve enforcement.
-- [`zigma_core::compute::interconnect`](file:///Users/yocan/Zigma/zigma-core/src/compute/interconnect.rs): Interconnect topology discovery, link bandwidth profiling, and validation warnings.
-- [`zigma_core::compute::lora`](file:///Users/yocan/Zigma/zigma-core/src/compute/lora.rs): LoRA resolution planner, static patching vs runtime fallback router, and diagnostic warnings.
-- [`zigma_core::compute::planner`](file:///Users/yocan/Zigma/zigma-core/src/compute/planner.rs): Unified multi-GPU execution planning and graph sequencing.
-- [`zigma-cli`](file:///Users/yocan/Zigma/zigma-cli/src/main.rs): Command-line options `--split-mode`, `--lora-apply-mode`, `--tensor-split`, `--main-gpu`, and `--dry-run-plan`.
+
+- [`zigma_core::compute::split_mode`](../../zigma-core/src/compute/split_mode.rs): Type-safe CLI/config enums for `SplitMode` and `LoraApplyMode`.
+- [`zigma_core::compute::buffer_accounting`](../../zigma-core/src/compute/buffer_accounting.rs): VRAM headroom modeling, conservative GGML row-split buffer sizing, and 512 MiB safety reserve enforcement.
+- [`zigma_core::compute::interconnect`](../../zigma-core/src/compute/interconnect.rs): Interconnect topology discovery, link bandwidth profiling, and validation warnings.
+- [`zigma_core::compute::lora`](../../zigma-core/src/compute/lora.rs): LoRA resolution planner, static patching vs runtime fallback router, and diagnostic warnings.
+- [`zigma_core::compute::planner`](../../zigma-core/src/compute/planner.rs): Unified multi-GPU execution planning and graph sequencing.
+- [`zigma-cli`](../../zigma-cli/src/main.rs): Command-line options `--split-mode`, `--lora-apply-mode`, `--tensor-split`, `--main-gpu`, and `--dry-run-plan`.
 
 ### Verification Suite Results
+
 ```text
 running 13 tests
 test compute::tests::test_layer_split_proportional_distribution ... ok

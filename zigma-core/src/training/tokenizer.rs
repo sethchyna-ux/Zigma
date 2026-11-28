@@ -663,8 +663,61 @@ mod tests {
         let tok_gpt2 = load_auto_tokenizer(None, None, 50257);
         assert_eq!(tok_gpt2.vocab_size(), 50257);
 
-        // If a local heldout tokenizer exists (via ZIGMA_TEST_TOKENIZER_PATH or ./data), test loading it
+        // Verify custom HuggingFace BPE tokenizer loading via a deterministic temp fixture
+        let unique_id = format!(
+            "zigma-test-tok-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let tmp_tok_path = std::env::temp_dir().join(unique_id);
+        let minimal_hf_bpe = r#"{
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [],
+  "normalizer": null,
+  "pre_tokenizer": null,
+  "post_processor": null,
+  "decoder": null,
+  "model": {
+    "type": "BPE",
+    "dropout": null,
+    "unk_token": "<unk>",
+    "continuing_subword_prefix": null,
+    "end_of_word_suffix": null,
+    "fuse_unk": false,
+    "vocab": {
+      "<unk>": 0,
+      "z": 1,
+      "i": 2,
+      "g": 3,
+      "m": 4,
+      "a": 5,
+      "zi": 6,
+      "zig": 7,
+      "zigm": 8,
+      "zigma": 9
+    },
+    "merges": [
+      "z i",
+      "zi g",
+      "zig m",
+      "zigm a"
+    ]
+  }
+}"#;
+        std::fs::write(&tmp_tok_path, minimal_hf_bpe).expect("write temp BPE tokenizer.json");
+        let tok_custom_fixture = load_auto_tokenizer(Some(&tmp_tok_path), None, 8192);
+        let _ = std::fs::remove_file(&tmp_tok_path);
+
+        assert_eq!(tok_custom_fixture.vocab_size(), 10);
+        let fixture_encoded = tok_custom_fixture.encode("zigma");
+        assert_eq!(fixture_encoded, vec![9]);
+        assert_eq!(tok_custom_fixture.decode(&fixture_encoded), "zigma");
+
+        // If a local heldout tokenizer exists (via ZIGMA_TEST_TOKENIZER_PATH, ZIGMA_TEST_BPE_TOKENIZER, or ./data), test loading it
         let custom_path = std::env::var_os("ZIGMA_TEST_TOKENIZER_PATH")
+            .or_else(|| std::env::var_os("ZIGMA_TEST_BPE_TOKENIZER"))
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from("data/bpe8k-heldout/tokenizer.json"));
         if custom_path.is_file() {

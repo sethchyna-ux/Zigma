@@ -119,7 +119,7 @@ impl SecretGuardrail {
                 regex: Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
                     .expect("Valid regex"),
             },
-            // Database Connection URIs containing embedded passwords (e.g. postgres://user:password@host)
+            // Database Connection URIs containing embedded credentials (scheme + user + secret @ host)
             SecretPattern {
                 kind: SecretKind::DatabaseUrlWithCredentials,
                 regex: Regex::new(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^:\s]+:[^@\s]+@[a-zA-Z0-9.-]+")

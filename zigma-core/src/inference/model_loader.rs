@@ -198,10 +198,22 @@ fn find_qwen_tokenizer(model_path: &Path, explicit: Option<&Path>) -> Result<Pat
     }
     candidates.push(PathBuf::from("models/cora_qwen_tokenizer.json"));
     candidates.push(PathBuf::from("models/tokenizer.json"));
-    candidates.push(PathBuf::from(
-        "/Users/yocan/Zigma/models/cora_qwen_tokenizer.json",
-    ));
-    candidates.push(PathBuf::from("/Users/yocan/Zigma/models/tokenizer.json"));
+    if let Some(ws) = std::env::var_os("ZIGMA_WORKSPACE_DIR") {
+        if !ws.is_empty() {
+            let ws_models = PathBuf::from(ws).join("models");
+            candidates.push(ws_models.join("cora_qwen_tokenizer.json"));
+            candidates.push(ws_models.join("tokenizer.json"));
+        }
+    }
+    for env_var in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(env_var) {
+            if !home.is_empty() {
+                let home_models = PathBuf::from(home).join("Zigma/models");
+                candidates.push(home_models.join("cora_qwen_tokenizer.json"));
+                candidates.push(home_models.join("tokenizer.json"));
+            }
+        }
+    }
     for cand in candidates {
         if cand.is_file() {
             return Ok(cand);
@@ -220,9 +232,18 @@ fn load_qwen2_config(model_path: &Path) -> Qwen2Config {
         candidates.push(parent.join("config.json"));
     }
     candidates.push(PathBuf::from("models/cora_qwen_config.json"));
-    candidates.push(PathBuf::from(
-        "/Users/yocan/Zigma/models/cora_qwen_config.json",
-    ));
+    if let Some(ws) = std::env::var_os("ZIGMA_WORKSPACE_DIR") {
+        if !ws.is_empty() {
+            candidates.push(PathBuf::from(ws).join("models/cora_qwen_config.json"));
+        }
+    }
+    for env_var in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(env_var) {
+            if !home.is_empty() {
+                candidates.push(PathBuf::from(home).join("Zigma/models/cora_qwen_config.json"));
+            }
+        }
+    }
 
     for cand in candidates {
         if let Ok(raw) = std::fs::read_to_string(&cand) {

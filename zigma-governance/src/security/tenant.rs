@@ -298,18 +298,14 @@ impl ZeroizingBuffer {
         self.data.iter().all(|&b| b == 0)
     }
 
-    pub fn into_inner(mut self) -> Vec<u8> {
-        std::mem::take(&mut self.data)
+    pub fn into_inner(mut self) -> zeroize::Zeroizing<Vec<u8>> {
+        zeroize::Zeroizing::new(std::mem::take(&mut self.data))
     }
 }
 
 impl Zeroize for ZeroizingBuffer {
     fn zeroize(&mut self) {
-        for byte in self.data.iter_mut() {
-            unsafe {
-                std::ptr::write_volatile(byte as *mut u8, 0u8);
-            }
-        }
+        self.data.as_mut_slice().zeroize();
     }
 }
 
@@ -353,11 +349,7 @@ impl EphemeralScratchVector {
 
 impl Zeroize for EphemeralScratchVector {
     fn zeroize(&mut self) {
-        for val in self.data.iter_mut() {
-            unsafe {
-                std::ptr::write_volatile(val as *mut f32, 0.0f32);
-            }
-        }
+        self.data.as_mut_slice().zeroize();
     }
 }
 
@@ -1007,7 +999,8 @@ mod tests {
         let assembled = prompt_buf
             .assemble_prompt(&ctx_a)
             .expect("Assembly should succeed");
-        let prompt_text = String::from_utf8(assembled.into_inner()).expect("UTF8 string");
+        let assembled_bytes = assembled.into_inner();
+        let prompt_text = std::str::from_utf8(&assembled_bytes).expect("UTF8 string");
         assert!(prompt_text.contains("Secret proprietary context chunk 1"));
 
         // Clear and zeroize
@@ -1015,7 +1008,8 @@ mod tests {
         let assembled_after = prompt_buf
             .assemble_prompt(&ctx_a)
             .expect("Assembly succeeds but empty");
-        let empty_prompt = String::from_utf8(assembled_after.into_inner()).expect("UTF8 string");
+        let empty_bytes = assembled_after.into_inner();
+        let empty_prompt = std::str::from_utf8(&empty_bytes).expect("UTF8 string");
         assert!(!empty_prompt.contains("Secret proprietary context chunk 1"));
     }
 

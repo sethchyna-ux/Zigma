@@ -2065,7 +2065,8 @@ fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut UiState) {
                             &[("Image", &["png", "jpg", "webp"])],
                         );
                     }
-                    if let Some(p) = crate::file_dialog::take("image_studio.i2v_source_image_path") {
+                    if let Some(p) = crate::file_dialog::take("image_studio.i2v_source_image_path")
+                    {
                         state.image_studio.i2v_source_image_path = p.display().to_string();
                     }
                     if let Some(latest) = state.image_studio.latest_output_path.clone() {

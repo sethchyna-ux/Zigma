@@ -10,8 +10,9 @@ use crate::zgeneration::{
     PreparePipelineCommitRequest, PreparePipelineCommitResponse, ProbeWorkerRequest,
     ProbeWorkerResponse, StepDiffusionUnetRequest, StepDiffusionUnetResponse,
     StreamCheckpointRequest, TensorParallelMatmulRequest, TensorParallelMatmulResponse,
-    TerminateDiffusionWorkerRequest, TerminateDiffusionWorkerResponse, TerminateSessionRequest,
-    TerminateSessionResponse, WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
+    TensorWireDtype, TerminateDiffusionWorkerRequest, TerminateDiffusionWorkerResponse,
+    TerminateSessionRequest, TerminateSessionResponse, WorkerSaveCheckpointRequest,
+    WorkerSaveCheckpointResponse,
 };
 use futures::Stream;
 use serde::{Deserialize, Serialize};
@@ -425,7 +426,9 @@ impl DistributedStageWorker {
                 .as_ref()
                 .ok_or_else(|| DistributedError::Worker("Missing resident stage state".into()))?;
             (
-                resident.export_weights().map_err(DistributedError::Worker)?,
+                resident
+                    .export_weights()
+                    .map_err(DistributedError::Worker)?,
                 resident
                     .export_optimizer_state()
                     .map_err(DistributedError::Worker)?,
@@ -462,14 +465,8 @@ impl DistributedStageWorker {
         seq_len: usize,
         commit_update: bool,
     ) -> Result<(f32, Vec<f32>), DistributedError> {
-        self.step_async_with_commit_inner(
-            activations,
-            target_tokens,
-            seq_len,
-            commit_update,
-            false,
-        )
-        .await
+        self.step_async_with_commit_inner(activations, target_tokens, seq_len, commit_update, false)
+            .await
     }
 
     async fn step_async_with_commit_inner(
@@ -764,20 +761,18 @@ impl DistributedStageWorker {
                 self.pending_gradients_finite = None;
                 self.pending_grad_norm_sq = None;
             }
-            let (gradients_finite, grad_norm_sq) = match (
-                self.pending_gradients_finite,
-                self.pending_grad_norm_sq,
-            ) {
-                (Some(finite), Some(norm_sq)) => (finite, norm_sq),
-                _ => {
-                    let (finite, norm_sq) = resident
-                        .pending_grad_norm_sq_checked()
-                        .map_err(DistributedError::Worker)?;
-                    self.pending_gradients_finite = Some(finite);
-                    self.pending_grad_norm_sq = Some(norm_sq);
-                    (finite, norm_sq)
-                }
-            };
+            let (gradients_finite, grad_norm_sq) =
+                match (self.pending_gradients_finite, self.pending_grad_norm_sq) {
+                    (Some(finite), Some(norm_sq)) => (finite, norm_sq),
+                    _ => {
+                        let (finite, norm_sq) = resident
+                            .pending_grad_norm_sq_checked()
+                            .map_err(DistributedError::Worker)?;
+                        self.pending_gradients_finite = Some(finite);
+                        self.pending_grad_norm_sq = Some(norm_sq);
+                        (finite, norm_sq)
+                    }
+                };
             let mean_loss = self.pending_loss / divisor;
             return Ok(PreparedPipelineGradients {
                 grad_norm_sq,
@@ -799,29 +794,27 @@ impl DistributedStageWorker {
             }
             self.pending_averaged = true;
         }
-        let (gradients_finite, grad_norm_sq) =
-            if let (Some(finite), Some(norm_sq)) =
-                (self.pending_gradients_finite, self.pending_grad_norm_sq)
-            {
-                (finite, norm_sq)
-            } else if self.pending_gradients_finite == Some(true) {
-                let norm_sq = crate::training::autodiff::grad_norm_sq(&self.pending_gradients);
-                let finite = norm_sq.is_finite();
-                let res_sq = if finite { norm_sq } else { f64::NAN };
-                self.pending_gradients_finite = Some(finite);
-                self.pending_grad_norm_sq = Some(res_sq);
-                (finite, res_sq)
-            } else {
-                let checked =
-                    crate::training::autodiff::checked_grad_norm_sq(&self.pending_gradients);
-                let (finite, res_sq) = match checked {
-                    Some(norm_sq) => (true, norm_sq),
-                    None => (false, f64::NAN),
-                };
-                self.pending_gradients_finite = Some(finite);
-                self.pending_grad_norm_sq = Some(res_sq);
-                (finite, res_sq)
+        let (gradients_finite, grad_norm_sq) = if let (Some(finite), Some(norm_sq)) =
+            (self.pending_gradients_finite, self.pending_grad_norm_sq)
+        {
+            (finite, norm_sq)
+        } else if self.pending_gradients_finite == Some(true) {
+            let norm_sq = crate::training::autodiff::grad_norm_sq(&self.pending_gradients);
+            let finite = norm_sq.is_finite();
+            let res_sq = if finite { norm_sq } else { f64::NAN };
+            self.pending_gradients_finite = Some(finite);
+            self.pending_grad_norm_sq = Some(res_sq);
+            (finite, res_sq)
+        } else {
+            let checked = crate::training::autodiff::checked_grad_norm_sq(&self.pending_gradients);
+            let (finite, res_sq) = match checked {
+                Some(norm_sq) => (true, norm_sq),
+                None => (false, f64::NAN),
             };
+            self.pending_gradients_finite = Some(finite);
+            self.pending_grad_norm_sq = Some(res_sq);
+            (finite, res_sq)
+        };
         let mean_loss = self.pending_loss / divisor;
         Ok(PreparedPipelineGradients {
             grad_norm_sq,
@@ -874,23 +867,21 @@ impl DistributedStageWorker {
                 self.pending_gradients_finite = None;
                 self.pending_grad_norm_sq = None;
             }
-            let (gradients_finite, grad_norm_sq) = match (
-                self.pending_gradients_finite,
-                self.pending_grad_norm_sq,
-            ) {
-                (Some(finite), Some(norm_sq)) => (finite, norm_sq),
-                _ => {
-                    let resident = self.resident.as_ref().ok_or_else(|| {
-                        DistributedError::Worker("Missing resident stage state".into())
-                    })?;
-                    let (finite, norm_sq) = resident
-                        .pending_grad_norm_sq_checked()
-                        .map_err(DistributedError::Worker)?;
-                    self.pending_gradients_finite = Some(finite);
-                    self.pending_grad_norm_sq = Some(norm_sq);
-                    (finite, norm_sq)
-                }
-            };
+            let (gradients_finite, grad_norm_sq) =
+                match (self.pending_gradients_finite, self.pending_grad_norm_sq) {
+                    (Some(finite), Some(norm_sq)) => (finite, norm_sq),
+                    _ => {
+                        let resident = self.resident.as_ref().ok_or_else(|| {
+                            DistributedError::Worker("Missing resident stage state".into())
+                        })?;
+                        let (finite, norm_sq) = resident
+                            .pending_grad_norm_sq_checked()
+                            .map_err(DistributedError::Worker)?;
+                        self.pending_gradients_finite = Some(finite);
+                        self.pending_grad_norm_sq = Some(norm_sq);
+                        (finite, norm_sq)
+                    }
+                };
             if !gradients_finite || !grad_norm_sq.is_finite() {
                 self.discard_pending_gradients();
                 self.flush_device_memory();
@@ -1918,7 +1909,9 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     "checkpoint session/step mismatch",
                 ));
             }
-            let snapshot = worker.try_snapshot().map_err(|e| Status::internal(e.to_string()))?;
+            let snapshot = worker
+                .try_snapshot()
+                .map_err(|e| Status::internal(e.to_string()))?;
             let snapshot_json = encode_snapshot(&snapshot).map_err(Status::internal)?;
             let manager = super::checkpoint::CheckpointManager::new(
                 std::path::Path::new(&req.checkpoint_dir).join("worker"),
@@ -1979,7 +1972,9 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     "checkpoint session/step mismatch",
                 ));
             }
-            let snapshot = worker.try_snapshot().map_err(|e| Status::internal(e.to_string()))?;
+            let snapshot = worker
+                .try_snapshot()
+                .map_err(|e| Status::internal(e.to_string()))?;
             encode_snapshot(&snapshot).map_err(Status::internal)
         })
         .await?;
@@ -2656,7 +2651,12 @@ impl DistributedCoordinatorClient {
             let len = resp.grad_activations.len() * std::mem::size_of::<f32>();
             (resp.grad_activations, len)
         };
-        Ok((resp.loss, grad_activations, sent_wire_bytes, recv_wire_bytes))
+        Ok((
+            resp.loss,
+            grad_activations,
+            sent_wire_bytes,
+            recv_wire_bytes,
+        ))
     }
 
     /// Computes one row-sharded GEMM partial on the worker. The coordinator
@@ -3709,8 +3709,14 @@ mod tests {
             .await
             .expect("bf16 pipeline eval");
 
-        assert_eq!(fp32_sent, seq_len * cfg.d_model * std::mem::size_of::<f32>());
-        assert_eq!(fp32_recv, seq_len * cfg.d_model * std::mem::size_of::<f32>());
+        assert_eq!(
+            fp32_sent,
+            seq_len * cfg.d_model * std::mem::size_of::<f32>()
+        );
+        assert_eq!(
+            fp32_recv,
+            seq_len * cfg.d_model * std::mem::size_of::<f32>()
+        );
         assert_eq!(bf16_sent, fp32_sent / 2);
         assert_eq!(bf16_recv, fp32_recv / 2);
         assert!(fp32_loss.is_finite() && bf16_loss.is_finite());
@@ -3786,7 +3792,9 @@ mod tests {
         let eval_act: Vec<f32> = (0..seq_len * cfg.d_model)
             .map(|i| ((i % 7) as f32 - 3.0) * 0.15)
             .collect();
-        let eval_targets: Vec<u32> = (0..seq_len).map(|i| ((i + 1) % cfg.vocab_size) as u32).collect();
+        let eval_targets: Vec<u32> = (0..seq_len)
+            .map(|i| ((i + 1) % cfg.vocab_size) as u32)
+            .collect();
 
         let eval_before_cpu = cpu_worker
             .evaluate_batch(&eval_act, &eval_targets, seq_len)
@@ -3832,9 +3840,7 @@ mod tests {
                 assert_close(&res_grad_act, &cpu_grad_act, "grad_activations");
             }
 
-            let cpu_prep = cpu_worker
-                .prepare_pending_gradients()
-                .expect("cpu prepare");
+            let cpu_prep = cpu_worker.prepare_pending_gradients().expect("cpu prepare");
             let res_prep = res_worker
                 .prepare_pending_gradients()
                 .expect("resident prepare");
@@ -3879,7 +3885,10 @@ mod tests {
                 "resident evaluate_batch must reflect committed weight updates"
             );
         }
-        assert!(saw_active_clip, "test should exercise active gradient clipping");
+        assert!(
+            saw_active_clip,
+            "test should exercise active gradient clipping"
+        );
 
         let cpu_snap = cpu_worker.try_snapshot().expect("cpu snapshot");
         let res_snap = res_worker.try_snapshot().expect("resident snapshot");
@@ -3964,7 +3973,10 @@ mod tests {
             resident.model.params.insert(
                 "final_norm.gamma".into(),
                 burn::tensor::Tensor::from_data(
-                    burn::tensor::TensorData::new(vec![1e25f32; norm_len[0] * norm_len[1]], norm_len),
+                    burn::tensor::TensorData::new(
+                        vec![1e25f32; norm_len[0] * norm_len[1]],
+                        norm_len,
+                    ),
                     &dev,
                 )
                 .require_grad(),
@@ -3972,7 +3984,10 @@ mod tests {
             resident.model.params.insert(
                 "lm_head".into(),
                 burn::tensor::Tensor::from_data(
-                    burn::tensor::TensorData::new(vec![1e25f32; head_len[0] * head_len[1]], head_len),
+                    burn::tensor::TensorData::new(
+                        vec![1e25f32; head_len[0] * head_len[1]],
+                        head_len,
+                    ),
                     &dev,
                 )
                 .require_grad(),
@@ -4010,10 +4025,7 @@ mod tests {
             resident.pending_gradients.insert(
                 "lm_head".into(),
                 burn::tensor::Tensor::from_data(
-                    burn::tensor::TensorData::new(
-                        vec![f32::NAN; lm_dims[0] * lm_dims[1]],
-                        lm_dims,
-                    ),
+                    burn::tensor::TensorData::new(vec![f32::NAN; lm_dims[0] * lm_dims[1]], lm_dims),
                     &resident.base_device,
                 ),
             );
@@ -4028,9 +4040,17 @@ mod tests {
         assert!(matches!(commit_err, DistributedError::NonFinite(_)));
         assert_eq!(res_worker.pending_steps, 0);
         assert_eq!(res_worker.step, pre_commit_snap.step);
-        let after_commit_err_snap = res_worker.try_snapshot().expect("after-commit-err snapshot");
+        let after_commit_err_snap = res_worker
+            .try_snapshot()
+            .expect("after-commit-err snapshot");
         assert_eq!(after_commit_err_snap.weights, pre_commit_snap.weights);
-        assert_eq!(after_commit_err_snap.optimizer_m, pre_commit_snap.optimizer_m);
-        assert_eq!(after_commit_err_snap.optimizer_v, pre_commit_snap.optimizer_v);
+        assert_eq!(
+            after_commit_err_snap.optimizer_m,
+            pre_commit_snap.optimizer_m
+        );
+        assert_eq!(
+            after_commit_err_snap.optimizer_v,
+            pre_commit_snap.optimizer_v
+        );
     }
 }

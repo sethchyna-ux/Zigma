@@ -11761,6 +11761,7 @@ dependencies = [
  "tracing",
  "uuid",
  "wgpu 30.0.1",
+ "zeroize",
  "zigma-cubecl-macros",
  "zigma-db",
  "zigma-governance",

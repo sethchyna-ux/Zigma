@@ -776,14 +776,8 @@ fn build_plan_launch(state: &UiState, output: Option<std::path::PathBuf>) -> Pla
         vocab_size: state.planner_vocab_size.parse().unwrap_or(256),
         batch: state.planner_batch.parse().unwrap_or(1),
         seq: state.planner_seq.parse().unwrap_or(64),
-        coordinator_vram_mib: state
-            .planner_coordinator_vram
-            .parse()
-            .unwrap_or(8192),
-        coordinator_free_mib: state
-            .planner_coordinator_free
-            .parse()
-            .unwrap_or(7168),
+        coordinator_vram_mib: state.planner_coordinator_vram.parse().unwrap_or(8192),
+        coordinator_free_mib: state.planner_coordinator_free.parse().unwrap_or(7168),
         worker_vram_mib: state.planner_worker_vram.parse().unwrap_or(8192),
         worker_free_mib: state.planner_worker_free.parse().unwrap_or(6144),
         worker_adapter: state.planner_worker_adapter.clone(),

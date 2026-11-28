@@ -1370,23 +1370,30 @@ fn run_terminal_command(
 fn external_run_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(env_dir) = std::env::var_os("ZIGMA_RUN_DIR") {
-        dirs.push(PathBuf::from(env_dir));
+        if !env_dir.is_empty() {
+            dirs.push(PathBuf::from(env_dir));
+        }
     }
     dirs.push(PathBuf::from(".zigma/runs"));
     dirs.push(PathBuf::from("runs"));
     if let Some(ws) = std::env::var_os("ZIGMA_WORKSPACE_DIR") {
-        let ws_path = PathBuf::from(ws);
-        dirs.push(ws_path.join(".zigma/runs"));
-        dirs.push(ws_path.join("runs"));
+        if !ws.is_empty() {
+            let ws_path = PathBuf::from(ws);
+            dirs.push(ws_path.join(".zigma/runs"));
+            dirs.push(ws_path.join("runs"));
+        }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let home_path = PathBuf::from(home);
-        dirs.push(home_path.join("Zigma/.zigma/runs"));
-        dirs.push(home_path.join("Zigma/runs"));
-    }
-    for base in ["/Users/yocan/Zigma", "/Volumes/remove/Zigma"] {
-        dirs.push(PathBuf::from(base).join(".zigma/runs"));
-        dirs.push(PathBuf::from(base).join("runs"));
+    let ws_root = workspace_root();
+    dirs.push(ws_root.join(".zigma/runs"));
+    dirs.push(ws_root.join("runs"));
+    for env_var in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(env_var) {
+            if !home.is_empty() {
+                let home_path = PathBuf::from(home);
+                dirs.push(home_path.join("Zigma/.zigma/runs"));
+                dirs.push(home_path.join("Zigma/runs"));
+            }
+        }
     }
     let mut seen = std::collections::HashSet::new();
     dirs.retain(|d| {
@@ -2120,10 +2127,8 @@ fn run_planner(req: PlanLaunch, tx: mpsc::Sender<UiEvent>) {
                             "\n\nFailed to save executable plan to {}: {error}",
                             resolved.display()
                         ));
-                        save_error = Some(format!(
-                            "save planner JSON {}: {error}",
-                            resolved.display()
-                        ));
+                        save_error =
+                            Some(format!("save planner JSON {}: {error}", resolved.display()));
                     }
                 }
             }
@@ -4510,10 +4515,33 @@ fn run_image_workflow(
     } else {
         let mut model_file = PathBuf::from(launch.model_path.trim());
         if zigma_core::inference::model_loader::is_llm_safetensors(&model_file) {
-            for sd_fallback in [
-                PathBuf::from("models/CyberRealistic_FINAL_FP16.safetensors"),
-                PathBuf::from("/Users/yocan/Zigma/models/CyberRealistic_FINAL_FP16.safetensors"),
-            ] {
+            let mut sd_fallbacks = Vec::new();
+            if let Some(explicit) = std::env::var_os("ZIGMA_DEFAULT_SD_MODEL") {
+                if !explicit.is_empty() {
+                    sd_fallbacks.push(PathBuf::from(explicit));
+                }
+            }
+            sd_fallbacks.push(PathBuf::from(
+                "models/CyberRealistic_FINAL_FP16.safetensors",
+            ));
+            if let Some(ws) = std::env::var_os("ZIGMA_WORKSPACE_DIR") {
+                if !ws.is_empty() {
+                    sd_fallbacks.push(
+                        PathBuf::from(ws).join("models/CyberRealistic_FINAL_FP16.safetensors"),
+                    );
+                }
+            }
+            for env_var in ["HOME", "USERPROFILE"] {
+                if let Some(home) = std::env::var_os(env_var) {
+                    if !home.is_empty() {
+                        sd_fallbacks.push(
+                            PathBuf::from(home)
+                                .join("Zigma/models/CyberRealistic_FINAL_FP16.safetensors"),
+                        );
+                    }
+                }
+            }
+            for sd_fallback in sd_fallbacks {
                 if sd_fallback.is_file() {
                     model_file = sd_fallback;
                     break;
@@ -4579,8 +4607,7 @@ fn run_image_workflow(
                                 total_steps,
                                 ms_per_step: 0.0,
                                 status,
-                                expanded_prompt: prompt_was_expanded
-                                    .then(|| final_prompt.clone()),
+                                expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
                                 preview_png: None,
                             });
                         }
@@ -4633,8 +4660,7 @@ fn run_image_workflow(
                                     tot,
                                     step_ms
                                 ),
-                                expanded_prompt: prompt_was_expanded
-                                    .then(|| final_prompt.clone()),
+                                expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
                                 preview_png,
                             });
                         }
@@ -4651,8 +4677,7 @@ fn run_image_workflow(
                                 status: format!(
                                     "Worker fallback -> {active_device_banner}: {reason}"
                                 ),
-                                expanded_prompt: prompt_was_expanded
-                                    .then(|| final_prompt.clone()),
+                                expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
                                 preview_png: None,
                             });
                         }

@@ -14,6 +14,11 @@ paths = [
     '''\.git/.*''',
     '''Cargo\.lock''',
     '''\.agentsroom/.*''',
+    '''Zigma\.app/.*''',
+    '''Zircon\.app/.*''',
+    '''\.claude/.*\.local\.json''',
+    '''.*\.safetensors''',
+    '''(?:^|/)\._.*''',
 ]
 
 [[rules]]
@@ -45,3 +50,19 @@ id = "zigma-database-uri-credentials"
 description = "Database connection URI with embedded password"
 regex = '''[a-zA-Z][a-zA-Z0-9+.-]*://[^:\s]+:[^@\s]+@[a-zA-Z0-9.-]+'''
 tags = ["database", "credentials"]
+
+[[rules]]
+id = "zigma-hardcoded-user-home-path"
+description = "Hardcoded user home directory path reduces portability and leaks local usernames"
+regex = '''(?:/Users/|/home/)[A-Za-z0-9._-]+/'''
+tags = ["portability", "privacy"]
+[rules.allowlist]
+paths = [
+    '''docs/.*''',
+    '''tests/.*''',
+    '''\.gitleaks\.toml''',
+    '''scripts/security/scan-secrets\.sh''',
+]
+regexes = [
+    '''/(?:Users|home)/(?:user|username|runner|ubuntu|ci)/''',
+]

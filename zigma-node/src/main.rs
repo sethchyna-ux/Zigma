@@ -14,7 +14,7 @@ use zigma_core::training::{
     about = "Zigma node agent – executes distributed pipeline stages and worker inference sessions"
 )]
 struct Args {
-    /// Run in distributed training worker mode.
+    /// Run in distributed training worker mode (default; retained as a compatibility flag).
     #[arg(long)]
     worker: bool,
 
@@ -86,9 +86,8 @@ fn validate_worker_bind_policy(
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
-    if !args.worker {
-        anyhow::bail!("Generation-node mode is unsupported; use --worker for distributed training");
-    }
+    // `--worker` is now the default and sole mode; kept as a no-op flag for script compatibility.
+    let _ = args.worker;
 
     let addr: SocketAddr = args.listen.parse()?;
     let auth_token = args
@@ -191,8 +190,22 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_worker_bind_policy;
+    use super::{validate_worker_bind_policy, Args};
+    use clap::Parser;
     use std::net::SocketAddr;
+
+    #[test]
+    fn worker_flag_defaults_and_remains_compatible() {
+        let default_args = Args::try_parse_from(["zigma-node"]).expect("parse default args");
+        assert!(!default_args.worker);
+        assert_eq!(default_args.listen, "127.0.0.1:50051");
+
+        let compat_args =
+            Args::try_parse_from(["zigma-node", "--worker", "--listen", "127.0.0.1:50052"])
+                .expect("parse --worker compat flag");
+        assert!(compat_args.worker);
+        assert_eq!(compat_args.listen, "127.0.0.1:50052");
+    }
 
     #[test]
     fn non_loopback_bind_requires_bearer_token_and_complete_tls_pair() {

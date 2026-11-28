@@ -4,17 +4,35 @@ dist/
 node_modules/
 /checkpoints/
 /data/
-/.zigma/
+**/.zigma/
+__pycache__/
+*.py[cod]
+*.safetensors
 /zig-master/
 /zigma-25-deliverables
 /zircon_ui_*.txt
 *.m4a
 *.mp4
 
-# OS metadata
+# macOS app bundle build outputs and duplicated assets
+Zigma.app/Contents/MacOS/*
+Zigma.app/Contents/Resources/assets/
+Zigma.app/Contents/Resources/icon.icns
+Zircon.app/Contents/MacOS/*
+Zircon.app/Contents/Resources/assets/
+Zircon.app/Contents/Resources/icon.icns
+
+# OS & editor metadata
 .DS_Store
+._*
+#*#
 Thumbs.db
 **/_CodeSignature/
+
+# Local notes & IDE/agent state
+PROJECT_MEMORY.md
+.claude/*.local.json
+.agentsroom/
 
 # Day-Zero Security: Secret & credential files
 .env
@@ -29,12 +47,7 @@ id_ecdsa
 id_ed25519
 *.secret
 
-# AgentsRoom runtime files
+# AgentsRoom & MCP runtime files
 .mcp.json
-.agentsroom/handoff-transcript-*.txt
-.agentsroom/handoff-summary-*.md
-.agentsroom/fork-context-*.txt
-.agentsroom/transfer-context-*.txt
-.agentsroom/handoff-context-*.txt
 .agents/mcp_config.json
 .agents/hooks.json

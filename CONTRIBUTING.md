@@ -37,13 +37,15 @@ globally as part of a code change; document platform prerequisites instead.
 6. Update README or architecture documentation when a command, limitation, or
    protocol changes.
 
-Useful checks:
+Useful checks (also enforced automatically in `.github/workflows/ci.yml`):
 
 ```sh
 cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-scripts/security/scan-secrets.sh
+bash scripts/security/scan-secrets.sh --all
+bash tests/security/test_secret_gate.sh
+cargo deny check
 ```
 
 For a faster inner loop:
@@ -95,10 +97,14 @@ Build the worker on the operating system where it will run. macOS binaries do
 not run on Linux; for an Arch/NVIDIA worker, build or copy source and run Cargo
 on the Arch host. Verify:
 
+`zigma-node` defaults to worker mode (`--worker` is retained as a compatibility
+flag). Non-loopback binds require `--auth-token` or `ZIGMA_RPC_TOKEN`:
+
 ```sh
 nvidia-smi
 vulkaninfo --summary
-cargo run -p zigma-node -- --worker --listen 0.0.0.0:50052 --node-id arch-worker-nvidia
+ZIGMA_RPC_TOKEN="<bearer-token>" cargo run -p zigma-node -- \
+  --worker --listen 0.0.0.0:50052 --node-id arch-worker-nvidia
 ```
 
 From the coordinator host, verify the direct-link address and port:
@@ -108,9 +114,10 @@ ping WORKER_IP
 nc -vz WORKER_IP 50052
 ```
 
-Keep worker checkpoint paths writable and shared with the coordinator. Use the
-last complete checkpoint after a worker or network failure; never resume from
-an incomplete or worker-only snapshot.
+The coordinator owns the combined checkpoint directory and receives worker
+snapshots over gRPC (`StreamCheckpointChunk`); no shared filesystem mount is
+required. Use the last complete checkpoint after a worker or network failure;
+never resume from an incomplete or worker-only snapshot.
 
 ## Documentation requirements
 
@@ -141,6 +148,6 @@ claims about GPU correctness or performance.
 - [ ] `cargo fmt --all -- --check` passes.
 - [ ] Relevant `cargo test` targets pass.
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes.
-- [ ] Secret scan passes.
+- [ ] Secret scan (`scripts/security/scan-secrets.sh --all`) and `cargo deny check` pass.
 - [ ] README/architecture docs updated if behavior changed.
 - [ ] No checkpoints, datasets, build outputs, or credentials are staged.
