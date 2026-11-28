@@ -317,6 +317,98 @@ pub(crate) struct Args {
     /// Top-P (nucleus) cumulative probability threshold (default: 0.9, 1.0 = disabled)
     #[arg(long, default_value_t = 0.9)]
     pub(crate) top_p: f32,
+
+    /// Train the Vision-Language Model (ViT + Multimodal Projector + Zigma LLM)
+    #[arg(long)]
+    pub(crate) train_vision: bool,
+
+    /// Directory of image+caption pairs for VLM training
+    #[arg(long, value_name = "DIR")]
+    pub(crate) vision_data: Option<PathBuf>,
+
+    /// Optional directory of held-out image+caption pairs for VLM validation
+    #[arg(long, value_name = "DIR")]
+    pub(crate) val_vision_data: Option<PathBuf>,
+
+    /// Freeze LLM weights during --train-vision (train only vision encoder + multimodal projector)
+    #[arg(long)]
+    pub(crate) freeze_llm: bool,
+
+    /// Optional learning rate override for vision encoder & projector parameters
+    #[arg(long)]
+    pub(crate) vision_lr: Option<f64>,
+
+    /// Optional learning rate override for LLM parameters during --train-vision
+    #[arg(long)]
+    pub(crate) llm_lr: Option<f64>,
+
+    /// Input image edge length (square) for ViT patchification
+    #[arg(long, default_value_t = 112)]
+    pub(crate) vision_image_size: usize,
+
+    /// Square patch edge length for ViT patch embedding
+    #[arg(long, default_value_t = 16)]
+    pub(crate) vision_patch_size: usize,
+
+    /// Hidden width of the Vision Transformer encoder
+    #[arg(long, default_value_t = 256)]
+    pub(crate) vision_dim: usize,
+
+    /// Number of transformer encoder layers in the Vision Transformer
+    #[arg(long, default_value_t = 4)]
+    pub(crate) vision_layers: usize,
+
+    /// Number of attention heads in the Vision Transformer
+    #[arg(long, default_value_t = 4)]
+    pub(crate) vision_heads: usize,
+
+    /// Directory of a saved VLM vision checkpoint (vision_meta.json + vision_weights.bin)
+    #[arg(long, value_name = "DIR")]
+    pub(crate) vision_checkpoint: Option<PathBuf>,
+
+    /// Optional image path for multimodal --generate captioning/answering
+    #[arg(long, value_name = "IMAGE")]
+    pub(crate) image: Option<PathBuf>,
+
+    /// Train an SD 1.5 Kohya-compatible Diffusion LoRA adapter
+    #[arg(long)]
+    pub(crate) train_image_lora: bool,
+
+    /// Base diffusion checkpoint (.safetensors) for --train-image-lora
+    #[arg(long, value_name = "SAFETENSORS")]
+    pub(crate) base_model: Option<PathBuf>,
+
+    /// Directory of training images (with optional sibling .txt captions) for --train-image-lora
+    #[arg(long, value_name = "DIR")]
+    pub(crate) image_dir: Option<PathBuf>,
+
+    /// Fallback caption when an image lacks a sibling .txt caption file
+    #[arg(long, default_value = "photo")]
+    pub(crate) default_caption: String,
+
+    /// Square training resolution for --train-image-lora (multiple of 8)
+    #[arg(long, default_value_t = 512)]
+    pub(crate) resolution: usize,
+
+    /// LoRA bottleneck rank for --train-image-lora
+    #[arg(long, default_value_t = 8)]
+    pub(crate) lora_rank: usize,
+
+    /// LoRA scaling alpha for --train-image-lora
+    #[arg(long, default_value_t = 8.0)]
+    pub(crate) lora_alpha: f32,
+
+    /// Output Kohya .safetensors path for --train-image-lora
+    #[arg(long, value_name = "SAFETENSORS")]
+    pub(crate) lora_output: Option<PathBuf>,
+
+    /// Min-SNR gamma weighting for --train-image-lora (0.0 disables Min-SNR weighting)
+    #[arg(long, default_value_t = 5.0)]
+    pub(crate) min_snr_gamma: f64,
+
+    /// Probability in [0.0, 1.0] of dropping captions to unconditional empty prompt during --train-image-lora
+    #[arg(long, default_value_t = 0.0)]
+    pub(crate) caption_dropout: f64,
 }
 
 impl Args {
@@ -325,4 +417,112 @@ impl Args {
             .as_deref()
             .or(self.vocab_file.as_deref())
     }
+}
+
+pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
+    anyhow::ensure!(args.micro_batches > 0, "--micro-batches must be positive");
+    anyhow::ensure!(
+        args.learning_rate.is_finite() && args.learning_rate > 0.0,
+        "--learning-rate must be finite and positive"
+    );
+    anyhow::ensure!(
+        !(args.warm_start.is_some() && args.resume.is_some()),
+        "Choose --warm-start or --resume"
+    );
+
+    let active_modes: Vec<&'static str> = [
+        (args.train, "--train"),
+        (args.train_vision, "--train-vision"),
+        (args.train_image_lora, "--train-image-lora"),
+        (args.generate, "--generate"),
+        (args.cubecl_probe, "--cubecl-probe"),
+    ]
+    .into_iter()
+    .filter_map(|(enabled, name)| enabled.then_some(name))
+    .collect();
+    anyhow::ensure!(
+        active_modes.len() <= 1,
+        "Choose a single execution mode (conflicting flags: {})",
+        active_modes.join(", ")
+    );
+
+    if args.reshard_checkpoint.is_some() {
+        anyhow::ensure!(
+            active_modes.is_empty(),
+            "--reshard-checkpoint is an offline operation; do not combine it with execution flags"
+        );
+    }
+
+    if args.image.is_some() {
+        anyhow::ensure!(args.generate, "--image is only supported with --generate");
+    }
+
+    if args.train_vision {
+        anyhow::ensure!(
+            args.vision_data.is_some(),
+            "--train-vision requires --vision-data DIR"
+        );
+        anyhow::ensure!(args.steps > 0, "--steps must be positive");
+        anyhow::ensure!(
+            args.vision_image_size > 0 && args.vision_patch_size > 0,
+            "--vision-image-size and --vision-patch-size must be positive"
+        );
+        anyhow::ensure!(
+            args.vision_image_size
+                .is_multiple_of(args.vision_patch_size),
+            "--vision-image-size ({}) must be divisible by --vision-patch-size ({})",
+            args.vision_image_size,
+            args.vision_patch_size
+        );
+        anyhow::ensure!(
+            args.vision_dim > 0 && args.vision_layers > 0 && args.vision_heads > 0,
+            "--vision-dim, --vision-layers, and --vision-heads must be positive"
+        );
+        anyhow::ensure!(
+            args.vision_dim.is_multiple_of(args.vision_heads),
+            "--vision-dim ({}) must be divisible by --vision-heads ({})",
+            args.vision_dim,
+            args.vision_heads
+        );
+        if let Some(lr) = args.vision_lr {
+            anyhow::ensure!(
+                lr.is_finite() && lr > 0.0,
+                "--vision-lr must be finite and positive"
+            );
+        }
+        if let Some(lr) = args.llm_lr {
+            anyhow::ensure!(
+                lr.is_finite() && lr > 0.0,
+                "--llm-lr must be finite and positive"
+            );
+        }
+    }
+
+    if args.train_image_lora {
+        anyhow::ensure!(
+            args.image_dir.is_some(),
+            "--train-image-lora requires --image-dir DIR"
+        );
+        anyhow::ensure!(args.steps > 0, "--steps must be positive");
+        anyhow::ensure!(
+            args.resolution > 0 && args.resolution.is_multiple_of(8),
+            "--resolution ({}) must be positive and divisible by 8",
+            args.resolution
+        );
+        anyhow::ensure!(args.lora_rank > 0, "--lora-rank must be positive");
+        anyhow::ensure!(
+            args.lora_alpha.is_finite() && args.lora_alpha > 0.0,
+            "--lora-alpha must be finite and positive"
+        );
+        anyhow::ensure!(
+            args.min_snr_gamma.is_finite() && args.min_snr_gamma >= 0.0,
+            "--min-snr-gamma must be finite and non-negative"
+        );
+        anyhow::ensure!(
+            args.caption_dropout.is_finite() && (0.0..=1.0).contains(&args.caption_dropout),
+            "--caption-dropout must be between 0.0 and 1.0"
+        );
+    }
+
+    Ok(())
 }

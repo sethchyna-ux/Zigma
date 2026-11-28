@@ -88,6 +88,30 @@ impl DifferentiableModel {
         })
     }
 
+    pub fn update_weights(&mut self, weights: &Weights) -> Result<(), String> {
+        let names: Vec<String> = self.params.keys().cloned().collect();
+        for name in names {
+            let data = weights
+                .get(&name)
+                .ok_or_else(|| format!("Missing parameter {name}"))?;
+            let existing = self
+                .params
+                .get(&name)
+                .ok_or_else(|| format!("Missing parameter {name}"))?;
+            let dims = existing.dims();
+            if dims[0].checked_mul(dims[1]) != Some(data.len())
+                || data.iter().any(|v| !v.is_finite())
+            {
+                return Err(format!("Invalid parameter {name}"));
+            }
+            let tensor = Tensor::from_data(TensorData::new(data.clone(), dims), &self.device)
+                .detach()
+                .require_grad();
+            self.params.insert(name, tensor);
+        }
+        Ok(())
+    }
+
     fn p(&self, name: &str) -> Tensor<2> {
         self.params[name].clone()
     }

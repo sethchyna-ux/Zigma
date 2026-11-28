@@ -36,26 +36,46 @@ pub(super) fn handle_probe_hardware(tx: mpsc::Sender<UiEvent>) {
     let _ = tx.send(UiEvent::ProbeFinished);
 }
 
-pub(super) fn handle_probe_node(endpoint: String, tx: mpsc::Sender<UiEvent>) {
-    let target = endpoint
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
+pub(super) fn normalize_worker_endpoint(raw: &str) -> (String, String) {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    let normalized_url = if lower.starts_with("http://") || lower.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let after_scheme = normalized_url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(normalized_url.as_str());
+    let tcp_target = after_scheme
+        .split('/')
+        .next()
+        .unwrap_or(after_scheme)
         .to_string();
+    (normalized_url, tcp_target)
+}
+
+pub(super) fn handle_probe_node(endpoint: String, tx: mpsc::Sender<UiEvent>) {
+    let (normalized_url, target) = normalize_worker_endpoint(&endpoint);
     let started = Instant::now();
     let link_class = endpoint_link_class(&target);
-    let result = target
+    let tcp_result = target
         .to_socket_addrs()
-        .ok()
-        .and_then(|mut addrs| addrs.next())
-        .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok());
-    let message = match result {
-        Some(_) => match tokio::runtime::Builder::new_current_thread()
+        .and_then(|mut addrs| {
+            addrs.next().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "resolved to no address")
+            })
+        })
+        .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(3)));
+    let message = match tcp_result {
+        Ok(_) => match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| error.to_string())
             .and_then(|runtime| {
                 runtime.block_on(async {
-                    let mut client = DistributedCoordinatorClient::connect(endpoint.clone())
+                    let mut client = DistributedCoordinatorClient::connect(normalized_url.clone())
                         .await
                         .map_err(|error| error.to_string())?;
                     client
@@ -75,14 +95,26 @@ pub(super) fn handle_probe_node(endpoint: String, tx: mpsc::Sender<UiEvent>) {
                 },
                 info.step,
                 started.elapsed().as_secs_f64() * 1000.0,
-                endpoint
+                normalized_url
             ),
             Err(error) => format!(
                 "TCP reachable ({:.1} ms), gRPC probe failed: {error}",
                 started.elapsed().as_secs_f64() * 1000.0
             ),
         },
-        None => format!("unreachable: {endpoint}"),
+        Err(err) => {
+            #[cfg(target_os = "macos")]
+            let hint = if err.raw_os_error() == Some(65)
+                || err.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                " — check macOS System Settings -> Privacy & Security -> Local Network for Zigma"
+            } else {
+                ""
+            };
+            #[cfg(not(target_os = "macos"))]
+            let hint = "";
+            format!("unreachable: {normalized_url} ({err}){hint}")
+        }
     };
     let _ = tx.send(UiEvent::Worker(format!("{message} | link: {link_class}")));
     let _ = tx.send(UiEvent::ProbeFinished);

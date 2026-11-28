@@ -11722,6 +11722,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "image",
  "serde",
  "serde_json",
  "sha2",
@@ -11744,6 +11745,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures",
+ "image",
  "libc",
  "naga 30.0.1",
  "objc2-metal 0.3.2",

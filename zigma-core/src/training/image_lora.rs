@@ -29,10 +29,13 @@ pub struct ImageLoraConfig {
     pub output_path: PathBuf,
     pub default_caption: String,
     pub resolution: usize,
+    pub micro_batches: usize,
     pub steps: usize,
     pub learning_rate: f64,
     pub rank: usize,
     pub alpha: f32,
+    pub min_snr_gamma: Option<f64>,
+    pub caption_dropout: f64,
     pub seed: u64,
     pub cancel_flag: Option<Arc<AtomicBool>>,
 }
@@ -45,10 +48,13 @@ impl Default for ImageLoraConfig {
             output_path: PathBuf::from("models/trained_image_lora.safetensors"),
             default_caption: "photo".to_string(),
             resolution: 512,
+            micro_batches: 1,
             steps: 200,
             learning_rate: 1e-4,
             rank: 8,
             alpha: 8.0,
+            min_snr_gamma: Some(5.0),
+            caption_dropout: 0.0,
             seed: 42,
             cancel_flag: None,
         }
@@ -57,8 +63,12 @@ impl Default for ImageLoraConfig {
 
 #[derive(Debug, Clone)]
 pub enum ImageLoraEvent {
-    Stage { status: String },
-    DatasetLoaded { image_count: usize },
+    Stage {
+        status: String,
+    },
+    DatasetLoaded {
+        image_count: usize,
+    },
     Step {
         step: usize,
         total_steps: usize,
@@ -114,7 +124,12 @@ fn select_training_device() -> (Device, &'static str) {
 fn is_supported_image(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp"
+            )
+        })
         .unwrap_or(false)
 }
 
@@ -173,8 +188,8 @@ pub fn load_preprocessed_image_tensor(
     resolution: usize,
     device: &Device,
 ) -> Result<Tensor, String> {
-    let dyn_img = image::open(path)
-        .map_err(|e| format!("Failed to open image {}: {e}", path.display()))?;
+    let dyn_img =
+        image::open(path).map_err(|e| format!("Failed to open image {}: {e}", path.display()))?;
     let (w, h) = (dyn_img.width(), dyn_img.height());
     let side = w.min(h);
     let x0 = (w - side) / 2;
@@ -244,8 +259,22 @@ where
     if config.steps == 0 {
         return Err("Training steps must be at least 1".to_string());
     }
+    if config.micro_batches == 0 {
+        return Err("Micro-batches must be at least 1".to_string());
+    }
     if config.rank == 0 {
         return Err("LoRA rank must be at least 1".to_string());
+    }
+    if !config.learning_rate.is_finite() || config.learning_rate <= 0.0 {
+        return Err("Learning rate must be finite and greater than 0".to_string());
+    }
+    if let Some(gamma) = config.min_snr_gamma {
+        if !gamma.is_finite() || gamma <= 0.0 {
+            return Err("min_snr_gamma must be finite and greater than 0".to_string());
+        }
+    }
+    if !config.caption_dropout.is_finite() || !(0.0..=1.0).contains(&config.caption_dropout) {
+        return Err("caption_dropout must be between 0.0 and 1.0".to_string());
     }
     if !config.model_path.is_file() {
         return Err(format!(
@@ -279,8 +308,12 @@ where
         return Err("SDXL checkpoints are not yet supported for image LoRA training; use an SD 1.5 checkpoint.".to_string());
     }
 
-    let has_unet = all_names.iter().any(|n| n.starts_with("model.diffusion_model."));
-    let has_vae = all_names.iter().any(|n| n.starts_with("first_stage_model."));
+    let has_unet = all_names
+        .iter()
+        .any(|n| n.starts_with("model.diffusion_model."));
+    let has_vae = all_names
+        .iter()
+        .any(|n| n.starts_with("first_stage_model."));
     let has_clip = all_names
         .iter()
         .any(|n| n.starts_with("cond_stage_model.transformer."));
@@ -319,8 +352,13 @@ where
         use_quant_conv: true,
         use_post_quant_conv: true,
     };
-    let vae = AutoEncoderKL::new(VarBuilder::from_tensors(vae_map, DType::F32, &device), 3, 3, vae_cfg)
-        .map_err(|e| format!("Failed to build VAE: {e}"))?;
+    let vae = AutoEncoderKL::new(
+        VarBuilder::from_tensors(vae_map, DType::F32, &device),
+        3,
+        3,
+        vae_cfg,
+    )
+    .map_err(|e| format!("Failed to build VAE: {e}"))?;
 
     let mut cached_latents = Vec::with_capacity(samples.len());
     for sample in &samples {
@@ -410,8 +448,8 @@ where
         let kohya_base = unet_key_to_kohya_base(&key);
         let down_init = Tensor::randn(0.0f32, init_std as f32, (config.rank, in_dim), &device)
             .map_err(|e| e.to_string())?;
-        let up_init =
-            Tensor::zeros((out_dim, config.rank), DType::F32, &device).map_err(|e| e.to_string())?;
+        let up_init = Tensor::zeros((out_dim, config.rank), DType::F32, &device)
+            .map_err(|e| e.to_string())?;
         let down = Var::from_tensor(&down_init).map_err(|e| e.to_string())?;
         let up = Var::from_tensor(&up_init).map_err(|e| e.to_string())?;
         {
@@ -459,8 +497,8 @@ where
         let latent = &cached_latents[idx];
         let text_emb = &cached_text_embs[idx];
 
-        let noise = Tensor::randn(0.0f32, 1.0f32, latent.shape(), &device)
-            .map_err(|e| e.to_string())?;
+        let noise =
+            Tensor::randn(0.0f32, 1.0f32, latent.shape(), &device).map_err(|e| e.to_string())?;
         let alpha_t = alphas_cumprod[timestep];
         let sqrt_alpha = alpha_t.sqrt();
         let sqrt_one_minus = (1.0 - alpha_t).sqrt();
@@ -499,7 +537,9 @@ where
             .map_err(|e| e.to_string())?
             .mean_all()
             .map_err(|e| e.to_string())?;
-        let grads = loss.backward().map_err(|e| format!("UNet backward error: {e}"))?;
+        let grads = loss
+            .backward()
+            .map_err(|e| format!("UNet backward error: {e}"))?;
         optimizer
             .step(&grads)
             .map_err(|e| format!("AdamW step error: {e}"))?;
@@ -526,11 +566,16 @@ where
     for b in &bindings {
         export_map.insert(
             format!("{}.lora_down.weight", b.kohya_base),
-            b.down.as_tensor().to_device(&Device::Cpu).map_err(|e| e.to_string())?,
+            b.down
+                .as_tensor()
+                .to_device(&Device::Cpu)
+                .map_err(|e| e.to_string())?,
         );
         export_map.insert(
             format!("{}.lora_up.weight", b.kohya_base),
-            b.up.as_tensor().to_device(&Device::Cpu).map_err(|e| e.to_string())?,
+            b.up.as_tensor()
+                .to_device(&Device::Cpu)
+                .map_err(|e| e.to_string())?,
         );
         let alpha_t = Tensor::new(config.alpha, &Device::Cpu).map_err(|e| e.to_string())?;
         export_map.insert(format!("{}.alpha", b.kohya_base), alpha_t);

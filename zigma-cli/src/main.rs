@@ -1,4 +1,4 @@
-use args::Args;
+use args::{validate_execution_modes, Args};
 use clap::{CommandFactory, FromArgMatches};
 use commands::{cli_provided, reshard_distributed_to_local};
 
@@ -13,7 +13,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     let matches = Args::command().get_matches();
     let mut args = Args::from_arg_matches(&matches)?;
-    anyhow::ensure!(args.micro_batches > 0, "--micro-batches must be positive");
+    validate_execution_modes(&args)?;
     if args.kernel_backend == "existing" {
         eprintln!(
             "Note: --kernel-backend existing is deprecated; Zigma uses unified custom WGSL IR."
@@ -32,14 +32,7 @@ async fn main() -> anyhow::Result<()> {
         !cli_provided(&matches, "attention_tile") || args.cubecl_probe,
         "--attention-tile applies only to --cubecl-probe score probes"
     );
-    if args.warm_start.is_some() && args.resume.is_some() {
-        anyhow::bail!("Choose --warm-start or --resume");
-    }
     if let Some(input) = args.reshard_checkpoint.as_ref() {
-        anyhow::ensure!(
-            !args.train && !args.generate && !args.cubecl_probe,
-            "--reshard-checkpoint is an offline operation; do not combine it with execution flags"
-        );
         let output = args.reshard_output.clone().unwrap_or_else(|| {
             input
                 .parent()
@@ -59,6 +52,12 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     if commands::probe::run(&args).await? {
+        return Ok(());
+    }
+    if commands::train_vision::run(&args, &matches).await? {
+        return Ok(());
+    }
+    if commands::train_image::run(&args).await? {
         return Ok(());
     }
     if commands::train::run(&mut args, &matches, &plan_ctx).await? {

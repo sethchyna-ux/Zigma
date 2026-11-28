@@ -15,6 +15,8 @@ pub(crate) mod plan;
 pub(crate) mod probe;
 pub(crate) mod train;
 pub(crate) mod train_distributed;
+pub(crate) mod train_image;
+pub(crate) mod train_vision;
 
 pub(crate) fn cli_provided(matches: &ArgMatches, id: &str) -> bool {
     matches.value_source(id) == Some(ValueSource::CommandLine)

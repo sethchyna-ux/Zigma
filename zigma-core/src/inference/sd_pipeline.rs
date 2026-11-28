@@ -553,7 +553,7 @@ pub fn f32_le_bytes_to_tensor(
         .map_err(|e| e.to_string())
 }
 
-fn load_clip_tokenizer() -> Result<tokenizers::Tokenizer, String> {
+pub(crate) fn load_clip_tokenizer() -> Result<tokenizers::Tokenizer, String> {
     let mut candidates = Vec::new();
     if let Some(dir) = std::env::var_os("ZIGMA_CLIP_TOKENIZER_DIR") {
         candidates.push(PathBuf::from(dir));
@@ -597,7 +597,7 @@ fn load_clip_tokenizer() -> Result<tokenizers::Tokenizer, String> {
     Ok(tok)
 }
 
-fn encode_clip_prompt(
+pub(crate) fn encode_clip_prompt(
     tok: &tokenizers::Tokenizer,
     clip: &ClipTextTransformer,
     prompt: &str,
@@ -623,7 +623,7 @@ fn encode_clip_prompt(
         .map_err(|e| format!("CLIP forward error: {e}"))
 }
 
-fn remap_vae_key(ldm_key: &str) -> String {
+pub(crate) fn remap_vae_key(ldm_key: &str) -> String {
     let mut k = ldm_key
         .strip_prefix("first_stage_model.")
         .unwrap_or(ldm_key)
@@ -701,7 +701,7 @@ fn remap_unet_inner(s: &str) -> String {
         .replace(".skip_connection.", ".conv_shortcut.")
 }
 
-fn remap_unet_key(ldm_key: &str) -> String {
+pub(crate) fn remap_unet_key(ldm_key: &str) -> String {
     let k = ldm_key
         .strip_prefix("model.diffusion_model.")
         .unwrap_or(ldm_key);

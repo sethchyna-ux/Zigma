@@ -17,6 +17,18 @@ fn ensure_writable_workspace_cwd() {
     if let Some(ws) = std::env::var_os("ZIGMA_WORKSPACE_DIR") {
         candidates.push(std::path::PathBuf::from(ws));
     }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for rel in ["../../..", "../../../.."] {
+                let ws = dir.join(rel);
+                if ws.join("Cargo.toml").is_file() {
+                    if let Ok(canon) = std::fs::canonicalize(&ws) {
+                        candidates.push(canon);
+                    }
+                }
+            }
+        }
+    }
     if let Some(home) = std::env::var_os("HOME") {
         let h = std::path::PathBuf::from(home);
         candidates.push(h.join("Zigma"));

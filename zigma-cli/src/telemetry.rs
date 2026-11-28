@@ -17,6 +17,14 @@ pub(crate) struct StepTelemetryInput {
     pub(crate) rpc_ms: f64,
 }
 
+pub(crate) struct TelemetryRunMeta<'a> {
+    pub(crate) preset: &'a str,
+    pub(crate) backend: &'a str,
+    pub(crate) split_mode: &'a str,
+    pub(crate) data_path: &'a str,
+    pub(crate) val_data_path: Option<&'a str>,
+}
+
 pub(crate) struct CliTelemetrySink {
     registry: Option<RunRegistryWriter>,
     db: Option<ZirconDb>,
@@ -36,8 +44,37 @@ impl CliTelemetrySink {
         max_steps: usize,
         tokens_per_step: u64,
     ) -> Self {
+        let data_path = args
+            .data
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "synthetic".into());
+        let val_data_path = args.val_data.as_ref().map(|p| p.display().to_string());
+        let split_mode = args.split_mode.to_string();
+        Self::start_with_meta(
+            args,
+            &TelemetryRunMeta {
+                preset: &args.model_size,
+                backend,
+                split_mode: &split_mode,
+                data_path: &data_path,
+                val_data_path: val_data_path.as_deref(),
+            },
+            ckpt_dir,
+            max_steps,
+            tokens_per_step,
+        )
+    }
+
+    pub(crate) fn start_with_meta(
+        args: &Args,
+        meta: &TelemetryRunMeta<'_>,
+        ckpt_dir: &std::path::Path,
+        max_steps: usize,
+        tokens_per_step: u64,
+    ) -> Self {
         let gpu_active =
-            !backend.eq_ignore_ascii_case("cpu") && !backend.eq_ignore_ascii_case("flex");
+            !meta.backend.eq_ignore_ascii_case("cpu") && !meta.backend.eq_ignore_ascii_case("flex");
         let argv: Vec<String> = std::env::args().collect();
         let run_id = format!("run_{}_{}", std::process::id(), zigma_core::db::now_ms());
         let registry = match RunRegistryWriter::start_with_run_id(
@@ -68,16 +105,12 @@ impl CliTelemetrySink {
                     pid: std::process::id(),
                     source: "cli".into(),
                     status: "running".into(),
-                    preset: args.model_size.clone(),
-                    backend: backend.to_string(),
-                    split_mode: args.split_mode.to_string(),
+                    preset: meta.preset.to_string(),
+                    backend: meta.backend.to_string(),
+                    split_mode: meta.split_mode.to_string(),
                     worker_endpoint: args.arch_worker.clone(),
-                    data_path: args
-                        .data
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "synthetic".into()),
-                    val_data_path: args.val_data.as_ref().map(|p| p.display().to_string()),
+                    data_path: meta.data_path.to_string(),
+                    val_data_path: meta.val_data_path.map(str::to_string),
                     checkpoint_dir: ckpt_dir.display().to_string(),
                     plan_path: args.from_plan.as_ref().map(|p| p.display().to_string()),
                     argv_json: serde_json::to_string(&argv).unwrap_or_else(|_| "[]".into()),
@@ -111,6 +144,16 @@ impl CliTelemetrySink {
             db_warned: false,
             registry_warned: false,
         }
+    }
+
+    pub(crate) fn telemetry_path(&self) -> Option<&std::path::Path> {
+        self.registry
+            .as_ref()
+            .map(RunRegistryWriter::telemetry_path)
+    }
+
+    pub(crate) fn manifest_path(&self) -> Option<&std::path::Path> {
+        self.registry.as_ref().map(RunRegistryWriter::manifest_path)
     }
 
     pub(crate) fn record_step(&mut self, input: StepTelemetryInput) {

@@ -1,0 +1,599 @@
+use crate::args::Args;
+use crate::commands::cli_provided;
+use crate::telemetry::{CliTelemetrySink, StepTelemetryInput, TelemetryRunMeta};
+use clap::ArgMatches;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::Instant;
+use zigma_core::training::{
+    init_vision_weights, load_and_patchify_image, load_vision_checkpoint,
+    resolve_training_tokenizer, save_vision_checkpoint, select_vision_device, vision_eval_loss,
+    vision_train_step, CheckpointManager, DifferentiableModel, ResumeOverridePolicy, Tokenizer,
+    Trainer, TrainerConfig, TransformerConfig, TransformerLm, VisionCaptionDataset, VisionConfig,
+    VisionEncoderModel, VlmTrainState, VlmTrainStepInput, Weights,
+};
+
+pub(crate) struct VlmRunReport {
+    pub(crate) final_step: usize,
+    pub(crate) final_loss: f32,
+    pub(crate) val_loss: Option<f32>,
+    pub(crate) vision_checkpoint_dir: PathBuf,
+    pub(crate) telemetry_path: Option<PathBuf>,
+    pub(crate) manifest_path: Option<PathBuf>,
+}
+
+fn infer_tokenizer_strategy<'a>(
+    args: &'a Args,
+    matches: &ArgMatches,
+    saved_tok_id: Option<&str>,
+    saved_vocab_size: Option<usize>,
+) -> anyhow::Result<&'a str> {
+    if cli_provided(matches, "tokenizer") || args.effective_tokenizer_path().is_some() {
+        return Ok(args.tokenizer.as_str());
+    }
+    if let Some(id) = saved_tok_id {
+        if id.starts_with("hf:") {
+            anyhow::bail!(
+                "Checkpoint requires tokenizer '{id}'; pass matching --tokenizer-path / --vocab-file"
+            );
+        }
+        if id.starts_with("char:") {
+            return Ok("char");
+        }
+        if id.starts_with("gpt2-bpe:") {
+            return Ok("bpe");
+        }
+        if id.starts_with("byte:") {
+            return Ok("byte");
+        }
+    }
+    if saved_vocab_size == Some(50257) || args.model_size == "15m-bpe" {
+        return Ok("bpe");
+    }
+    Ok(args.tokenizer.as_str())
+}
+
+fn build_llm_config(args: &Args, vocab_size: usize) -> TransformerConfig {
+    let mut cfg = match args.model_size.to_lowercase().as_str() {
+        "50m" => TransformerConfig::config_50m(vocab_size),
+        "15m" => TransformerConfig::config_15m_char(vocab_size),
+        "15m-bpe" => TransformerConfig::config_15m_bpe(),
+        "default" => TransformerConfig {
+            vocab_size,
+            ..Default::default()
+        },
+        _ => {
+            let mut micro = TransformerConfig::micro_config();
+            micro.vocab_size = vocab_size;
+            micro
+        }
+    };
+    if let Some(d) = args.d_model {
+        cfg.d_model = d;
+    }
+    if let Some(l) = args.num_layers {
+        cfg.num_layers = l;
+    }
+    if let Some(h) = args.num_heads {
+        cfg.num_heads = h;
+        cfg.num_kv_heads = h;
+    }
+    if let Some(ff) = args.d_ff {
+        cfg.d_ff = ff;
+    }
+    cfg.max_seq_len = args.seq_len.max(cfg.max_seq_len);
+    cfg
+}
+
+fn build_vision_config(args: &Args, llm_d_model: usize, rms_norm_eps: f32) -> VisionConfig {
+    VisionConfig {
+        image_size: args.vision_image_size,
+        patch_size: args.vision_patch_size,
+        in_channels: 3,
+        vision_dim: args.vision_dim,
+        vision_layers: args.vision_layers,
+        vision_heads: args.vision_heads,
+        llm_d_model,
+        rms_norm_eps,
+    }
+}
+
+fn resolve_existing_vision_dir(
+    args: &Args,
+    ckpt_dir: &Path,
+    llm_ckpt_path: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(ref explicit) = args.vision_checkpoint {
+        return Some(explicit.clone());
+    }
+    let mut candidates = Vec::new();
+    if let Some(llm_path) = llm_ckpt_path {
+        candidates.push(llm_path.join("vision"));
+        if let Some(parent) = llm_path.parent() {
+            candidates.push(parent.join("vision"));
+        }
+    }
+    candidates.push(ckpt_dir.join("vision"));
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("vision_meta.json").is_file())
+}
+
+fn evaluate_vlm_validation(
+    val_ds: &VisionCaptionDataset,
+    vision_model: &VisionEncoderModel,
+    llm_graph: &DifferentiableModel,
+    tokenizer: &dyn Tokenizer,
+    eval_steps: usize,
+) -> anyhow::Result<f32> {
+    let count = eval_steps.max(1).min(val_ds.len());
+    let mut sum = 0.0f64;
+    for idx in 0..count {
+        let sample = val_ds
+            .sample_at(idx)
+            .ok_or_else(|| anyhow::anyhow!("Missing validation sample at index {idx}"))?;
+        let patches = load_and_patchify_image(&sample.image_path, &vision_model.config)
+            .map_err(anyhow::Error::msg)?;
+        let tokens = tokenizer
+            .encode_checked(&sample.caption)
+            .map_err(anyhow::Error::msg)?;
+        let loss = vision_eval_loss(vision_model, llm_graph, &patches, &tokens)
+            .map_err(anyhow::Error::msg)?;
+        sum += f64::from(loss);
+    }
+    Ok((sum / count as f64) as f32)
+}
+
+pub(crate) fn execute_vlm_training(
+    args: &Args,
+    matches: &ArgMatches,
+    cancel_flag: Arc<AtomicBool>,
+) -> anyhow::Result<VlmRunReport> {
+    let vision_data_path = args
+        .vision_data
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("--train-vision requires --vision-data DIR"))?;
+    let mut dataset =
+        VisionCaptionDataset::from_path(vision_data_path).map_err(anyhow::Error::msg)?;
+    let val_dataset = args
+        .val_vision_data
+        .as_deref()
+        .map(VisionCaptionDataset::from_path)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+
+    let ckpt_dir = args
+        .checkpoint_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("./checkpoints"));
+    let vision_output_dir = args
+        .vision_checkpoint
+        .clone()
+        .unwrap_or_else(|| ckpt_dir.join("vision"));
+
+    let loaded_resume = args
+        .resume
+        .as_ref()
+        .map(CheckpointManager::load)
+        .transpose()?;
+    let loaded_warm_start = args
+        .warm_start
+        .as_ref()
+        .map(CheckpointManager::load)
+        .transpose()?;
+
+    let active_snapshot = loaded_resume.as_ref().or(loaded_warm_start.as_ref());
+    let saved_trainer = active_snapshot.and_then(|s| s.resume.trainer.as_ref());
+    let saved_tok_id = saved_trainer.and_then(|t| t.tokenizer_id.as_deref());
+    let saved_vocab = active_snapshot.map(|s| s.config.vocab_size);
+    let strategy = infer_tokenizer_strategy(args, matches, saved_tok_id, saved_vocab)?;
+    let tokenizer = resolve_training_tokenizer(
+        strategy,
+        args.effective_tokenizer_path(),
+        cli_provided(matches, "tokenizer"),
+    )
+    .map_err(anyhow::Error::msg)?;
+
+    let mut trainer = if let Some(snapshot) = loaded_resume {
+        anyhow::ensure!(
+            tokenizer.vocab_size() <= snapshot.config.vocab_size,
+            "Tokenizer '{}' (vocab_size={}) exceeds checkpoint vocab_size ({})",
+            tokenizer.identity(),
+            tokenizer.vocab_size(),
+            snapshot.config.vocab_size
+        );
+        let mut train_cfg = TrainerConfig {
+            backend: args.training_backend.clone(),
+            learning_rate: args.llm_lr.unwrap_or(args.learning_rate),
+            max_steps: args.steps,
+            checkpoint_interval_steps: args.checkpoint_interval.max(1),
+            seq_len: args.seq_len,
+            keep_checkpoints: args.keep_checkpoints,
+            tokenizer_id: Some(tokenizer.identity()),
+            ..TrainerConfig::default()
+        };
+        if let Some(ref saved) = snapshot.resume.trainer {
+            train_cfg.weight_decay = saved.weight_decay;
+            train_cfg.beta1 = saved.beta1;
+            train_cfg.beta2 = saved.beta2;
+            train_cfg.eps = saved.eps;
+            if !cli_provided(matches, "seq_len") {
+                train_cfg.seq_len = saved.seq_len;
+            }
+        }
+        let policy = if args.allow_resume_overrides {
+            ResumeOverridePolicy::allow_all_safe()
+        } else {
+            ResumeOverridePolicy::exact()
+        };
+        let (restored, _) =
+            Trainer::resume_from_loaded_with_policy(snapshot, train_cfg, &ckpt_dir, policy)?;
+        restored
+    } else if let Some(mut snapshot) = loaded_warm_start {
+        anyhow::ensure!(
+            tokenizer.vocab_size() <= snapshot.config.vocab_size,
+            "Tokenizer '{}' (vocab_size={}) exceeds warm-start vocab_size ({})",
+            tokenizer.identity(),
+            tokenizer.vocab_size(),
+            snapshot.config.vocab_size
+        );
+        snapshot.config.max_seq_len = snapshot.config.max_seq_len.max(args.seq_len);
+        snapshot.config.validate().map_err(anyhow::Error::msg)?;
+        let mut model = TransformerLm::new_seeded(snapshot.config, args.seed);
+        model.load_weights(&snapshot.weights);
+        let train_cfg = TrainerConfig {
+            backend: args.training_backend.clone(),
+            learning_rate: args.llm_lr.unwrap_or(args.learning_rate),
+            max_steps: args.steps,
+            checkpoint_interval_steps: args.checkpoint_interval.max(1),
+            seq_len: model.config.max_seq_len,
+            keep_checkpoints: args.keep_checkpoints,
+            tokenizer_id: Some(tokenizer.identity()),
+            ..TrainerConfig::default()
+        };
+        Trainer::new(model, train_cfg, &ckpt_dir)?
+    } else {
+        let vocab_size = match args.vocab_size {
+            Some(v) => {
+                anyhow::ensure!(
+                    v >= tokenizer.vocab_size(),
+                    "--vocab-size ({v}) is smaller than tokenizer '{}' vocabulary ({})",
+                    tokenizer.identity(),
+                    tokenizer.vocab_size()
+                );
+                v
+            }
+            None => tokenizer.vocab_size(),
+        };
+        let llm_cfg = build_llm_config(args, vocab_size);
+        llm_cfg.validate().map_err(anyhow::Error::msg)?;
+        let model = TransformerLm::new_seeded(llm_cfg.clone(), args.seed);
+        let train_cfg = TrainerConfig {
+            backend: args.training_backend.clone(),
+            learning_rate: args.llm_lr.unwrap_or(args.learning_rate),
+            max_steps: args.steps,
+            checkpoint_interval_steps: args.checkpoint_interval.max(1),
+            seq_len: llm_cfg.max_seq_len,
+            keep_checkpoints: args.keep_checkpoints,
+            tokenizer_id: Some(tokenizer.identity()),
+            ..TrainerConfig::default()
+        };
+        Trainer::new(model, train_cfg, &ckpt_dir)?
+    };
+
+    let existing_vision_dir = resolve_existing_vision_dir(
+        args,
+        &ckpt_dir,
+        args.resume.as_deref().or(args.warm_start.as_deref()),
+    );
+    let (v_cfg, mut v_weights) = match existing_vision_dir {
+        Some(ref dir) if dir.join("vision_meta.json").is_file() => {
+            let (cfg, weights, loaded_step, loaded_loss) =
+                load_vision_checkpoint(dir).map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(
+                cfg.llm_d_model == trainer.model.config.d_model,
+                "Vision checkpoint llm_d_model ({}) does not match LLM d_model ({})",
+                cfg.llm_d_model,
+                trainer.model.config.d_model
+            );
+            println!(
+                "Loaded vision checkpoint: {} (step {loaded_step}, loss {loaded_loss:.4})",
+                dir.display()
+            );
+            (cfg, weights)
+        }
+        Some(ref explicit) if args.vision_checkpoint.is_some() && args.resume.is_some() => {
+            anyhow::bail!(
+                "Specified --vision-checkpoint {} does not contain vision_meta.json",
+                explicit.display()
+            );
+        }
+        _ => {
+            let cfg = build_vision_config(
+                args,
+                trainer.model.config.d_model,
+                trainer.model.config.rms_norm_eps,
+            );
+            let weights = init_vision_weights(&cfg, args.seed).map_err(anyhow::Error::msg)?;
+            (cfg, weights)
+        }
+    };
+    v_cfg.validate().map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        trainer.model.config.max_seq_len >= v_cfg.num_patches() + 2,
+        "LLM max_seq_len ({}) must exceed visual patch count ({}) + 2; pass a larger --seq-len",
+        trainer.model.config.max_seq_len,
+        v_cfg.num_patches()
+    );
+
+    let start_step = trainer.step;
+    let total_steps = if start_step > 0 && args.steps <= start_step {
+        anyhow::bail!(
+            "Checkpoint is already at step {start_step} >= --steps ({}); pass a larger --steps",
+            args.steps
+        );
+    } else {
+        args.steps
+    };
+
+    let device = select_vision_device(&args.training_backend).map_err(anyhow::Error::msg)?;
+    let mut vision_model = VisionEncoderModel::new(&v_cfg, &v_weights, device.clone(), true)
+        .map_err(anyhow::Error::msg)?;
+    let mut l_weights = trainer.model.export_weights();
+    let mut llm_graph = DifferentiableModel::new(&trainer.model.config, &l_weights, device)
+        .map_err(anyhow::Error::msg)?;
+    let (mut vm, mut vv) = (Weights::new(), Weights::new());
+    let mut lm = std::mem::take(&mut trainer.optimizer_m);
+    let mut lv = std::mem::take(&mut trainer.optimizer_v);
+
+    let data_label = vision_data_path.display().to_string();
+    let val_label = args
+        .val_vision_data
+        .as_ref()
+        .map(|p| p.display().to_string());
+    let mut telemetry_sink = CliTelemetrySink::start_with_meta(
+        args,
+        &TelemetryRunMeta {
+            preset: "vlm",
+            backend: &args.training_backend,
+            split_mode: "single",
+            data_path: &data_label,
+            val_data_path: val_label.as_deref(),
+        },
+        &ckpt_dir,
+        total_steps,
+        (v_cfg.num_patches() + args.seq_len) as u64,
+    );
+    let telemetry_path = telemetry_sink.telemetry_path().map(Path::to_path_buf);
+    let manifest_path = telemetry_sink.manifest_path().map(Path::to_path_buf);
+
+    println!(
+        "VLM Dataset:            {} ({} train pair(s))",
+        vision_data_path.display(),
+        dataset.len()
+    );
+    if let Some(ref val_ds) = val_dataset {
+        println!("VLM Validation Set:     {} pair(s)", val_ds.len());
+    }
+    println!(
+        "Vision Encoder:         {}x{} image, {}x{} patches ({} tokens), dim={}, layers={}, heads={}",
+        v_cfg.image_size,
+        v_cfg.image_size,
+        v_cfg.patch_size,
+        v_cfg.patch_size,
+        v_cfg.num_patches(),
+        v_cfg.vision_dim,
+        v_cfg.vision_layers,
+        v_cfg.vision_heads
+    );
+    println!(
+        "LLM Backbone:           d_model={}, layers={}, seq_len={}, freeze_llm={}",
+        trainer.model.config.d_model,
+        trainer.model.config.num_layers,
+        trainer.model.config.max_seq_len,
+        args.freeze_llm
+    );
+
+    let mut final_loss = trainer.last_loss;
+    let mut latest_val_loss = trainer.validation_loss;
+    let mut completed_step = start_step;
+    let mut paused = false;
+
+    for step in start_step..total_steps {
+        if cancel_flag.load(Ordering::SeqCst) {
+            paused = true;
+            break;
+        }
+        let t0 = Instant::now();
+        let (patches, caption) = {
+            let sample = dataset.next_sample();
+            let patches =
+                load_and_patchify_image(&sample.image_path, &v_cfg).map_err(anyhow::Error::msg)?;
+            (patches, sample.caption.clone())
+        };
+        let tokens = tokenizer
+            .encode_checked(&caption)
+            .map_err(anyhow::Error::msg)?;
+
+        let step_result = {
+            let mut state = VlmTrainState {
+                vision_model: &mut vision_model,
+                llm_graph: &mut llm_graph,
+                vision_weights: &mut v_weights,
+                vision_m: &mut vm,
+                vision_v: &mut vv,
+                llm_weights: &mut l_weights,
+                llm_m: &mut lm,
+                llm_v: &mut lv,
+            };
+            vision_train_step(
+                &mut state,
+                &VlmTrainStepInput {
+                    patches: &patches,
+                    caption_tokens: &tokens,
+                    trainer_cfg: &trainer.config,
+                    vision_lr: args.vision_lr,
+                    llm_lr: args.llm_lr,
+                    step,
+                    freeze_llm: args.freeze_llm,
+                },
+            )
+        };
+        let (loss, grad_norm) = match step_result {
+            Ok(pair) => pair,
+            Err(err) => {
+                telemetry_sink.finish("Failed", "failed", completed_step);
+                return Err(anyhow::anyhow!("{err}"));
+            }
+        };
+
+        completed_step = step + 1;
+        final_loss = loss;
+        let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let tok_count = (v_cfg.num_patches() + tokens.len().saturating_sub(1)) as f64;
+        let tok_per_sec = if step_ms > 0.0 {
+            tok_count * 1000.0 / step_ms
+        } else {
+            0.0
+        };
+
+        let eval_due = args.eval_interval > 0 && completed_step.is_multiple_of(args.eval_interval);
+        let val_loss = if eval_due {
+            if let Some(ref val_ds) = val_dataset {
+                let eval = evaluate_vlm_validation(
+                    val_ds,
+                    &vision_model,
+                    &llm_graph,
+                    tokenizer.as_ref(),
+                    args.eval_steps,
+                )?;
+                latest_val_loss = Some(eval);
+                Some(eval)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let reported_lr = args.vision_lr.unwrap_or(trainer.config.learning_rate);
+        telemetry_sink.record_step(StepTelemetryInput {
+            step: completed_step,
+            max_steps: total_steps,
+            train_loss: loss,
+            val_loss,
+            tok_per_sec,
+            step_time_ms: step_ms,
+            learning_rate: reported_lr,
+            gradient_norm: grad_norm,
+            boundary_kib: 0.0,
+            rpc_ms: 0.0,
+        });
+
+        if let Some(eval) = val_loss {
+            println!("[VLM EVAL step {completed_step:05}] val_loss: {eval:.4}");
+        }
+        if completed_step == 1 || completed_step.is_multiple_of(10) || completed_step == total_steps
+        {
+            println!(
+                "[VLM STEP {completed_step:05}/{total_steps}] loss: {loss:.4} | {tok_per_sec:.1} tok/s | {step_ms:.1} ms | lr {reported_lr:.3e} | grad {grad_norm:.4}"
+            );
+        }
+
+        let ckpt_due = (args.checkpoint_interval > 0
+            && completed_step.is_multiple_of(args.checkpoint_interval))
+            || completed_step == total_steps
+            || cancel_flag.load(Ordering::SeqCst);
+        if ckpt_due {
+            trainer.model.load_weights(&l_weights);
+            trainer.optimizer_m = lm.clone();
+            trainer.optimizer_v = lv.clone();
+            trainer.step = completed_step;
+            trainer.last_loss = final_loss;
+            trainer.validation_loss = latest_val_loss;
+            trainer.save_state_with_retention(
+                completed_step as u64,
+                final_loss,
+                args.keep_checkpoints,
+            )?;
+            save_vision_checkpoint(
+                &vision_output_dir,
+                &v_cfg,
+                &v_weights,
+                completed_step,
+                final_loss,
+            )
+            .map_err(anyhow::Error::msg)?;
+        }
+    }
+
+    if paused {
+        telemetry_sink.finish("Paused", "paused", completed_step);
+    } else {
+        telemetry_sink.finish("Completed", "completed", completed_step);
+    }
+
+    println!(
+        "[ZIGMA VLM] {} at step {} (loss: {:.4}) | vision ckpt: {}",
+        if paused { "Paused" } else { "Completed" },
+        completed_step,
+        final_loss,
+        vision_output_dir.display()
+    );
+
+    Ok(VlmRunReport {
+        final_step: completed_step,
+        final_loss,
+        val_loss: latest_val_loss,
+        vision_checkpoint_dir: vision_output_dir,
+        telemetry_path,
+        manifest_path,
+    })
+}
+
+pub(crate) async fn run(args: &Args, matches: &ArgMatches) -> anyhow::Result<bool> {
+    if !args.train_vision {
+        return Ok(false);
+    }
+
+    println!("================================================================================");
+    println!("                   ZIGMA VISION-LANGUAGE (VLM) TRAINING ENGINE                  ");
+    println!("================================================================================");
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let ctrl_c_flag = Arc::clone(&cancel_flag);
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            println!("\n[ZIGMA] Caught SIGINT (Ctrl+C). Saving VLM checkpoint and pausing...");
+            ctrl_c_flag.store(true, Ordering::SeqCst);
+        }
+    });
+
+    let paused_flag = Arc::clone(&cancel_flag);
+    let report = execute_vlm_training(args, matches, cancel_flag)?;
+    println!(
+        "[ZIGMA VLM] {} at step {} (loss: {:.4}) | vision ckpt: {}",
+        if paused_flag.load(Ordering::SeqCst) {
+            "Paused"
+        } else {
+            "Completed"
+        },
+        report.final_step,
+        report.final_loss,
+        report.vision_checkpoint_dir.display()
+    );
+    if let Some(val_loss) = report.val_loss {
+        println!("[ZIGMA VLM] Latest validation loss: {val_loss:.4}");
+    }
+    if let (Some(manifest), Some(stream)) = (&report.manifest_path, &report.telemetry_path) {
+        println!(
+            "[ZIGMA VLM] Telemetry manifest: {} | stream: {}",
+            manifest.display(),
+            stream.display()
+        );
+    }
+    Ok(true)
+}

@@ -1,11 +1,12 @@
 use crate::args::Args;
 use crate::commands::{cli_provided, plan::LoadedPlanContext, validate_and_resolve_plan_lora};
 use clap::ArgMatches;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use zigma_core::compute::{PagedTensorStore, SplitMode};
 use zigma_core::training::{
-    resolve_inference_tokenizer, CheckpointManager, GenerationConfig, InferenceTokenizerSpec,
-    TextGenerator, Tokenizer, TransformerLm,
+    generate_vision_caption, load_vision_checkpoint, resolve_inference_tokenizer,
+    select_vision_device, CheckpointManager, GenerationConfig, InferenceTokenizerSpec,
+    TextGenerator, Tokenizer, TransformerLm, VisionCaptionRequest,
 };
 
 pub(crate) async fn run(
@@ -42,6 +43,14 @@ pub(crate) async fn run(
     };
 
     println!("Loading checkpoint snapshot from: {}", ckpt_path.display());
+    if let Some(ref image_path) = args.image {
+        let output = run_multimodal_generate(args, matches, &ckpt_dir, &ckpt_path, image_path)?;
+        println!("\nGenerated Output:\n{output}");
+        println!(
+            "================================================================================"
+        );
+        return Ok(true);
+    }
     if ckpt_path
         .extension()
         .and_then(|e| e.to_str())
@@ -419,4 +428,103 @@ async fn generate_gpu_text<T: Tokenizer + ?Sized>(
             let _ = std::io::stdout().flush();
         })
         .await
+}
+
+fn discover_vision_checkpoint_dir(
+    args: &Args,
+    ckpt_dir: &Path,
+    ckpt_path: &Path,
+) -> anyhow::Result<PathBuf> {
+    if let Some(ref explicit) = args.vision_checkpoint {
+        anyhow::ensure!(
+            explicit.join("vision_meta.json").is_file(),
+            "Vision checkpoint directory {} is missing vision_meta.json",
+            explicit.display()
+        );
+        return Ok(explicit.clone());
+    }
+    let mut candidates = vec![ckpt_path.join("vision")];
+    if let Some(parent) = ckpt_path.parent() {
+        candidates.push(parent.join("vision"));
+    }
+    candidates.push(ckpt_dir.join("vision"));
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("vision_meta.json").is_file())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Could not locate a sibling vision checkpoint for {}; pass --vision-checkpoint DIR",
+                ckpt_path.display()
+            )
+        })
+}
+
+pub(crate) fn run_multimodal_generate(
+    args: &Args,
+    matches: &ArgMatches,
+    ckpt_dir: &Path,
+    ckpt_path: &Path,
+    image_path: &Path,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        image_path.is_file(),
+        "Input image not found: {}",
+        image_path.display()
+    );
+    anyhow::ensure!(
+        !ckpt_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors")),
+        "--generate --image requires a Zigma LLM checkpoint (plus --vision-checkpoint), not a standalone .safetensors file"
+    );
+
+    let vision_dir = discover_vision_checkpoint_dir(args, ckpt_dir, ckpt_path)?;
+    let (vision_config, vision_weights, v_step, _) =
+        load_vision_checkpoint(&vision_dir).map_err(anyhow::Error::msg)?;
+
+    let ckpt = CheckpointManager::load(ckpt_path)?;
+    anyhow::ensure!(
+        vision_config.llm_d_model == ckpt.config.d_model,
+        "Vision checkpoint llm_d_model ({}) does not match LLM checkpoint d_model ({})",
+        vision_config.llm_d_model,
+        ckpt.config.d_model
+    );
+
+    let explicit_strategy = cli_provided(matches, "tokenizer").then_some(args.tokenizer.as_str());
+    let ckpt_trainer = ckpt.resume.trainer.as_ref();
+    let tokenizer = resolve_inference_tokenizer(&InferenceTokenizerSpec {
+        explicit_path: args.effective_tokenizer_path(),
+        explicit_strategy,
+        checkpoint_path: Some(ckpt_path),
+        model_vocab_size: ckpt.config.vocab_size,
+        checkpoint_tokenizer_id: ckpt_trainer.and_then(|t| t.tokenizer_id.as_deref()),
+        checkpoint_tokenizer_sha256: ckpt_trainer.and_then(|t| t.tokenizer_sha256.as_deref()),
+    })
+    .map_err(anyhow::Error::msg)?;
+
+    println!(
+        "Vision Checkpoint:      {} (step {v_step}, {}x{} image, {} patches)",
+        vision_dir.display(),
+        vision_config.image_size,
+        vision_config.image_size,
+        vision_config.num_patches()
+    );
+    println!("Input Image:            {}", image_path.display());
+    println!("Prompt:                 \"{}\"", args.prompt);
+    println!("--------------------------------------------------------------------------------");
+
+    let device = select_vision_device(&args.training_backend).map_err(anyhow::Error::msg)?;
+    generate_vision_caption(&VisionCaptionRequest {
+        vision_config: &vision_config,
+        vision_weights: &vision_weights,
+        llm_config: &ckpt.config,
+        llm_weights: &ckpt.weights,
+        tokenizer: tokenizer.as_ref(),
+        image_path,
+        prompt: &args.prompt,
+        max_new_tokens: args.max_new_tokens,
+        device,
+    })
+    .map_err(anyhow::Error::msg)
 }

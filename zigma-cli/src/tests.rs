@@ -147,3 +147,342 @@ fn validate_and_resolve_plan_lora_enforces_plan_mode_and_presence() {
 
     let _ = std::fs::remove_file(&patch_file);
 }
+
+#[test]
+fn parses_and_validates_vision_and_image_lora_cli_flags() {
+    use crate::args::{validate_execution_modes, Args};
+    use crate::commands::train_image::build_image_lora_config;
+    use clap::{CommandFactory, FromArgMatches};
+
+    let parse_ok = |argv: &[&str]| -> anyhow::Result<Args> {
+        let matches = Args::command().try_get_matches_from(argv)?;
+        let args = Args::from_arg_matches(&matches)?;
+        validate_execution_modes(&args)?;
+        Ok(args)
+    };
+
+    let vlm_args = parse_ok(&[
+        "zigma-cli",
+        "--train-vision",
+        "--vision-data",
+        "/tmp/vdata",
+        "--val-vision-data",
+        "/tmp/vval",
+        "--freeze-llm",
+        "--vision-lr",
+        "2e-4",
+        "--llm-lr",
+        "5e-5",
+        "--vision-image-size",
+        "64",
+        "--vision-patch-size",
+        "16",
+        "--vision-dim",
+        "128",
+        "--vision-layers",
+        "2",
+        "--vision-heads",
+        "4",
+        "--vision-checkpoint",
+        "/tmp/vckpt",
+        "--steps",
+        "5",
+    ])
+    .expect("valid vlm flags");
+    assert!(vlm_args.train_vision);
+    assert!(vlm_args.freeze_llm);
+    assert_eq!(vlm_args.vision_lr, Some(2e-4));
+    assert_eq!(vlm_args.llm_lr, Some(5e-5));
+    assert_eq!(vlm_args.vision_image_size, 64);
+    assert_eq!(vlm_args.vision_patch_size, 16);
+    assert_eq!(vlm_args.vision_dim, 128);
+    assert_eq!(vlm_args.vision_layers, 2);
+    assert_eq!(vlm_args.vision_heads, 4);
+
+    let lora_args = parse_ok(&[
+        "zigma-cli",
+        "--train-image-lora",
+        "--base-model",
+        "/tmp/sd15.safetensors",
+        "--image-dir",
+        "/tmp/imgs",
+        "--default-caption",
+        "studio portrait",
+        "--resolution",
+        "512",
+        "--micro-batches",
+        "2",
+        "--lora-rank",
+        "16",
+        "--lora-alpha",
+        "16",
+        "--lora-output",
+        "/tmp/out_lora.safetensors",
+        "--steps",
+        "50",
+        "--learning-rate",
+        "1e-4",
+        "--min-snr-gamma",
+        "5.0",
+        "--caption-dropout",
+        "0.1",
+    ])
+    .expect("valid image lora flags");
+    let lora_cfg = build_image_lora_config(&lora_args).expect("build image lora config");
+    assert_eq!(lora_cfg.resolution, 512);
+    assert_eq!(lora_cfg.micro_batches, 2);
+    assert_eq!(lora_cfg.rank, 16);
+    assert_eq!(lora_cfg.alpha, 16.0);
+    assert_eq!(lora_cfg.steps, 50);
+    assert_eq!(lora_cfg.min_snr_gamma, Some(5.0));
+    assert!((lora_cfg.caption_dropout - 0.1).abs() < 1e-12);
+
+    let disabled_snr_args = parse_ok(&[
+        "zigma-cli",
+        "--train-image-lora",
+        "--image-dir",
+        "/tmp/imgs",
+        "--min-snr-gamma",
+        "0.0",
+    ])
+    .expect("zero min_snr_gamma disables Min-SNR weighting");
+    assert_eq!(
+        build_image_lora_config(&disabled_snr_args)
+            .expect("config")
+            .min_snr_gamma,
+        None
+    );
+
+    // Mutual exclusivity rejections
+    assert!(parse_ok(&[
+        "zigma-cli",
+        "--train",
+        "--train-vision",
+        "--vision-data",
+        "/tmp/v"
+    ])
+    .is_err());
+    assert!(parse_ok(&[
+        "zigma-cli",
+        "--train-vision",
+        "--train-image-lora",
+        "--vision-data",
+        "/tmp/v",
+        "--image-dir",
+        "/tmp/i"
+    ])
+    .is_err());
+    assert!(parse_ok(&[
+        "zigma-cli",
+        "--generate",
+        "--train-image-lora",
+        "--image-dir",
+        "/tmp/i"
+    ])
+    .is_err());
+    assert!(parse_ok(&["zigma-cli", "--image", "/tmp/img.png"]).is_err());
+
+    // Required flags & numeric range checks
+    assert!(parse_ok(&["zigma-cli", "--train-vision"]).is_err());
+    assert!(parse_ok(&[
+        "zigma-cli",
+        "--train-vision",
+        "--vision-data",
+        "/tmp/v",
+        "--vision-image-size",
+        "30",
+        "--vision-patch-size",
+        "16"
+    ])
+    .is_err());
+    assert!(parse_ok(&[
+        "zigma-cli",
+        "--train-vision",
+        "--vision-data",
+        "/tmp/v",
+        "--vision-lr",
+        "-0.001"
+    ])
+    .is_err());
+    assert!(parse_ok(&["zigma-cli", "--train-image-lora"]).is_err());
+    assert!(parse_ok(&[
+        "zigma-cli",
+        "--train-image-lora",
+        "--image-dir",
+        "/tmp/i",
+        "--resolution",
+        "510"
+    ])
+    .is_err());
+    assert!(parse_ok(&[
+        "zigma-cli",
+        "--train-image-lora",
+        "--image-dir",
+        "/tmp/i",
+        "--caption-dropout",
+        "1.5"
+    ])
+    .is_err());
+    assert!(parse_ok(&[
+        "zigma-cli",
+        "--train-image-lora",
+        "--image-dir",
+        "/tmp/i",
+        "--min-snr-gamma=-1.0"
+    ])
+    .is_err());
+}
+
+#[test]
+fn tiny_synthetic_vlm_cli_smoke_writes_checkpoint_telemetry_and_generates() {
+    use crate::args::{validate_execution_modes, Args};
+    use crate::commands::generate::run_multimodal_generate;
+    use crate::commands::train_vision::execute_vlm_training;
+    use clap::{CommandFactory, FromArgMatches};
+    use std::sync::{atomic::AtomicBool, Arc};
+    use zigma_core::training::CheckpointManager;
+
+    let root = std::env::temp_dir().join(format!("zigma_cli_vlm_smoke_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let train_dir = root.join("train");
+    let val_dir = root.join("val");
+    let ckpt_dir = root.join("ckpts");
+    let vision_ckpt_dir = root.join("vision_ckpt");
+    std::fs::create_dir_all(&train_dir).unwrap();
+    std::fs::create_dir_all(&val_dir).unwrap();
+
+    let write_pair = |dir: &std::path::Path, stem: &str, r: u8, g: u8, b: u8, caption: &str| {
+        let img = image::RgbImage::from_fn(16, 16, |_, _| image::Rgb([r, g, b]));
+        img.save(dir.join(format!("{stem}.png"))).unwrap();
+        std::fs::write(dir.join(format!("{stem}.txt")), caption).unwrap();
+    };
+    write_pair(&train_dir, "sample0", 220, 20, 20, "a bright red square");
+    write_pair(&train_dir, "sample1", 20, 40, 220, "a deep blue tile");
+    write_pair(&val_dir, "val0", 200, 30, 30, "a red tile");
+
+    let train_matches = Args::command()
+        .try_get_matches_from([
+            "zigma-cli",
+            "--train-vision",
+            "--vision-data",
+            train_dir.to_str().unwrap(),
+            "--val-vision-data",
+            val_dir.to_str().unwrap(),
+            "--eval-interval",
+            "1",
+            "--eval-steps",
+            "1",
+            "--d-model",
+            "32",
+            "--num-layers",
+            "1",
+            "--num-heads",
+            "2",
+            "--d-ff",
+            "64",
+            "--seq-len",
+            "32",
+            "--vision-image-size",
+            "16",
+            "--vision-patch-size",
+            "8",
+            "--vision-dim",
+            "32",
+            "--vision-layers",
+            "1",
+            "--vision-heads",
+            "2",
+            "--vision-lr",
+            "1e-3",
+            "--llm-lr",
+            "5e-4",
+            "--steps",
+            "2",
+            "--checkpoint-interval",
+            "1",
+            "--checkpoint-dir",
+            ckpt_dir.to_str().unwrap(),
+            "--vision-checkpoint",
+            vision_ckpt_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+    let train_args = Args::from_arg_matches(&train_matches).unwrap();
+    validate_execution_modes(&train_args).unwrap();
+
+    let report = execute_vlm_training(
+        &train_args,
+        &train_matches,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("tiny synthetic VLM training smoke run");
+    assert_eq!(report.final_step, 2);
+    assert!(report.final_loss.is_finite());
+    assert!(report.val_loss.is_some_and(f32::is_finite));
+    assert!(report
+        .vision_checkpoint_dir
+        .join("vision_meta.json")
+        .is_file());
+    assert!(report
+        .vision_checkpoint_dir
+        .join("vision_weights.bin")
+        .is_file());
+
+    let telemetry_path = report
+        .telemetry_path
+        .as_ref()
+        .expect("telemetry jsonl path should be created");
+    let metrics_text = std::fs::read_to_string(telemetry_path).unwrap();
+    assert_eq!(metrics_text.lines().count(), 2);
+    assert!(metrics_text.contains("\"train_loss\""));
+
+    let mgr = CheckpointManager::new(&ckpt_dir).unwrap();
+    let latest_llm_ckpt = mgr.latest_dir().unwrap().expect("saved LLM checkpoint");
+    let img0_path = train_dir.join("sample0.png");
+
+    let gen_matches = Args::command()
+        .try_get_matches_from([
+            "zigma-cli",
+            "--generate",
+            "--checkpoint-dir",
+            ckpt_dir.to_str().unwrap(),
+            "--vision-checkpoint",
+            vision_ckpt_dir.to_str().unwrap(),
+            "--image",
+            img0_path.to_str().unwrap(),
+            "--prompt",
+            "a bright",
+            "--max-new-tokens",
+            "4",
+        ])
+        .unwrap();
+    let gen_args = Args::from_arg_matches(&gen_matches).unwrap();
+    validate_execution_modes(&gen_args).unwrap();
+
+    let generated = run_multimodal_generate(
+        &gen_args,
+        &gen_matches,
+        &ckpt_dir,
+        &latest_llm_ckpt,
+        &img0_path,
+    )
+    .expect("multimodal generate smoke");
+    assert!(!generated.is_empty());
+
+    // Missing image should return a clean error
+    assert!(run_multimodal_generate(
+        &gen_args,
+        &gen_matches,
+        &ckpt_dir,
+        &latest_llm_ckpt,
+        &root.join("missing.png"),
+    )
+    .is_err());
+
+    let _ = std::fs::remove_dir_all(&root);
+    if let Some(ref path) = report.telemetry_path {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Some(ref path) = report.manifest_path {
+        let _ = std::fs::remove_file(path);
+    }
+}

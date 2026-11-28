@@ -220,6 +220,10 @@ impl VisionCaptionDataset {
         self.cursor = self.cursor.wrapping_add(1);
         &self.samples[idx]
     }
+
+    pub fn sample_at(&self, idx: usize) -> Option<&VisionSample> {
+        self.samples.get(idx)
+    }
 }
 
 /// Initializes deterministic pseudo-random weights for the ViT encoder and multimodal projector.
@@ -360,7 +364,7 @@ impl VisionEncoderModel {
             }
             let mut t = Tensor::from_data(TensorData::new(data.clone(), [rows, cols]), &device);
             if requires_grad {
-                t = t.require_grad();
+                t = t.detach().require_grad();
             }
             params.insert(name.clone(), t);
         }
@@ -384,22 +388,25 @@ impl VisionEncoderModel {
             }
             let mut t = Tensor::from_data(TensorData::new(data.clone(), dims), &self.device);
             if requires_grad {
-                t = t.require_grad();
+                t = t.detach().require_grad();
             }
             self.params.insert(name.clone(), t);
         }
         Ok(())
     }
 
-    fn p(&self, name: &str) -> Tensor<2> {
-        self.params[name].clone()
+    fn p(&self, name: &str) -> Result<Tensor<2>, String> {
+        self.params
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("Missing vision parameter {name}"))
     }
 
-    fn norm(&self, x: Tensor<2>, name: &str) -> Tensor<2> {
+    fn norm(&self, x: Tensor<2>, name: &str) -> Result<Tensor<2>, String> {
         let inv = (x.clone().powf_scalar(2.0).mean_dim(1) + self.config.rms_norm_eps)
             .sqrt()
             .recip();
-        x * inv * self.p(name)
+        Ok(x * inv * self.p(name)?)
     }
 
     /// Encodes flattened patches `[num_patches, patch_dim]` into `[num_patches, llm_d_model]`.
@@ -418,23 +425,23 @@ impl VisionEncoderModel {
         let d = self.config.vision_dim;
         let hd = d / self.config.vision_heads;
         let x_in = Tensor::from_data(TensorData::new(patches.to_vec(), [n, pd]), &self.device);
-        let mut x = x_in.matmul(self.p("vision.patch_proj")) + self.p("vision.pos_embed");
+        let mut x = x_in.matmul(self.p("vision.patch_proj")?) + self.p("vision.pos_embed")?;
 
         for l in 0..self.config.vision_layers {
             let prefix = format!("vision.layer_{l}");
-            let z = self.norm(x.clone(), &format!("{prefix}.norm1.gamma"));
+            let z = self.norm(x.clone(), &format!("{prefix}.norm1.gamma"))?;
             let q = z
                 .clone()
-                .matmul(self.p(&format!("{prefix}.attn.w_q")))
+                .matmul(self.p(&format!("{prefix}.attn.w_q"))?)
                 .reshape([n, self.config.vision_heads, hd])
                 .swap_dims(0, 1);
             let k = z
                 .clone()
-                .matmul(self.p(&format!("{prefix}.attn.w_k")))
+                .matmul(self.p(&format!("{prefix}.attn.w_k"))?)
                 .reshape([n, self.config.vision_heads, hd])
                 .swap_dims(0, 1);
             let v = z
-                .matmul(self.p(&format!("{prefix}.attn.w_v")))
+                .matmul(self.p(&format!("{prefix}.attn.w_v"))?)
                 .reshape([n, self.config.vision_heads, hd])
                 .swap_dims(0, 1);
             let scores = q.matmul(k.transpose()) / (hd as f32).sqrt();
@@ -442,39 +449,62 @@ impl VisionEncoderModel {
                 .matmul(v)
                 .swap_dims(0, 1)
                 .reshape([n, d]);
-            x = x + attn.matmul(self.p(&format!("{prefix}.attn.w_out")));
+            x = x + attn.matmul(self.p(&format!("{prefix}.attn.w_out"))?);
 
-            let z = self.norm(x.clone(), &format!("{prefix}.norm2.gamma"));
-            let gate = z.clone().matmul(self.p(&format!("{prefix}.mlp.w_gate")));
-            let up = z.matmul(self.p(&format!("{prefix}.mlp.w_up")));
+            let z = self.norm(x.clone(), &format!("{prefix}.norm2.gamma"))?;
+            let gate = z.clone().matmul(self.p(&format!("{prefix}.mlp.w_gate"))?);
+            let up = z.matmul(self.p(&format!("{prefix}.mlp.w_up"))?);
             let hidden = gate.clone() * activation::sigmoid(gate) * up;
-            x = x + hidden.matmul(self.p(&format!("{prefix}.mlp.w_down")));
+            x = x + hidden.matmul(self.p(&format!("{prefix}.mlp.w_down"))?);
         }
 
-        let normed = self.norm(x, "vision.norm.gamma");
-        let h = normed.matmul(self.p("vision.mm_proj_1"));
+        let normed = self.norm(x, "vision.norm.gamma")?;
+        let h = normed.matmul(self.p("vision.mm_proj_1")?);
         let act = h.clone() * activation::sigmoid(h);
-        Ok(act.matmul(self.p("vision.mm_proj_2")))
+        Ok(act.matmul(self.p("vision.mm_proj_2")?))
     }
 }
 
-/// Runs one Vision-Language training step (ViT + Multimodal Projector + Zigma LLM),
-/// updating ViT/projector weights (and optionally LLM weights unless `freeze_llm`).
-pub fn vision_train_step(
-    vision_model: &mut VisionEncoderModel,
-    llm_graph: &mut DifferentiableModel,
-    vision_weights: &mut Weights,
-    vision_m: &mut Weights,
-    vision_v: &mut Weights,
-    llm_weights: &mut Weights,
-    llm_m: &mut Weights,
-    llm_v: &mut Weights,
+/// Mutable model and optimizer buffers updated across Vision-Language training steps.
+pub struct VlmTrainState<'a> {
+    pub vision_model: &'a mut VisionEncoderModel,
+    pub llm_graph: &'a mut DifferentiableModel,
+    pub vision_weights: &'a mut Weights,
+    pub vision_m: &'a mut Weights,
+    pub vision_v: &'a mut Weights,
+    pub llm_weights: &'a mut Weights,
+    pub llm_m: &'a mut Weights,
+    pub llm_v: &'a mut Weights,
+}
+
+/// Batch inputs and optimizer hyperparameters for a single Vision-Language step.
+pub struct VlmTrainStepInput<'a> {
+    pub patches: &'a [f32],
+    pub caption_tokens: &'a [u32],
+    pub trainer_cfg: &'a TrainerConfig,
+    pub vision_lr: Option<f64>,
+    pub llm_lr: Option<f64>,
+    pub step: usize,
+    pub freeze_llm: bool,
+}
+
+fn build_lr_cfg(base: &TrainerConfig, lr_override: Option<f64>) -> Result<TrainerConfig, String> {
+    let mut cfg = base.clone();
+    if let Some(lr) = lr_override {
+        if !lr.is_finite() || lr <= 0.0 {
+            return Err("Learning rate override must be finite and greater than 0".to_string());
+        }
+        cfg.learning_rate = lr;
+    }
+    Ok(cfg)
+}
+
+fn prepare_vlm_batch(
+    vision_model: &VisionEncoderModel,
+    llm_graph: &DifferentiableModel,
     patches: &[f32],
     caption_tokens: &[u32],
-    trainer_cfg: &TrainerConfig,
-    step: usize,
-    freeze_llm: bool,
-) -> Result<(f32, f64), String> {
+) -> Result<Tensor<1>, String> {
     if caption_tokens.len() < 2 {
         return Err("Caption must tokenize to at least 2 tokens".into());
     }
@@ -497,7 +527,41 @@ pub fn vision_train_step(
     let logits = llm_graph.head(hidden);
     let total_seq = n_patches + input_tokens.len();
     let text_logits = logits.slice([n_patches..total_seq, 0..llm_graph.config.vocab_size]);
-    let loss = llm_graph.loss(text_logits, target_tokens);
+    Ok(llm_graph.loss(text_logits, target_tokens))
+}
+
+/// Evaluates cross-entropy loss for one visual + caption sample without updating weights.
+pub fn vision_eval_loss(
+    vision_model: &VisionEncoderModel,
+    llm_graph: &DifferentiableModel,
+    patches: &[f32],
+    caption_tokens: &[u32],
+) -> Result<f32, String> {
+    let loss = prepare_vlm_batch(vision_model, llm_graph, patches, caption_tokens)?;
+    let loss_val = values(loss)?
+        .first()
+        .copied()
+        .ok_or_else(|| "Missing scalar VLM eval loss".to_string())?;
+    if !loss_val.is_finite() {
+        return Err("Non-finite VLM eval loss".into());
+    }
+    Ok(loss_val)
+}
+
+/// Runs one Vision-Language training step (ViT + Multimodal Projector + Zigma LLM),
+/// updating ViT/projector weights (and optionally LLM weights unless `freeze_llm`).
+pub fn vision_train_step(
+    state: &mut VlmTrainState<'_>,
+    input: &VlmTrainStepInput<'_>,
+) -> Result<(f32, f64), String> {
+    let vision_cfg = build_lr_cfg(input.trainer_cfg, input.vision_lr)?;
+    let llm_cfg = build_lr_cfg(input.trainer_cfg, input.llm_lr)?;
+    let loss = prepare_vlm_batch(
+        state.vision_model,
+        state.llm_graph,
+        input.patches,
+        input.caption_tokens,
+    )?;
 
     let loss_val = values(loss.clone())?
         .first()
@@ -508,15 +572,15 @@ pub fn vision_train_step(
     }
 
     let mut grads = loss.backward();
-    let mut v_grads = Weights::with_capacity(vision_model.params.len());
-    for (name, tensor) in &vision_model.params {
+    let mut v_grads = Weights::with_capacity(state.vision_model.params.len());
+    for (name, tensor) in &state.vision_model.params {
         if let Some(g) = tensor.grad_remove(&mut grads) {
             v_grads.insert(name.clone(), values(g)?);
         }
     }
     let mut l_grads = Weights::new();
-    if !freeze_llm {
-        for (name, tensor) in &llm_graph.params {
+    if !input.freeze_llm {
+        for (name, tensor) in &state.llm_graph.params {
             if let Some(g) = tensor.grad_remove(&mut grads) {
                 l_grads.insert(name.clone(), values(g)?);
             }
@@ -533,59 +597,75 @@ pub fn vision_train_step(
         .sqrt();
 
     adamw(
-        vision_weights,
+        state.vision_weights,
         &v_grads,
-        vision_m,
-        vision_v,
-        trainer_cfg,
-        step,
+        state.vision_m,
+        state.vision_v,
+        &vision_cfg,
+        input.step,
     )?;
-    vision_model.update_weights(vision_weights, true)?;
+    state
+        .vision_model
+        .update_weights(state.vision_weights, true)?;
 
-    if !freeze_llm && !l_grads.is_empty() {
-        adamw(llm_weights, &l_grads, llm_m, llm_v, trainer_cfg, step)?;
-        llm_graph.update_weights(llm_weights)?;
+    if !input.freeze_llm && !l_grads.is_empty() {
+        adamw(
+            state.llm_weights,
+            &l_grads,
+            state.llm_m,
+            state.llm_v,
+            &llm_cfg,
+            input.step,
+        )?;
+        state.llm_graph.update_weights(state.llm_weights)?;
     }
 
     Ok((loss_val, grad_norm))
 }
 
+/// Request parameters for multimodal image caption generation.
+pub struct VisionCaptionRequest<'a> {
+    pub vision_config: &'a VisionConfig,
+    pub vision_weights: &'a Weights,
+    pub llm_config: &'a TransformerConfig,
+    pub llm_weights: &'a Weights,
+    pub tokenizer: &'a dyn Tokenizer,
+    pub image_path: &'a Path,
+    pub prompt: &'a str,
+    pub max_new_tokens: usize,
+    pub device: Device,
+}
+
 /// Generates an autoregressive caption or answer for an image given a text prompt.
-pub fn generate_vision_caption(
-    vision_config: &VisionConfig,
-    vision_weights: &Weights,
-    llm_config: &TransformerConfig,
-    llm_weights: &Weights,
-    tokenizer: &dyn Tokenizer,
-    image_path: &Path,
-    prompt: &str,
-    max_new_tokens: usize,
-    device: Device,
-) -> Result<String, String> {
-    let patches = load_and_patchify_image(image_path, vision_config)?;
-    let vision_model =
-        VisionEncoderModel::new(vision_config, vision_weights, device.clone(), false)?;
-    let llm_graph = DifferentiableModel::new(llm_config, llm_weights, device)?;
+pub fn generate_vision_caption(req: &VisionCaptionRequest<'_>) -> Result<String, String> {
+    let patches = load_and_patchify_image(req.image_path, req.vision_config)?;
+    let vision_model = VisionEncoderModel::new(
+        req.vision_config,
+        req.vision_weights,
+        req.device.clone(),
+        false,
+    )?;
+    let llm_graph = DifferentiableModel::new(req.llm_config, req.llm_weights, req.device.clone())?;
     let visual_embeds = vision_model.encode_patches(&patches)?;
-    let mut prompt_ids = tokenizer.encode(prompt);
+    let mut prompt_ids = req.tokenizer.encode(req.prompt);
     if prompt_ids.is_empty() {
         prompt_ids.push(0);
     }
 
-    let n_patches = vision_config.num_patches();
+    let n_patches = req.vision_config.num_patches();
     let mut generated = Vec::new();
-    for _ in 0..max_new_tokens {
-        let max_text = llm_config.max_seq_len.saturating_sub(n_patches);
+    for _ in 0..req.max_new_tokens {
+        let max_text = req.llm_config.max_seq_len.saturating_sub(n_patches);
         if prompt_ids.len() > max_text {
             let start = prompt_ids.len() - max_text;
             prompt_ids = prompt_ids[start..].to_vec();
         }
         let text_embeds = llm_graph.embeddings(&prompt_ids);
         let combined = Tensor::cat(vec![visual_embeds.clone(), text_embeds], 0);
-        let hidden = llm_graph.layers(combined, 0, llm_config.num_layers);
+        let hidden = llm_graph.layers(combined, 0, req.llm_config.num_layers);
         let logits = llm_graph.head(hidden);
         let total = n_patches + prompt_ids.len();
-        let last_logits = values(logits.slice([total - 1..total, 0..llm_config.vocab_size]))?;
+        let last_logits = values(logits.slice([total - 1..total, 0..req.llm_config.vocab_size]))?;
         let next_token = last_logits
             .iter()
             .enumerate()
@@ -595,7 +675,7 @@ pub fn generate_vision_caption(
         generated.push(next_token);
         prompt_ids.push(next_token);
     }
-    Ok(tokenizer.decode(&generated))
+    Ok(req.tokenizer.decode(&generated))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -638,6 +718,17 @@ pub fn load_vision_checkpoint(dir: &Path) -> Result<(VisionConfig, Weights, usiz
         .map_err(|e| format!("Failed to read {}: {e}", bin_path.display()))?;
     let weights = unpack_weights_bin(&bin);
     Ok((header.config, weights, header.step, header.loss))
+}
+
+/// Selects the Burn execution device for vision-language training or inference.
+pub fn select_vision_device(backend: &str) -> Result<Device, String> {
+    match backend.to_ascii_lowercase().as_str() {
+        "cpu" | "flex" | "" => Ok(Device::flex()),
+        "wgpu" | "metal" | "vulkan" => Ok(Device::wgpu(Default::default())),
+        other => Err(format!(
+            "Unsupported vision execution backend '{other}'; expected 'cpu' or 'wgpu'"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -694,39 +785,45 @@ mod tests {
             Weights::new(),
         );
 
+        let mut state = VlmTrainState {
+            vision_model: &mut v_model,
+            llm_graph: &mut l_graph,
+            vision_weights: &mut v_weights,
+            vision_m: &mut vm,
+            vision_v: &mut vv,
+            llm_weights: &mut l_weights,
+            llm_m: &mut lm,
+            llm_v: &mut lv,
+        };
         let (loss0, _) = vision_train_step(
-            &mut v_model,
-            &mut l_graph,
-            &mut v_weights,
-            &mut vm,
-            &mut vv,
-            &mut l_weights,
-            &mut lm,
-            &mut lv,
-            &patches,
-            &tokens,
-            &trainer_cfg,
-            0,
-            false,
+            &mut state,
+            &VlmTrainStepInput {
+                patches: &patches,
+                caption_tokens: &tokens,
+                trainer_cfg: &trainer_cfg,
+                vision_lr: None,
+                llm_lr: None,
+                step: 0,
+                freeze_llm: false,
+            },
         )
         .expect("vlm step 0");
         let (loss1, _) = vision_train_step(
-            &mut v_model,
-            &mut l_graph,
-            &mut v_weights,
-            &mut vm,
-            &mut vv,
-            &mut l_weights,
-            &mut lm,
-            &mut lv,
-            &patches,
-            &tokens,
-            &trainer_cfg,
-            1,
-            false,
+            &mut state,
+            &VlmTrainStepInput {
+                patches: &patches,
+                caption_tokens: &tokens,
+                trainer_cfg: &trainer_cfg,
+                vision_lr: None,
+                llm_lr: None,
+                step: 1,
+                freeze_llm: false,
+            },
         )
         .expect("vlm step 1");
-        assert!(loss0.is_finite() && loss1.is_finite());
+        let eval_loss = vision_eval_loss(state.vision_model, state.llm_graph, &patches, &tokens)
+            .expect("vlm eval loss");
+        assert!(loss0.is_finite() && loss1.is_finite() && eval_loss.is_finite());
 
         let tmp = std::env::temp_dir().join(format!("zigma_vlm_test_{}", std::process::id()));
         save_vision_checkpoint(&tmp, &v_cfg, &v_weights, 2, loss1).expect("save vision ckpt");
