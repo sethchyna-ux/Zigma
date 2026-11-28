@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT_DIR"
+
+PROFILE="release"
+SKIP_BUILD=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --debug)
+            PROFILE="debug"
+            ;;
+        --release)
+            PROFILE="release"
+            ;;
+        --skip-build)
+            SKIP_BUILD=1
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--release|--debug] [--skip-build]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [ "$SKIP_BUILD" -eq 0 ]; then
+    if [ "$PROFILE" = "release" ]; then
+        cargo build --release -p zigma-ui -p zigma-cli
+    else
+        cargo build -p zigma-ui -p zigma-cli
+    fi
+fi
+
+TARGET_DIR="$ROOT_DIR/target/$PROFILE"
+UI_BIN="$TARGET_DIR/zigma-ui"
+CLI_BIN="$TARGET_DIR/zigma-cli"
+
+if [ ! -f "$UI_BIN" ]; then
+    echo "Missing binary: $UI_BIN (run without --skip-build)" >&2
+    exit 1
+fi
+if [ ! -f "$CLI_BIN" ]; then
+    echo "Missing binary: $CLI_BIN (run without --skip-build)" >&2
+    exit 1
+fi
+
+APP_DIR="$ROOT_DIR/Zigma.app"
+MACOS_DIR="$APP_DIR/Contents/MacOS"
+RESOURCES_DIR="$APP_DIR/Contents/Resources"
+CLIP_DIR="$RESOURCES_DIR/assets/clip_tokenizer"
+
+mkdir -p "$MACOS_DIR" "$CLIP_DIR"
+
+cp "$UI_BIN" "$MACOS_DIR/Zigma"
+cp "$UI_BIN" "$MACOS_DIR/zigma-ui"
+cp "$CLI_BIN" "$MACOS_DIR/zigma-cli"
+chmod +x "$MACOS_DIR/Zigma" "$MACOS_DIR/zigma-ui" "$MACOS_DIR/zigma-cli"
+
+if [ -f "$ROOT_DIR/assets/clip_tokenizer/vocab.json" ]; then
+    cp "$ROOT_DIR/assets/clip_tokenizer/vocab.json" "$CLIP_DIR/vocab.json"
+fi
+if [ -f "$ROOT_DIR/assets/clip_tokenizer/merges.txt" ]; then
+    cp "$ROOT_DIR/assets/clip_tokenizer/merges.txt" "$CLIP_DIR/merges.txt"
+fi
+if [ -f "$ROOT_DIR/zigma-ui/icons/icon.icns" ]; then
+    cp "$ROOT_DIR/zigma-ui/icons/icon.icns" "$RESOURCES_DIR/icon.icns"
+fi
+
+if [ "$(uname -s)" = "Darwin" ] && command -v codesign >/dev/null 2>&1; then
+    codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+fi
+
+echo "Bundled $APP_DIR from target/$PROFILE."
