@@ -52,6 +52,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            jq \
             protobuf-compiler \
             libxcb-render0-dev \
             libxcb-shape0-dev \
@@ -62,6 +63,10 @@ jobs:
             pkg-config
       - name: Run workspace test suite
         run: cargo test --workspace
+      - name: Build distributed binaries
+        run: cargo build -p zigma-cli -p zigma-node
+      - name: Verify distributed gRPC binary transport and worker resume parity
+        run: bash scripts/testing/distributed-resume.sh
 
   security:
     name: Security & Supply Chain Gates

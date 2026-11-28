@@ -23,13 +23,16 @@ start_worker() {
 run_train() {
   "$bin_dir/zigma-cli" --train --training-backend cpu --model-size micro --vocab-size 8 --d-model 8 --num-heads 2 --num-layers 2 --d-ff 12 --seq-len 4 --seed 7 --checkpoint-interval 1 --arch-worker "http://127.0.0.1:$port" "$@"
 }
+run_resume() {
+  "$bin_dir/zigma-cli" --train --training-backend cpu --checkpoint-interval 1 --arch-worker "http://127.0.0.1:$port" "$@"
+}
 start_worker
 run_train --steps 3 --checkpoint-dir "$test_root/full" >"$test_root/full.log" 2>&1
 run_train --steps 1 --checkpoint-dir "$test_root/split" >"$test_root/split.log" 2>&1
 cleanup
 worker_pid=""
 start_worker
-run_train --steps 3 --resume "$test_root/split/step_00000001" --checkpoint-dir "$test_root/resumed" >"$test_root/resumed.log" 2>&1
+run_resume --steps 3 --resume "$test_root/split/step_00000001" --checkpoint-dir "$test_root/resumed" >"$test_root/resumed.log" 2>&1
 filter='{step,dataset_cursor,weights,optimizer_m,optimizer_v,worker:(.resume.worker | del(.trainer.max_steps,.trainer.checkpoint_interval_steps))}'
 jq -S "$filter" "$test_root/full/step_00000003/checkpoint.json" >"$test_root/expected.json"
 jq -S "$filter" "$test_root/resumed/step_00000003/checkpoint.json" >"$test_root/actual.json"

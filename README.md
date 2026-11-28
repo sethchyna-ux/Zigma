@@ -237,6 +237,12 @@ nc -vz WORKER_IP 50052
 The worker accepts compact ZGS2 optimizer snapshots up to 1 GiB over gRPC.
 This accommodates 100M-class models while avoiding JSON float expansion.
 
+Pipeline boundary activations, boundary activation gradients, and tensor-parallel
+shards are transferred as packed little-endian binary payloads (`*_bin`) over
+gRPC. Pass `--boundary-dtype f32` (default, bit-identical parity) or
+`--boundary-dtype bf16` to halve inter-node Ethernet bandwidth, and adjust
+`--pipeline-depth` to control overlapping micro-batches in flight.
+
 ## Generation and custom kernels
 
 Generate from a checkpoint with the default inference implementation:
