@@ -1,0 +1,659 @@
+mod checkpoints;
+mod datasets;
+mod image_workflow;
+mod inference;
+mod paths;
+mod probes;
+mod security_probes;
+mod terminal;
+#[cfg(test)]
+mod tests;
+mod training;
+
+#[allow(unused_imports)]
+pub use probes::format_adapter_summary;
+
+use crate::state::{
+    checkpoint_dir_signature, ArenaComparisonReport, AttachedProcess, CheckpointInfo,
+    DiscoveredRun, TokenSampleTelemetry,
+};
+use std::path::PathBuf;
+use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use zigma_core::compute::SplitMode;
+use zigma_core::db::{MetricPoint, SecurityAuditRow, ZirconDb};
+use zigma_core::training::{is_pid_alive, TelemetryRecord};
+
+#[derive(Debug, Clone)]
+pub struct TrainingLaunch {
+    pub model_size: String,
+    pub backend: String,
+    pub boundary_dtype: String,
+    pub learning_rate: f64,
+    pub allow_resume_overrides: bool,
+    pub tokenizer: String,
+    pub tokenizer_path: Option<PathBuf>,
+    pub data: Option<PathBuf>,
+    pub execution_plan: Option<PathBuf>,
+    pub split_mode: String,
+    pub stage_split_layer: Option<usize>,
+    pub tensor_split: Option<String>,
+    pub checkpoint_dir: PathBuf,
+    pub worker: Option<String>,
+    pub steps: usize,
+    pub interval: usize,
+    pub keep: usize,
+    pub seq_len: usize,
+    pub batch_size: usize,
+    pub micro_batches: usize,
+    pub val_data: Option<PathBuf>,
+    pub eval_interval: usize,
+    pub eval_steps: usize,
+    pub d_model: usize,
+    pub layers: usize,
+    pub heads: usize,
+    pub d_ff: usize,
+    pub vocab_size: usize,
+    pub seed: u64,
+    pub auto_snapshot_on_failure: bool,
+    pub loss_spike_multiplier: f64,
+    pub resume: Option<PathBuf>,
+    pub warm_start: Option<PathBuf>,
+    pub expected_data_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GenerationLaunch {
+    pub checkpoint: PathBuf,
+    pub tokenizer_path: Option<PathBuf>,
+    pub prompt: String,
+    pub tokens: usize,
+    pub custom: bool,
+    pub compare_kernels: bool,
+    pub kernel_tile: u32,
+    pub temperature: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub seed: u64,
+    pub stop_sequence: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArenaLaunch {
+    pub mode: String,
+    pub checkpoint_a: PathBuf,
+    pub checkpoint_b: Option<PathBuf>,
+    pub tokenizer_path: Option<PathBuf>,
+    pub prompt: String,
+    pub tokens: usize,
+    pub temperature: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub seed: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlanLaunch {
+    pub model: String,
+    pub split_mode: SplitMode,
+    pub layers: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub hidden: usize,
+    pub ff: usize,
+    pub vocab_size: usize,
+    pub batch: usize,
+    pub seq: usize,
+    pub coordinator_vram_mib: u64,
+    pub coordinator_free_mib: u64,
+    pub worker_vram_mib: u64,
+    pub worker_free_mib: u64,
+    pub worker_adapter: String,
+    pub link_bandwidth_gbps: f64,
+    pub link_latency_us: f64,
+    pub link_p2p: bool,
+    pub lora_rank: usize,
+    pub lora_alpha: f32,
+    pub lora_targets: String,
+    pub lora_mode: String,
+    pub stage_split_layer: Option<usize>,
+    pub tensor_split: Option<Vec<f64>>,
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub enum BridgeCommand {
+    ProbeHardware,
+    ProbeNode(String),
+    ScanExternalRuns,
+    AttachExternalRun(DiscoveredRun),
+    DetachExternalRun,
+    PauseExternalRun(u32),
+    KillAllCliRuns,
+    FlushStaleRuns,
+    LoadSecurityAudits,
+    SetCheckpointWatchDir {
+        dir: PathBuf,
+        auto_watch: bool,
+    },
+    ScanCheckpoints(PathBuf),
+    DeleteCheckpoint {
+        dir: PathBuf,
+        checkpoint: PathBuf,
+    },
+    Fingerprint(PathBuf),
+    StartTraining {
+        launch: Box<TrainingLaunch>,
+        preflight_gate: bool,
+    },
+    PauseTraining,
+    Generate(GenerationLaunch),
+    RunArenaComparison(ArenaLaunch),
+    Plan(Box<PlanLaunch>),
+    LoadPlan(PathBuf),
+    SavePlan {
+        path: PathBuf,
+        plan: Box<zigma_core::compute::MultiGpuExecutionPlan>,
+    },
+    ScanSecrets(PathBuf),
+    ScanSecretText(String),
+    RedactPii {
+        text: String,
+        tenant: String,
+    },
+    ApplyLaplaceDp {
+        tenant: String,
+        vector: Vec<f32>,
+        epsilon: f64,
+        sensitivity: f64,
+    },
+    ResetDpBudget {
+        tenant: String,
+    },
+    VerifySecurityAuditLedger,
+    VerifyAuditSignature {
+        payload: String,
+        key: String,
+        signature: String,
+    },
+    VerifyEnvelope {
+        envelope_json: String,
+        key_id: String,
+        key_hex: String,
+    },
+    InspectCheckpoint(PathBuf),
+    RunCubeclProbe,
+    RunKernelProbe,
+    RunDeterministicSuite,
+    ScanDatasets(PathBuf),
+    TokenizeDataset {
+        input: PathBuf,
+        output: PathBuf,
+        tokenizer_path: Option<PathBuf>,
+        vocab_size: usize,
+    },
+    SplitDataset {
+        input: PathBuf,
+        train_output: PathBuf,
+        val_output: PathBuf,
+        val_fraction: f64,
+    },
+    SplitParagraphs {
+        input: PathBuf,
+        destination: PathBuf,
+        val_fraction: f64,
+    },
+    ExtractJsonl {
+        input: PathBuf,
+        output: PathBuf,
+    },
+    ValidateDataset {
+        path: PathBuf,
+        vocab_size: usize,
+    },
+    BuildBpe8kDataset {
+        train_input: PathBuf,
+        train_output: PathBuf,
+        val_input: Option<PathBuf>,
+        val_output: Option<PathBuf>,
+        tokenizer_path: PathBuf,
+        vocab_size: usize,
+    },
+    RunTerminalCommand {
+        command: String,
+        cwd: PathBuf,
+    },
+    SendTerminalInput(String),
+    InterruptTerminalProcess,
+    QueueImageWorkflow(Box<ImageWorkflowLaunch>),
+    CancelImageWorkflow,
+    LoadImageHistory,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageWorkflowLaunch {
+    pub prompt: String,
+    pub negative_prompt: String,
+    pub model_path: String,
+    pub i2v_source_image_path: Option<PathBuf>,
+    pub lora_path: Option<String>,
+    pub lora_scale: f32,
+    pub use_llm_expander: bool,
+    pub llm_checkpoint: Option<PathBuf>,
+    pub width: u32,
+    pub height: u32,
+    pub steps: usize,
+    pub cfg_scale: f32,
+    pub sampler: String,
+    pub scheduler: String,
+    pub seed: u64,
+    pub num_frames: u32,
+    pub fps: u32,
+    pub motion_scale: f32,
+    pub camera_motion: String,
+    pub i2v_noise_aug: f32,
+    pub backend: String,
+    pub worker_endpoint: Option<String>,
+    pub workflow_json: String,
+    pub batch_count: usize,
+    pub compiled: crate::image_graph::CompiledImageGraph,
+}
+
+#[derive(Debug, Clone)]
+pub enum UiEvent {
+    Hardware(String),
+    Worker(String),
+    ProbeFinished,
+    ExternalRunsUpdated(Vec<DiscoveredRun>),
+    ExternalRunAttached(AttachedProcess),
+    ExternalRunDetached,
+    TelemetryStep(TelemetryRecord),
+    TelemetryBatch {
+        run_id: String,
+        points: Vec<MetricPoint>,
+    },
+    Checkpoints(Vec<CheckpointInfo>),
+    Datasets(Vec<zigma_core::training::dataset::DatasetMetadata>),
+    DatasetOperationProgress {
+        task: String,
+        current: usize,
+        total: usize,
+    },
+    DatasetOperationFinished(String),
+    DatasetOperationError(String),
+    TerminalOutput {
+        text: String,
+        is_stderr: bool,
+    },
+    TerminalProcessFinished {
+        exit_code: Option<i32>,
+    },
+    TerminalCwdChanged(PathBuf),
+    Fingerprint(String),
+    TrainingLine(String),
+    TrainingFinished(String),
+    Generation(String),
+    TokenSamples(Vec<TokenSampleTelemetry>),
+    GenerationFinished,
+    ArenaReport(Box<ArenaComparisonReport>),
+    Planner {
+        report: String,
+        plan: Box<Option<zigma_core::compute::MultiGpuExecutionPlan>>,
+        source_path: Option<PathBuf>,
+    },
+    Security(String),
+    SecurityAudits(Vec<SecurityAuditRow>),
+    KernelReport(String),
+    ImageNodeProgress {
+        node_id: Option<usize>,
+        step: usize,
+        total_steps: usize,
+        ms_per_step: f64,
+        status: String,
+        expanded_prompt: Option<String>,
+        preview_png: Option<Vec<u8>>,
+    },
+    ImageWorkflowFinished {
+        row: Box<zigma_core::db::ImageGenerationRow>,
+        png_bytes: Vec<u8>,
+        video_frames_png: Vec<Vec<u8>>,
+        node_timings: Vec<(usize, f64)>,
+        batch_done: bool,
+    },
+    ImageHistoryLoaded(Vec<zigma_core::db::ImageGenerationRow>),
+    Error(String),
+}
+
+pub struct TerminalChildProcess {
+    child: Child,
+    stdin: Option<std::process::ChildStdin>,
+}
+
+struct BridgeContext {
+    tx: mpsc::Sender<UiEvent>,
+    child_slot: Arc<Mutex<Option<Child>>>,
+    terminal_slot: Arc<Mutex<Option<TerminalChildProcess>>>,
+    attached_slot: Arc<Mutex<Option<AttachedProcess>>>,
+    checkpoint_watch: Arc<Mutex<(PathBuf, bool, u64)>>,
+    image_cancel: Arc<AtomicBool>,
+}
+
+pub struct Bridge {
+    commands: mpsc::Sender<BridgeCommand>,
+    events: mpsc::Receiver<UiEvent>,
+    image_cancel: Arc<AtomicBool>,
+}
+
+impl Bridge {
+    pub fn new() -> Self {
+        let (commands, command_rx) = mpsc::channel();
+        let (event_tx, events) = mpsc::channel();
+        let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let terminal_proc: Arc<Mutex<Option<TerminalChildProcess>>> = Arc::new(Mutex::new(None));
+        let attached: Arc<Mutex<Option<AttachedProcess>>> = Arc::new(Mutex::new(None));
+        let checkpoint_watch = Arc::new(Mutex::new((PathBuf::from("./checkpoints"), true, 0u64)));
+        let image_cancel = Arc::new(AtomicBool::new(false));
+
+        let watcher_tx = event_tx.clone();
+        let watcher_attached = Arc::clone(&attached);
+        let watcher_ckpt = Arc::clone(&checkpoint_watch);
+        if let Err(err) = thread::Builder::new()
+            .name("zircon-watcher".into())
+            .spawn(move || watcher_loop(watcher_tx, watcher_attached, watcher_ckpt))
+        {
+            let _ = event_tx.send(UiEvent::Error(format!("watcher thread failed: {err}")));
+        }
+
+        let cmd_tx = event_tx.clone();
+        let child_clone = Arc::clone(&child);
+        let term_clone = Arc::clone(&terminal_proc);
+        let attached_clone = Arc::clone(&attached);
+        let watch_clone = Arc::clone(&checkpoint_watch);
+        let cancel_clone = Arc::clone(&image_cancel);
+        if let Err(err) = thread::Builder::new()
+            .name("zircon-bridge".into())
+            .spawn(move || {
+                while let Ok(command) = command_rx.recv() {
+                    let ctx = BridgeContext {
+                        tx: cmd_tx.clone(),
+                        child_slot: Arc::clone(&child_clone),
+                        terminal_slot: Arc::clone(&term_clone),
+                        attached_slot: Arc::clone(&attached_clone),
+                        checkpoint_watch: Arc::clone(&watch_clone),
+                        image_cancel: Arc::clone(&cancel_clone),
+                    };
+                    thread::spawn(move || handle_command(command, ctx));
+                }
+            })
+        {
+            let _ = event_tx.send(UiEvent::Error(format!("bridge thread failed: {err}")));
+        }
+
+        Self {
+            commands,
+            events,
+            image_cancel,
+        }
+    }
+
+    pub fn send(&self, command: BridgeCommand) {
+        if matches!(command, BridgeCommand::CancelImageWorkflow) {
+            self.image_cancel.store(true, Ordering::SeqCst);
+            return;
+        }
+        let _ = self.commands.send(command);
+    }
+
+    pub fn drain(&self) -> Vec<UiEvent> {
+        self.events.try_iter().collect()
+    }
+}
+
+fn watcher_loop(
+    tx: mpsc::Sender<UiEvent>,
+    attached_slot: Arc<Mutex<Option<AttachedProcess>>>,
+    checkpoint_watch: Arc<Mutex<(PathBuf, bool, u64)>>,
+) {
+    let persistent_db = ZirconDb::open_default().ok();
+    let mut tick = 0u64;
+    loop {
+        let runs = training::scan_all_external_runs(persistent_db.as_ref());
+        let _ = tx.send(UiEvent::ExternalRunsUpdated(runs));
+
+        if let Ok(mut guard) = attached_slot.lock() {
+            let mut should_detach = false;
+            if let Some(ref mut proc_state) = *guard {
+                if !training::poll_attached_run_db(proc_state, persistent_db.as_ref(), &tx) {
+                    training::tail_attached_run(proc_state, &tx);
+                }
+                if !is_pid_alive(proc_state.pid) {
+                    should_detach = true;
+                }
+            }
+            if should_detach {
+                *guard = None;
+                let _ = tx.send(UiEvent::ExternalRunDetached);
+            }
+        }
+
+        if tick.is_multiple_of(2) {
+            let scan_target = checkpoint_watch.lock().ok().and_then(|mut guard| {
+                let (ref dir, auto_watch, ref mut last_sig) = *guard;
+                if !auto_watch {
+                    return None;
+                }
+                let sig = checkpoint_dir_signature(dir);
+                if sig != *last_sig {
+                    *last_sig = sig;
+                    Some(dir.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(dir) = scan_target {
+                if dir.is_dir() {
+                    if let Ok(items) = checkpoints::scan_checkpoints(&dir) {
+                        let _ = tx.send(UiEvent::Checkpoints(items));
+                    }
+                }
+            }
+        }
+
+        tick = tick.wrapping_add(1);
+        thread::sleep(Duration::from_millis(1000));
+    }
+}
+
+fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
+    let tx = ctx.tx;
+    match command {
+        BridgeCommand::ProbeHardware => probes::handle_probe_hardware(tx),
+        BridgeCommand::ProbeNode(endpoint) => probes::handle_probe_node(endpoint, tx),
+        BridgeCommand::ScanExternalRuns => {
+            let db = ZirconDb::open_default().ok();
+            let _ = tx.send(UiEvent::ExternalRunsUpdated(
+                training::scan_all_external_runs(db.as_ref()),
+            ));
+        }
+        BridgeCommand::AttachExternalRun(run) => {
+            training::handle_attach_external_run(run, &ctx.attached_slot, &tx);
+        }
+        BridgeCommand::LoadSecurityAudits => {
+            if let Ok(db) = ZirconDb::open_default() {
+                if let Ok(rows) = db.recent_security_audits(30) {
+                    let _ = tx.send(UiEvent::SecurityAudits(rows));
+                }
+            }
+        }
+        BridgeCommand::DetachExternalRun => {
+            if let Ok(mut guard) = ctx.attached_slot.lock() {
+                *guard = None;
+            }
+            let _ = tx.send(UiEvent::ExternalRunDetached);
+        }
+        BridgeCommand::PauseExternalRun(pid) => {
+            if let Err(err) = training::signal_external_pause(pid) {
+                let _ = tx.send(UiEvent::Error(format!("pause PID {pid}: {err}")));
+            }
+        }
+        BridgeCommand::KillAllCliRuns => {
+            training::handle_kill_all_cli_runs(&ctx.child_slot, &ctx.attached_slot, &tx);
+        }
+        BridgeCommand::FlushStaleRuns => {
+            training::handle_flush_stale_runs(&ctx.attached_slot, &tx);
+        }
+        BridgeCommand::SetCheckpointWatchDir { dir, auto_watch } => {
+            if let Ok(mut guard) = ctx.checkpoint_watch.lock() {
+                *guard = (dir.clone(), auto_watch, u64::MAX);
+            }
+            if dir.is_dir() {
+                if let Ok(items) = checkpoints::scan_checkpoints(&dir) {
+                    let _ = tx.send(UiEvent::Checkpoints(items));
+                }
+            }
+        }
+        BridgeCommand::ScanCheckpoints(dir) => match checkpoints::scan_checkpoints(&dir) {
+            Ok(items) => {
+                let _ = tx.send(UiEvent::Checkpoints(items));
+            }
+            Err(error) => {
+                let _ = tx.send(UiEvent::Error(format!("checkpoint scan: {error}")));
+            }
+        },
+        BridgeCommand::DeleteCheckpoint { dir, checkpoint } => {
+            match checkpoints::delete_checkpoint(&dir, &checkpoint) {
+                Ok(()) => match checkpoints::scan_checkpoints(&dir) {
+                    Ok(items) => {
+                        let _ = tx.send(UiEvent::Checkpoints(items));
+                    }
+                    Err(error) => {
+                        let _ = tx.send(UiEvent::Error(format!("checkpoint rescan: {error}")));
+                    }
+                },
+                Err(error) => {
+                    let _ = tx.send(UiEvent::Error(format!("checkpoint delete: {error}")));
+                }
+            }
+        }
+        BridgeCommand::Fingerprint(path) => match paths::fingerprint(&path) {
+            Ok(hash) => {
+                let _ = tx.send(UiEvent::Fingerprint(hash));
+            }
+            Err(error) => {
+                let _ = tx.send(UiEvent::Error(format!("dataset fingerprint: {error}")));
+            }
+        },
+        BridgeCommand::StartTraining {
+            launch,
+            preflight_gate,
+        } => {
+            training::handle_start_training(launch, preflight_gate, tx, ctx.child_slot);
+        }
+        BridgeCommand::PauseTraining => {
+            if let Ok(mut slot) = ctx.child_slot.lock() {
+                if let Some(child) = slot.as_mut() {
+                    training::request_graceful_pause(child);
+                }
+            }
+        }
+        BridgeCommand::Generate(launch) => inference::run_generation(launch, tx),
+        BridgeCommand::RunArenaComparison(launch) => inference::run_arena_comparison(launch, tx),
+        BridgeCommand::Plan(plan_req) => training::run_planner(*plan_req, tx),
+        BridgeCommand::ScanSecrets(path) => security_probes::handle_scan_secrets(path, tx),
+        BridgeCommand::ScanSecretText(text) => security_probes::scan_secret_text(text, tx),
+        BridgeCommand::RedactPii { text, tenant } => {
+            security_probes::redact_pii_text(text, tenant, tx)
+        }
+        BridgeCommand::ApplyLaplaceDp {
+            tenant,
+            vector,
+            epsilon,
+            sensitivity,
+        } => security_probes::apply_laplace_dp(tenant, vector, epsilon, sensitivity, tx),
+        BridgeCommand::ResetDpBudget { tenant } => security_probes::reset_dp_budget(tenant, tx),
+        BridgeCommand::VerifySecurityAuditLedger => {
+            security_probes::verify_security_audit_ledger(tx)
+        }
+        BridgeCommand::VerifyAuditSignature {
+            payload,
+            key,
+            signature,
+        } => checkpoints::verify_audit_signature(payload, key, signature, tx),
+        BridgeCommand::VerifyEnvelope {
+            envelope_json,
+            key_id,
+            key_hex,
+        } => checkpoints::verify_envelope(envelope_json, key_id, key_hex, tx),
+        BridgeCommand::InspectCheckpoint(path) => checkpoints::inspect_checkpoint(path, tx),
+        BridgeCommand::LoadPlan(path) => training::handle_load_plan(path, &tx),
+        BridgeCommand::SavePlan { path, plan } => training::handle_save_plan(path, plan, &tx),
+        BridgeCommand::RunCubeclProbe => probes::run_cubecl_probe(tx),
+        BridgeCommand::RunKernelProbe => probes::run_kernel_probe(tx),
+        BridgeCommand::RunDeterministicSuite => probes::run_deterministic_suite(tx),
+        BridgeCommand::ScanDatasets(dir) => datasets::handle_scan_datasets(dir, &tx),
+        BridgeCommand::TokenizeDataset {
+            input,
+            output,
+            tokenizer_path,
+            vocab_size,
+        } => datasets::handle_tokenize_dataset(input, output, tokenizer_path, vocab_size, tx),
+        BridgeCommand::SplitDataset {
+            input,
+            train_output,
+            val_output,
+            val_fraction,
+        } => datasets::handle_split_dataset(input, train_output, val_output, val_fraction, &tx),
+        BridgeCommand::SplitParagraphs {
+            input,
+            destination,
+            val_fraction,
+        } => datasets::handle_split_paragraphs(input, destination, val_fraction, &tx),
+        BridgeCommand::ExtractJsonl { input, output } => {
+            datasets::handle_extract_jsonl(input, output, &tx)
+        }
+        BridgeCommand::ValidateDataset { path, vocab_size } => {
+            datasets::handle_validate_dataset(path, vocab_size, &tx)
+        }
+        BridgeCommand::BuildBpe8kDataset {
+            train_input,
+            train_output,
+            val_input,
+            val_output,
+            tokenizer_path,
+            vocab_size,
+        } => datasets::handle_build_bpe_8k_dataset(
+            train_input,
+            train_output,
+            val_input,
+            val_output,
+            tokenizer_path,
+            vocab_size,
+            tx,
+        ),
+        BridgeCommand::RunTerminalCommand { command, cwd } => {
+            terminal::run_terminal_command(command, cwd, tx, ctx.terminal_slot);
+        }
+        BridgeCommand::SendTerminalInput(input) => {
+            terminal::handle_send_terminal_input(input, &ctx.terminal_slot);
+        }
+        BridgeCommand::InterruptTerminalProcess => {
+            terminal::handle_interrupt_terminal_process(&ctx.terminal_slot);
+        }
+        BridgeCommand::LoadImageHistory => {
+            if let Ok(db) = ZirconDb::open_default() {
+                if let Ok(rows) = db.recent_image_generations(24) {
+                    let _ = tx.send(UiEvent::ImageHistoryLoaded(rows));
+                }
+            }
+        }
+        BridgeCommand::QueueImageWorkflow(launch) => {
+            image_workflow::handle_queue_image_workflow(launch, tx, ctx.image_cancel);
+        }
+        BridgeCommand::CancelImageWorkflow => {
+            ctx.image_cancel.store(true, Ordering::SeqCst);
+        }
+    }
+}

@@ -1,0 +1,588 @@
+mod canvas;
+mod inspector;
+mod profiles;
+mod viewport;
+
+#[allow(unused_imports)]
+pub use canvas::{remove_studio_node, spawn_studio_node};
+#[allow(unused_imports)]
+pub use profiles::{
+    apply_profile_to_state, capture_profile_from_state, load_learned_feedback,
+    record_generation_feedback, ImageStudioProfile, LearnedGenerationFeedback, ProfileStore,
+};
+
+use crate::bridge::{Bridge, BridgeCommand, ImageWorkflowLaunch};
+use crate::state::{
+    default_comfy_graph_edges, default_comfy_graph_nodes, default_comfy_video_graph_edges,
+    default_comfy_video_graph_nodes, StudioNodeKind, UiState,
+};
+use eframe::egui::{self, Color32, RichText};
+use std::path::PathBuf;
+
+pub(super) fn add_node_palette_items() -> [(&'static str, StudioNodeKind); 11] {
+    [
+        (
+            "📦 Load Safetensors Checkpoint",
+            StudioNodeKind::CheckpointLoader,
+        ),
+        ("🧩 LoRA Adapter Patcher", StudioNodeKind::LoraPatcher),
+        (
+            "✨ Zigma LLM Prompt Expander",
+            StudioNodeKind::ZigmaLlmExpander,
+        ),
+        ("🟢 CLIP Text Encode (+)", StudioNodeKind::ClipTextEncodePos),
+        ("🔴 CLIP Text Encode (-)", StudioNodeKind::ClipTextEncodeNeg),
+        ("🖼 Empty Latent Image", StudioNodeKind::EmptyLatentImage),
+        (
+            "🎬 Load Source Image (2D Motion Anchor)",
+            StudioNodeKind::LoadI2vImage,
+        ),
+        ("⚡ KSampler (CubeCL/WGPU)", StudioNodeKind::KSampler),
+        ("🎨 VAE Decode (Tiled FP32)", StudioNodeKind::VaeDecode),
+        ("💾 Preview & SQLite Save", StudioNodeKind::SavePreviewImage),
+        (
+            "🎥 2D Camera Motion Export (GIF / MP4)",
+            StudioNodeKind::VideoCombineSave,
+        ),
+    ]
+}
+
+pub fn draw(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    bridge: &Bridge,
+    preview_texture: Option<&egui::TextureHandle>,
+) {
+    let auto_restore_profile = profiles::with_profile_store(|store| {
+        if !store.auto_restored_once {
+            store.auto_restored_once = true;
+            return store.last_used.clone();
+        }
+        None
+    });
+    if let Some(ref last_p) = auto_restore_profile {
+        profiles::apply_profile_to_state(state, last_p);
+    }
+
+    // --- ROW 1: EXECUTION, NODE GRAPH TOOLS, MODE, ZOOM & HARDWARE TARGET ---
+    ui.horizontal_wrapped(|ui| {
+        ui.heading("Zigma Node-Graph Image Studio");
+        ui.separator();
+
+        let can_queue = !state.image_studio.is_generating;
+        let batch_count = profiles::with_profile_store(|s| s.batch_count.max(1));
+        let queue_btn = egui::Button::new(
+            RichText::new(if state.image_studio.is_generating {
+                "⏳ Executing Graph...".to_string()
+            } else if batch_count > 1 {
+                format!("▶ Queue Prompt ({batch_count}x Batch)")
+            } else {
+                "▶ Queue Prompt (Execute Graph)".to_string()
+            })
+            .strong()
+            .color(Color32::BLACK),
+        )
+        .fill(if can_queue {
+            Color32::from_rgb(90, 220, 140)
+        } else {
+            Color32::from_rgb(130, 140, 150)
+        });
+
+        if ui
+            .add_enabled(can_queue, queue_btn)
+            .on_hover_text("Execute the active node graph (runs batch items sequentially on Metal / GTX 1070)")
+            .clicked()
+        {
+            queue_active_graph(state, bridge);
+        }
+
+        profiles::with_profile_store(|store| {
+            egui::ComboBox::from_id_salt("img-studio-batch-count")
+                .width(56.0)
+                .selected_text(format!("{}x", store.batch_count))
+                .show_ui(ui, |ui| {
+                    for b in [1, 2, 4] {
+                        ui.selectable_value(&mut store.batch_count, b, format!("{b}x Batch"));
+                    }
+                })
+                .response
+                .on_hover_text("Number of sequential images/videos to render per Queue Prompt click");
+        });
+
+        let cancel_btn = egui::Button::new(
+            RichText::new("⏹ Cancel")
+                .strong()
+                .color(Color32::WHITE),
+        )
+        .fill(if state.image_studio.is_generating {
+            Color32::from_rgb(195, 65, 65)
+        } else {
+            Color32::from_rgb(75, 55, 55)
+        });
+        if ui
+            .add_enabled(state.image_studio.is_generating, cancel_btn)
+            .on_hover_text("Signal the diffusion worker to cancel after the current denoising step")
+            .clicked()
+        {
+            bridge.send(BridgeCommand::CancelImageWorkflow);
+            state.image_studio.status_line = "Cancelling generation after current step...".into();
+        }
+
+        if ui
+            .button("🎲 Random Seed")
+            .on_hover_text("Generate a fresh random 64-bit seed")
+            .clicked()
+        {
+            let next_seed = (zigma_core::db::now_ms() as u64) ^ 0x5DEECE66D;
+            state.image_studio.seed = (next_seed % 9_999_999_999).to_string();
+        }
+
+        egui::ComboBox::from_id_salt("comfy-add-node-palette")
+            .selected_text("➕ Add Node")
+            .width(122.0)
+            .show_ui(ui, |ui| {
+                let zoom = state.image_studio.canvas_zoom.clamp(0.50, 1.60);
+                let spawn_x = ((120.0 - state.image_studio.canvas_pan[0]) / zoom)
+                    + (state.image_studio.nodes.len() as f32 * 22.0) % 180.0;
+                let spawn_y = ((70.0 - state.image_studio.canvas_pan[1]) / zoom)
+                    + (state.image_studio.nodes.len() as f32 * 22.0) % 140.0;
+                for (label, kind) in add_node_palette_items() {
+                    if ui.selectable_label(false, label).clicked() {
+                        spawn_studio_node(state, kind, [spawn_x.max(10.0), spawn_y.max(10.0)]);
+                    }
+                }
+            });
+
+        if let Some(sel_id) = state.image_studio.selected_node {
+            if ui
+                .button("⧉ Clone")
+                .on_hover_text("Duplicate selected node")
+                .clicked()
+            {
+                if let Some(orig) = state
+                    .image_studio
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == sel_id)
+                    .cloned()
+                {
+                    spawn_studio_node(state, orig.kind, [orig.pos[0] + 28.0, orig.pos[1] + 28.0]);
+                }
+            }
+            if ui
+                .button(RichText::new("🗑 Delete").color(Color32::from_rgb(245, 110, 110)))
+                .on_hover_text("Delete selected node and its connected wires")
+                .clicked()
+            {
+                remove_studio_node(state, sel_id);
+            }
+        }
+
+        if ui
+            .button("🔍 Fit Graph")
+            .on_hover_text("Auto-scale and center all nodes to fit the canvas")
+            .clicked()
+        {
+            state.image_studio.needs_auto_fit = true;
+        }
+
+        if ui
+            .button("↺ Reset Graph")
+            .on_hover_text("Restore the default Comfy-style node layout for the active T2I/T2V/I2V mode")
+            .clicked()
+        {
+            if state.image_studio.workflow_mode == "t2i" {
+                state.image_studio.nodes = default_comfy_graph_nodes();
+                state.image_studio.edges = default_comfy_graph_edges();
+            } else {
+                state.image_studio.nodes =
+                    default_comfy_video_graph_nodes(state.image_studio.workflow_mode == "i2v");
+                state.image_studio.edges = default_comfy_video_graph_edges();
+            }
+            profiles::with_profile_store(|s| s.bypassed_nodes.clear());
+            state.image_studio.needs_auto_fit = true;
+        }
+
+        ui.separator();
+        ui.label("Mode:");
+        for (mode_id, mode_label, hover) in [
+            ("t2i", "🖼 T2I (Image)", "Stable Diffusion single-image graph"),
+            (
+                "t2v",
+                "🎬 T2I + 2D Motion (GIF/MP4)",
+                "Stable Diffusion keyframe followed by 2D bilinear camera pan/zoom export (no neural motion module)",
+            ),
+            (
+                "i2v",
+                "🎞 Image -> 2D Motion (GIF/MP4)",
+                "Apply 2D bilinear camera pan/zoom to an existing image file",
+            ),
+        ] {
+            let selected = state.image_studio.workflow_mode == mode_id;
+            if ui
+                .selectable_label(selected, mode_label)
+                .on_hover_text(hover)
+                .clicked()
+                && !selected
+            {
+                state.image_studio.workflow_mode = mode_id.into();
+                if mode_id == "t2i" {
+                    state.image_studio.nodes = default_comfy_graph_nodes();
+                    state.image_studio.edges = default_comfy_graph_edges();
+                } else {
+                    state.image_studio.nodes = default_comfy_video_graph_nodes(mode_id == "i2v");
+                    state.image_studio.edges = default_comfy_video_graph_edges();
+                    if mode_id == "i2v"
+                        && state.image_studio.i2v_source_image_path.trim().is_empty()
+                    {
+                        if let Some(ref latest) = state.image_studio.latest_output_path {
+                            if latest.ends_with(".png") {
+                                state.image_studio.i2v_source_image_path = latest.clone();
+                            }
+                        }
+                    }
+                }
+                state.image_studio.needs_auto_fit = true;
+            }
+        }
+
+        ui.separator();
+        ui.label("Zoom:");
+        if ui.small_button("-").clicked() {
+            state.image_studio.canvas_zoom =
+                (state.image_studio.canvas_zoom - 0.08).clamp(0.50, 1.60);
+        }
+        ui.monospace(format!("{:.0}%", state.image_studio.canvas_zoom * 100.0));
+        if ui.small_button("+").clicked() {
+            state.image_studio.canvas_zoom =
+                (state.image_studio.canvas_zoom + 0.08).clamp(0.50, 1.60);
+        }
+
+        ui.separator();
+        state.image_studio.diffusion_engine_mode = "safetensors-candle".into();
+        ui.label(
+            RichText::new("Engine: Safetensors (Candle)")
+                .small()
+                .color(Color32::from_rgb(130, 200, 255)),
+        );
+
+        ui.separator();
+        ui.label("Target:");
+        egui::ComboBox::from_id_salt("img-studio-target")
+            .selected_text(match state.image_studio.execution_target.as_str() {
+                "local-m4" => "Apple M4 (Unified Metal)",
+                "worker-gtx1070" => "Remote Worker (GTX 1070)",
+                _ => "Auto-Fit Split (M4 + GTX 1070)",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut state.image_studio.execution_target,
+                    "split-auto-fit".into(),
+                    "Auto-Fit Split (M4 + GTX 1070)",
+                );
+                ui.selectable_value(
+                    &mut state.image_studio.execution_target,
+                    "local-m4".into(),
+                    "Apple M4 (Unified Metal)",
+                );
+                ui.selectable_value(
+                    &mut state.image_studio.execution_target,
+                    "worker-gtx1070".into(),
+                    "Remote Worker (GTX 1070)",
+                );
+            });
+
+        ui.checkbox(&mut state.image_studio.auto_fit_enabled, "Auto-Fit")
+            .on_hover_text("Automatically tier weights across Apple M4 Unified RAM and GTX 1070 VRAM");
+        if ui
+            .checkbox(
+                &mut state.image_studio.use_llm_expander,
+                "Zigma LLM Expander",
+            )
+            .on_hover_text("Expand short prompts using a Zigma LLM checkpoint and learned style modifiers before CLIP encoding")
+            .changed()
+        {
+            let enabled = state.image_studio.use_llm_expander;
+            let expander_ids: Vec<usize> = state
+                .image_studio
+                .nodes
+                .iter()
+                .filter(|n| n.kind == StudioNodeKind::ZigmaLlmExpander)
+                .map(|n| n.id)
+                .collect();
+            let snap = capture_profile_from_state(state, "⚡ Last Used (Auto-Saved)", false);
+            profiles::with_profile_store(|store| {
+                store.bypassed_nodes.retain(|id| !expander_ids.contains(id));
+                if !enabled {
+                    store.bypassed_nodes.extend(expander_ids);
+                }
+                store.last_used = Some(snap);
+                profiles::save_profile_store_to_disk(store);
+            });
+            if !enabled {
+                state.image_studio.expanded_prompt.clear();
+            }
+        }
+    });
+
+    // --- ROW 2: PROFILE & FAVORITES BAR + WORKFLOW JSON IMPORT/EXPORT ---
+    profiles::draw_profile_toolbar(ui, state);
+
+    // Live Progress & Status Bar
+    let progress = if state.image_studio.total_steps > 0 {
+        (state.image_studio.current_step as f32 / state.image_studio.total_steps as f32)
+            .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    ui.add(
+        egui::ProgressBar::new(progress)
+            .text(&state.image_studio.status_line)
+            .animate(state.image_studio.is_generating),
+    );
+    if let Some(err) = state.last_error.clone() {
+        egui::Frame::group(ui.style())
+            .fill(Color32::from_rgb(75, 25, 25))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("⚠ {err}"))
+                            .color(Color32::from_rgb(255, 175, 175))
+                            .strong(),
+                    );
+                    if ui.small_button("Dismiss").clicked() {
+                        state.last_error = None;
+                    }
+                });
+            });
+    }
+    ui.add_space(4.0);
+
+    let avail = ui.available_size();
+    let left_w = (avail.x * 0.61).max(480.0);
+    let canvas_height = (avail.y * 0.52).clamp(260.0, 480.0);
+
+    ui.horizontal(|ui| {
+        // LEFT PANE: Interactive Zoomable Node Graph Canvas + Inspector
+        ui.vertical(|ui| {
+            ui.set_width(left_w);
+            canvas::draw_comfy_node_canvas(ui, state, canvas_height);
+
+            ui.add_space(6.0);
+            inspector::draw_node_inspector_and_prompt_dock(ui, state);
+        });
+
+        ui.separator();
+
+        // RIGHT PANE: Live Viewport & SQLite History Strip
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            viewport::draw_live_viewport_and_gallery(ui, state, bridge, preview_texture, avail.y);
+        });
+    });
+}
+
+pub(super) fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
+    let (seed_mode, batch_count, bypassed) = profiles::with_profile_store(|store| {
+        (
+            store.seed_mode.clone(),
+            store.batch_count.clamp(1, 4),
+            store.bypassed_nodes.clone(),
+        )
+    });
+
+    let compiled = match crate::image_graph::compile_image_graph(
+        &state.image_studio.nodes,
+        &state.image_studio.edges,
+        &bypassed,
+    ) {
+        Ok(graph) => graph,
+        Err(err) => {
+            state.last_error = Some(format!("Image graph error: {err}"));
+            state.image_studio.status_line = format!("Graph invalid: {err}");
+            return;
+        }
+    };
+
+    if compiled.i2v_anchor_mode && state.image_studio.i2v_source_image_path.trim().is_empty() {
+        let msg = "LoadI2vImage node requires an I2V Source PNG path".to_string();
+        state.last_error = Some(msg.clone());
+        state.image_studio.status_line = msg;
+        return;
+    }
+
+    let mut base_seed = state.image_studio.seed.parse::<u64>().unwrap_or(42);
+    match seed_mode.as_str() {
+        "random" => {
+            let next_seed = (zigma_core::db::now_ms() as u64) ^ 0x5DEECE66D;
+            base_seed = next_seed % 9_999_999_999;
+            state.image_studio.seed = base_seed.to_string();
+        }
+        "increment" => {
+            base_seed = base_seed.wrapping_add(1);
+            state.image_studio.seed = base_seed.to_string();
+        }
+        _ => {}
+    }
+
+    let last_used_snap = capture_profile_from_state(state, "⚡ Last Used (Auto-Saved)", false);
+    profiles::with_profile_store(|store| {
+        store.last_used = Some(last_used_snap);
+        profiles::save_profile_store_to_disk(store);
+    });
+
+    let steps = state
+        .image_studio
+        .steps
+        .parse::<usize>()
+        .unwrap_or(24)
+        .clamp(1, 150);
+    let width = state
+        .image_studio
+        .width
+        .parse::<u32>()
+        .unwrap_or(1024)
+        .clamp(256, 2048);
+    let height = state
+        .image_studio
+        .height
+        .parse::<u32>()
+        .unwrap_or(1024)
+        .clamp(256, 2048);
+    let cfg_scale = state.image_studio.cfg_scale.parse::<f32>().unwrap_or(6.5);
+    let lora_scale = state.image_studio.lora_scale.parse::<f32>().unwrap_or(0.85);
+
+    let lora_node_active = compiled.lora_node_id.is_some();
+    let llm_node_active =
+        compiled.llm_expander_node_id.is_some() && state.image_studio.use_llm_expander;
+    let negative_prompt = if compiled.clip_neg_node_id.is_some() {
+        state.image_studio.negative_prompt.clone()
+    } else {
+        String::new()
+    };
+
+    let fb = load_learned_feedback();
+    let mut effective_prompt = state.image_studio.prompt.clone();
+    if llm_node_active && !fb.preferred_modifiers.is_empty() {
+        for tag in fb.preferred_modifiers.iter().rev().take(2) {
+            if !effective_prompt
+                .to_lowercase()
+                .contains(&tag.to_lowercase())
+            {
+                effective_prompt = format!("{}, {}", effective_prompt.trim_end_matches(','), tag);
+            }
+        }
+    }
+
+    for n in &mut state.image_studio.nodes {
+        n.last_ms = None;
+    }
+
+    state.image_studio.is_generating = true;
+    state.image_studio.expanded_prompt.clear();
+    state.image_studio.current_step = 0;
+    state.image_studio.total_steps = steps;
+    state.image_studio.video_frames_png.clear();
+    state.image_studio.active_video_frame_idx = 0;
+    state.image_studio.status_line = if !compiled.export_2d_camera_motion {
+        if batch_count > 1 {
+            format!("Dispatching {batch_count}x compiled node graph to background worker...")
+        } else {
+            "Dispatching compiled node graph to background worker...".into()
+        }
+    } else if compiled.i2v_anchor_mode {
+        format!(
+            "Dispatching {}x Image -> 2D Camera Motion workflow ({} frames @ {} FPS)...",
+            batch_count, state.image_studio.num_frames, state.image_studio.fps
+        )
+    } else {
+        format!(
+            "Dispatching {}x T2I + 2D Motion workflow ({} frames @ {} FPS)...",
+            batch_count, state.image_studio.num_frames, state.image_studio.fps
+        )
+    };
+
+    let workflow_json = serde_json::json!({
+        "workflow_mode": state.image_studio.workflow_mode,
+        "nodes": &state.image_studio.nodes,
+        "edges": &state.image_studio.edges,
+        "bypassed": &bypassed,
+        "compiled": &compiled,
+        "sampler": &state.image_studio.sampler,
+        "scheduler": &state.image_studio.scheduler,
+        "batch_count": batch_count,
+        "target": state.image_studio.execution_target,
+    })
+    .to_string();
+
+    let llm_ckpt = if !state.inference_checkpoint.trim().is_empty() {
+        Some(PathBuf::from(state.inference_checkpoint.trim()))
+    } else if !state.image_studio.llm_checkpoint.trim().is_empty() {
+        Some(PathBuf::from(state.image_studio.llm_checkpoint.trim()))
+    } else {
+        None
+    };
+
+    let worker_endpoint = if state.image_studio.execution_target == "local-m4"
+        || state.worker_endpoint.trim().is_empty()
+    {
+        None
+    } else {
+        Some(state.worker_endpoint.trim().to_string())
+    };
+
+    let num_frames = state
+        .image_studio
+        .num_frames
+        .parse::<u32>()
+        .unwrap_or(16)
+        .clamp(4, 64);
+    let fps = state
+        .image_studio
+        .fps
+        .parse::<u32>()
+        .unwrap_or(12)
+        .clamp(4, 60);
+    let motion_scale = state
+        .image_studio
+        .motion_scale
+        .parse::<f32>()
+        .unwrap_or(1.05);
+    let i2v_noise_aug = state
+        .image_studio
+        .i2v_noise_aug
+        .parse::<f32>()
+        .unwrap_or(0.18);
+
+    bridge.send(BridgeCommand::QueueImageWorkflow(Box::new(
+        ImageWorkflowLaunch {
+            prompt: effective_prompt,
+            negative_prompt,
+            model_path: state.image_studio.model_path.clone(),
+            i2v_source_image_path: (!state.image_studio.i2v_source_image_path.trim().is_empty())
+                .then(|| PathBuf::from(state.image_studio.i2v_source_image_path.trim())),
+            lora_path: (lora_node_active && !state.image_studio.lora_path.trim().is_empty())
+                .then(|| state.image_studio.lora_path.trim().to_string()),
+            lora_scale,
+            use_llm_expander: llm_node_active,
+            llm_checkpoint: llm_ckpt,
+            width,
+            height,
+            steps,
+            cfg_scale,
+            sampler: state.image_studio.sampler.clone(),
+            scheduler: state.image_studio.scheduler.clone(),
+            seed: base_seed,
+            num_frames,
+            fps,
+            motion_scale,
+            camera_motion: state.image_studio.camera_motion.clone(),
+            i2v_noise_aug,
+            backend: state.image_studio.execution_target.clone(),
+            worker_endpoint,
+            workflow_json,
+            batch_count,
+            compiled,
+        },
+    )));
+}

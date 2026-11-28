@@ -96,6 +96,11 @@ message InitSessionResponse {
   bool bf16_boundary_enabled = 5;
 }
 
+enum TensorWireDtype {
+  TENSOR_WIRE_F32_LE = 0;
+  TENSOR_WIRE_BF16_LE = 1;
+}
+
 message PipelineStepRequest {
   string session_id = 1;
   uint64 step = 2;
@@ -106,6 +111,8 @@ message PipelineStepRequest {
   // Commit the accumulated worker gradients after this micro-batch.
   bool commit_update = 7;
   bytes activations_bf16 = 8;
+  bytes activations_bin = 9;
+  TensorWireDtype wire_dtype = 10;
 }
 
 message PipelineStepResponse {
@@ -113,6 +120,8 @@ message PipelineStepResponse {
   repeated float grad_activations = 2;
   uint64 step = 3;
   bytes grad_activations_bf16 = 4;
+  bytes grad_activations_bin = 5;
+  TensorWireDtype wire_dtype = 6;
 }
 
 message EvaluatePipelineRequest {
@@ -123,6 +132,8 @@ message EvaluatePipelineRequest {
   repeated float activations = 5;
   repeated uint32 target_tokens = 6;
   bytes activations_bf16 = 7;
+  bytes activations_bin = 8;
+  TensorWireDtype wire_dtype = 9;
 }
 
 message EvaluatePipelineResponse {
@@ -175,12 +186,17 @@ message TensorParallelMatmulRequest {
   uint32 row_end = 7;
   repeated float input = 8;
   repeated float weight_shard = 9;
+  bytes input_bin = 10;
+  bytes weight_shard_bin = 11;
+  TensorWireDtype wire_dtype = 12;
 }
 
 message TensorParallelMatmulResponse {
   repeated float partial_output = 1;
   uint32 row_start = 2;
   uint32 row_end = 3;
+  bytes partial_output_bin = 4;
+  TensorWireDtype wire_dtype = 5;
 }
 
 message WorkerSaveCheckpointRequest {

@@ -22,10 +22,11 @@ pub use dataset::{
     TokenizedTextStream,
 };
 pub use distributed::{
-    configured_grpc_max_message_bytes, pack_f32_to_bf16_bytes, unpack_bf16_bytes_to_f32,
-    DistributedCoordinatorClient, DistributedError, DistributedStageWorker,
-    DistributedTrainingServiceServer, DistributedTrainingSpec, DistributedTrainingWorkerService,
-    NodeHardwareProfile, TrainingNodeRole, DEFAULT_GRPC_MAX_MESSAGE_BYTES, MAX_GRPC_MESSAGE_BYTES,
+    configured_grpc_max_message_bytes, pack_f32_le_bytes, pack_f32_to_bf16_bytes,
+    unpack_bf16_bytes_to_f32, unpack_f32_le_bytes, DistributedCoordinatorClient, DistributedError,
+    DistributedStageWorker, DistributedTrainingServiceServer, DistributedTrainingSpec,
+    DistributedTrainingWorkerService, NodeHardwareProfile, TrainingNodeRole,
+    DEFAULT_GRPC_MAX_MESSAGE_BYTES, MAX_GRPC_MESSAGE_BYTES,
 };
 pub use generator::{GenerationConfig, TextGenerator};
 pub use kv_cache::{LayerKvCache, ModelKvCache};

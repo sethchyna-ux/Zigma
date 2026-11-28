@@ -1,0 +1,328 @@
+use clap::Parser;
+use std::path::PathBuf;
+use zigma_core::compute::{LoraApplyMode, SplitMode};
+
+#[derive(Parser, Debug)]
+#[command(
+    author,
+    version,
+    about = "Zigma Native AI Execution Engine & Scheduler"
+)]
+pub(crate) struct Args {
+    /// Inference execution backend: unified custom WGSL IR (default) or CPU fallback.
+    #[arg(long, default_value="custom", value_parser=["custom","wgsl","cpu","existing"])]
+    pub(crate) kernel_backend: String,
+    /// Compare GPU inference outputs against the CPU reference.
+    #[arg(long)]
+    pub(crate) compare_kernels: bool,
+    /// Workgroup tile edge for custom GEMM probes (16 or 32).
+    #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=32))]
+    pub(crate) kernel_tile: u32,
+    /// Workgroup tile edge for --cubecl-probe FlashAttention score probes (16 or 32; unused by --generate).
+    #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=32))]
+    pub(crate) attention_tile: u32,
+    /// Include the validated generated WGSL source in `--cubecl-probe` output.
+    #[arg(long)]
+    pub(crate) dump_wgsl: bool,
+    /// Burn training backend (custom inference kernels do not enter autodiff).
+    #[arg(long, default_value="cpu", value_parser=["cpu","wgpu"])]
+    pub(crate) training_backend: String,
+    /// Reproducible initialization seed.
+    #[arg(long, default_value_t = 42)]
+    pub(crate) seed: u64,
+    /// Explicitly labeled two-GPU planning example.
+    #[arg(long)]
+    pub(crate) example_plan: bool,
+    /// JSON model metadata, adapter memory budgets, and optional topology/offload assumptions.
+    #[arg(long)]
+    pub(crate) plan_input: Option<PathBuf>,
+
+    /// Load a previously generated executable planner artifact before training.
+    #[arg(long, value_name = "PLAN")]
+    pub(crate) from_plan: Option<PathBuf>,
+
+    /// Persist the computed planner artifact as JSON.
+    #[arg(long, value_name = "PLAN")]
+    pub(crate) plan_output: Option<PathBuf>,
+    /// Start a new optimizer from checkpoint weights (including legacy checkpoints).
+    #[arg(long)]
+    pub(crate) warm_start: Option<PathBuf>,
+
+    /// Optional path to a TOML config file
+    #[arg(long, value_name = "FILE")]
+    pub(crate) config: Option<PathBuf>,
+
+    /// Multi-GPU execution partitioning mode: 'layer' (sequential blocks across VRAM)
+    /// or 'row' (tensor-parallel matmul slices over high-speed interconnects).
+    #[arg(long, value_enum, default_value_t = SplitMode::Layer)]
+    pub(crate) split_mode: SplitMode,
+
+    /// Explicit coordinator/worker boundary for distributed layer execution.
+    /// For a 12-layer model, `--stage-split-layer 3` assigns layers 0..3 to
+    /// the coordinator and layers 3..12 to the worker. Use with --warm-start
+    /// when changing an existing checkpoint's topology.
+    #[arg(long, value_name = "LAYER")]
+    pub(crate) stage_split_layer: Option<usize>,
+
+    /// LoRA weight application mode: 'immediately' (in-place static patching)
+    /// or 'runtime' (dynamic activation addition). Under '--split-mode row',
+    /// defaults to runtime evaluation; immediate mode emits a warning and skips split tensors.
+    #[arg(long, value_enum)]
+    pub(crate) lora_apply_mode: Option<LoraApplyMode>,
+
+    /// Comma-separated proportional fractions for tensor-split sharding across GPUs (e.g. "1,1" or "3,1").
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) tensor_split: Option<Vec<f64>>,
+
+    /// Primary GPU device index for non-layer parameter storage (default: 0).
+    #[arg(long, default_value_t = 0)]
+    pub(crate) main_gpu: usize,
+
+    /// Path to a LoRA adapter safetensors file to inspect or apply.
+    #[arg(long, value_name = "LORA_FILE")]
+    pub(crate) lora: Option<String>,
+
+    /// JSON file containing materialized LoraPatch entries to apply to model weights.
+    #[arg(long, value_name = "PATCHES_JSON")]
+    pub(crate) lora_patches: Option<PathBuf>,
+
+    /// Automatically determine parameter placement across GPU VRAM, Host RAM, and Disk Offload
+    /// following strict allocation priority (diffusion -> te -> vae) and memory reserve buffers.
+    #[arg(long)]
+    pub(crate) auto_fit: bool,
+
+    /// Directory for disk offload paging when parameters exceed VRAM and Host RAM capacity.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) offload_dir: Option<PathBuf>,
+
+    /// Use a verified page-backed tensor store for byte-token CPU generation.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) paged_weights_dir: Option<PathBuf>,
+
+    /// Dry-run multi-GPU memory buffer accounting and execution plan formulation, then exit.
+    #[arg(long)]
+    pub(crate) dry_run_plan: bool,
+
+    /// Probe and verify the CubeCL polymorphic compute pipeline (PTX & SPIR-V), then exit.
+    #[arg(long)]
+    pub(crate) cubecl_probe: bool,
+
+    /// Path to a text corpus or binary token file for training data (e.g. corpus.txt or train.bin)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) data: Option<PathBuf>,
+
+    /// Scan and display all discovered training datasets in the specified directory (defaults to ./data)
+    #[arg(long, value_name = "DIR")]
+    pub(crate) scan_datasets: Option<Option<PathBuf>>,
+
+    /// Tokenize a text or JSONL dataset into a pre-tokenized u16 binary dataset (.bin)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) tokenize_dataset: Option<PathBuf>,
+
+    /// Destination binary output path for --tokenize-dataset (defaults to <input>_train.bin)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) tokenize_output: Option<PathBuf>,
+
+    /// Split a dataset into train and validation sets (e.g. --split-dataset data/corpus.txt --split-ratio 0.95)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) split_dataset: Option<PathBuf>,
+
+    /// Train split fraction between 0.0 and 1.0 (default: 0.95)
+    #[arg(long, default_value_t = 0.95)]
+    pub(crate) split_ratio: f64,
+
+    /// Extract clean training text from a JSONL instruction/conversation dataset
+    #[arg(long, value_name = "FILE")]
+    pub(crate) extract_jsonl: Option<PathBuf>,
+
+    /// Output path for --extract-jsonl
+    #[arg(long, value_name = "FILE")]
+    pub(crate) extract_output: Option<PathBuf>,
+
+    /// Validate a pre-tokenized binary dataset (.bin)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) validate_dataset: Option<PathBuf>,
+
+    /// Held-out text corpus or binary token file for periodic validation.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) val_data: Option<PathBuf>,
+
+    /// Evaluate the held-out stream every N steps (0 disables periodic evaluation).
+    #[arg(long, default_value_t = 0)]
+    pub(crate) eval_interval: usize,
+
+    /// Number of validation batches per evaluation.
+    #[arg(long, default_value_t = 10)]
+    pub(crate) eval_steps: usize,
+
+    /// Vocabulary size (default: 256 for byte, 50257 for BPE, or detected from vocab.json)
+    #[arg(long)]
+    pub(crate) vocab_size: Option<usize>,
+
+    /// Model architecture scale preset: '50m' (50.6M params / 6GB VRAM), '15m' (14.4M params), '15m-bpe' (14.0M params), 'micro' (127k params), 'default' (1M params)
+    #[arg(long, default_value = "micro")]
+    pub(crate) model_size: String,
+
+    /// Tokenizer strategy: 'byte' (default 256), 'char' (character vocabulary from vocab.json), or 'bpe' (GPT-2 BPE)
+    #[arg(long, default_value = "byte", value_parser = ["byte", "char", "bpe"])]
+    pub(crate) tokenizer: String,
+
+    /// Path to a vocab.json file (for character tokenizer or custom vocabulary)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) vocab_file: Option<PathBuf>,
+
+    /// Path to a trained tokenizer.json / vocab artifact (alias of --vocab-file for UI & BPE parity)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) tokenizer_path: Option<PathBuf>,
+
+    /// Train a corpus byte-level BPE tokenizer from --data and save it to --tokenizer-out
+    #[arg(long)]
+    pub(crate) train_tokenizer: bool,
+
+    /// Maximum vocabulary size when training a corpus BPE tokenizer
+    #[arg(long, default_value_t = 8192)]
+    pub(crate) tokenizer_vocab: usize,
+
+    /// Destination tokenizer.json path for --train-tokenizer
+    #[arg(long, value_name = "FILE")]
+    pub(crate) tokenizer_out: Option<PathBuf>,
+
+    /// Pre-tokenize --data using the CorpusBpeTokenizer at --tokenizer-path into a u16 .bin file
+    #[arg(long)]
+    pub(crate) tokenize_data: bool,
+
+    /// Global gradient L2 norm clipping threshold (0.0 disables clipping)
+    #[arg(long, default_value_t = 0.0)]
+    pub(crate) grad_clip: f64,
+
+    /// Optimizer learning rate (default: 3e-4)
+    #[arg(long, alias = "lr", default_value_t = 3e-4)]
+    pub(crate) learning_rate: f64,
+
+    /// Override model embedding dimension d_model
+    #[arg(long)]
+    pub(crate) d_model: Option<usize>,
+
+    /// Override number of transformer layers
+    #[arg(long)]
+    pub(crate) num_layers: Option<usize>,
+
+    /// Override number of attention heads
+    #[arg(long)]
+    pub(crate) num_heads: Option<usize>,
+
+    /// Override feed-forward hidden dimension d_ff
+    #[arg(long)]
+    pub(crate) d_ff: Option<usize>,
+
+    /// Training sequence length (context window, default: 64)
+    #[arg(long, default_value_t = 64)]
+    pub(crate) seq_len: usize,
+
+    /// Training batch size (default: 4)
+    #[arg(long, default_value_t = 4)]
+    pub(crate) batch_size: usize,
+
+    /// Number of sequences accumulated per optimizer step (micro-batch accumulation).
+    #[arg(long, default_value_t = 1)]
+    pub(crate) micro_batches: usize,
+
+    /// Initiate from-scratch model training
+    #[arg(long)]
+    pub(crate) train: bool,
+
+    /// Number of training steps to execute (default: 100)
+    #[arg(long, default_value_t = 100)]
+    pub(crate) steps: usize,
+
+    /// Checkpoint snapshot interval in steps (default: 500)
+    #[arg(long, default_value_t = 500)]
+    pub(crate) checkpoint_interval: usize,
+
+    /// Number of latest checkpoints to retain on disk (default: 3, 0 = keep all)
+    #[arg(long, default_value_t = 3)]
+    pub(crate) keep_checkpoints: usize,
+
+    /// Directory for storing pausable checkpoints (default: ./checkpoints)
+    #[arg(long, value_name = "DIR")]
+    pub(crate) checkpoint_dir: Option<PathBuf>,
+
+    /// Path to a specific checkpoint to resume training from
+    #[arg(long, value_name = "CKPT")]
+    pub(crate) resume: Option<PathBuf>,
+
+    /// Allow explicit CLI flags to override checkpointed batch/sequence/optimizer settings on --resume
+    #[arg(long)]
+    pub(crate) allow_resume_overrides: bool,
+
+    /// Disable automatic last-good checkpoint snapshots when runtime numerical instability trips training
+    #[arg(long)]
+    pub(crate) no_auto_snapshot_on_failure: bool,
+
+    /// Optional loss-spike circuit breaker multiplier over moving average (0.0 disables spike tripping)
+    #[arg(long, default_value_t = 0.0)]
+    pub(crate) loss_spike_multiplier: f64,
+
+    /// Merge a distributed checkpoint into a standalone local checkpoint.
+    #[arg(long, value_name = "CKPT")]
+    pub(crate) reshard_checkpoint: Option<PathBuf>,
+
+    /// Destination directory for --reshard-checkpoint (defaults beside the input).
+    #[arg(long, value_name = "DIR")]
+    pub(crate) reshard_output: Option<PathBuf>,
+
+    /// Network address of the remote Arch Linux NVIDIA worker (e.g. http://127.0.0.1:50051)
+    #[arg(long, value_name = "ADDR")]
+    pub(crate) arch_worker: Option<String>,
+
+    /// Data type used for distributed pipeline boundary activations/gradients: 'f32' or 'bf16'
+    #[arg(long, default_value = "f32", value_parser = ["f32", "bf16"])]
+    pub(crate) boundary_dtype: String,
+
+    /// Maximum in-flight pipeline micro-batch depth for distributed training (1..=16)
+    #[arg(long, default_value_t = 2)]
+    pub(crate) pipeline_depth: usize,
+
+    /// Sample text from a trained model checkpoint
+    #[arg(long)]
+    pub(crate) generate: bool,
+
+    /// Path to a checkpoint directory, or latest file, for --generate or resumption.
+    #[arg(long, value_name = "SHA256")]
+    pub(crate) expected_data_sha256: Option<String>,
+
+    /// Text prompt to condition generation upon (default: "In the beginning")
+    #[arg(long, default_value = "In the beginning")]
+    pub(crate) prompt: String,
+
+    /// Path to a specific checkpoint to load for generation (default: latest in checkpoint-dir)
+    #[arg(long, value_name = "CKPT")]
+    pub(crate) checkpoint: Option<PathBuf>,
+
+    /// Maximum number of new tokens to generate (default: 50)
+    #[arg(long, default_value_t = 50)]
+    pub(crate) max_new_tokens: usize,
+    /// Stream CPU-generated token chunks to stdout as they are sampled.
+    #[arg(long)]
+    pub(crate) stream_generation: bool,
+
+    /// Sampling temperature (default: 0.8, 0.0 = greedy argmax)
+    #[arg(long, default_value_t = 0.8)]
+    pub(crate) temperature: f32,
+
+    /// Top-K sampling cutoff (default: 40, 0 = disabled)
+    #[arg(long, default_value_t = 40)]
+    pub(crate) top_k: usize,
+
+    /// Top-P (nucleus) cumulative probability threshold (default: 0.9, 1.0 = disabled)
+    #[arg(long, default_value_t = 0.9)]
+    pub(crate) top_p: f32,
+}
+
+impl Args {
+    pub(crate) fn effective_tokenizer_path(&self) -> Option<&std::path::Path> {
+        self.tokenizer_path
+            .as_deref()
+            .or(self.vocab_file.as_deref())
+    }
+}

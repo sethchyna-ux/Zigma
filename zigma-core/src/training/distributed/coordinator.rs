@@ -1,0 +1,826 @@
+use super::codec::{
+    decode_wire_tensor_response, encode_snapshot, encode_wire_tensor, pack_f32_le_bytes,
+    pack_weights_bin,
+};
+use super::{configured_grpc_max_message_bytes, DistributedError};
+use crate::training::model::TransformerConfig;
+use crate::zgeneration::distributed_training_service_client::DistributedTrainingServiceClient;
+use crate::zgeneration::{
+    CommitPipelineGradientsRequest, CommitPipelineGradientsResponse,
+    DiscardPipelineGradientsRequest, DiscardPipelineGradientsResponse, EvaluatePipelineRequest,
+    InitDiffusionWorkerRequest, InitDiffusionWorkerResponse, InitSessionRequest,
+    InitSessionResponse, PipelineStepRequest, PreparePipelineCommitRequest,
+    PreparePipelineCommitResponse, ProbeWorkerRequest, ProbeWorkerResponse,
+    StepDiffusionUnetRequest, StepDiffusionUnetResponse, StreamCheckpointRequest,
+    TensorParallelMatmulRequest, TensorWireDtype, TerminateDiffusionWorkerRequest,
+    TerminateSessionRequest, WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
+};
+use std::collections::HashMap;
+use std::time::Duration;
+use tonic::transport::{Channel, Endpoint};
+use tonic::Request;
+
+const MAX_CHECKPOINT_STREAM_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+
+/// Client used by the coordinator to manage remote worker execution over gRPC.
+#[derive(Clone)]
+pub struct DistributedCoordinatorClient {
+    client: DistributedTrainingServiceClient<Channel>,
+    auth_token: Option<String>,
+}
+
+impl DistributedCoordinatorClient {
+    pub async fn connect(addr: impl Into<String>) -> Result<Self, DistributedError> {
+        let token = std::env::var("ZIGMA_RPC_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        Self::connect_with_auth(addr, token).await
+    }
+
+    pub async fn connect_with_auth(
+        addr: impl Into<String>,
+        auth_token: Option<String>,
+    ) -> Result<Self, DistributedError> {
+        let addr_str: String = addr.into();
+        let is_https = addr_str.trim().to_ascii_lowercase().starts_with("https://");
+        let mut endpoint = Endpoint::from_shared(addr_str)
+            .map_err(|e| DistributedError::Session(format!("Invalid endpoint URL: {}", e)))?
+            .timeout(Duration::from_secs(300))
+            .connect_timeout(Duration::from_secs(30))
+            // Disable Nagle so small activation/gradient boundary messages do
+            // not wait for an unrelated packet on the direct Ethernet link.
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(10)))
+            .initial_stream_window_size(16 * 1024 * 1024)
+            .initial_connection_window_size(32 * 1024 * 1024)
+            .http2_keep_alive_interval(Duration::from_secs(10))
+            .keep_alive_timeout(Duration::from_secs(20))
+            // Keep the HTTP/2 stream alive while the peer is busy in a long
+            // GPU kernel or checkpoint operation.
+            .keep_alive_while_idle(true);
+        if is_https {
+            let mut tls_cfg = tonic::transport::ClientTlsConfig::new();
+            if let Some(ca_path) = std::env::var_os("ZIGMA_TLS_CA_CERT")
+                .map(std::path::PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                let pem = std::fs::read(&ca_path).map_err(|e| {
+                    DistributedError::Session(format!(
+                        "Failed to read ZIGMA_TLS_CA_CERT {}: {e}",
+                        ca_path.display()
+                    ))
+                })?;
+                tls_cfg = tls_cfg.ca_certificate(tonic::transport::Certificate::from_pem(pem));
+            }
+            if let Ok(domain) = std::env::var("ZIGMA_TLS_DOMAIN") {
+                let trimmed = domain.trim();
+                if !trimmed.is_empty() {
+                    tls_cfg = tls_cfg.domain_name(trimmed.to_string());
+                }
+            }
+            endpoint = endpoint.tls_config(tls_cfg)?;
+        }
+        let channel = endpoint.connect().await?;
+        let max_bytes = configured_grpc_max_message_bytes();
+        let client = DistributedTrainingServiceClient::new(channel)
+            .max_decoding_message_size(max_bytes)
+            .max_encoding_message_size(max_bytes);
+        let normalized_token = auth_token.and_then(|t| {
+            let trimmed = t.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+        Ok(Self {
+            client,
+            auth_token: normalized_token,
+        })
+    }
+
+    fn authorized_request<T>(&self, payload: T) -> Result<Request<T>, DistributedError> {
+        let mut req = Request::new(payload);
+        if let Some(ref token) = self.auth_token {
+            let header: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
+                format!("Bearer {token}")
+                    .parse()
+                    .map_err(|_| DistributedError::Session("invalid RPC bearer token".into()))?;
+            req.metadata_mut().insert("authorization", header);
+        }
+        Ok(req)
+    }
+
+    pub async fn probe_worker(&mut self) -> Result<ProbeWorkerResponse, DistributedError> {
+        self.probe_worker_payload(&[]).await
+    }
+
+    /// Performs a reachability probe and echoes an opaque payload to measure
+    /// the effective gRPC link throughput before a plan starts training.
+    pub async fn probe_worker_payload(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<ProbeWorkerResponse, DistributedError> {
+        let req = self.authorized_request(ProbeWorkerRequest {
+            payload: payload.to_vec(),
+        })?;
+        Ok(self.client.probe_worker(req).await?.into_inner())
+    }
+
+    pub async fn init_session(
+        &mut self,
+        session_id: &str,
+        config: &TransformerConfig,
+        stage_start_layer: usize,
+        stage_end_layer: usize,
+        learning_rate: f64,
+        weight_decay: f64,
+        initial_weights: Option<&HashMap<String, Vec<f32>>>,
+    ) -> Result<InitSessionResponse, DistributedError> {
+        self.init_session_state(
+            session_id,
+            config,
+            stage_start_layer,
+            stage_end_layer,
+            learning_rate,
+            weight_decay,
+            initial_weights,
+            None,
+            &crate::training::trainer::TrainerConfig {
+                learning_rate,
+                weight_decay,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn init_session_state(
+        &mut self,
+        session_id: &str,
+        config: &TransformerConfig,
+        stage_start_layer: usize,
+        stage_end_layer: usize,
+        learning_rate: f64,
+        weight_decay: f64,
+        initial_weights: Option<&HashMap<String, Vec<f32>>>,
+        snapshot: Option<&crate::training::checkpoint::WorkerSnapshot>,
+        optimizer: &crate::training::trainer::TrainerConfig,
+    ) -> Result<InitSessionResponse, DistributedError> {
+        self.init_session_state_with_transport(
+            session_id,
+            config,
+            stage_start_layer,
+            stage_end_layer,
+            learning_rate,
+            weight_decay,
+            initial_weights,
+            snapshot,
+            optimizer,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn init_session_state_with_transport(
+        &mut self,
+        session_id: &str,
+        config: &TransformerConfig,
+        stage_start_layer: usize,
+        stage_end_layer: usize,
+        learning_rate: f64,
+        weight_decay: f64,
+        initial_weights: Option<&HashMap<String, Vec<f32>>>,
+        snapshot: Option<&crate::training::checkpoint::WorkerSnapshot>,
+        optimizer: &crate::training::trainer::TrainerConfig,
+        use_bf16_boundary: bool,
+    ) -> Result<InitSessionResponse, DistributedError> {
+        let config_json = serde_json::to_string(config)?;
+        let optimizer_config_json = serde_json::to_string(optimizer)?;
+
+        if let Some(snap) = snapshot {
+            let total_floats: usize = snap
+                .weights
+                .values()
+                .chain(snap.optimizer_m.values())
+                .chain(snap.optimizer_v.values())
+                .map(Vec::len)
+                .sum();
+            const CHUNK_THRESHOLD_FLOATS: usize = 16 * 1024 * 1024; // ~64 MiB
+            if total_floats > CHUNK_THRESHOLD_FLOATS {
+                // Phase 1: Initialize stage worker with model weights only (~345 MiB instead of >1 GiB)
+                let req_weights = self.authorized_request(InitSessionRequest {
+                    session_id: session_id.to_string(),
+                    config_json: config_json.clone(),
+                    stage_start_layer: stage_start_layer as u32,
+                    stage_end_layer: stage_end_layer as u32,
+                    learning_rate,
+                    weight_decay,
+                    initial_weights_json: String::new(),
+                    initial_weights_bin: pack_weights_bin(&snap.weights),
+                    resume_snapshot_json: Vec::new(),
+                    optimizer_config_json: optimizer_config_json.clone(),
+                    training_backend: optimizer.backend.clone(),
+                    use_bf16_boundary,
+                })?;
+                let mut last_resp = self
+                    .client
+                    .init_training_session(req_weights)
+                    .await?
+                    .into_inner();
+
+                // Phase 2: Stream optimizer_m and optimizer_v in <= 32 MiB chunks
+                const MAX_CHUNK_FLOATS: usize = 8 * 1024 * 1024; // ~32 MiB per RPC
+                let mut m_keys: Vec<&String> = snap.optimizer_m.keys().collect();
+                m_keys.sort();
+                let mut v_keys: Vec<&String> = snap.optimizer_v.keys().collect();
+                v_keys.sort();
+
+                type TensorMap = HashMap<String, Vec<f32>>;
+                let mut chunks: Vec<(TensorMap, TensorMap)> = Vec::new();
+                let mut cur_m = HashMap::new();
+                let mut cur_floats = 0usize;
+                for k in m_keys {
+                    if let Some(vec) = snap.optimizer_m.get(k) {
+                        if !cur_m.is_empty() && cur_floats + vec.len() > MAX_CHUNK_FLOATS {
+                            chunks.push((std::mem::take(&mut cur_m), HashMap::new()));
+                            cur_floats = 0;
+                        }
+                        cur_floats += vec.len();
+                        cur_m.insert(k.clone(), vec.clone());
+                    }
+                }
+                if !cur_m.is_empty() {
+                    chunks.push((cur_m, HashMap::new()));
+                }
+
+                let mut cur_v = HashMap::new();
+                cur_floats = 0;
+                for k in v_keys {
+                    if let Some(vec) = snap.optimizer_v.get(k) {
+                        if !cur_v.is_empty() && cur_floats + vec.len() > MAX_CHUNK_FLOATS {
+                            chunks.push((HashMap::new(), std::mem::take(&mut cur_v)));
+                            cur_floats = 0;
+                        }
+                        cur_floats += vec.len();
+                        cur_v.insert(k.clone(), vec.clone());
+                    }
+                }
+                if !cur_v.is_empty() {
+                    chunks.push((HashMap::new(), cur_v));
+                }
+
+                if chunks.is_empty() && snap.step > 0 {
+                    chunks.push((HashMap::new(), HashMap::new()));
+                }
+
+                let total_chunks = chunks.len();
+                for (idx, (m_part, v_part)) in chunks.into_iter().enumerate() {
+                    let is_final = idx + 1 == total_chunks;
+                    let part_snap = crate::training::checkpoint::WorkerSnapshot {
+                        version: snap.version,
+                        step: if is_final { snap.step } else { 0 },
+                        start_layer: snap.start_layer,
+                        end_layer: snap.end_layer,
+                        config: snap.config.clone(),
+                        weights: HashMap::new(),
+                        optimizer_m: m_part,
+                        optimizer_v: v_part,
+                        trainer: snap.trainer.clone(),
+                    };
+                    let req_chunk = self.authorized_request(InitSessionRequest {
+                        session_id: session_id.to_string(),
+                        config_json: config_json.clone(),
+                        stage_start_layer: stage_start_layer as u32,
+                        stage_end_layer: stage_end_layer as u32,
+                        learning_rate,
+                        weight_decay,
+                        initial_weights_json: String::new(),
+                        initial_weights_bin: Vec::new(),
+                        resume_snapshot_json: encode_snapshot(&part_snap)
+                            .map_err(DistributedError::Session)?,
+                        optimizer_config_json: optimizer_config_json.clone(),
+                        training_backend: optimizer.backend.clone(),
+                        use_bf16_boundary,
+                    })?;
+                    last_resp = self
+                        .client
+                        .init_training_session(req_chunk)
+                        .await?
+                        .into_inner();
+                }
+
+                return Ok(last_resp);
+            }
+        }
+
+        let initial_weights_bin = if snapshot.is_some() {
+            Vec::new()
+        } else {
+            initial_weights.map(pack_weights_bin).unwrap_or_default()
+        };
+        let req = self.authorized_request(InitSessionRequest {
+            session_id: session_id.to_string(),
+            config_json,
+            stage_start_layer: stage_start_layer as u32,
+            stage_end_layer: stage_end_layer as u32,
+            learning_rate,
+            weight_decay,
+            initial_weights_json: String::new(),
+            initial_weights_bin,
+            resume_snapshot_json: snapshot
+                .map(encode_snapshot)
+                .transpose()
+                .map_err(DistributedError::Session)?
+                .unwrap_or_default(),
+            optimizer_config_json,
+            training_backend: optimizer.backend.clone(),
+            use_bf16_boundary,
+        })?;
+        let resp = self.client.init_training_session(req).await?.into_inner();
+        Ok(resp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn step_pipeline(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        seq_len: usize,
+        hidden_dim: usize,
+        activations: Vec<f32>,
+        target_tokens: Vec<u32>,
+        commit_update: bool,
+    ) -> Result<(f32, Vec<f32>), DistributedError> {
+        let (loss, grad_activations, _, _) = self
+            .step_pipeline_with_dtype(
+                session_id,
+                step,
+                seq_len,
+                hidden_dim,
+                activations,
+                target_tokens,
+                commit_update,
+                false,
+            )
+            .await?;
+        Ok((loss, grad_activations))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn step_pipeline_with_dtype(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        seq_len: usize,
+        hidden_dim: usize,
+        activations: Vec<f32>,
+        target_tokens: Vec<u32>,
+        commit_update: bool,
+        use_bf16: bool,
+    ) -> Result<(f32, Vec<f32>, usize, usize), DistributedError> {
+        let wire_dtype = if use_bf16 {
+            TensorWireDtype::TensorWireBf16Le
+        } else {
+            TensorWireDtype::TensorWireF32Le
+        };
+        let activations_bin = encode_wire_tensor(&activations, wire_dtype);
+        let sent_wire_bytes = activations_bin.len();
+        let req = self.authorized_request(PipelineStepRequest {
+            session_id: session_id.to_string(),
+            step,
+            seq_len: seq_len as u32,
+            hidden_dim: hidden_dim as u32,
+            activations: Vec::new(),
+            activations_bf16: Vec::new(),
+            activations_bin,
+            wire_dtype: wire_dtype as i32,
+            target_tokens,
+            commit_update,
+        })?;
+        let resp = self.client.step_pipeline(req).await?.into_inner();
+        let (grad_activations, recv_wire_bytes) = decode_wire_tensor_response(
+            &resp.grad_activations_bin,
+            resp.wire_dtype,
+            &resp.grad_activations_bf16,
+            &resp.grad_activations,
+            "boundary gradients",
+        )?;
+        Ok((
+            resp.loss,
+            grad_activations,
+            sent_wire_bytes,
+            recv_wire_bytes,
+        ))
+    }
+
+    /// Computes one row-sharded GEMM partial on the worker. The coordinator
+    /// supplies the contiguous weight rows owned by this worker; the returned
+    /// partial is summed with other shards locally or by a future all-reduce.
+    pub async fn tensor_parallel_matmul(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        m: usize,
+        k: usize,
+        n: usize,
+        row_start: usize,
+        row_end: usize,
+        input: Vec<f32>,
+        weight_shard: Vec<f32>,
+    ) -> Result<Vec<f32>, DistributedError> {
+        let input_bin = pack_f32_le_bytes(&input);
+        let weight_shard_bin = pack_f32_le_bytes(&weight_shard);
+        let req = self.authorized_request(TensorParallelMatmulRequest {
+            session_id: session_id.to_string(),
+            step,
+            m: m as u32,
+            k: k as u32,
+            n: n as u32,
+            row_start: row_start as u32,
+            row_end: row_end as u32,
+            input: Vec::new(),
+            weight_shard: Vec::new(),
+            input_bin,
+            weight_shard_bin,
+            wire_dtype: TensorWireDtype::TensorWireF32Le as i32,
+        })?;
+        let response = self.client.tensor_parallel_matmul(req).await?.into_inner();
+        let (partial_output, _) = decode_wire_tensor_response(
+            &response.partial_output_bin,
+            response.wire_dtype,
+            &[],
+            &response.partial_output,
+            "tensor-parallel partial output",
+        )?;
+        Ok(partial_output)
+    }
+
+    /// Executes a two-party row-sharded GEMM with one shard on this
+    /// coordinator and one shard on the connected worker, then performs the
+    /// all-reduce sum locally.  The weight matrix remains in coordinator
+    /// memory only long enough to extract the worker's contiguous shard; the
+    /// worker receives no unrelated rows.
+    pub async fn tensor_parallel_matmul_with_worker_shard(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        input: &[f32],
+        weight: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        shard_fractions: &[f64],
+        worker_shard_index: usize,
+    ) -> Result<Vec<f32>, DistributedError> {
+        if m == 0 || k == 0 || n == 0 {
+            return Err(DistributedError::Worker(
+                "tensor-parallel dimensions must be positive".into(),
+            ));
+        }
+        if input.len() != m * k || weight.len() != k * n {
+            return Err(DistributedError::Worker(
+                "tensor-parallel input or weight length does not match dimensions".into(),
+            ));
+        }
+        let ranges = crate::compute::shard_ranges(k, shard_fractions)
+            .map_err(|error| DistributedError::Worker(error.to_string()))?;
+        let (worker_start, worker_end) = *ranges.get(worker_shard_index).ok_or_else(|| {
+            DistributedError::Worker("worker shard index is outside the planned ranges".into())
+        })?;
+        if worker_start >= worker_end {
+            return Err(DistributedError::Worker(
+                "worker shard range is empty for the requested matrix width".into(),
+            ));
+        }
+        let mut output = vec![0.0f32; m * n];
+        for (index, &(start, end)) in ranges.iter().enumerate() {
+            if index == worker_shard_index {
+                continue;
+            }
+            for row in 0..m {
+                for col in 0..n {
+                    let mut partial = 0.0f32;
+                    for inner in start..end {
+                        partial += input[row * k + inner] * weight[inner * n + col];
+                    }
+                    output[row * n + col] += partial;
+                }
+            }
+        }
+        let worker_weight = weight
+            .get(worker_start * n..worker_end * n)
+            .ok_or_else(|| DistributedError::Worker("worker shard weight range is invalid".into()))?
+            .to_vec();
+        let worker_partial = self
+            .tensor_parallel_matmul(
+                session_id,
+                step,
+                m,
+                k,
+                n,
+                worker_start,
+                worker_end,
+                input.to_vec(),
+                worker_weight,
+            )
+            .await?;
+        if worker_partial.len() != output.len() {
+            return Err(DistributedError::Worker(
+                "worker tensor-parallel partial has an unexpected size".into(),
+            ));
+        }
+        for (sum, value) in output.iter_mut().zip(worker_partial) {
+            *sum += value;
+        }
+        Ok(output)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn evaluate_pipeline(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        seq_len: usize,
+        hidden_dim: usize,
+        activations: Vec<f32>,
+        target_tokens: Vec<u32>,
+    ) -> Result<f32, DistributedError> {
+        self.evaluate_pipeline_with_dtype(
+            session_id,
+            step,
+            seq_len,
+            hidden_dim,
+            activations,
+            target_tokens,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn evaluate_pipeline_with_dtype(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        seq_len: usize,
+        hidden_dim: usize,
+        activations: Vec<f32>,
+        target_tokens: Vec<u32>,
+        use_bf16: bool,
+    ) -> Result<f32, DistributedError> {
+        let wire_dtype = if use_bf16 {
+            TensorWireDtype::TensorWireBf16Le
+        } else {
+            TensorWireDtype::TensorWireF32Le
+        };
+        let activations_bin = encode_wire_tensor(&activations, wire_dtype);
+        let req = self.authorized_request(EvaluatePipelineRequest {
+            session_id: session_id.to_string(),
+            step,
+            seq_len: seq_len as u32,
+            hidden_dim: hidden_dim as u32,
+            activations: Vec::new(),
+            target_tokens,
+            activations_bf16: Vec::new(),
+            activations_bin,
+            wire_dtype: wire_dtype as i32,
+        })?;
+        let response = self.client.evaluate_pipeline(req).await?.into_inner();
+        Ok(response.loss)
+    }
+
+    pub async fn prepare_pipeline_commit(
+        &mut self,
+        session_id: &str,
+        step: u64,
+    ) -> Result<PreparePipelineCommitResponse, DistributedError> {
+        let req = self.authorized_request(PreparePipelineCommitRequest {
+            session_id: session_id.to_string(),
+            step,
+        })?;
+        Ok(self.client.prepare_pipeline_commit(req).await?.into_inner())
+    }
+
+    pub async fn discard_pipeline_gradients(
+        &mut self,
+        session_id: &str,
+        step: u64,
+    ) -> Result<DiscardPipelineGradientsResponse, DistributedError> {
+        let req = self.authorized_request(DiscardPipelineGradientsRequest {
+            session_id: session_id.to_string(),
+            step,
+        })?;
+        Ok(self
+            .client
+            .discard_pipeline_gradients(req)
+            .await?
+            .into_inner())
+    }
+
+    pub async fn commit_pipeline_gradients(
+        &mut self,
+        session_id: &str,
+        step: u64,
+    ) -> Result<CommitPipelineGradientsResponse, DistributedError> {
+        self.commit_pipeline_gradients_with_lr(session_id, step, 0.0)
+            .await
+    }
+
+    pub async fn commit_pipeline_gradients_with_lr(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        learning_rate: f64,
+    ) -> Result<CommitPipelineGradientsResponse, DistributedError> {
+        let req = self.authorized_request(CommitPipelineGradientsRequest {
+            session_id: session_id.to_string(),
+            step,
+            learning_rate,
+            grad_scale: 1.0,
+            use_external_grad_scale: false,
+        })?;
+        Ok(self
+            .client
+            .commit_pipeline_gradients(req)
+            .await?
+            .into_inner())
+    }
+
+    pub async fn commit_pipeline_gradients_with_scale(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        learning_rate: f64,
+        grad_scale: f32,
+    ) -> Result<CommitPipelineGradientsResponse, DistributedError> {
+        let req = self.authorized_request(CommitPipelineGradientsRequest {
+            session_id: session_id.to_string(),
+            step,
+            learning_rate,
+            grad_scale,
+            use_external_grad_scale: true,
+        })?;
+        Ok(self
+            .client
+            .commit_pipeline_gradients(req)
+            .await?
+            .into_inner())
+    }
+
+    pub async fn save_checkpoint(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        checkpoint_dir: &str,
+    ) -> Result<WorkerSaveCheckpointResponse, DistributedError> {
+        self.save_checkpoint_with_retention(session_id, step, checkpoint_dir, 3)
+            .await
+    }
+
+    pub async fn save_checkpoint_with_retention(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        checkpoint_dir: &str,
+        keep_checkpoints: usize,
+    ) -> Result<WorkerSaveCheckpointResponse, DistributedError> {
+        let req = self.authorized_request(WorkerSaveCheckpointRequest {
+            session_id: session_id.to_string(),
+            step,
+            checkpoint_dir: checkpoint_dir.to_string(),
+            keep_checkpoints: keep_checkpoints.min(u32::MAX as usize) as u32,
+        })?;
+        let resp = self.client.save_checkpoint(req).await?.into_inner();
+        Ok(resp)
+    }
+
+    /// Streams the worker's compact snapshot without requiring the worker and
+    /// coordinator to share a checkpoint directory.
+    pub async fn stream_checkpoint_snapshot(
+        &mut self,
+        session_id: &str,
+        step: u64,
+    ) -> Result<Vec<u8>, DistributedError> {
+        let request = self.authorized_request(StreamCheckpointRequest {
+            session_id: session_id.to_string(),
+            step,
+        })?;
+        let mut stream = self
+            .client
+            .stream_checkpoint_chunk(request)
+            .await?
+            .into_inner();
+        let mut snapshot = Vec::new();
+        let mut expected_offset = 0_u64;
+        let mut total_size = None;
+        while let Some(chunk) = stream.message().await? {
+            if chunk.total_size > MAX_CHECKPOINT_STREAM_BYTES {
+                return Err(DistributedError::Session(format!(
+                    "checkpoint stream size {} exceeds limit {}",
+                    chunk.total_size, MAX_CHECKPOINT_STREAM_BYTES
+                )));
+            }
+            if chunk.offset != expected_offset {
+                return Err(DistributedError::Session(format!(
+                    "checkpoint stream offset mismatch: expected {}, got {}",
+                    expected_offset, chunk.offset
+                )));
+            }
+            if let Some(total) = total_size {
+                if total != chunk.total_size {
+                    return Err(DistributedError::Session(
+                        "checkpoint stream total-size mismatch".into(),
+                    ));
+                }
+            } else {
+                total_size = Some(chunk.total_size);
+                snapshot.reserve(chunk.total_size.min(64 * 1024 * 1024) as usize);
+            }
+            expected_offset = expected_offset
+                .checked_add(chunk.data.len() as u64)
+                .filter(|&off| off <= MAX_CHECKPOINT_STREAM_BYTES)
+                .ok_or_else(|| {
+                    DistributedError::Session("checkpoint stream exceeded size limit".into())
+                })?;
+            snapshot.extend_from_slice(&chunk.data);
+            if chunk.eof && expected_offset != chunk.total_size {
+                return Err(DistributedError::Session(
+                    "truncated checkpoint stream".into(),
+                ));
+            }
+        }
+        if total_size != Some(snapshot.len() as u64) {
+            return Err(DistributedError::Session(
+                "checkpoint stream ended before EOF".into(),
+            ));
+        }
+        Ok(snapshot)
+    }
+
+    pub async fn terminate_session(&mut self, session_id: &str) -> Result<bool, DistributedError> {
+        let req = self.authorized_request(TerminateSessionRequest {
+            session_id: session_id.to_string(),
+        })?;
+        let resp = self.client.terminate_session(req).await?.into_inner();
+        Ok(resp.success)
+    }
+
+    pub async fn init_diffusion_worker(
+        &mut self,
+        session_id: &str,
+        model_path: &str,
+        lora_path: &str,
+        lora_scale: f32,
+        neg_emb_f32: Vec<u8>,
+    ) -> Result<InitDiffusionWorkerResponse, DistributedError> {
+        let req = self.authorized_request(InitDiffusionWorkerRequest {
+            session_id: session_id.to_string(),
+            model_path: model_path.to_string(),
+            lora_path: lora_path.to_string(),
+            lora_scale,
+            neg_emb_f32,
+        })?;
+        let resp = self.client.init_diffusion_worker(req).await?.into_inner();
+        Ok(resp)
+    }
+
+    pub async fn step_diffusion_unet(
+        &mut self,
+        session_id: &str,
+        timestep: f64,
+        batch: u32,
+        channels: u32,
+        height: u32,
+        width: u32,
+        latent_f32: Vec<u8>,
+    ) -> Result<StepDiffusionUnetResponse, DistributedError> {
+        let req = self.authorized_request(StepDiffusionUnetRequest {
+            session_id: session_id.to_string(),
+            timestep,
+            batch,
+            channels,
+            height,
+            width,
+            latent_f32,
+        })?;
+        let resp = self.client.step_diffusion_unet(req).await?.into_inner();
+        Ok(resp)
+    }
+
+    pub async fn terminate_diffusion_worker(
+        &mut self,
+        session_id: &str,
+    ) -> Result<bool, DistributedError> {
+        let req = self.authorized_request(TerminateDiffusionWorkerRequest {
+            session_id: session_id.to_string(),
+        })?;
+        let resp = self
+            .client
+            .terminate_diffusion_worker(req)
+            .await?
+            .into_inner();
+        Ok(resp.ok)
+    }
+}

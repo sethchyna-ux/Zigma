@@ -1,0 +1,869 @@
+use super::DistributedError;
+use crate::training::model::{ParamMatrix, RmsNorm, TransformerBlock, TransformerConfig};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Pipeline stage worker executing forward activation passes, loss calculation,
+/// backprop gradients, and AdamW weight updates on worker compute nodes.
+pub struct DistributedStageWorker {
+    pub session_id: String,
+    pub config: TransformerConfig,
+    pub stage_start_layer: usize,
+    pub stage_end_layer: usize,
+    pub layers: Vec<TransformerBlock>,
+    pub final_norm: RmsNorm,
+    pub lm_head: ParamMatrix,
+    pub optimizer_m: HashMap<String, Vec<f32>>,
+    pub optimizer_v: HashMap<String, Vec<f32>>,
+    pub learning_rate: f64,
+    pub weight_decay: f64,
+    pub step: usize,
+    pub optimizer_config: crate::training::trainer::TrainerConfig,
+    pub training_backend: String,
+    pub gpu: Option<Arc<crate::compute::WgpuEngine>>,
+    pub pending_gradients: HashMap<String, Vec<f32>>,
+    pub pending_loss: f32,
+    pub pending_steps: usize,
+    pub pending_averaged: bool,
+    pub use_bf16_boundary: bool,
+    pub(super) resident: Option<crate::training::autodiff::DeviceResidentStage>,
+    force_resident: bool,
+    pending_gradients_finite: Option<bool>,
+    pending_grad_norm_sq: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PreparedPipelineGradients {
+    pub grad_norm_sq: f64,
+    pub gradients_finite: bool,
+    pub pending_steps: usize,
+    pub mean_loss: f32,
+}
+
+impl DistributedStageWorker {
+    pub fn new(
+        session_id: impl Into<String>,
+        config: TransformerConfig,
+        stage_start_layer: usize,
+        stage_end_layer: usize,
+        learning_rate: f64,
+        weight_decay: f64,
+    ) -> Self {
+        let num_stage_layers = stage_end_layer.saturating_sub(stage_start_layer);
+        let mut layers = Vec::with_capacity(num_stage_layers);
+        for _ in 0..num_stage_layers {
+            layers.push(TransformerBlock::new(&config));
+        }
+
+        let final_norm = RmsNorm::new(config.d_model, config.rms_norm_eps);
+        let embed_scale = (2.0 / (config.d_model as f32)).sqrt();
+        let lm_head = ParamMatrix::new(config.d_model, config.vocab_size, embed_scale);
+
+        Self {
+            session_id: session_id.into(),
+            config,
+            stage_start_layer,
+            stage_end_layer,
+            layers,
+            final_norm,
+            lm_head,
+            optimizer_m: HashMap::new(),
+            optimizer_v: HashMap::new(),
+            learning_rate,
+            weight_decay,
+            step: 0,
+            optimizer_config: crate::training::trainer::TrainerConfig {
+                learning_rate,
+                weight_decay,
+                ..Default::default()
+            },
+            training_backend: "cpu".into(),
+            gpu: None,
+            pending_gradients: HashMap::new(),
+            pending_loss: 0.0,
+            pending_steps: 0,
+            pending_averaged: false,
+            use_bf16_boundary: false,
+            resident: None,
+            force_resident: false,
+            pending_gradients_finite: None,
+            pending_grad_norm_sq: None,
+        }
+    }
+
+    pub fn with_device_resident(mut self, enabled: bool) -> Self {
+        self.force_resident = enabled;
+        if !enabled {
+            self.resident = None;
+        }
+        self
+    }
+
+    pub fn is_device_resident(&self) -> bool {
+        self.training_backend == "wgpu" || self.force_resident
+    }
+
+    fn effective_base_device(&self) -> burn::tensor::Device {
+        if self.training_backend == "wgpu" {
+            burn::tensor::Device::wgpu(Default::default())
+        } else {
+            burn::tensor::Device::flex()
+        }
+    }
+
+    fn flush_device_memory(&self) {
+        if let Some(ref resident) = self.resident {
+            resident.flush_memory();
+        } else if self.training_backend == "wgpu" {
+            let dev = burn::tensor::Device::wgpu(Default::default());
+            let _ = dev.sync();
+            dev.memory_cleanup();
+        }
+        if let Some(ref wgpu_engine) = self.gpu {
+            wgpu_engine.flush_and_reclaim();
+        }
+    }
+
+    fn ensure_resident(
+        &mut self,
+    ) -> Result<&mut crate::training::autodiff::DeviceResidentStage, DistributedError> {
+        if self.resident.is_none() {
+            let host_weights = self.export_host_weights();
+            let resident = crate::training::autodiff::DeviceResidentStage::new_for_stage(
+                &self.config,
+                &host_weights,
+                &self.optimizer_m,
+                &self.optimizer_v,
+                self.effective_base_device(),
+                self.stage_start_layer..self.stage_end_layer,
+                false,
+                true,
+            )
+            .map_err(DistributedError::Worker)?;
+            self.resident = Some(resident);
+        }
+        self.resident
+            .as_mut()
+            .ok_or_else(|| DistributedError::Worker("Missing resident stage state".into()))
+    }
+
+    fn export_host_weights(&self) -> HashMap<String, Vec<f32>> {
+        let mut map = HashMap::new();
+        map.insert(
+            "final_norm.gamma".into(),
+            self.final_norm.gamma.data.clone(),
+        );
+        map.insert("lm_head".into(), self.lm_head.data.clone());
+
+        for (idx, layer) in self.layers.iter().enumerate() {
+            let global_layer = self.stage_start_layer + idx;
+            map.insert(
+                format!("layer_{global_layer}.norm1.gamma"),
+                layer.norm1.gamma.data.clone(),
+            );
+            map.insert(
+                format!("layer_{global_layer}.attn.w_q"),
+                layer.attn.w_q.data.clone(),
+            );
+            map.insert(
+                format!("layer_{global_layer}.attn.w_k"),
+                layer.attn.w_k.data.clone(),
+            );
+            map.insert(
+                format!("layer_{global_layer}.attn.w_v"),
+                layer.attn.w_v.data.clone(),
+            );
+            map.insert(
+                format!("layer_{global_layer}.attn.w_out"),
+                layer.attn.w_out.data.clone(),
+            );
+            map.insert(
+                format!("layer_{global_layer}.norm2.gamma"),
+                layer.norm2.gamma.data.clone(),
+            );
+            map.insert(
+                format!("layer_{global_layer}.mlp.w_gate"),
+                layer.mlp.w_gate.data.clone(),
+            );
+            map.insert(
+                format!("layer_{global_layer}.mlp.w_up"),
+                layer.mlp.w_up.data.clone(),
+            );
+            map.insert(
+                format!("layer_{global_layer}.mlp.w_down"),
+                layer.mlp.w_down.data.clone(),
+            );
+        }
+
+        map
+    }
+
+    fn apply_host_weights(&mut self, map: &HashMap<String, Vec<f32>>) {
+        if let Some(w) = map.get("final_norm.gamma") {
+            self.final_norm.gamma.data.copy_from_slice(w);
+        }
+        if let Some(w) = map.get("lm_head") {
+            self.lm_head.data.copy_from_slice(w);
+        }
+
+        for (idx, layer) in self.layers.iter_mut().enumerate() {
+            let global_layer = self.stage_start_layer + idx;
+            if let Some(w) = map.get(&format!("layer_{global_layer}.norm1.gamma")) {
+                layer.norm1.gamma.data.copy_from_slice(w);
+            }
+            if let Some(w) = map.get(&format!("layer_{global_layer}.attn.w_q")) {
+                layer.attn.w_q.data.copy_from_slice(w);
+            }
+            if let Some(w) = map.get(&format!("layer_{global_layer}.attn.w_k")) {
+                layer.attn.w_k.data.copy_from_slice(w);
+            }
+            if let Some(w) = map.get(&format!("layer_{global_layer}.attn.w_v")) {
+                layer.attn.w_v.data.copy_from_slice(w);
+            }
+            if let Some(w) = map.get(&format!("layer_{global_layer}.attn.w_out")) {
+                layer.attn.w_out.data.copy_from_slice(w);
+            }
+            if let Some(w) = map.get(&format!("layer_{global_layer}.norm2.gamma")) {
+                layer.norm2.gamma.data.copy_from_slice(w);
+            }
+            if let Some(w) = map.get(&format!("layer_{global_layer}.mlp.w_gate")) {
+                layer.mlp.w_gate.data.copy_from_slice(w);
+            }
+            if let Some(w) = map.get(&format!("layer_{global_layer}.mlp.w_up")) {
+                layer.mlp.w_up.data.copy_from_slice(w);
+            }
+            if let Some(w) = map.get(&format!("layer_{global_layer}.mlp.w_down")) {
+                layer.mlp.w_down.data.copy_from_slice(w);
+            }
+        }
+    }
+
+    /// Exports worker's stage layer weights and final parameters as a flat map.
+    pub fn export_weights(&self) -> HashMap<String, Vec<f32>> {
+        if let Some(ref resident) = self.resident {
+            if !resident.host_synced {
+                if let Ok(weights) = resident.export_weights() {
+                    return weights;
+                }
+            }
+        }
+        self.export_host_weights()
+    }
+
+    /// Loads worker's stage layer weights and final parameters from a flat map.
+    pub fn load_weights(&mut self, map: &HashMap<String, Vec<f32>>) {
+        self.apply_host_weights(map);
+        self.resident = None;
+    }
+
+    pub fn sync_host_from_device(&mut self) -> Result<(), DistributedError> {
+        let should_sync = self
+            .resident
+            .as_ref()
+            .is_some_and(|resident| !resident.host_synced);
+        if !should_sync {
+            return Ok(());
+        }
+        let (weights, (m, v)) = {
+            let resident = self
+                .resident
+                .as_ref()
+                .ok_or_else(|| DistributedError::Worker("Missing resident stage state".into()))?;
+            (
+                resident
+                    .export_weights()
+                    .map_err(DistributedError::Worker)?,
+                resident
+                    .export_optimizer_state()
+                    .map_err(DistributedError::Worker)?,
+            )
+        };
+        self.apply_host_weights(&weights);
+        self.optimizer_m = m;
+        self.optimizer_v = v;
+        if let Some(ref mut resident) = self.resident {
+            resident.host_synced = true;
+        }
+        Ok(())
+    }
+
+    pub fn try_snapshot(
+        &mut self,
+    ) -> Result<crate::training::checkpoint::WorkerSnapshot, DistributedError> {
+        self.sync_host_from_device()?;
+        Ok(self.snapshot())
+    }
+
+    pub async fn step_async(
+        &mut self,
+        activations: &[f32],
+        target_tokens: &[u32],
+        seq_len: usize,
+    ) -> Result<(f32, Vec<f32>), DistributedError> {
+        self.step_async_with_commit(activations, target_tokens, seq_len, true)
+            .await
+    }
+
+    pub async fn step_async_with_commit(
+        &mut self,
+        activations: &[f32],
+        target_tokens: &[u32],
+        seq_len: usize,
+        commit_update: bool,
+    ) -> Result<(f32, Vec<f32>), DistributedError> {
+        self.step_async_with_commit_inner(activations, target_tokens, seq_len, commit_update, false)
+            .await
+    }
+
+    pub(super) async fn step_async_with_commit_inner(
+        &mut self,
+        activations: &[f32],
+        target_tokens: &[u32],
+        seq_len: usize,
+        commit_update: bool,
+        activations_prevalidated: bool,
+    ) -> Result<(f32, Vec<f32>), DistributedError> {
+        if self.pending_averaged {
+            return Err(DistributedError::Session(
+                "cannot accumulate micro-batches after prepare_pending_gradients until committed or discarded"
+                    .into(),
+            ));
+        }
+        if seq_len == 0
+            || seq_len > self.config.max_seq_len
+            || activations.len() != seq_len * self.config.d_model
+            || target_tokens.len() != seq_len
+            || target_tokens
+                .iter()
+                .any(|&t| t as usize >= self.config.vocab_size)
+            || (!activations_prevalidated
+                && !crate::compute::zig_kernels::check_finite_f32(activations))
+        {
+            return Err(DistributedError::Worker("invalid training batch".into()));
+        }
+
+        if self.is_device_resident() {
+            self.ensure_resident()?;
+            let (loss_detached, grad_input_tensor, step_grads) = {
+                let resident = self.resident.as_ref().ok_or_else(|| {
+                    DistributedError::Worker("Missing resident stage state".into())
+                })?;
+                let graph = &resident.model;
+                let input = graph
+                    .tensor(activations, seq_len, self.config.d_model)
+                    .require_grad();
+                let hidden =
+                    graph.layers(input.clone(), self.stage_start_layer, self.stage_end_layer);
+                let logits = graph.head(hidden);
+                let loss = graph.loss(logits, target_tokens);
+
+                // Queue forward + backward continuously before syncing scalar loss to host.
+                let loss_detached = loss.clone().without_autodiff();
+                let mut grads = loss.backward();
+                drop(loss);
+
+                let grad_input_tensor = input.grad_remove(&mut grads);
+                let mut step_grads = HashMap::with_capacity(graph.params.len());
+                for (name, tensor) in &graph.params {
+                    if let Some(gradient) = tensor.grad_remove(&mut grads) {
+                        step_grads.insert(name.clone(), gradient);
+                    }
+                }
+                drop(input);
+                drop(grads);
+                (loss_detached, grad_input_tensor, step_grads)
+            };
+
+            let loss_value = crate::training::autodiff::values(loss_detached)
+                .map_err(DistributedError::Worker)?
+                .first()
+                .copied()
+                .ok_or_else(|| DistributedError::Worker("Missing scalar loss".into()))?;
+            if !loss_value.is_finite() {
+                drop(grad_input_tensor);
+                drop(step_grads);
+                self.discard_pending_gradients();
+                self.flush_device_memory();
+                return Err(DistributedError::NonFinite(format!(
+                    "worker computed non-finite loss ({loss_value})"
+                )));
+            }
+
+            let grad_activations = crate::training::autodiff::values(
+                grad_input_tensor
+                    .ok_or_else(|| DistributedError::Worker("Missing boundary gradient".into()))?,
+            )
+            .map_err(DistributedError::Worker)?;
+
+            if !crate::compute::zig_kernels::check_finite_f32(&grad_activations) {
+                drop(step_grads);
+                self.discard_pending_gradients();
+                self.flush_device_memory();
+                return Err(DistributedError::NonFinite(
+                    "worker computed non-finite boundary gradient".into(),
+                ));
+            }
+
+            if let Some(resident) = self.resident.as_mut() {
+                resident.accumulate_gradients(step_grads);
+            }
+            self.pending_loss += loss_value;
+            self.pending_steps += 1;
+            self.pending_gradients_finite = None;
+            self.pending_grad_norm_sq = None;
+            if commit_update {
+                self.commit_pending_gradients()?;
+            }
+            return Ok((loss_value, grad_activations));
+        }
+
+        let base_device = self.effective_base_device();
+        let (loss_value, grad_activations, gradients) = {
+            let graph = crate::training::autodiff::DifferentiableModel::new_for_stage(
+                &self.config,
+                &self.export_host_weights(),
+                base_device.clone(),
+                self.stage_start_layer..self.stage_end_layer,
+                false,
+                true,
+            )
+            .map_err(DistributedError::Worker)?;
+
+            let input = graph
+                .tensor(activations, seq_len, self.config.d_model)
+                .require_grad();
+            let hidden = graph.layers(input.clone(), self.stage_start_layer, self.stage_end_layer);
+            let logits = graph.head(hidden);
+            let loss = graph.loss(logits, target_tokens);
+
+            // Queue forward + backward continuously before syncing scalar loss back to CPU.
+            let loss_detached = loss.clone().without_autodiff();
+            let mut grads = loss.backward();
+            drop(loss);
+
+            let loss_value = crate::training::autodiff::values(loss_detached)
+                .map_err(DistributedError::Worker)?
+                .first()
+                .copied()
+                .ok_or_else(|| DistributedError::Worker("Missing scalar loss".into()))?;
+            if !loss_value.is_finite() {
+                drop(grads);
+                drop(input);
+                drop(graph);
+                self.flush_device_memory();
+                self.discard_pending_gradients();
+                return Err(DistributedError::NonFinite(format!(
+                    "worker computed non-finite loss ({loss_value})"
+                )));
+            }
+
+            let grad_activations = crate::training::autodiff::values(
+                input
+                    .grad_remove(&mut grads)
+                    .ok_or_else(|| DistributedError::Worker("Missing boundary gradient".into()))?,
+            )
+            .map_err(DistributedError::Worker)?;
+            drop(input);
+
+            let mut gradients = HashMap::with_capacity(graph.params.len());
+            for (name, tensor) in &graph.params {
+                if let Some(gradient) = tensor.grad_remove(&mut grads) {
+                    gradients.insert(
+                        name.clone(),
+                        crate::training::autodiff::values(gradient)
+                            .map_err(DistributedError::Worker)?,
+                    );
+                }
+            }
+            drop(grads);
+            drop(graph);
+
+            (loss_value, grad_activations, gradients)
+        };
+
+        if !crate::compute::zig_kernels::check_finite_f32(&grad_activations) {
+            self.discard_pending_gradients();
+            self.flush_device_memory();
+            return Err(DistributedError::NonFinite(
+                "worker computed non-finite boundary gradient".into(),
+            ));
+        }
+        if !crate::training::autodiff::check_gradients_finite(&gradients) {
+            self.discard_pending_gradients();
+            self.flush_device_memory();
+            return Err(DistributedError::NonFinite(
+                "worker computed non-finite parameter gradients".into(),
+            ));
+        }
+
+        for (name, gradient) in gradients {
+            let entry = self
+                .pending_gradients
+                .entry(name)
+                .or_insert_with(|| vec![0.0; gradient.len()]);
+            for (sum, value) in entry.iter_mut().zip(gradient) {
+                *sum += value;
+            }
+        }
+        self.pending_loss += loss_value;
+        self.pending_steps += 1;
+        self.pending_gradients_finite = (self.pending_steps == 1).then_some(true);
+        self.pending_grad_norm_sq = None;
+        if commit_update {
+            self.commit_pending_gradients()?;
+        }
+        Ok((loss_value, grad_activations))
+    }
+
+    /// Evaluates a boundary activation batch without constructing an autodiff
+    /// graph or mutating optimizer state. This is used by distributed held-out
+    /// validation between training updates.
+    pub fn evaluate_batch(
+        &self,
+        activations: &[f32],
+        target_tokens: &[u32],
+        seq_len: usize,
+    ) -> Result<f32, DistributedError> {
+        self.evaluate_batch_inner(activations, target_tokens, seq_len, false)
+    }
+
+    pub(super) fn evaluate_batch_inner(
+        &self,
+        activations: &[f32],
+        target_tokens: &[u32],
+        seq_len: usize,
+        activations_prevalidated: bool,
+    ) -> Result<f32, DistributedError> {
+        if seq_len == 0
+            || seq_len > self.config.max_seq_len
+            || activations.len() != seq_len * self.config.d_model
+            || target_tokens.len() != seq_len
+            || target_tokens
+                .iter()
+                .any(|&token| token as usize >= self.config.vocab_size)
+            || (!activations_prevalidated
+                && !crate::compute::zig_kernels::check_finite_f32(activations))
+        {
+            return Err(DistributedError::Worker("invalid evaluation batch".into()));
+        }
+        if let Some(ref resident) = self.resident {
+            return resident
+                .evaluate_stage_loss(
+                    activations,
+                    target_tokens,
+                    seq_len,
+                    self.stage_start_layer,
+                    self.stage_end_layer,
+                )
+                .map_err(DistributedError::Worker);
+        }
+        let mut hidden = activations.to_vec();
+        for layer in &self.layers {
+            hidden = layer.forward(&hidden, seq_len);
+        }
+        let normalized = self.final_norm.forward(&hidden, seq_len);
+        let vocab = self.config.vocab_size;
+        let d_model = self.config.d_model;
+        let mut logits = vec![0.0f32; vocab];
+        let mut loss = 0.0f32;
+        for (row, &target) in target_tokens.iter().enumerate() {
+            let row_start = row * d_model;
+            crate::training::model::matmul_vec_row_major(
+                &normalized[row_start..row_start + d_model],
+                &self.lm_head.data,
+                d_model,
+                vocab,
+                &mut logits,
+            );
+            let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let normalizer = logits
+                .iter()
+                .map(|&logit| (logit - max_logit).exp())
+                .sum::<f32>()
+                .ln()
+                + max_logit;
+            loss += normalizer - logits[target as usize];
+        }
+        Ok(loss / seq_len as f32)
+    }
+
+    /// Averages accumulated micro-batch gradients and returns this stage's squared L2
+    /// gradient norm and finiteness status without mutating weights or step counters.
+    pub fn prepare_pending_gradients(
+        &mut self,
+    ) -> Result<PreparedPipelineGradients, DistributedError> {
+        if self.pending_steps == 0 {
+            return Err(DistributedError::Worker(
+                "no pending micro-batch gradients to prepare".into(),
+            ));
+        }
+        let divisor = self.pending_steps as f32;
+        if let Some(ref mut resident) = self.resident {
+            if !self.pending_averaged {
+                if self.pending_steps > 1 {
+                    resident.average_pending_gradients(divisor);
+                }
+                self.pending_averaged = true;
+                self.pending_gradients_finite = None;
+                self.pending_grad_norm_sq = None;
+            }
+            let (gradients_finite, grad_norm_sq) =
+                match (self.pending_gradients_finite, self.pending_grad_norm_sq) {
+                    (Some(finite), Some(norm_sq)) => (finite, norm_sq),
+                    _ => {
+                        let (finite, norm_sq) = resident
+                            .pending_grad_norm_sq_checked()
+                            .map_err(DistributedError::Worker)?;
+                        self.pending_gradients_finite = Some(finite);
+                        self.pending_grad_norm_sq = Some(norm_sq);
+                        (finite, norm_sq)
+                    }
+                };
+            let mean_loss = self.pending_loss / divisor;
+            return Ok(PreparedPipelineGradients {
+                grad_norm_sq,
+                gradients_finite,
+                pending_steps: self.pending_steps,
+                mean_loss,
+            });
+        }
+
+        if !self.pending_averaged {
+            if self.pending_steps > 1 {
+                for gradient in self.pending_gradients.values_mut() {
+                    for value in gradient {
+                        *value /= divisor;
+                    }
+                }
+                self.pending_gradients_finite = None;
+                self.pending_grad_norm_sq = None;
+            }
+            self.pending_averaged = true;
+        }
+        let (gradients_finite, grad_norm_sq) = if let (Some(finite), Some(norm_sq)) =
+            (self.pending_gradients_finite, self.pending_grad_norm_sq)
+        {
+            (finite, norm_sq)
+        } else if self.pending_gradients_finite == Some(true) {
+            let norm_sq = crate::training::autodiff::grad_norm_sq(&self.pending_gradients);
+            let finite = norm_sq.is_finite();
+            let res_sq = if finite { norm_sq } else { f64::NAN };
+            self.pending_gradients_finite = Some(finite);
+            self.pending_grad_norm_sq = Some(res_sq);
+            (finite, res_sq)
+        } else {
+            let checked = crate::training::autodiff::checked_grad_norm_sq(&self.pending_gradients);
+            let (finite, res_sq) = match checked {
+                Some(norm_sq) => (true, norm_sq),
+                None => (false, f64::NAN),
+            };
+            self.pending_gradients_finite = Some(finite);
+            self.pending_grad_norm_sq = Some(res_sq);
+            (finite, res_sq)
+        };
+        let mean_loss = self.pending_loss / divisor;
+        Ok(PreparedPipelineGradients {
+            grad_norm_sq,
+            gradients_finite,
+            pending_steps: self.pending_steps,
+            mean_loss,
+        })
+    }
+
+    /// Discards accumulated micro-batch gradients while leaving model weights,
+    /// optimizer moments, and step counter untouched.
+    pub fn discard_pending_gradients(&mut self) {
+        self.pending_gradients.clear();
+        if let Some(ref mut resident) = self.resident {
+            resident.clear_pending_gradients();
+        }
+        self.pending_loss = 0.0;
+        self.pending_steps = 0;
+        self.pending_averaged = false;
+        self.pending_gradients_finite = None;
+        self.pending_grad_norm_sq = None;
+    }
+
+    /// Commits all gradients accumulated by prior micro-batch RPCs as one
+    /// optimizer update using stage-local gradient clipping.
+    pub fn commit_pending_gradients(&mut self) -> Result<f32, DistributedError> {
+        self.commit_pending_gradients_with_scale(None)
+    }
+
+    /// Commits accumulated micro-batch gradients using an optional globally computed
+    /// gradient clipping scale factor (`None` preserves local stage clipping).
+    pub fn commit_pending_gradients_with_scale(
+        &mut self,
+        external_scale: Option<f32>,
+    ) -> Result<f32, DistributedError> {
+        if self.pending_steps == 0 {
+            return Err(DistributedError::Worker(
+                "no pending micro-batch gradients to commit".into(),
+            ));
+        }
+        let divisor = self.pending_steps as f32;
+        if self.resident.is_some() {
+            if !self.pending_averaged {
+                if self.pending_steps > 1 {
+                    if let Some(ref mut resident) = self.resident {
+                        resident.average_pending_gradients(divisor);
+                    }
+                }
+                self.pending_averaged = true;
+                self.pending_gradients_finite = None;
+                self.pending_grad_norm_sq = None;
+            }
+            let (gradients_finite, grad_norm_sq) =
+                match (self.pending_gradients_finite, self.pending_grad_norm_sq) {
+                    (Some(finite), Some(norm_sq)) => (finite, norm_sq),
+                    _ => {
+                        let resident = self.resident.as_ref().ok_or_else(|| {
+                            DistributedError::Worker("Missing resident stage state".into())
+                        })?;
+                        let (finite, norm_sq) = resident
+                            .pending_grad_norm_sq_checked()
+                            .map_err(DistributedError::Worker)?;
+                        self.pending_gradients_finite = Some(finite);
+                        self.pending_grad_norm_sq = Some(norm_sq);
+                        (finite, norm_sq)
+                    }
+                };
+            if !gradients_finite || !grad_norm_sq.is_finite() {
+                self.discard_pending_gradients();
+                self.flush_device_memory();
+                return Err(DistributedError::NonFinite(
+                    "worker computed non-finite parameter gradients".into(),
+                ));
+            }
+            let scale = match external_scale {
+                Some(scale) => {
+                    if !scale.is_finite() || scale <= 0.0 {
+                        return Err(DistributedError::Worker(format!(
+                            "invalid global gradient clip scale {scale}"
+                        )));
+                    }
+                    scale
+                }
+                None => crate::training::autodiff::compute_grad_clip_scale(
+                    grad_norm_sq.sqrt(),
+                    self.optimizer_config.grad_clip_norm,
+                ),
+            };
+            {
+                let resident = self.resident.as_mut().ok_or_else(|| {
+                    DistributedError::Worker("Missing resident stage state".into())
+                })?;
+                resident
+                    .adamw_step(&self.optimizer_config, self.step, scale)
+                    .map_err(DistributedError::Worker)?;
+            }
+            self.step += 1;
+            let loss = self.pending_loss / divisor;
+            self.discard_pending_gradients();
+            return Ok(loss);
+        }
+
+        if !self.pending_averaged {
+            if self.pending_steps > 1 {
+                for gradient in self.pending_gradients.values_mut() {
+                    for value in gradient {
+                        *value /= divisor;
+                    }
+                }
+            }
+            self.pending_averaged = true;
+        }
+        match external_scale {
+            Some(scale) => {
+                if !scale.is_finite() || scale <= 0.0 {
+                    return Err(DistributedError::Worker(format!(
+                        "invalid global gradient clip scale {scale}"
+                    )));
+                }
+                crate::training::autodiff::scale_gradients(&mut self.pending_gradients, scale);
+            }
+            None => {
+                crate::training::autodiff::clip_grad_norm(
+                    &mut self.pending_gradients,
+                    self.optimizer_config.grad_clip_norm,
+                );
+            }
+        }
+        let mut weights = self.export_host_weights();
+        crate::training::autodiff::adamw(
+            &mut weights,
+            &self.pending_gradients,
+            &mut self.optimizer_m,
+            &mut self.optimizer_v,
+            &self.optimizer_config,
+            self.step,
+        )
+        .map_err(DistributedError::Worker)?;
+        self.apply_host_weights(&weights);
+        self.step += 1;
+        let loss = self.pending_loss / divisor;
+        self.discard_pending_gradients();
+        Ok(loss)
+    }
+
+    pub fn snapshot(&self) -> crate::training::checkpoint::WorkerSnapshot {
+        let (weights, optimizer_m, optimizer_v) = if let Some(ref resident) = self.resident {
+            if !resident.host_synced {
+                match (resident.export_weights(), resident.export_optimizer_state()) {
+                    (Ok(w), Ok((m, v))) => (w, m, v),
+                    _ => (
+                        self.export_host_weights(),
+                        self.optimizer_m.clone(),
+                        self.optimizer_v.clone(),
+                    ),
+                }
+            } else {
+                (
+                    self.export_host_weights(),
+                    self.optimizer_m.clone(),
+                    self.optimizer_v.clone(),
+                )
+            }
+        } else {
+            (
+                self.export_host_weights(),
+                self.optimizer_m.clone(),
+                self.optimizer_v.clone(),
+            )
+        };
+        crate::training::checkpoint::WorkerSnapshot {
+            version: 2,
+            step: self.step,
+            start_layer: self.stage_start_layer,
+            end_layer: self.stage_end_layer,
+            config: self.config.clone(),
+            weights,
+            optimizer_m,
+            optimizer_v,
+            trainer: self.optimizer_config.clone(),
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        activations: &[f32],
+        target_tokens: &[u32],
+        seq_len: usize,
+    ) -> Result<(f32, Vec<f32>), DistributedError> {
+        futures::executor::block_on(self.step_async(activations, target_tokens, seq_len))
+    }
+}
+
+impl Drop for DistributedStageWorker {
+    fn drop(&mut self) {
+        let had_resident = self.resident.take().is_some();
+        if !had_resident && self.training_backend == "wgpu" {
+            let wgpu_dev = burn::tensor::Device::wgpu(Default::default());
+            let _ = wgpu_dev.sync();
+            wgpu_dev.memory_cleanup();
+        }
+        if let Some(ref gpu) = self.gpu {
+            gpu.flush_and_reclaim();
+        }
+    }
+}

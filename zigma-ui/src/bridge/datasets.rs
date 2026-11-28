@@ -1,0 +1,293 @@
+use super::UiEvent;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use zigma_core::training::{resolve_converter_tokenizer, CorpusBpeTokenizer};
+
+pub(super) fn handle_scan_datasets(dir: PathBuf, tx: &mpsc::Sender<UiEvent>) {
+    let datasets = zigma_core::training::dataset::DatasetManager::scan_directory(&dir);
+    let _ = tx.send(UiEvent::Datasets(datasets));
+}
+
+pub(super) fn handle_tokenize_dataset(
+    input: PathBuf,
+    output: PathBuf,
+    tokenizer_path: Option<PathBuf>,
+    vocab_size: usize,
+    tx: mpsc::Sender<UiEvent>,
+) {
+    let outcome = (|| -> Result<String, String> {
+        let tokenizer =
+            resolve_converter_tokenizer(tokenizer_path.as_deref(), None, Some(vocab_size))?;
+        if vocab_size < tokenizer.vocab_size() {
+            return Err(format!(
+                "Configured vocab_size ({vocab_size}) is smaller than tokenizer '{}' vocabulary ({})",
+                tokenizer.identity(),
+                tokenizer.vocab_size()
+            ));
+        }
+        let tx_prog = tx.clone();
+        let stats = zigma_core::training::dataset::DatasetManager::tokenize_to_bin(
+            &input,
+            &output,
+            tokenizer.as_ref(),
+            move |curr, tot| {
+                let _ = tx_prog.send(UiEvent::DatasetOperationProgress {
+                    task: "Tokenizing".into(),
+                    current: curr,
+                    total: tot,
+                });
+            },
+        )
+        .map_err(|err| err.to_string())?;
+        let skipped_note = if stats.skipped_lines > 0 {
+            format!(", skipped {} lines", stats.skipped_lines)
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "Tokenized {} tokens via {} ({:.2}s, {:.0} tok/s{skipped_note}) -> {}",
+            stats.total_tokens,
+            tokenizer.identity(),
+            stats.duration_ms as f64 / 1000.0,
+            stats.tok_per_sec,
+            output.display()
+        ))
+    })();
+    match outcome {
+        Ok(msg) => {
+            let _ = tx.send(UiEvent::DatasetOperationFinished(msg));
+            if let Some(parent) = output.parent() {
+                let datasets =
+                    zigma_core::training::dataset::DatasetManager::scan_directory(parent);
+                let _ = tx.send(UiEvent::Datasets(datasets));
+            }
+        }
+        Err(err) => {
+            let _ = tx.send(UiEvent::DatasetOperationError(format!(
+                "Tokenize failed: {err}"
+            )));
+        }
+    }
+}
+
+pub(super) fn handle_split_dataset(
+    input: PathBuf,
+    train_output: PathBuf,
+    val_output: PathBuf,
+    val_fraction: f64,
+    tx: &mpsc::Sender<UiEvent>,
+) {
+    match zigma_core::training::dataset::DatasetManager::split_corpus(
+        &input,
+        &train_output,
+        &val_output,
+        1.0 - val_fraction,
+    ) {
+        Ok(stats) => {
+            let msg = format!(
+                "Split dataset: {} train records ({:.1} KB), {} val records ({:.1} KB)",
+                stats.train_records,
+                stats.train_bytes as f64 / 1024.0,
+                stats.val_records,
+                stats.val_bytes as f64 / 1024.0
+            );
+            let _ = tx.send(UiEvent::DatasetOperationFinished(msg));
+            if let Some(parent) = train_output.parent() {
+                let datasets =
+                    zigma_core::training::dataset::DatasetManager::scan_directory(parent);
+                let _ = tx.send(UiEvent::Datasets(datasets));
+            }
+        }
+        Err(err) => {
+            let _ = tx.send(UiEvent::DatasetOperationError(format!(
+                "Split failed: {err}"
+            )));
+        }
+    }
+}
+
+pub(super) fn handle_split_paragraphs(
+    input: PathBuf,
+    destination: PathBuf,
+    val_fraction: f64,
+    tx: &mpsc::Sender<UiEvent>,
+) {
+    match zigma_core::training::dataset::DatasetManager::split_corpus_paragraphs(
+        &input,
+        &destination,
+        val_fraction,
+    ) {
+        Ok(stats) => {
+            let msg = format!(
+                "Paragraph split complete: {} unique paragraphs ({} duplicates deduped). Train: {} paragraphs ({:.1} KB), Val: {} paragraphs ({:.1} KB) -> manifest.json",
+                stats.unique_paragraphs,
+                stats.duplicate_paragraphs,
+                stats.train_paragraphs,
+                stats.train_bytes as f64 / 1024.0,
+                stats.val_paragraphs,
+                stats.val_bytes as f64 / 1024.0
+            );
+            let _ = tx.send(UiEvent::DatasetOperationFinished(msg));
+            let datasets =
+                zigma_core::training::dataset::DatasetManager::scan_directory(&destination);
+            let _ = tx.send(UiEvent::Datasets(datasets));
+        }
+        Err(err) => {
+            let _ = tx.send(UiEvent::DatasetOperationError(format!(
+                "Paragraph split failed: {err}"
+            )));
+        }
+    }
+}
+
+pub(super) fn handle_extract_jsonl(input: PathBuf, output: PathBuf, tx: &mpsc::Sender<UiEvent>) {
+    match zigma_core::training::dataset::DatasetManager::extract_jsonl_to_text(&input, &output) {
+        Ok(stats) => {
+            let msg = format!(
+                "Extracted {} records ({:.1} KB clean text, {} skipped) -> {}",
+                stats.records_extracted,
+                stats.output_bytes as f64 / 1024.0,
+                stats.lines_skipped,
+                output.display()
+            );
+            let _ = tx.send(UiEvent::DatasetOperationFinished(msg));
+            if let Some(parent) = output.parent() {
+                let datasets =
+                    zigma_core::training::dataset::DatasetManager::scan_directory(parent);
+                let _ = tx.send(UiEvent::Datasets(datasets));
+            }
+        }
+        Err(err) => {
+            let _ = tx.send(UiEvent::DatasetOperationError(format!(
+                "Extract failed: {err}"
+            )));
+        }
+    }
+}
+
+pub(super) fn handle_validate_dataset(
+    path: PathBuf,
+    vocab_size: usize,
+    tx: &mpsc::Sender<UiEvent>,
+) {
+    match zigma_core::training::dataset::DatasetManager::validate_binary(&path, vocab_size) {
+        Ok(stats) => {
+            if stats.is_valid {
+                let msg = format!(
+                    "Binary dataset verified: {} tokens, IDs [min={}, max={}], vocab bound {}",
+                    stats.total_tokens, stats.min_token, stats.max_token, stats.vocab_size
+                );
+                let _ = tx.send(UiEvent::DatasetOperationFinished(msg));
+            } else {
+                let err = stats
+                    .error
+                    .unwrap_or_else(|| "Unknown validation error".into());
+                let _ = tx.send(UiEvent::DatasetOperationError(err));
+            }
+        }
+        Err(err) => {
+            let _ = tx.send(UiEvent::DatasetOperationError(format!(
+                "Validation read error: {err}"
+            )));
+        }
+    }
+}
+
+pub(super) fn handle_build_bpe_8k_dataset(
+    train_input: PathBuf,
+    train_output: PathBuf,
+    val_input: Option<PathBuf>,
+    val_output: Option<PathBuf>,
+    tokenizer_path: PathBuf,
+    vocab_size: usize,
+    tx: mpsc::Sender<UiEvent>,
+) {
+    let outcome = (|| -> Result<String, String> {
+        if !train_input.is_file() {
+            return Err(format!(
+                "Training corpus not found: {}",
+                train_input.display()
+            ));
+        }
+        if let Some(parent) = tokenizer_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "Failed to create tokenizer directory {}: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+        let _ = tx.send(UiEvent::DatasetOperationProgress {
+            task: format!("Training BPE-{vocab_size} tokenizer"),
+            current: 0,
+            total: 1,
+        });
+        let corpus_tok = CorpusBpeTokenizer::train(&train_input, vocab_size)?;
+        corpus_tok.save(&tokenizer_path)?;
+        let tokenizer =
+            resolve_converter_tokenizer(Some(&tokenizer_path), Some("bpe"), Some(vocab_size))?;
+
+        let tx_prog = tx.clone();
+        let train_stats = zigma_core::training::dataset::DatasetManager::tokenize_to_bin(
+            &train_input,
+            &train_output,
+            tokenizer.as_ref(),
+            move |curr, tot| {
+                let _ = tx_prog.send(UiEvent::DatasetOperationProgress {
+                    task: "Tokenizing train.bin".into(),
+                    current: curr,
+                    total: tot,
+                });
+            },
+        )
+        .map_err(|e| format!("Tokenize train.bin failed: {e}"))?;
+
+        let mut summary = format!(
+            "Trained {} (vocab={}) -> {} & built train.bin ({} tokens{})",
+            tokenizer.identity(),
+            tokenizer.vocab_size(),
+            tokenizer_path.display(),
+            train_stats.total_tokens,
+            if train_stats.skipped_lines > 0 {
+                format!(", skipped {} lines", train_stats.skipped_lines)
+            } else {
+                String::new()
+            }
+        );
+        if let (Some(v_in), Some(v_out)) = (val_input, val_output) {
+            if v_in.is_file() {
+                let tx_val = tx.clone();
+                let val_stats = zigma_core::training::dataset::DatasetManager::tokenize_to_bin(
+                    &v_in,
+                    &v_out,
+                    tokenizer.as_ref(),
+                    move |curr, tot| {
+                        let _ = tx_val.send(UiEvent::DatasetOperationProgress {
+                            task: "Tokenizing val.bin".into(),
+                            current: curr,
+                            total: tot,
+                        });
+                    },
+                )
+                .map_err(|e| format!("Tokenize val.bin failed: {e}"))?;
+                summary.push_str(&format!(" + val.bin ({} tokens)", val_stats.total_tokens));
+            }
+        }
+        Ok(summary)
+    })();
+    match outcome {
+        Ok(summary) => {
+            let _ = tx.send(UiEvent::DatasetOperationFinished(summary));
+            if let Some(parent) = train_output.parent() {
+                let datasets =
+                    zigma_core::training::dataset::DatasetManager::scan_directory(parent);
+                let _ = tx.send(UiEvent::Datasets(datasets));
+            }
+        }
+        Err(err) => {
+            let _ = tx.send(UiEvent::DatasetOperationError(err));
+        }
+    }
+}

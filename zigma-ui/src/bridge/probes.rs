@@ -1,0 +1,262 @@
+use super::paths::cli_path;
+use super::security_probes::{record_security_audit_and_emit, SecurityAuditEvent};
+use super::UiEvent;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use zigma_core::compute::{GpuAdapterSummary, WgpuEngine};
+use zigma_core::training::DistributedCoordinatorClient;
+
+pub(super) fn handle_probe_hardware(tx: mpsc::Sender<UiEvent>) {
+    let total_ram_gib = system_total_ram_gib();
+    let result = pollster::block_on(WgpuEngine::new())
+        .map(|engine| format_adapter_summary(&engine.adapter_info, total_ram_gib))
+        .or_else(|error| {
+            let adapters = pollster::block_on(WgpuEngine::adapter_names());
+            if adapters.is_empty() {
+                Err(error.to_string())
+            } else {
+                Ok(format!(
+                    "{} (adapter enumeration; engine unavailable: {})",
+                    adapters.join(", "),
+                    error
+                ))
+            }
+        });
+    match result {
+        Ok(value) => {
+            let _ = tx.send(UiEvent::Hardware(value));
+        }
+        Err(error) => {
+            let _ = tx.send(UiEvent::Error(format!("hardware probe: {error}")));
+        }
+    }
+    let _ = tx.send(UiEvent::ProbeFinished);
+}
+
+pub(super) fn handle_probe_node(endpoint: String, tx: mpsc::Sender<UiEvent>) {
+    let target = endpoint
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .to_string();
+    let started = Instant::now();
+    let link_class = endpoint_link_class(&target);
+    let result = target
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+        .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok());
+    let message = match result {
+        Some(_) => match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())
+            .and_then(|runtime| {
+                runtime.block_on(async {
+                    let mut client = DistributedCoordinatorClient::connect(endpoint.clone())
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    client
+                        .probe_worker()
+                        .await
+                        .map_err(|error| error.to_string())
+                })
+            }) {
+            Ok(info) => format!(
+                "{} ({}) | session={} step={} | {:.1} ms TCP, endpoint {}",
+                info.node_id,
+                info.backend,
+                if info.session_active {
+                    "active"
+                } else {
+                    "idle"
+                },
+                info.step,
+                started.elapsed().as_secs_f64() * 1000.0,
+                endpoint
+            ),
+            Err(error) => format!(
+                "TCP reachable ({:.1} ms), gRPC probe failed: {error}",
+                started.elapsed().as_secs_f64() * 1000.0
+            ),
+        },
+        None => format!("unreachable: {endpoint}"),
+    };
+    let _ = tx.send(UiEvent::Worker(format!("{message} | link: {link_class}")));
+    let _ = tx.send(UiEvent::ProbeFinished);
+}
+
+pub(super) fn system_total_ram_gib() -> Option<f64> {
+    #[cfg(unix)]
+    {
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let total_pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+        if page_size > 0 && total_pages > 0 {
+            let gib = 1024_f64 * 1024.0 * 1024.0;
+            return Some((page_size as f64 * total_pages as f64) / gib);
+        }
+    }
+    None
+}
+
+pub fn format_adapter_summary(info: &GpuAdapterSummary, total_ram_gib: Option<f64>) -> String {
+    let is_apple_unified = info.backend == "Metal" && info.device_type == "IntegratedGpu";
+    if is_apple_unified {
+        match total_ram_gib {
+            Some(ram) => {
+                // Metal recommended max working set on Apple Silicon is ~75% of Unified RAM.
+                let metal_working_set_gib = ram * 0.75;
+                format!(
+                    "{} | Metal (Unified GPU) | Unified RAM: {:.1} GiB total (~{:.1} GiB Metal budget)",
+                    info.name, ram, metal_working_set_gib
+                )
+            }
+            None => format!(
+                "{} | Metal (Unified GPU) | Unified RAM telemetry unavailable",
+                info.name
+            ),
+        }
+    } else {
+        let ram_text = total_ram_gib
+            .map(|ram| format!("System RAM: {:.1} GiB", ram))
+            .unwrap_or_else(|| "System RAM telemetry unavailable".into());
+        format!(
+            "{} | {} | {} | PCI {:04x}:{:04x} | {}",
+            info.name, info.backend, info.device_type, info.vendor, info.device, ram_text
+        )
+    }
+}
+
+pub(super) fn run_cubecl_probe(tx: mpsc::Sender<UiEvent>) {
+    match Command::new(cli_path()).arg("--cubecl-probe").output() {
+        Ok(output) => {
+            let mut report = String::from_utf8_lossy(&output.stdout).to_string();
+            if !output.status.success() {
+                report.push_str(&String::from_utf8_lossy(&output.stderr));
+            }
+            record_security_audit_and_emit(
+                &tx,
+                SecurityAuditEvent {
+                    tenant: "zircon-ui",
+                    action_type: "cubecl_probe",
+                    target_ref: "wgpu",
+                    verdict: if output.status.success() {
+                        "PASS"
+                    } else {
+                        "VIOLATION"
+                    },
+                    dp_epsilon: 0.0,
+                    details_json: &serde_json::json!({ "success": output.status.success() })
+                        .to_string(),
+                },
+            );
+            let _ = tx.send(UiEvent::Security(report));
+        }
+        Err(error) => {
+            let _ = tx.send(UiEvent::Error(format!("CubeCL probe: {error}")));
+        }
+    }
+    let _ = tx.send(UiEvent::ProbeFinished);
+}
+
+pub(super) fn run_kernel_probe(tx: mpsc::Sender<UiEvent>) {
+    match Command::new(cli_path())
+        .args(["--cubecl-probe", "--dump-wgsl"])
+        .output()
+    {
+        Ok(output) => {
+            let mut report = String::from_utf8_lossy(&output.stdout).to_string();
+            if !output.status.success() {
+                report.push_str(&String::from_utf8_lossy(&output.stderr));
+            }
+            let _ = tx.send(UiEvent::KernelReport(report));
+        }
+        Err(error) => {
+            let _ = tx.send(UiEvent::Error(format!("kernel parity probe: {error}")));
+        }
+    }
+    let _ = tx.send(UiEvent::ProbeFinished);
+}
+
+pub(super) fn run_deterministic_suite(tx: mpsc::Sender<UiEvent>) {
+    let mut command = Command::new("cargo");
+    command
+        .args([
+            "test",
+            "-p",
+            "zigma-core",
+            "--test",
+            "correct_training",
+            "--test",
+            "pausable_training_test",
+            "--",
+            "--nocapture",
+        ])
+        .current_dir(
+            std::env::var_os("ZIGMA_WORKSPACE_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(".")),
+        );
+    match command.output() {
+        Ok(output) => {
+            let mut report = String::from_utf8_lossy(&output.stdout).to_string();
+            if !output.status.success() {
+                report.push_str(&String::from_utf8_lossy(&output.stderr));
+            }
+            record_security_audit_and_emit(
+                &tx,
+                SecurityAuditEvent {
+                    tenant: "zircon-ui",
+                    action_type: "det_suite",
+                    target_ref: "correct_training+pausable_training_test",
+                    verdict: if output.status.success() {
+                        "PASS"
+                    } else {
+                        "VIOLATION"
+                    },
+                    dp_epsilon: 0.0,
+                    details_json: &serde_json::json!({ "success": output.status.success() })
+                        .to_string(),
+                },
+            );
+            let _ = tx.send(UiEvent::Security(format!(
+                "Deterministic suite {}\n{}",
+                if output.status.success() {
+                    "passed"
+                } else {
+                    "failed"
+                },
+                report
+            )));
+        }
+        Err(error) => {
+            let _ = tx.send(UiEvent::Error(format!("deterministic suite: {error}")));
+        }
+    }
+    let _ = tx.send(UiEvent::ProbeFinished);
+}
+
+pub(super) fn endpoint_link_class(endpoint: &str) -> &'static str {
+    let host = endpoint
+        .rsplit_once(':')
+        .map(|(host, _)| host)
+        .unwrap_or(endpoint)
+        .trim_matches(['[', ']']);
+    if host.starts_with("169.254.") {
+        "link-local/direct Ethernet"
+    } else if host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || (host.starts_with("172.")
+            && host
+                .split('.')
+                .nth(1)
+                .and_then(|part| part.parse::<u8>().ok())
+                .is_some_and(|octet| (16..=31).contains(&octet)))
+    {
+        "RFC1918/private network"
+    } else {
+        "non-private endpoint"
+    }
+}

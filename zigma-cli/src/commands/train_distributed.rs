@@ -1,0 +1,820 @@
+use crate::args::Args;
+use crate::commands::plan::{planned_layer_split, validate_plan_link_budget};
+use crate::telemetry::{CliTelemetrySink, StepTelemetryInput};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use zigma_core::compute::{MultiGpuExecutionPlan, SplitMode};
+use zigma_core::training::{
+    autodiff, DistributedCoordinatorClient, DistributedError, DistributedTrainingSpec, FailureKind,
+    NodeHardwareProfile, TokenStream, Trainer, TransformerLm,
+};
+
+pub(crate) struct DistributedTrainContext<'a> {
+    pub(crate) args: &'a Args,
+    pub(crate) trainer: &'a mut Trainer,
+    pub(crate) dataset: &'a mut Box<dyn TokenStream>,
+    pub(crate) validation: &'a mut Option<Box<dyn TokenStream>>,
+    pub(crate) telemetry_sink: &'a mut CliTelemetrySink,
+    pub(crate) loaded_plan: Option<&'a MultiGpuExecutionPlan>,
+}
+
+pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        ctx.args.split_mode == SplitMode::Layer,
+        "distributed pipeline execution currently supports only layer plans; row/tensor plans remain offline planner artifacts"
+    );
+    anyhow::ensure!(
+        (1..=16).contains(&ctx.args.pipeline_depth),
+        "--pipeline-depth must be between 1 and 16 (got {})",
+        ctx.args.pipeline_depth
+    );
+    let use_bf16_boundary = ctx.args.boundary_dtype == "bf16";
+    println!("Cluster Topology:       Heterogeneous Distributed Pipeline");
+    println!(
+        "Coordinator training backend: {}",
+        ctx.trainer.config.backend
+    );
+    println!("Worker endpoint: {}", arch_addr);
+    let mac = NodeHardwareProfile::mac_apple_silicon("coordinator", 0);
+    let arch = NodeHardwareProfile::arch_linux_nvidia("worker", 0);
+    let mut dist_spec = DistributedTrainingSpec::new_mac_and_arch_nvidia(
+        mac,
+        arch,
+        ctx.trainer.model.config.num_layers,
+        arch_addr,
+    );
+    anyhow::ensure!(
+        ctx.trainer.model.config.num_layers >= 2,
+        "Distributed training requires at least two layers"
+    );
+    dist_spec.stage_split_layer = ctx
+        .args
+        .stage_split_layer
+        .or_else(|| ctx.trainer.worker_snapshot.as_ref().map(|s| s.start_layer))
+        .or_else(|| ctx.loaded_plan.and_then(planned_layer_split))
+        .unwrap_or(ctx.trainer.model.config.num_layers / 2);
+    anyhow::ensure!(
+        dist_spec.stage_split_layer > 0
+            && dist_spec.stage_split_layer < ctx.trainer.model.config.num_layers,
+        "execution plan produced an invalid coordinator/worker layer split: {} of {}",
+        dist_spec.stage_split_layer,
+        ctx.trainer.model.config.num_layers
+    );
+    println!(
+        "  Pipeline Partition:   Mac (Layers 0..{}) <---> Arch Linux (Layers {}..{})",
+        dist_spec.stage_split_layer, dist_spec.stage_split_layer, dist_spec.total_layers
+    );
+    println!(
+        "  Boundary Transport:   {} (pipeline depth: {})",
+        ctx.args.boundary_dtype, ctx.args.pipeline_depth
+    );
+
+    println!("Connecting to Arch Linux NVIDIA worker at {}...", arch_addr);
+    let mut client = DistributedCoordinatorClient::connect(arch_addr.to_string()).await?;
+    let probe_payload = if ctx.loaded_plan.is_some() {
+        vec![0x5a_u8; 64 * 1024]
+    } else {
+        Vec::new()
+    };
+    let probe_started = std::time::Instant::now();
+    let probe = client.probe_worker_payload(&probe_payload).await?;
+    let probe_elapsed = probe_started.elapsed();
+    anyhow::ensure!(
+        probe.payload.len() == probe_payload.len(),
+        "worker pre-flight payload echo mismatch: sent {}, received {} bytes",
+        probe_payload.len(),
+        probe.payload.len()
+    );
+    let probe_ms = probe_elapsed.as_secs_f64() * 1_000.0;
+    let mut measured_throughput_mbps = None;
+    if probe_payload.is_empty() {
+        println!(
+            "[ZIGMA PREFLIGHT] Worker {} reachable (backend {}, round trip {:.2} ms)",
+            probe.node_id, probe.backend, probe_ms
+        );
+    } else {
+        let throughput_mbps = (probe_payload.len() as f64 * 8.0)
+            / probe_elapsed.as_secs_f64().max(f64::MIN_POSITIVE)
+            / 1_000_000.0;
+        println!(
+            "[ZIGMA PREFLIGHT] Worker {} reachable (backend {}, round trip {:.2} ms, gRPC echo {:.1} Mb/s)",
+            probe.node_id, probe.backend, probe_ms, throughput_mbps
+        );
+        anyhow::ensure!(
+            throughput_mbps.is_finite() && throughput_mbps > 0.0,
+            "worker pre-flight throughput probe returned no usable bandwidth"
+        );
+        measured_throughput_mbps = Some(throughput_mbps);
+    }
+    if let (Some(plan), Some(throughput_mbps)) =
+        (ctx.loaded_plan.as_ref(), measured_throughput_mbps)
+    {
+        validate_plan_link_budget(plan, throughput_mbps, probe_ms)?;
+    }
+    anyhow::ensure!(
+        ctx.trainer.step == 0 || ctx.trainer.worker_snapshot.is_some(),
+        "Local checkpoints require weights-only warm start when switching to distributed training"
+    );
+    let initial_worker_weights = ctx.trainer.model.export_weights();
+    let init_resp = client
+        .init_session_state_with_transport(
+            "zigma-training-session",
+            &ctx.trainer.model.config,
+            dist_spec.stage_split_layer,
+            dist_spec.total_layers,
+            ctx.trainer.config.learning_rate,
+            ctx.trainer.config.weight_decay,
+            Some(&initial_worker_weights),
+            ctx.trainer.worker_snapshot.as_ref(),
+            &ctx.trainer.config,
+            use_bf16_boundary,
+        )
+        .await?;
+    println!(
+        "[ZIGMA CLUSTER] Worker Handshake: {} (Backend: {}, Allocated Layers: {}, BF16 Boundary: {})",
+        init_resp.message,
+        init_resp.backend,
+        init_resp.allocated_layers,
+        init_resp.bf16_boundary_enabled
+    );
+
+    println!("Starting distributed training loop (Press Ctrl+C to pause)...");
+    let identity = ctx.dataset.identity();
+    if ctx
+        .trainer
+        .dataset_identity
+        .as_ref()
+        .is_some_and(|saved| saved != &identity)
+    {
+        anyhow::bail!("Dataset differs from checkpoint");
+    }
+    ctx.trainer.dataset_identity = Some(identity);
+    if ctx.trainer.dataset_path.is_none() {
+        ctx.trainer.dataset_path = ctx.dataset.source_path().map(|p| p.display().to_string());
+    }
+    let mut last_loss = ctx.trainer.last_loss;
+    let mut last_saved: Option<(usize, PathBuf)> = None;
+    let mut loss_history: VecDeque<f64> = VecDeque::with_capacity(20);
+    let dist_keep_checkpoints = ctx.trainer.config.keep_checkpoints;
+    // Seek ctx.dataset if resuming
+    if ctx.trainer.initial_dataset_cursor > 0 && ctx.dataset.cursor() == 0 {
+        ctx.dataset.seek(ctx.trainer.initial_dataset_cursor)?;
+    }
+
+    while ctx.trainer.step < ctx.trainer.config.max_steps {
+        let step_started = std::time::Instant::now();
+        let step_start_cursor = ctx.dataset.cursor();
+        if ctx
+            .trainer
+            .pause_flag
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let ckpt_path = save_distributed(
+                ctx.trainer,
+                &mut client,
+                step_start_cursor,
+                last_loss,
+                dist_keep_checkpoints,
+            )
+            .await?;
+            ctx.telemetry_sink
+                .finish("Paused", "paused", ctx.trainer.step);
+            println!(
+                "[ZIGMA] Distributed training paused at step {} (loss: {:.4})",
+                ctx.trainer.step, last_loss
+            );
+            println!(
+                "[ZIGMA] State snapshot committed to: {}",
+                ckpt_path.display()
+            );
+            println!(
+                "[ZIGMA] Resume with: zigma-cli --train --resume {} --arch-worker {}",
+                ckpt_path.display(),
+                arch_addr
+            );
+            println!(
+                "================================================================================"
+            );
+            return Ok(());
+        }
+
+        let micro_batches = ctx.trainer.config.gradient_accumulation_steps.max(1);
+        let mut accumulated_gradients = std::collections::HashMap::new();
+        let mut accumulated_loss = 0.0f32;
+        // Maintain a configurable pipeline window (default 2). After warm-up, coordinator
+        // stage-1 forward work and the oldest worker stage-2 backward RPC alternate instead
+        // of queuing every forward and creating a full pipeline bubble.
+        let mut pending_micro_batches =
+            std::collections::VecDeque::with_capacity(ctx.args.pipeline_depth);
+        let mut rpc_elapsed_ms = 0.0f64;
+        let mut send_boundary_bytes = 0usize;
+        let mut recv_boundary_bytes = 0usize;
+        let hidden_dim = ctx.trainer.model.config.d_model;
+        let device = if ctx.trainer.config.backend == "wgpu" {
+            zigma_core::burn::tensor::Device::wgpu(Default::default())
+        } else {
+            zigma_core::burn::tensor::Device::flex()
+        };
+        let mut weights = ctx.trainer.model.export_weights();
+        let mut tripped_guard: Option<(FailureKind, String)> = None;
+        let mut loop_error: Option<anyhow::Error> = None;
+        {
+            let graph = zigma_core::training::autodiff::DifferentiableModel::new_for_stage(
+                &ctx.trainer.model.config,
+                &weights,
+                device,
+                0..dist_spec.stage_split_layer,
+                true,
+                false,
+            )
+            .map_err(anyhow::Error::msg)?;
+            let current_step_idx = ctx.trainer.step;
+            let mut consume_rpc = |hidden: zigma_core::burn::tensor::Tensor<2>,
+                                   input_len: usize,
+                                   rpc_res: Result<
+                (f32, Vec<f32>, usize, usize, f64),
+                DistributedError,
+            >|
+             -> anyhow::Result<Option<(FailureKind, String)>> {
+                match rpc_res {
+                    Ok((loss, grad_activations, sent_wire_bytes, recv_wire_bytes, elapsed_ms)) => {
+                        rpc_elapsed_ms += elapsed_ms;
+                        send_boundary_bytes = send_boundary_bytes.saturating_add(sent_wire_bytes);
+                        recv_boundary_bytes = recv_boundary_bytes.saturating_add(recv_wire_bytes);
+                        if grad_activations.len() != input_len * hidden_dim {
+                            anyhow::bail!(
+                                "Invalid worker response; restore the last complete checkpoint"
+                            );
+                        }
+                        if !loss.is_finite() {
+                            return Ok(Some((
+                                FailureKind::NonFiniteLoss,
+                                format!(
+                                    "Runtime guard tripped at step {}: worker returned non-finite loss ({loss})",
+                                    current_step_idx + 1
+                                ),
+                            )));
+                        }
+                        if !zigma_core::compute::zig_kernels::check_finite_f32(&grad_activations) {
+                            return Ok(Some((
+                                FailureKind::NonFiniteGradient,
+                                format!(
+                                    "Runtime guard tripped at step {}: worker returned non-finite boundary gradient",
+                                    current_step_idx + 1
+                                ),
+                            )));
+                        }
+                        accumulated_loss += loss;
+                        let upstream = graph.tensor(&grad_activations, input_len, hidden_dim);
+                        let gradients = graph
+                            .gradients((hidden * upstream).sum())
+                            .map_err(anyhow::Error::msg)?;
+                        for (name, gradient) in gradients {
+                            let entry = accumulated_gradients
+                                .entry(name)
+                                .or_insert_with(|| vec![0.0; gradient.len()]);
+                            for (sum, value) in entry.iter_mut().zip(gradient) {
+                                *sum += value;
+                            }
+                        }
+                        Ok(None)
+                    }
+                    Err(DistributedError::NonFinite(msg)) => Ok(Some((
+                        FailureKind::NonFiniteGradient,
+                        format!(
+                            "Runtime guard tripped at step {}: {msg}",
+                            current_step_idx + 1
+                        ),
+                    ))),
+                    Err(DistributedError::Status(status))
+                        if status.message().starts_with("NON_FINITE:") =>
+                    {
+                        let detail = status.message().trim_start_matches("NON_FINITE:").trim();
+                        Ok(Some((
+                            FailureKind::NonFiniteGradient,
+                            format!(
+                                "Runtime guard tripped at step {}: {detail}",
+                                current_step_idx + 1
+                            ),
+                        )))
+                    }
+                    Err(err) => Err(anyhow::Error::from(err)),
+                }
+            };
+
+            for _ in 0..micro_batches {
+                let (inputs, targets) = match ctx.dataset.next_batch(ctx.trainer.config.seq_len) {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        loop_error = Some(anyhow::Error::from(err));
+                        break;
+                    }
+                };
+                if let Err(err) =
+                    autodiff::validate_batch(&ctx.trainer.model.config, &inputs, &targets)
+                {
+                    loop_error = Some(anyhow::Error::msg(err));
+                    break;
+                }
+                let hidden =
+                    graph.layers(graph.embeddings(&inputs), 0, dist_spec.stage_split_layer);
+                let boundary = match autodiff::values(hidden.clone()) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        loop_error = Some(anyhow::Error::msg(err));
+                        break;
+                    }
+                };
+                // Send forward boundary activations without committing the
+                // worker update. Cloned tonic channels let the next
+                // coordinator forward pass overlap this RPC's transport
+                // and worker execution, while timing inside the spawned
+                // task isolates RPC + worker latency from window overlap.
+                let mut rpc_client = client.clone();
+                let rpc_step = current_step_idx as u64;
+                let input_len = inputs.len();
+                let rpc_handle = tokio::spawn(async move {
+                    let rpc_started = std::time::Instant::now();
+                    let result = rpc_client
+                        .step_pipeline_with_dtype(
+                            "zigma-training-session",
+                            rpc_step,
+                            input_len,
+                            hidden_dim,
+                            boundary,
+                            targets,
+                            false,
+                            use_bf16_boundary,
+                        )
+                        .await;
+                    let elapsed_ms = rpc_started.elapsed().as_secs_f64() * 1000.0;
+                    result.map(
+                        |(loss, grad_activations, sent_wire_bytes, recv_wire_bytes)| {
+                            (
+                                loss,
+                                grad_activations,
+                                sent_wire_bytes,
+                                recv_wire_bytes,
+                                elapsed_ms,
+                            )
+                        },
+                    )
+                });
+                pending_micro_batches.push_back((hidden, input_len, rpc_handle));
+                if pending_micro_batches.len() < ctx.args.pipeline_depth {
+                    continue;
+                }
+
+                if let Some((hidden, input_len, rpc_handle)) = pending_micro_batches.pop_front() {
+                    match rpc_handle.await {
+                        Ok(res) => match consume_rpc(hidden, input_len, res) {
+                            Ok(Some(trip)) => {
+                                tripped_guard = Some(trip);
+                                break;
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                loop_error = Some(err);
+                                break;
+                            }
+                        },
+                        Err(err) => {
+                            loop_error = Some(anyhow::anyhow!("worker RPC task failed: {err}"));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            while let Some((hidden, input_len, rpc_handle)) = pending_micro_batches.pop_front() {
+                match rpc_handle.await {
+                    Ok(res) => {
+                        if tripped_guard.is_none() && loop_error.is_none() {
+                            match consume_rpc(hidden, input_len, res) {
+                                Ok(Some(trip)) => tripped_guard = Some(trip),
+                                Ok(None) => {}
+                                Err(err) => loop_error = Some(err),
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if tripped_guard.is_none() && loop_error.is_none() {
+                            loop_error = Some(anyhow::anyhow!("worker RPC task failed: {err}"));
+                        }
+                    }
+                }
+            }
+            drop(graph);
+        }
+
+        if let Some(err) = loop_error {
+            let _ = client
+                .discard_pipeline_gradients("zigma-training-session", ctx.trainer.step as u64)
+                .await;
+            ctx.telemetry_sink
+                .finish("Aborted", "failed", ctx.trainer.step);
+            let _ = client.terminate_session("zigma-training-session").await;
+            return Err(err);
+        }
+
+        let candidate_loss = accumulated_loss / micro_batches as f32;
+        if tripped_guard.is_none() && !candidate_loss.is_finite() {
+            tripped_guard = Some((
+                FailureKind::NonFiniteLoss,
+                format!(
+                    "Runtime guard tripped at step {}: non-finite accumulated loss ({candidate_loss})",
+                    ctx.trainer.step + 1
+                ),
+            ));
+        }
+        if tripped_guard.is_none()
+            && ctx.trainer.config.loss_spike_multiplier > 0.0
+            && ctx.trainer.config.loss_spike_multiplier.is_finite()
+            && loss_history.len() >= 5
+        {
+            let avg = loss_history.iter().sum::<f64>() / loss_history.len() as f64;
+            if avg.is_finite()
+                && avg > 0.0
+                && f64::from(candidate_loss) > ctx.trainer.config.loss_spike_multiplier * avg
+            {
+                let reason = format!(
+                    "Runtime guard tripped at step {}: loss {candidate_loss:.4} exceeded {:.2}x moving avg ({avg:.4})",
+                    ctx.trainer.step + 1,
+                    ctx.trainer.config.loss_spike_multiplier
+                );
+                tripped_guard = Some((
+                    FailureKind::LossSpike {
+                        loss: candidate_loss,
+                        moving_avg: avg,
+                        multiplier: ctx.trainer.config.loss_spike_multiplier,
+                    },
+                    reason,
+                ));
+            }
+        }
+
+        if tripped_guard.is_none() {
+            for gradient in accumulated_gradients.values_mut() {
+                for value in gradient {
+                    *value /= micro_batches as f32;
+                }
+            }
+            if !autodiff::check_gradients_finite(&accumulated_gradients) {
+                tripped_guard = Some((
+                    FailureKind::NonFiniteGradient,
+                    format!(
+                        "Runtime guard tripped at step {}: non-finite coordinator gradient before commit",
+                        ctx.trainer.step + 1
+                    ),
+                ));
+            }
+        }
+
+        let mut prepared_clip: Option<(f64, f32)> = None;
+        if tripped_guard.is_none() {
+            let prep = match client
+                .prepare_pipeline_commit("zigma-training-session", ctx.trainer.step as u64)
+                .await
+            {
+                Ok(prep) => prep,
+                Err(err) => {
+                    let _ = client
+                        .discard_pipeline_gradients(
+                            "zigma-training-session",
+                            ctx.trainer.step as u64,
+                        )
+                        .await;
+                    ctx.telemetry_sink
+                        .finish("Aborted", "failed", ctx.trainer.step);
+                    let _ = client.terminate_session("zigma-training-session").await;
+                    return Err(anyhow::Error::from(err));
+                }
+            };
+            if prep.pending_steps as usize != micro_batches {
+                let _ = client
+                    .discard_pipeline_gradients("zigma-training-session", ctx.trainer.step as u64)
+                    .await;
+                ctx.telemetry_sink
+                    .finish("Aborted", "failed", ctx.trainer.step);
+                let _ = client.terminate_session("zigma-training-session").await;
+                anyhow::bail!(
+                    "worker pending micro-batch count {} != expected {}",
+                    prep.pending_steps,
+                    micro_batches
+                );
+            }
+            if !prep.gradients_finite
+                || !prep.grad_norm_sq.is_finite()
+                || !prep.mean_loss.is_finite()
+            {
+                tripped_guard = Some((
+                    FailureKind::NonFiniteGradient,
+                    format!(
+                        "Runtime guard tripped at step {}: non-finite worker gradients before commit",
+                        ctx.trainer.step + 1
+                    ),
+                ));
+            } else {
+                let stage1_norm_sq = autodiff::grad_norm_sq(&accumulated_gradients);
+                let global_norm_sq = stage1_norm_sq + prep.grad_norm_sq;
+                let global_norm = global_norm_sq.sqrt();
+                let clip_scale = autodiff::compute_grad_clip_scale(
+                    global_norm,
+                    ctx.trainer.config.grad_clip_norm,
+                );
+                if !global_norm.is_finite() || !clip_scale.is_finite() || clip_scale <= 0.0 {
+                    tripped_guard = Some((
+                        FailureKind::NonFiniteGradient,
+                        format!(
+                            "Runtime guard tripped at step {}: non-finite global gradient norm ({global_norm})",
+                            ctx.trainer.step + 1
+                        ),
+                    ));
+                } else {
+                    prepared_clip = Some((global_norm, clip_scale));
+                }
+            }
+        }
+
+        if let Some((_kind, reason)) = tripped_guard {
+            let _ = client
+                .discard_pipeline_gradients("zigma-training-session", ctx.trainer.step as u64)
+                .await;
+            let recovery_path = if !ctx.trainer.config.auto_snapshot_on_failure {
+                None
+            } else if !ctx.trainer.is_state_finite() {
+                ctx.telemetry_sink
+                    .finish("Aborted", "failed", ctx.trainer.step);
+                let _ = client.terminate_session("zigma-training-session").await;
+                anyhow::bail!("{reason}; refusing to save corrupt non-finite in-memory state");
+            } else if let Some((_, saved_path)) =
+                last_saved.as_ref().filter(|(saved_step, saved_path)| {
+                    *saved_step == ctx.trainer.step && saved_path.is_file()
+                })
+            {
+                Some(saved_path.clone())
+            } else {
+                match save_distributed(
+                    ctx.trainer,
+                    &mut client,
+                    step_start_cursor,
+                    last_loss,
+                    dist_keep_checkpoints,
+                )
+                .await
+                {
+                    Ok(path) => Some(path),
+                    Err(save_err) => {
+                        ctx.telemetry_sink
+                            .finish("Aborted", "failed", ctx.trainer.step);
+                        let _ = client.terminate_session("zigma-training-session").await;
+                        anyhow::bail!("{reason}; failed to save recovery snapshot: {save_err}");
+                    }
+                }
+            };
+            ctx.telemetry_sink
+                .finish_tripped(ctx.trainer.step, &reason, recovery_path.as_deref());
+            println!(
+                "[CIRCUIT BREAKER] {} | last_good_step: {} | recovery_checkpoint: {}",
+                reason,
+                ctx.trainer.step,
+                recovery_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "disabled".into())
+            );
+            let _ = client.terminate_session("zigma-training-session").await;
+            anyhow::bail!("{reason}");
+        }
+
+        let Some((gradient_norm, clip_scale)) = prepared_clip else {
+            ctx.telemetry_sink
+                .finish("Aborted", "failed", ctx.trainer.step);
+            let _ = client.terminate_session("zigma-training-session").await;
+            anyhow::bail!("missing prepared distributed clip state");
+        };
+        autodiff::scale_gradients(&mut accumulated_gradients, clip_scale);
+        if let Err(err) = autodiff::validate_adamw_inputs(
+            &weights,
+            &accumulated_gradients,
+            &ctx.trainer.optimizer_m,
+            &ctx.trainer.optimizer_v,
+            &ctx.trainer.config,
+        ) {
+            let _ = client
+                .discard_pipeline_gradients("zigma-training-session", ctx.trainer.step as u64)
+                .await;
+            ctx.telemetry_sink
+                .finish("Aborted", "failed", ctx.trainer.step);
+            let _ = client.terminate_session("zigma-training-session").await;
+            return Err(anyhow::Error::msg(err));
+        }
+        let commit = client
+            .commit_pipeline_gradients_with_scale(
+                "zigma-training-session",
+                ctx.trainer.step as u64,
+                ctx.trainer.config.learning_rate,
+                clip_scale,
+            )
+            .await
+            .inspect_err(|_| {
+                ctx.telemetry_sink
+                    .finish("Aborted", "failed", ctx.trainer.step)
+            })?;
+        anyhow::ensure!(commit.success, "worker refused accumulated gradient commit");
+        autodiff::adamw(
+            &mut weights,
+            &accumulated_gradients,
+            &mut ctx.trainer.optimizer_m,
+            &mut ctx.trainer.optimizer_v,
+            &ctx.trainer.config,
+            ctx.trainer.step,
+        )
+        .map_err(anyhow::Error::msg)?;
+        ctx.trainer.model.load_weights(&weights);
+        last_loss = candidate_loss;
+        ctx.trainer.last_loss = last_loss;
+        ctx.trainer.step += 1;
+        if loss_history.len() >= 20 {
+            loss_history.pop_front();
+        }
+        loss_history.push_back(f64::from(last_loss));
+        let step_time = step_started.elapsed().as_secs_f64();
+        let tok_per_sec = if step_time > 0.0 {
+            (micro_batches * ctx.trainer.config.seq_len) as f64 / step_time
+        } else {
+            0.0
+        };
+        let boundary_kib = send_boundary_bytes.saturating_add(recv_boundary_bytes) as f64 / 1024.0;
+        let rpc_ms = rpc_elapsed_ms / micro_batches.max(1) as f64;
+        let mut step_val_loss = None;
+        if ctx.args.eval_interval > 0 && ctx.trainer.step.is_multiple_of(ctx.args.eval_interval) {
+            if let Some(validation_stream) = ctx.validation.as_deref_mut() {
+                let validation_loss = evaluate_distributed(
+                    DistributedEvalSpec {
+                        model: &ctx.trainer.model,
+                        seq_len: ctx.trainer.config.seq_len,
+                        stage_split_layer: dist_spec.stage_split_layer,
+                        step: ctx.trainer.step as u64,
+                        use_bf16: use_bf16_boundary,
+                    },
+                    validation_stream,
+                    ctx.args.eval_steps,
+                    &mut client,
+                )
+                .await
+                .inspect_err(|_| {
+                    ctx.telemetry_sink
+                        .finish("Aborted", "failed", ctx.trainer.step);
+                })?;
+                ctx.trainer.validation_loss = Some(validation_loss);
+                step_val_loss = Some(validation_loss);
+                println!(
+                    "[EVAL step {:05}] ctx.validation loss: {:.4} perplexity: {:.4}",
+                    ctx.trainer.step,
+                    validation_loss,
+                    validation_loss.exp()
+                );
+            }
+        }
+        ctx.telemetry_sink.record_step(StepTelemetryInput {
+            step: ctx.trainer.step,
+            max_steps: ctx.trainer.config.max_steps,
+            train_loss: last_loss,
+            val_loss: step_val_loss,
+            tok_per_sec,
+            step_time_ms: step_time * 1000.0,
+            learning_rate: ctx.trainer.config.learning_rate,
+            gradient_norm,
+            boundary_kib,
+            rpc_ms,
+        });
+        let log_interval = if ctx.trainer.config.max_steps >= 500 {
+            50
+        } else {
+            10
+        };
+        if ctx.trainer.step.is_multiple_of(log_interval) || ctx.trainer.step == 1 {
+            println!(
+                "[STEP {:05}/{}] loss: {:.4} | {:.1} tok/s | {:.1} ms | lr {:.3e} | grad {:.4} | boundary {:.1} KiB | rpc {:.1} ms",
+                ctx.trainer.step,
+                ctx.trainer.config.max_steps,
+                last_loss,
+                tok_per_sec,
+                step_time * 1000.0,
+                ctx.trainer.config.learning_rate,
+                gradient_norm,
+                boundary_kib,
+                rpc_ms
+            );
+        }
+        if ctx
+            .trainer
+            .step
+            .is_multiple_of(ctx.trainer.config.checkpoint_interval_steps)
+        {
+            let path = save_distributed(
+                ctx.trainer,
+                &mut client,
+                ctx.dataset.cursor(),
+                last_loss,
+                dist_keep_checkpoints,
+            )
+            .await?;
+            println!("Checkpoint persisted: {}", path.display());
+            last_saved = Some((ctx.trainer.step, path));
+        }
+    }
+
+    if !last_saved.as_ref().is_some_and(|(saved_step, saved_path)| {
+        *saved_step == ctx.trainer.step && saved_path.is_file()
+    }) {
+        save_distributed(
+            ctx.trainer,
+            &mut client,
+            ctx.dataset.cursor(),
+            last_loss,
+            dist_keep_checkpoints,
+        )
+        .await?;
+    }
+    client.terminate_session("zigma-training-session").await?;
+    ctx.telemetry_sink
+        .finish("Completed", "completed", ctx.trainer.step);
+    println!(
+        "[ZIGMA] Distributed training completed successfully at step {} (final loss: {:.4})",
+        ctx.trainer.step, last_loss
+    );
+    println!("================================================================================");
+    Ok(())
+}
+
+struct DistributedEvalSpec<'a> {
+    model: &'a TransformerLm,
+    seq_len: usize,
+    stage_split_layer: usize,
+    step: u64,
+    use_bf16: bool,
+}
+
+async fn evaluate_distributed(
+    spec: DistributedEvalSpec<'_>,
+    validation: &mut dyn TokenStream,
+    eval_steps: usize,
+    client: &mut DistributedCoordinatorClient,
+) -> anyhow::Result<f32> {
+    anyhow::ensure!(eval_steps > 0, "evaluation steps must be positive");
+    let saved_cursor = validation.cursor();
+    let result = async {
+        let mut total = 0.0f32;
+        for _ in 0..eval_steps {
+            let (inputs, targets) = validation
+                .next_batch(spec.seq_len)
+                .map_err(|e| anyhow::anyhow!("distributed validation stream error: {e}"))?;
+            zigma_core::training::autodiff::validate_batch(&spec.model.config, &inputs, &targets)
+                .map_err(anyhow::Error::msg)?;
+            let boundary = spec.model.forward_stage1(&inputs, spec.stage_split_layer);
+            let loss = client
+                .evaluate_pipeline_with_dtype(
+                    "zigma-training-session",
+                    spec.step,
+                    inputs.len(),
+                    spec.model.config.d_model,
+                    boundary,
+                    targets,
+                    spec.use_bf16,
+                )
+                .await?;
+            anyhow::ensure!(loss.is_finite(), "non-finite distributed validation loss");
+            total += loss;
+        }
+        Ok::<f32, anyhow::Error>(total / eval_steps as f32)
+    }
+    .await;
+    validation.seek(saved_cursor)?;
+    result
+}
+
+async fn save_distributed(
+    trainer: &mut Trainer,
+    client: &mut DistributedCoordinatorClient,
+    cursor: u64,
+    loss: f32,
+    keep: usize,
+) -> anyhow::Result<PathBuf> {
+    let snapshot_json = client
+        .stream_checkpoint_snapshot("zigma-training-session", trainer.step as u64)
+        .await?;
+    let snapshot: zigma_core::training::checkpoint::WorkerSnapshot =
+        zigma_core::training::distributed::decode_snapshot(&snapshot_json)
+            .map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        snapshot.version == 2 && snapshot.step == trainer.step,
+        "Worker checkpoint step/version mismatch"
+    );
+    trainer.model.load_weights(&snapshot.weights);
+    trainer.worker_snapshot = Some(snapshot);
+    trainer.worker_snapshot_hash = Some(format!("sha256:{:x}", Sha256::digest(&snapshot_json)));
+    Ok(trainer.save_state_with_retention(cursor, loss, keep)?)
+}
