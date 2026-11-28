@@ -11739,6 +11739,7 @@ dependencies = [
  "anyhow",
  "burn",
  "bytemuck",
+ "byteorder",
  "candle-core",
  "candle-nn",
  "candle-transformers",

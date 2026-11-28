@@ -10,6 +10,7 @@ default = []
 cuda = ["candle/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 
 [dependencies]
+byteorder = "1.5"
 zigma-governance = { path = "../zigma-governance" }
 zigma-db = { path = "../zigma-db" }
 tokio = { version = "1", features = ["full"] }
