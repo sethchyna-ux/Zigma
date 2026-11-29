@@ -1,5 +1,6 @@
 mod checkpoints;
 mod datasets;
+mod image_lora;
 mod image_workflow;
 mod inference;
 mod paths;
@@ -29,6 +30,7 @@ use zigma_core::training::{is_pid_alive, TelemetryRecord};
 
 #[derive(Debug, Clone)]
 pub struct TrainingLaunch {
+    pub training_mode: String,
     pub model_size: String,
     pub backend: String,
     pub boundary_dtype: String,
@@ -63,12 +65,48 @@ pub struct TrainingLaunch {
     pub resume: Option<PathBuf>,
     pub warm_start: Option<PathBuf>,
     pub expected_data_sha256: Option<String>,
+    pub vision_data: Option<PathBuf>,
+    pub val_vision_data: Option<PathBuf>,
+    pub vision_checkpoint: Option<PathBuf>,
+    pub freeze_llm: bool,
+    pub vision_lr: Option<f64>,
+    pub llm_lr: Option<f64>,
+    pub vision_image_size: usize,
+    pub vision_patch_size: usize,
+    pub vision_dim: usize,
+    pub vision_layers: usize,
+    pub vision_heads: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageLoraLaunch {
+    pub model_path: PathBuf,
+    pub image_dir: PathBuf,
+    pub output_path: PathBuf,
+    pub default_caption: String,
+    pub resolution: usize,
+    pub micro_batches: usize,
+    pub steps: usize,
+    pub learning_rate: f64,
+    pub grad_clip_norm: f64,
+    pub warmup_steps: usize,
+    pub rank: usize,
+    pub alpha: f32,
+    pub min_snr_gamma: Option<f64>,
+    pub base_storage_f16: bool,
+    pub allow_cuda_sdxl: bool,
+    pub preview_interval: usize,
+    pub preview_prompt: Option<String>,
+    pub worker_endpoint: Option<String>,
+    pub seed: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct GenerationLaunch {
     pub checkpoint: PathBuf,
     pub tokenizer_path: Option<PathBuf>,
+    pub image_path: Option<PathBuf>,
+    pub vision_checkpoint: Option<PathBuf>,
     pub prompt: String,
     pub tokens: usize,
     pub custom: bool,
@@ -231,6 +269,11 @@ pub enum BridgeCommand {
     QueueImageWorkflow(Box<ImageWorkflowLaunch>),
     CancelImageWorkflow,
     LoadImageHistory,
+    StartImageLoraTraining(Box<ImageLoraLaunch>),
+    CancelImageLoraTraining,
+    LoadLatestDbRun {
+        preset: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -327,6 +370,24 @@ pub enum UiEvent {
         batch_done: bool,
     },
     ImageHistoryLoaded(Vec<zigma_core::db::ImageGenerationRow>),
+    ImageLoraProgress {
+        step: usize,
+        total_steps: usize,
+        loss: Option<f32>,
+        lr: Option<f64>,
+        status: String,
+        preview_png: Option<Vec<u8>>,
+        preview_step: Option<usize>,
+    },
+    ImageLoraFinished {
+        output_path: String,
+        steps_completed: usize,
+        final_loss: f32,
+        lora_layers: usize,
+        device_label: String,
+    },
+    ImageLoraError(String),
+    ImageLoraHistoryLoaded(Vec<[f64; 2]>),
     Error(String),
 }
 
@@ -342,12 +403,14 @@ struct BridgeContext {
     attached_slot: Arc<Mutex<Option<AttachedProcess>>>,
     checkpoint_watch: Arc<Mutex<(PathBuf, bool, u64)>>,
     image_cancel: Arc<AtomicBool>,
+    lora_cancel: Arc<AtomicBool>,
 }
 
 pub struct Bridge {
     commands: mpsc::Sender<BridgeCommand>,
     events: mpsc::Receiver<UiEvent>,
     image_cancel: Arc<AtomicBool>,
+    lora_cancel: Arc<AtomicBool>,
 }
 
 impl Bridge {
@@ -359,6 +422,7 @@ impl Bridge {
         let attached: Arc<Mutex<Option<AttachedProcess>>> = Arc::new(Mutex::new(None));
         let checkpoint_watch = Arc::new(Mutex::new((PathBuf::from("./checkpoints"), true, 0u64)));
         let image_cancel = Arc::new(AtomicBool::new(false));
+        let lora_cancel = Arc::new(AtomicBool::new(false));
 
         let watcher_tx = event_tx.clone();
         let watcher_attached = Arc::clone(&attached);
@@ -376,6 +440,7 @@ impl Bridge {
         let attached_clone = Arc::clone(&attached);
         let watch_clone = Arc::clone(&checkpoint_watch);
         let cancel_clone = Arc::clone(&image_cancel);
+        let lora_cancel_clone = Arc::clone(&lora_cancel);
         if let Err(err) = thread::Builder::new()
             .name("zircon-bridge".into())
             .spawn(move || {
@@ -387,6 +452,7 @@ impl Bridge {
                         attached_slot: Arc::clone(&attached_clone),
                         checkpoint_watch: Arc::clone(&watch_clone),
                         image_cancel: Arc::clone(&cancel_clone),
+                        lora_cancel: Arc::clone(&lora_cancel_clone),
                     };
                     thread::spawn(move || handle_command(command, ctx));
                 }
@@ -399,12 +465,17 @@ impl Bridge {
             commands,
             events,
             image_cancel,
+            lora_cancel,
         }
     }
 
     pub fn send(&self, command: BridgeCommand) {
         if matches!(command, BridgeCommand::CancelImageWorkflow) {
             self.image_cancel.store(true, Ordering::SeqCst);
+            return;
+        }
+        if matches!(command, BridgeCommand::CancelImageLoraTraining) {
+            self.lora_cancel.store(true, Ordering::SeqCst);
             return;
         }
         let _ = self.commands.send(command);
@@ -657,6 +728,15 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         }
         BridgeCommand::CancelImageWorkflow => {
             ctx.image_cancel.store(true, Ordering::SeqCst);
+        }
+        BridgeCommand::StartImageLoraTraining(launch) => {
+            image_lora::handle_start_image_lora(launch, tx, ctx.lora_cancel);
+        }
+        BridgeCommand::CancelImageLoraTraining => {
+            ctx.lora_cancel.store(true, Ordering::SeqCst);
+        }
+        BridgeCommand::LoadLatestDbRun { preset } => {
+            training::handle_load_latest_db_run(preset, &tx);
         }
     }
 }

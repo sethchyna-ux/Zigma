@@ -6,9 +6,11 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use zigma_core::compute::{MultiGpuExecutionPlan, SplitMode};
 use zigma_core::training::{
-    autodiff, DistributedCoordinatorClient, DistributedError, DistributedTrainingSpec, FailureKind,
-    NodeHardwareProfile, TokenStream, Trainer, TransformerLm,
+    autodiff, boundary_dtype_label, parse_boundary_dtype, DistributedCoordinatorClient,
+    DistributedError, DistributedTrainingSpec, FailureKind, NodeHardwareProfile, TokenStream,
+    Trainer, TransformerLm,
 };
+use zigma_core::zgeneration::TensorWireDtype;
 
 pub(crate) struct DistributedTrainContext<'a> {
     pub(crate) args: &'a Args,
@@ -29,7 +31,8 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         "--pipeline-depth must be between 1 and 16 (got {})",
         ctx.args.pipeline_depth
     );
-    let use_bf16_boundary = ctx.args.boundary_dtype == "bf16";
+    let requested_wire_dtype =
+        parse_boundary_dtype(&ctx.args.boundary_dtype).map_err(anyhow::Error::msg)?;
     println!("Cluster Topology:       Heterogeneous Distributed Pipeline");
     println!(
         "Coordinator training backend: {}",
@@ -118,7 +121,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
     );
     let initial_worker_weights = ctx.trainer.model.export_weights();
     let init_resp = client
-        .init_session_state_with_transport(
+        .init_session_state_with_options(
             "zigma-training-session",
             &ctx.trainer.model.config,
             dist_spec.stage_split_layer,
@@ -128,15 +131,22 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             Some(&initial_worker_weights),
             ctx.trainer.worker_snapshot.as_ref(),
             &ctx.trainer.config,
-            use_bf16_boundary,
+            requested_wire_dtype,
+            false,
         )
         .await?;
+    let effective_wire_dtype =
+        TensorWireDtype::try_from(init_resp.negotiated_wire_dtype).unwrap_or(requested_wire_dtype);
+    if !init_resp.wire_dtype_warning.is_empty() {
+        eprintln!("[ZIGMA WIRE WARN] {}", init_resp.wire_dtype_warning);
+    }
     println!(
-        "[ZIGMA CLUSTER] Worker Handshake: {} (Backend: {}, Allocated Layers: {}, BF16 Boundary: {})",
+        "[ZIGMA CLUSTER] Worker Handshake: {} (Backend: {}, Allocated Layers: {}, Wire Dtype: {}, GPU Arch: {})",
         init_resp.message,
         init_resp.backend,
         init_resp.allocated_layers,
-        init_resp.bf16_boundary_enabled
+        boundary_dtype_label(effective_wire_dtype),
+        init_resp.gpu_arch
     );
 
     println!("Starting distributed training loop (Press Ctrl+C to pause)...");
@@ -337,7 +347,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                 let rpc_handle = tokio::spawn(async move {
                     let rpc_started = std::time::Instant::now();
                     let result = rpc_client
-                        .step_pipeline_with_dtype(
+                        .step_pipeline_with_wire_dtype(
                             "zigma-training-session",
                             rpc_step,
                             input_len,
@@ -345,7 +355,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                             boundary,
                             targets,
                             false,
-                            use_bf16_boundary,
+                            effective_wire_dtype,
                         )
                         .await;
                     let elapsed_ms = rpc_started.elapsed().as_secs_f64() * 1000.0;
@@ -657,7 +667,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                         seq_len: ctx.trainer.config.seq_len,
                         stage_split_layer: dist_spec.stage_split_layer,
                         step: ctx.trainer.step as u64,
-                        use_bf16: use_bf16_boundary,
+                        wire_dtype: effective_wire_dtype,
                     },
                     validation_stream,
                     ctx.args.eval_steps,
@@ -755,7 +765,7 @@ struct DistributedEvalSpec<'a> {
     seq_len: usize,
     stage_split_layer: usize,
     step: u64,
-    use_bf16: bool,
+    wire_dtype: TensorWireDtype,
 }
 
 async fn evaluate_distributed(
@@ -776,14 +786,14 @@ async fn evaluate_distributed(
                 .map_err(anyhow::Error::msg)?;
             let boundary = spec.model.forward_stage1(&inputs, spec.stage_split_layer);
             let loss = client
-                .evaluate_pipeline_with_dtype(
+                .evaluate_pipeline_with_wire_dtype(
                     "zigma-training-session",
                     spec.step,
                     inputs.len(),
                     spec.model.config.d_model,
                     boundary,
                     targets,
-                    spec.use_bf16,
+                    spec.wire_dtype,
                 )
                 .await?;
             anyhow::ensure!(loss.is_finite(), "non-finite distributed validation loss");

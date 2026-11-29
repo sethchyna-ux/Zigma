@@ -13,6 +13,37 @@ use zigma_core::compute::{
 use zigma_core::db::ZirconDb;
 use zigma_core::training::{discover_runs, is_pid_alive, TelemetryRecord};
 
+pub(super) fn handle_load_latest_db_run(preset: String, tx: &mpsc::Sender<UiEvent>) {
+    let Ok(db) = ZirconDb::open_default() else {
+        let _ = tx.send(UiEvent::Error("Could not open .zigma/zircon.db".into()));
+        return;
+    };
+    let Ok(rows) = db.list_recent_runs(50) else {
+        return;
+    };
+    let Some((run, _)) = rows.into_iter().find(|(r, _)| r.preset == preset) else {
+        let _ = tx.send(UiEvent::TrainingLine(format!(
+            "[ZirconDb] No recorded runs for preset '{preset}'"
+        )));
+        return;
+    };
+    let Ok(points) = db.fetch_metrics_since(&run.run_id, 0) else {
+        return;
+    };
+    if preset == "image_lora" {
+        let curve: Vec<[f64; 2]> = points
+            .into_iter()
+            .map(|p| [p.step as f64, p.train_loss])
+            .collect();
+        let _ = tx.send(UiEvent::ImageLoraHistoryLoaded(curve));
+    } else {
+        let _ = tx.send(UiEvent::TelemetryBatch {
+            run_id: run.run_id,
+            points,
+        });
+    }
+}
+
 pub(super) fn handle_attach_external_run(
     run: DiscoveredRun,
     attached_slot: &Arc<Mutex<Option<AttachedProcess>>>,
@@ -665,8 +696,47 @@ pub(super) fn run_cli(
     let cli = cli_path();
     let mut command = Command::new(&cli);
     command.current_dir(&ws);
+    if launch.training_mode == "vlm" {
+        command.arg("--train-vision");
+        if let Some(ref vdata) = launch.vision_data {
+            command.arg("--vision-data").arg(vdata);
+        }
+        if let Some(ref val_vdata) = launch.val_vision_data {
+            command.arg("--val-vision-data").arg(val_vdata);
+        }
+        if let Some(ref vckpt) = launch.vision_checkpoint {
+            command.arg("--vision-checkpoint").arg(vckpt);
+        }
+        if launch.freeze_llm {
+            command.arg("--freeze-llm");
+        }
+        if let Some(vlr) = launch.vision_lr {
+            command.arg("--vision-lr").arg(format!("{vlr}"));
+        }
+        if let Some(llr) = launch.llm_lr {
+            command.arg("--llm-lr").arg(format!("{llr}"));
+        }
+        command
+            .arg("--vision-image-size")
+            .arg(launch.vision_image_size.to_string())
+            .arg("--vision-patch-size")
+            .arg(launch.vision_patch_size.to_string())
+            .arg("--vision-dim")
+            .arg(launch.vision_dim.to_string())
+            .arg("--vision-layers")
+            .arg(launch.vision_layers.to_string())
+            .arg("--vision-heads")
+            .arg(launch.vision_heads.to_string());
+    } else {
+        command.arg("--train");
+        if let Some(data) = launch.data {
+            command.arg("--data").arg(data);
+        }
+        if let Some(val_data) = launch.val_data {
+            command.arg("--val-data").arg(val_data);
+        }
+    }
     command
-        .arg("--train")
         .arg("--training-backend")
         .arg(&launch.backend)
         .arg("--tokenizer")
@@ -734,23 +804,17 @@ pub(super) fn run_cli(
     if let Some(tokenizer_path) = launch.tokenizer_path {
         command.arg("--tokenizer-path").arg(tokenizer_path);
     }
-    if let Some(data) = launch.data {
-        command.arg("--data").arg(data);
-    }
     if let Some(expected_sha) = launch.expected_data_sha256 {
         command.arg("--expected-data-sha256").arg(expected_sha);
     }
     if let Some(plan) = launch.execution_plan {
         command.arg("--from-plan").arg(plan);
     }
-    if let Some(val_data) = launch.val_data {
-        command.arg("--val-data").arg(val_data);
-    }
     if let Some(worker) = launch.worker {
-        let boundary_dtype = if launch.boundary_dtype.trim() == "f32" {
-            "f32"
-        } else {
-            "bf16"
+        let boundary_dtype = match launch.boundary_dtype.trim() {
+            "f32" => "f32",
+            "fp16" => "fp16",
+            _ => "bf16",
         };
         command
             .arg("--arch-worker")

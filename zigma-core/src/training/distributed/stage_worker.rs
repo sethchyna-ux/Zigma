@@ -1,5 +1,7 @@
 use super::DistributedError;
+use crate::training::autodiff::IGNORE_INDEX;
 use crate::training::model::{ParamMatrix, RmsNorm, TransformerBlock, TransformerConfig};
+use crate::zgeneration::TensorWireDtype;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -26,8 +28,11 @@ pub struct DistributedStageWorker {
     pub pending_steps: usize,
     pub pending_averaged: bool,
     pub use_bf16_boundary: bool,
+    pub boundary_wire_dtype: TensorWireDtype,
+    pub freeze_llm: bool,
     pub(super) resident: Option<crate::training::autodiff::DeviceResidentStage>,
     force_resident: bool,
+    pending_frozen: bool,
     pending_gradients_finite: Option<bool>,
     pending_grad_norm_sq: Option<f64>,
 }
@@ -84,8 +89,11 @@ impl DistributedStageWorker {
             pending_steps: 0,
             pending_averaged: false,
             use_bf16_boundary: false,
+            boundary_wire_dtype: TensorWireDtype::TensorWireF32Le,
+            freeze_llm: false,
             resident: None,
             force_resident: false,
+            pending_frozen: false,
             pending_gradients_finite: None,
             pending_grad_norm_sq: None,
         }
@@ -323,24 +331,54 @@ impl DistributedStageWorker {
         commit_update: bool,
         activations_prevalidated: bool,
     ) -> Result<(f32, Vec<f32>), DistributedError> {
+        let masked: Vec<i64> = target_tokens.iter().map(|&t| i64::from(t)).collect();
+        let freeze = self.freeze_llm;
+        self.step_async_masked_with_commit_inner(
+            activations,
+            &masked,
+            seq_len,
+            commit_update,
+            freeze,
+            activations_prevalidated,
+        )
+        .await
+    }
+
+    pub(super) async fn step_async_masked_with_commit_inner(
+        &mut self,
+        activations: &[f32],
+        masked_targets: &[i64],
+        seq_len: usize,
+        commit_update: bool,
+        freeze_weights: bool,
+        activations_prevalidated: bool,
+    ) -> Result<(f32, Vec<f32>), DistributedError> {
         if self.pending_averaged {
             return Err(DistributedError::Session(
                 "cannot accumulate micro-batches after prepare_pending_gradients until committed or discarded"
                     .into(),
             ));
         }
+        let valid_targets = masked_targets
+            .iter()
+            .filter(|&&t| t != IGNORE_INDEX)
+            .count();
+        let bad_target = masked_targets
+            .iter()
+            .any(|&t| t != IGNORE_INDEX && (t < 0 || (t as usize) >= self.config.vocab_size));
         if seq_len == 0
             || seq_len > self.config.max_seq_len
             || activations.len() != seq_len * self.config.d_model
-            || target_tokens.len() != seq_len
-            || target_tokens
-                .iter()
-                .any(|&t| t as usize >= self.config.vocab_size)
+            || masked_targets.len() != seq_len
+            || valid_targets == 0
+            || bad_target
             || (!activations_prevalidated
                 && !crate::compute::zig_kernels::check_finite_f32(activations))
         {
             return Err(DistributedError::Worker("invalid training batch".into()));
         }
+
+        let effective_freeze = self.freeze_llm || freeze_weights;
 
         if self.is_device_resident() {
             self.ensure_resident()?;
@@ -355,7 +393,9 @@ impl DistributedStageWorker {
                 let hidden =
                     graph.layers(input.clone(), self.stage_start_layer, self.stage_end_layer);
                 let logits = graph.head(hidden);
-                let loss = graph.loss(logits, target_tokens);
+                let loss = graph
+                    .loss_masked(logits, masked_targets)
+                    .map_err(DistributedError::Worker)?;
 
                 // Queue forward + backward continuously before syncing scalar loss to host.
                 let loss_detached = loss.clone().without_autodiff();
@@ -363,10 +403,13 @@ impl DistributedStageWorker {
                 drop(loss);
 
                 let grad_input_tensor = input.grad_remove(&mut grads);
-                let mut step_grads = HashMap::with_capacity(graph.params.len());
-                for (name, tensor) in &graph.params {
-                    if let Some(gradient) = tensor.grad_remove(&mut grads) {
-                        step_grads.insert(name.clone(), gradient);
+                let mut step_grads = HashMap::new();
+                if !effective_freeze {
+                    step_grads.reserve(graph.params.len());
+                    for (name, tensor) in &graph.params {
+                        if let Some(gradient) = tensor.grad_remove(&mut grads) {
+                            step_grads.insert(name.clone(), gradient);
+                        }
                     }
                 }
                 drop(input);
@@ -404,11 +447,16 @@ impl DistributedStageWorker {
                 ));
             }
 
-            if let Some(resident) = self.resident.as_mut() {
-                resident.accumulate_gradients(step_grads);
+            if !effective_freeze {
+                if let Some(resident) = self.resident.as_mut() {
+                    resident.accumulate_gradients(step_grads);
+                }
+            } else {
+                drop(step_grads);
             }
             self.pending_loss += loss_value;
             self.pending_steps += 1;
+            self.pending_frozen = effective_freeze;
             self.pending_gradients_finite = None;
             self.pending_grad_norm_sq = None;
             if commit_update {
@@ -434,7 +482,9 @@ impl DistributedStageWorker {
                 .require_grad();
             let hidden = graph.layers(input.clone(), self.stage_start_layer, self.stage_end_layer);
             let logits = graph.head(hidden);
-            let loss = graph.loss(logits, target_tokens);
+            let loss = graph
+                .loss_masked(logits, masked_targets)
+                .map_err(DistributedError::Worker)?;
 
             // Queue forward + backward continuously before syncing scalar loss back to CPU.
             let loss_detached = loss.clone().without_autodiff();
@@ -465,14 +515,17 @@ impl DistributedStageWorker {
             .map_err(DistributedError::Worker)?;
             drop(input);
 
-            let mut gradients = HashMap::with_capacity(graph.params.len());
-            for (name, tensor) in &graph.params {
-                if let Some(gradient) = tensor.grad_remove(&mut grads) {
-                    gradients.insert(
-                        name.clone(),
-                        crate::training::autodiff::values(gradient)
-                            .map_err(DistributedError::Worker)?,
-                    );
+            let mut gradients = HashMap::new();
+            if !effective_freeze {
+                gradients.reserve(graph.params.len());
+                for (name, tensor) in &graph.params {
+                    if let Some(gradient) = tensor.grad_remove(&mut grads) {
+                        gradients.insert(
+                            name.clone(),
+                            crate::training::autodiff::values(gradient)
+                                .map_err(DistributedError::Worker)?,
+                        );
+                    }
                 }
             }
             drop(grads);
@@ -488,25 +541,27 @@ impl DistributedStageWorker {
                 "worker computed non-finite boundary gradient".into(),
             ));
         }
-        if !crate::training::autodiff::check_gradients_finite(&gradients) {
-            self.discard_pending_gradients();
-            self.flush_device_memory();
-            return Err(DistributedError::NonFinite(
-                "worker computed non-finite parameter gradients".into(),
-            ));
-        }
-
-        for (name, gradient) in gradients {
-            let entry = self
-                .pending_gradients
-                .entry(name)
-                .or_insert_with(|| vec![0.0; gradient.len()]);
-            for (sum, value) in entry.iter_mut().zip(gradient) {
-                *sum += value;
+        if !effective_freeze {
+            if !crate::training::autodiff::check_gradients_finite(&gradients) {
+                self.discard_pending_gradients();
+                self.flush_device_memory();
+                return Err(DistributedError::NonFinite(
+                    "worker computed non-finite parameter gradients".into(),
+                ));
+            }
+            for (name, gradient) in gradients {
+                let entry = self
+                    .pending_gradients
+                    .entry(name)
+                    .or_insert_with(|| vec![0.0; gradient.len()]);
+                for (sum, value) in entry.iter_mut().zip(gradient) {
+                    *sum += value;
+                }
             }
         }
         self.pending_loss += loss_value;
         self.pending_steps += 1;
+        self.pending_frozen = effective_freeze;
         self.pending_gradients_finite = (self.pending_steps == 1).then_some(true);
         self.pending_grad_norm_sq = None;
         if commit_update {
@@ -534,13 +589,30 @@ impl DistributedStageWorker {
         seq_len: usize,
         activations_prevalidated: bool,
     ) -> Result<f32, DistributedError> {
+        let masked: Vec<i64> = target_tokens.iter().map(|&t| i64::from(t)).collect();
+        self.evaluate_batch_masked_inner(activations, &masked, seq_len, activations_prevalidated)
+    }
+
+    pub(super) fn evaluate_batch_masked_inner(
+        &self,
+        activations: &[f32],
+        masked_targets: &[i64],
+        seq_len: usize,
+        activations_prevalidated: bool,
+    ) -> Result<f32, DistributedError> {
+        let valid_targets = masked_targets
+            .iter()
+            .filter(|&&t| t != IGNORE_INDEX)
+            .count();
+        let bad_target = masked_targets
+            .iter()
+            .any(|&t| t != IGNORE_INDEX && (t < 0 || (t as usize) >= self.config.vocab_size));
         if seq_len == 0
             || seq_len > self.config.max_seq_len
             || activations.len() != seq_len * self.config.d_model
-            || target_tokens.len() != seq_len
-            || target_tokens
-                .iter()
-                .any(|&token| token as usize >= self.config.vocab_size)
+            || masked_targets.len() != seq_len
+            || valid_targets == 0
+            || bad_target
             || (!activations_prevalidated
                 && !crate::compute::zig_kernels::check_finite_f32(activations))
         {
@@ -548,9 +620,9 @@ impl DistributedStageWorker {
         }
         if let Some(ref resident) = self.resident {
             return resident
-                .evaluate_stage_loss(
+                .evaluate_stage_loss_masked(
                     activations,
-                    target_tokens,
+                    masked_targets,
                     seq_len,
                     self.stage_start_layer,
                     self.stage_end_layer,
@@ -566,7 +638,10 @@ impl DistributedStageWorker {
         let d_model = self.config.d_model;
         let mut logits = vec![0.0f32; vocab];
         let mut loss = 0.0f32;
-        for (row, &target) in target_tokens.iter().enumerate() {
+        for (row, &target) in masked_targets.iter().enumerate() {
+            if target == IGNORE_INDEX {
+                continue;
+            }
             let row_start = row * d_model;
             crate::training::model::matmul_vec_row_major(
                 &normalized[row_start..row_start + d_model],
@@ -584,7 +659,7 @@ impl DistributedStageWorker {
                 + max_logit;
             loss += normalizer - logits[target as usize];
         }
-        Ok(loss / seq_len as f32)
+        Ok(loss / valid_targets as f32)
     }
 
     /// Averages accumulated micro-batch gradients and returns this stage's squared L2
@@ -598,6 +673,17 @@ impl DistributedStageWorker {
             ));
         }
         let divisor = self.pending_steps as f32;
+        if self.freeze_llm || self.pending_frozen {
+            self.pending_averaged = true;
+            self.pending_gradients_finite = Some(true);
+            self.pending_grad_norm_sq = Some(0.0);
+            return Ok(PreparedPipelineGradients {
+                grad_norm_sq: 0.0,
+                gradients_finite: true,
+                pending_steps: self.pending_steps,
+                mean_loss: self.pending_loss / divisor,
+            });
+        }
         if let Some(ref mut resident) = self.resident {
             if !self.pending_averaged {
                 if self.pending_steps > 1 {
@@ -680,6 +766,7 @@ impl DistributedStageWorker {
         self.pending_loss = 0.0;
         self.pending_steps = 0;
         self.pending_averaged = false;
+        self.pending_frozen = false;
         self.pending_gradients_finite = None;
         self.pending_grad_norm_sq = None;
     }
@@ -702,6 +789,12 @@ impl DistributedStageWorker {
             ));
         }
         let divisor = self.pending_steps as f32;
+        if self.freeze_llm || self.pending_frozen {
+            self.step += 1;
+            let loss = self.pending_loss / divisor;
+            self.discard_pending_gradients();
+            return Ok(loss);
+        }
         if self.resident.is_some() {
             if !self.pending_averaged {
                 if self.pending_steps > 1 {

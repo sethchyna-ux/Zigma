@@ -12,6 +12,7 @@ pub use zigma_db as db;
 pub use zigma_governance::{evaluation, governance, mcp, security};
 pub mod inference;
 pub mod training;
-// Re-export the hybrid ML stack for convenience
+pub mod wire; // added wire module
+              // Re-export the hybrid ML stack for convenience
 pub use burn;
 pub use candle;

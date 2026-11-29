@@ -1,7 +1,11 @@
 use super::DistributedError;
 use crate::zgeneration::TensorWireDtype;
+use half::f16;
 use std::collections::HashMap;
 use tonic::Status;
+
+pub const FP16_MAX_FINITE: f32 = 65504.0;
+pub const IMAGE_LORA_STREAM_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
 /// Packs a dictionary of named tensor arrays into a compact, zero-overhead binary buffer.
 /// Layout: [num_tensors: u32] { [name_len: u16][name_bytes][num_floats: u32][floats: 4 * num_floats] }
@@ -139,8 +143,11 @@ pub fn decode_snapshot(
     let mut tail = &bytes[4..];
     let mut parts = Vec::new();
     for _ in 0..4 {
-        let n = tail.get(..4).ok_or("truncated snapshot section")?;
-        let n = u32::from_le_bytes(n.try_into().unwrap()) as usize;
+        let n_bytes = tail.get(..4).ok_or("truncated snapshot section")?;
+        let n_arr: [u8; 4] = n_bytes
+            .try_into()
+            .map_err(|_| "truncated snapshot section".to_string())?;
+        let n = u32::from_le_bytes(n_arr) as usize;
         tail = &tail[4..];
         parts.push(tail.get(..n).ok_or("truncated snapshot data")?);
         tail = &tail[n..];
@@ -157,17 +164,24 @@ pub fn decode_snapshot(
             .iter()
             .map(|(n, v)| 2 + n.len() + 4 + v.len() * 4)
             .sum::<usize>();
-        if data.len() < 4
-            || expected != data.len()
-            || u32::from_le_bytes(data[..4].try_into().unwrap()) as usize != map.len()
-        {
+        let header_bytes: [u8; 4] = data
+            .get(..4)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| "malformed snapshot tensor map".to_string())?;
+        if expected != data.len() || u32::from_le_bytes(header_bytes) as usize != map.len() {
             return Err("malformed snapshot tensor map".into());
         }
         maps.push(map);
     }
-    snapshot.optimizer_v = maps.pop().unwrap();
-    snapshot.optimizer_m = maps.pop().unwrap();
-    snapshot.weights = maps.pop().unwrap();
+    snapshot.optimizer_v = maps
+        .pop()
+        .ok_or_else(|| "missing optimizer_v map in snapshot".to_string())?;
+    snapshot.optimizer_m = maps
+        .pop()
+        .ok_or_else(|| "missing optimizer_m map in snapshot".to_string())?;
+    snapshot.weights = maps
+        .pop()
+        .ok_or_else(|| "missing weights map in snapshot".to_string())?;
     Ok(snapshot)
 }
 
@@ -227,10 +241,115 @@ pub fn unpack_bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
     crate::compute::zig_kernels::unpack_bf16_bytes(bytes)
 }
 
-pub(super) fn encode_wire_tensor(src: &[f32], dtype: TensorWireDtype) -> Vec<u8> {
+/// Converts finite `f32` activations/gradients into little-endian IEEE 754 `fp16` bytes.
+/// Rejects `NaN`/`Inf` before clamping finite values into `[-65504.0, 65504.0]` so large
+/// magnitudes never become false `f16::INFINITY` while genuine non-finite faults still trip.
+pub fn pack_f32_to_fp16_bytes(src: &[f32]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(src.len() * 2);
+    for &val in src {
+        if !val.is_finite() {
+            return Err("non-finite f32 value encountered while packing FP16 wire tensor".into());
+        }
+        let clamped = val.clamp(-FP16_MAX_FINITE, FP16_MAX_FINITE);
+        out.extend_from_slice(&f16::from_f32(clamped).to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Unpacks little-endian IEEE 754 `fp16` bytes into an `f32` buffer for worker compute.
+pub fn unpack_fp16_bytes_to_f32(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(format!(
+            "invalid fp16 byte length {}: must be a multiple of 2",
+            bytes.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for &[lo, hi] in bytes.as_chunks::<2>().0 {
+        out.push(f16::from_le_bytes([lo, hi]).to_f32());
+    }
+    Ok(out)
+}
+
+/// Reassembles offset-ordered streamed binary frames with strict bounds & EOF validation.
+pub struct ChunkedBlobAssembler {
+    buffer: Vec<u8>,
+    expected_offset: u64,
+    total_size: Option<u64>,
+    max_bytes: u64,
+    completed: bool,
+}
+
+impl ChunkedBlobAssembler {
+    pub fn new(max_bytes: u64) -> Self {
+        Self {
+            buffer: Vec::new(),
+            expected_offset: 0,
+            total_size: None,
+            max_bytes,
+            completed: false,
+        }
+    }
+
+    pub fn push(
+        &mut self,
+        offset: u64,
+        total_size: u64,
+        data: &[u8],
+        eof: bool,
+    ) -> Result<(), String> {
+        if self.completed {
+            return Err("received chunk after EOF".into());
+        }
+        if total_size > self.max_bytes {
+            return Err(format!(
+                "streamed blob size {total_size} exceeds limit {}",
+                self.max_bytes
+            ));
+        }
+        if offset != self.expected_offset {
+            return Err(format!(
+                "stream offset mismatch: expected {}, got {offset}",
+                self.expected_offset
+            ));
+        }
+        if let Some(expected_total) = self.total_size {
+            if expected_total != total_size {
+                return Err("stream total-size mismatch".into());
+            }
+        } else {
+            self.total_size = Some(total_size);
+            self.buffer
+                .reserve(total_size.min(64 * 1024 * 1024) as usize);
+        }
+        self.expected_offset = self
+            .expected_offset
+            .checked_add(data.len() as u64)
+            .filter(|&off| off <= total_size && off <= self.max_bytes)
+            .ok_or_else(|| "streamed blob exceeded declared size limit".to_string())?;
+        self.buffer.extend_from_slice(data);
+        if eof {
+            if self.expected_offset != total_size {
+                return Err("truncated streamed blob at EOF".into());
+            }
+            self.completed = true;
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<Vec<u8>, String> {
+        if !self.completed || self.total_size != Some(self.buffer.len() as u64) {
+            return Err("streamed blob ended before EOF".into());
+        }
+        Ok(self.buffer)
+    }
+}
+
+pub(super) fn encode_wire_tensor(src: &[f32], dtype: TensorWireDtype) -> Result<Vec<u8>, String> {
     match dtype {
-        TensorWireDtype::TensorWireF32Le => pack_f32_le_bytes(src),
-        TensorWireDtype::TensorWireBf16Le => pack_f32_to_bf16_bytes(src),
+        TensorWireDtype::TensorWireF32Le => Ok(pack_f32_le_bytes(src)),
+        TensorWireDtype::TensorWireBf16Le => Ok(pack_f32_to_bf16_bytes(src)),
+        TensorWireDtype::TensorWireFp16Le => pack_f32_to_fp16_bytes(src),
     }
 }
 
@@ -278,6 +397,18 @@ pub(super) fn decode_wire_tensor(
                     )));
                 }
                 unpack_bf16_bytes_to_f32(bin)
+            }
+            TensorWireDtype::TensorWireFp16Le => {
+                let expected_bytes = expected_elems.checked_mul(2).ok_or_else(|| {
+                    Status::invalid_argument(format!("{label} fp16 byte length overflow"))
+                })?;
+                if bin.len() != expected_bytes {
+                    return Err(Status::invalid_argument(format!(
+                        "invalid fp16 {label} byte length: expected {expected_bytes}, got {}",
+                        bin.len()
+                    )));
+                }
+                unpack_fp16_bytes_to_f32(bin).map_err(Status::invalid_argument)?
             }
         }
     } else if !legacy_bf16.is_empty() {
@@ -339,6 +470,10 @@ pub(super) fn decode_wire_tensor_response(
                     )));
                 }
                 Ok((unpack_bf16_bytes_to_f32(bin), bin.len()))
+            }
+            TensorWireDtype::TensorWireFp16Le => {
+                let values = unpack_fp16_bytes_to_f32(bin).map_err(DistributedError::Session)?;
+                Ok((values, bin.len()))
             }
         };
     }

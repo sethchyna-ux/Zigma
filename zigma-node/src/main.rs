@@ -3,8 +3,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use zigma_core::training::{
-    configured_grpc_max_message_bytes, DistributedTrainingServiceServer,
-    DistributedTrainingWorkerService, MAX_GRPC_MESSAGE_BYTES,
+    configured_grpc_max_message_bytes, detect_local_worker_capability,
+    DistributedTrainingServiceServer, DistributedTrainingWorkerService, MAX_GRPC_MESSAGE_BYTES,
 };
 
 #[derive(Parser)]
@@ -154,6 +154,13 @@ async fn main() -> anyhow::Result<()> {
 
     // The session request selects Burn's CPU/WGPU training backend. Probing
     // an unrelated inference engine here initialized EGL even for CPU jobs.
+    let cap = detect_local_worker_capability();
+    println!(
+        "Worker Capability:      arch={}, native_bf16={}, vram={:.2} GiB",
+        cap.gpu_arch,
+        cap.supports_native_bf16,
+        cap.vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
     println!("Training backend is selected by the coordinator; no startup GPU probe.");
     let mut allowed_dirs = args.allowed_model_dirs;
     if allowed_dirs.is_empty() {
@@ -161,8 +168,9 @@ async fn main() -> anyhow::Result<()> {
             allowed_dirs.extend(std::env::split_paths(&raw));
         }
     }
-    let mut worker_service =
-        DistributedTrainingWorkerService::new(&args.node_id).with_auth_token(auth_token);
+    let mut worker_service = DistributedTrainingWorkerService::new(&args.node_id)
+        .with_auth_token(auth_token)
+        .with_hardware_capability(cap);
     if !allowed_dirs.is_empty() {
         worker_service = worker_service.with_allowed_model_dirs(allowed_dirs);
     }

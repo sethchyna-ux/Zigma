@@ -100,12 +100,30 @@ pub enum ImageLoraEvent {
         step: usize,
         total_steps: usize,
         loss: f32,
+        lr: f64,
         step_ms: f64,
+    },
+    Preview {
+        step: usize,
+        png_path: PathBuf,
+        png_bytes: Vec<u8>,
     },
     Saved {
         output_path: PathBuf,
         tensor_count: usize,
     },
+}
+
+/// Inspects a `.safetensors` checkpoint header without loading weights to determine whether it is SDXL.
+pub fn detect_safetensors_is_sdxl(model_path: &Path) -> Result<bool, String> {
+    let mmap = unsafe { candle::safetensors::MmapedSafetensors::new(model_path) }
+        .map_err(|e| format!("Failed to mmap {}: {e}", model_path.display()))?;
+    let all_names: Vec<String> = mmap.tensors().into_iter().map(|(n, _)| n).collect();
+    Ok(all_names.iter().any(|n| {
+        n.starts_with("conditioner.embedders.1.")
+            || n.contains("add_embedding")
+            || n.contains("label_emb")
+    }))
 }
 
 #[derive(Debug, Clone)]
@@ -1332,6 +1350,7 @@ where
             step,
             total_steps: config.steps,
             loss: final_loss,
+            lr: step_lr,
             step_ms,
         });
 
@@ -1341,6 +1360,13 @@ where
                     on_event(ImageLoraEvent::Stage {
                         status: format!("Saved preview PNG at step {step}: {}", png_path.display()),
                     });
+                    if let Ok(png_bytes) = std::fs::read(&png_path) {
+                        on_event(ImageLoraEvent::Preview {
+                            step,
+                            png_path,
+                            png_bytes,
+                        });
+                    }
                 }
                 Err(err) => {
                     on_event(ImageLoraEvent::Stage {

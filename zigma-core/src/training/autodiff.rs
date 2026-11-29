@@ -231,15 +231,46 @@ impl DifferentiableModel {
         start: usize,
         end: usize,
     ) -> Result<f32, String> {
+        let masked: Vec<i64> = target_tokens.iter().map(|&t| i64::from(t)).collect();
+        self.forward_stage_loss_masked_no_grad(activations, &masked, seq_len, start, end)
+    }
+
+    /// Runs masked stage forward evaluation (`IGNORE_INDEX = -100`) on the non-autodiff inner device.
+    pub fn forward_stage_loss_masked_no_grad(
+        &self,
+        activations: &[f32],
+        masked_targets: &[i64],
+        seq_len: usize,
+        start: usize,
+        end: usize,
+    ) -> Result<f32, String> {
         if seq_len == 0
             || seq_len > self.config.max_seq_len
             || activations.len() != seq_len * self.config.d_model
-            || target_tokens.len() != seq_len
-            || target_tokens
-                .iter()
-                .any(|&token| token as usize >= self.config.vocab_size)
+            || masked_targets.len() != seq_len
         {
             return Err("Invalid evaluation batch".into());
+        }
+        let mut valid_tokens = 0usize;
+        let mut safe_ids = Vec::with_capacity(masked_targets.len());
+        let mut mask = Vec::with_capacity(masked_targets.len());
+        for &target in masked_targets {
+            if target == IGNORE_INDEX {
+                safe_ids.push(0i64);
+                mask.push(0.0f32);
+            } else {
+                if target < 0 || (target as usize) >= self.config.vocab_size {
+                    return Err("Invalid evaluation batch: out-of-vocabulary target".into());
+                }
+                valid_tokens += 1;
+                safe_ids.push(target);
+                mask.push(1.0f32);
+            }
+        }
+        if valid_tokens == 0 {
+            return Err(
+                "All target tokens are masked (-100); cannot compute cross-entropy loss".into(),
+            );
         }
         let eval_device = self.device.clone().inner();
         let param = |name: &str| -> Result<Tensor<2>, String> {
@@ -264,16 +295,16 @@ impl DifferentiableModel {
         )?;
         let normed = run_norm(hidden, param("final_norm.gamma")?, self.config.rms_norm_eps);
         let logits = normed.matmul(param("lm_head")?);
-        let ids = Tensor::<1, Int>::from_data(
-            TensorData::new(
-                target_tokens.iter().map(|&t| t as i64).collect::<Vec<_>>(),
-                [target_tokens.len()],
-            ),
-            &eval_device,
-        )
-        .unsqueeze_dim::<2>(1);
-        let loss =
-            -activation::log_softmax(logits, 1).gather(1, ids).sum() / target_tokens.len() as f32;
+        let ids = Tensor::<1, Int>::from_data(TensorData::new(safe_ids, [seq_len]), &eval_device)
+            .unsqueeze_dim::<2>(1);
+        let nll = -activation::log_softmax(logits, 1).gather(1, ids);
+        let loss = if valid_tokens == seq_len {
+            nll.sum() / valid_tokens as f32
+        } else {
+            let mask_t = Tensor::<1>::from_data(TensorData::new(mask, [seq_len]), &eval_device)
+                .unsqueeze_dim::<2>(1);
+            (nll * mask_t).sum() / valid_tokens as f32
+        };
         values(loss)?
             .first()
             .copied()
@@ -723,6 +754,23 @@ impl DeviceResidentStage {
     ) -> Result<f32, String> {
         self.model
             .forward_stage_loss_no_grad(activations, target_tokens, seq_len, start, end)
+    }
+
+    pub fn evaluate_stage_loss_masked(
+        &self,
+        activations: &[f32],
+        masked_targets: &[i64],
+        seq_len: usize,
+        start: usize,
+        end: usize,
+    ) -> Result<f32, String> {
+        self.model.forward_stage_loss_masked_no_grad(
+            activations,
+            masked_targets,
+            seq_len,
+            start,
+            end,
+        )
     }
 }
 
