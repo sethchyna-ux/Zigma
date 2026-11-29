@@ -148,11 +148,16 @@ fn default_worker_endpoint() -> String {
 
 fn default_recent_worker_endpoints() -> Vec<String> {
     let primary = default_worker_endpoint();
-    if primary == "http://127.0.0.1:50051" {
-        vec!["http://127.0.0.1:50051".into()]
-    } else {
-        vec![primary, "http://127.0.0.1:50051".into()]
+    let mut eps = vec![primary];
+    for ep in [
+        "http://10.77.0.2:50051".to_string(),
+        "http://127.0.0.1:50051".to_string(),
+    ] {
+        if !eps.contains(&ep) {
+            eps.push(ep);
+        }
     }
+    eps
 }
 
 fn default_datasets_dir() -> String {
