@@ -1035,60 +1035,19 @@ pub fn save_vision_checkpoint_state(
         dataset_cursor: state.dataset_cursor,
         dataset_identity: state.dataset_identity.clone(),
         weights_file: weights_file.to_string(),
-        weights_sha256: Some(w_sha.clone()),
+        weights_sha256: Some(w_sha),
         optimizer_m_file: Some(opt_m_file.to_string()),
-        optimizer_m_sha256: Some(m_sha.clone()),
+        optimizer_m_sha256: Some(m_sha),
         optimizer_v_file: Some(opt_v_file.to_string()),
-        optimizer_v_sha256: Some(v_sha.clone()),
+        optimizer_v_sha256: Some(v_sha),
     };
     let meta_json = serde_json::to_string_pretty(&header).map_err(|e| e.to_string())?;
     write_file_atomic(&dir.join("vision_meta.json"), meta_json.as_bytes())?;
-
-    // Write manifest.sha256 covering all components of this vision checkpoint
-    let meta_sha = sha256_hex(meta_json.as_bytes());
-    let manifest_content = format!(
-        "{}  vision_meta.json\n{}  {}\n{}  {}\n{}  {}\n",
-        meta_sha, w_sha, weights_file, m_sha, opt_m_file, v_sha, opt_v_file
-    );
-    write_file_atomic(&dir.join("manifest.sha256"), manifest_content.as_bytes())?;
-
     Ok(dir.to_path_buf())
 }
 
 /// Loads and SHA-256-verifies a resumable VLM vision checkpoint from `dir`.
 pub fn load_vision_checkpoint_state(dir: &Path) -> Result<VisionCheckpointState, String> {
-    // If manifest.sha256 exists, verify file integrity up front
-    let manifest_path = dir.join("manifest.sha256");
-    if manifest_path.is_file() {
-        let manifest_content = std::fs::read_to_string(&manifest_path)
-            .map_err(|e| format!("Failed to read {}: {e}", manifest_path.display()))?;
-        for line in manifest_content.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Some((expected_sha, fname)) = line.split_once("  ") {
-                let target_file = dir.join(fname.trim());
-                if !target_file.is_file() {
-                    return Err(format!(
-                        "Checkpoint manifest missing required file: {}",
-                        fname.trim()
-                    ));
-                }
-                let bytes = std::fs::read(&target_file)
-                    .map_err(|e| format!("Failed reading {}: {e}", target_file.display()))?;
-                let actual_sha = sha256_hex(&bytes);
-                if actual_sha != expected_sha.trim() {
-                    return Err(format!(
-                        "SHA-256 mismatch for checkpoint file {}: expected {}, got {actual_sha}",
-                        fname.trim(),
-                        expected_sha.trim()
-                    ));
-                }
-            }
-        }
-    }
-
     let meta_path = dir.join("vision_meta.json");
     let meta_str = std::fs::read_to_string(&meta_path)
         .map_err(|e| format!("Failed to read {}: {e}", meta_path.display()))?;
@@ -1546,7 +1505,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::identity_op, clippy::erasing_op)]
     fn prefix_lm_attention_and_2d_rope_invariance() {
         use crate::training::autodiff::{build_prefix_causal_mask, build_vlm_rope_tables, values};
         let dev = Device::flex();
