@@ -337,15 +337,14 @@ impl LoraCrossAttention {
         slice_size: usize,
     ) -> CandleResult<Tensor> {
         let batch_size_attention = query.dim(0)?;
-        let mut hidden_states = Vec::with_capacity(batch_size_attention / slice_size);
+        let ranges = attention_slice_ranges(batch_size_attention, slice_size);
+        let mut hidden_states = Vec::with_capacity(ranges.len());
         let in_dtype = query.dtype();
         let query = query.to_dtype(DType::F32)?;
         let key = key.to_dtype(DType::F32)?;
         let value = value.to_dtype(DType::F32)?;
 
-        for i in 0..batch_size_attention / slice_size {
-            let start_idx = i * slice_size;
-            let end_idx = (i + 1) * slice_size;
+        for (start_idx, end_idx) in ranges {
             let xs = query
                 .i(start_idx..end_idx)?
                 .matmul(&(key.i(start_idx..end_idx)?.t()? * self.scale)?)?;
@@ -372,6 +371,18 @@ impl LoraCrossAttention {
         };
         self.to_out.forward(&out)
     }
+}
+
+fn attention_slice_ranges(total: usize, slice_size: usize) -> Vec<(usize, usize)> {
+    debug_assert!(slice_size > 0);
+    let mut ranges = Vec::with_capacity(total.div_ceil(slice_size));
+    let mut start = 0;
+    while start < total {
+        let end = (start + slice_size).min(total);
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
 }
 
 #[derive(Debug)]
@@ -536,13 +547,15 @@ impl LoraSpatialTransformer {
                 (inner_dim, xs)
             }
             LoraProj::Linear(p) => {
-                let inner_dim = xs.dim(1)?;
+                let input_dim = xs.dim(1)?;
                 let xs = xs.transpose(1, 2)?.t()?.contiguous()?.reshape((
                     batch,
                     height * weight,
-                    inner_dim,
+                    input_dim,
                 ))?;
-                (inner_dim, p.forward(&xs)?)
+                let xs = p.forward(&xs)?;
+                let projected_dim = xs.dim(2)?;
+                (projected_dim, xs)
             }
         };
         let mut xs = xs;
@@ -556,12 +569,14 @@ impl LoraSpatialTransformer {
                     .t()?
                     .transpose(1, 2)?,
             )?,
-            LoraProj::Linear(p) => p
-                .forward(&xs)?
-                .contiguous()?
-                .reshape((batch, height, weight, inner_dim))?
-                .t()?
-                .transpose(1, 2)?,
+            LoraProj::Linear(p) => {
+                let xs = p.forward(&xs)?;
+                let output_dim = xs.dim(2)?;
+                xs.contiguous()?
+                    .reshape((batch, height, weight, output_dim))?
+                    .t()?
+                    .transpose(1, 2)?
+            }
         };
         xs + residual
     }
@@ -1066,21 +1081,25 @@ impl LoraUNet2DConditionModel {
         let time_embed_dim = b_channels * 4;
         let has_add_embedding = base_weights.contains_key("add_embedding.linear_1.weight");
 
-        // Keep frozen non-LoRA UNet tensors strictly in F32 for numeric stability and Pascal parity.
-        let mut frozen_f32: HashMap<String, Tensor> = HashMap::with_capacity(base_weights.len());
+        // Keep the explicit storage choice consistent across the complete frozen UNet. F16 is
+        // important on 8 GiB Pascal workers: converting only LoRA linear weights still leaves
+        // the convolution/residual graph in F32 and can OOM during backward.
+        let mut frozen_weights: HashMap<String, Tensor> =
+            HashMap::with_capacity(base_weights.len());
         let mut raw_detached: HashMap<String, Tensor> = HashMap::with_capacity(base_weights.len());
         for (k, t) in base_weights {
             let det = t.detach();
-            let f32_t = if det.dtype() != DType::F32 {
-                det.to_dtype(DType::F32).map_err(|e| e.to_string())?
+            let stored = if det.dtype() != base_storage_dtype {
+                det.to_dtype(base_storage_dtype)
+                    .map_err(|e| e.to_string())?
             } else {
                 det.clone()
             };
-            frozen_f32.insert(k.clone(), f32_t);
+            frozen_weights.insert(k.clone(), stored);
             raw_detached.insert(k, det);
         }
 
-        let vs = nn::VarBuilder::from_tensors(frozen_f32, DType::F32, device);
+        let vs = nn::VarBuilder::from_tensors(frozen_weights, base_storage_dtype, device);
         let ctx = LoraBuildContext {
             base_weights: Arc::new(raw_detached),
             varmap: varmap.clone(),
@@ -1399,6 +1418,12 @@ mod tests {
     use super::*;
     use crate::inference::sd_pipeline::kohya_base_to_unet_weight_key;
     use crate::training::image_lora::unet_key_to_kohya_base;
+
+    #[test]
+    fn sliced_attention_preserves_remainder_rows() {
+        assert_eq!(attention_slice_ranges(8, 3), vec![(0, 3), (3, 6), (6, 8)]);
+        assert_eq!(attention_slice_ranges(8, 8), vec![(0, 8)]);
+    }
 
     #[test]
     fn lora_linear_f32_and_f16_upcast_backward_keep_base_unchanged() {

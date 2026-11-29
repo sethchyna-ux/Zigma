@@ -17,7 +17,8 @@ use burn::tensor::{activation, Device, Tensor, TensorData};
 use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -65,6 +66,9 @@ impl VisionConfig {
         if self.image_size == 0 || self.patch_size == 0 || self.in_channels == 0 {
             return Err("image_size, patch_size, and in_channels must be positive".into());
         }
+        if self.in_channels != 3 {
+            return Err("vision image loading currently supports exactly 3 RGB channels".into());
+        }
         if !self.image_size.is_multiple_of(self.patch_size) {
             return Err(format!(
                 "image_size ({}) must be divisible by patch_size ({})",
@@ -84,13 +88,17 @@ impl VisionConfig {
     }
 }
 
-/// Loads an image file, resizes to `image_size x image_size`, normalizes RGB to `[-1, 1]`,
+/// Loads an image file, center-crops to a square, resizes to `image_size x image_size`, normalizes RGB to `[-1, 1]`,
 /// and returns flattened patches `[num_patches * patch_dim]`.
 pub fn load_and_patchify_image(path: &Path, config: &VisionConfig) -> Result<Vec<f32>, String> {
     config.validate()?;
     let img =
         image::open(path).map_err(|e| format!("Failed to open image {}: {e}", path.display()))?;
-    let resized = img
+    let side = img.width().min(img.height());
+    let left = (img.width() - side) / 2;
+    let top = (img.height() - side) / 2;
+    let cropped = img.crop_imm(left, top, side, side);
+    let resized = cropped
         .resize_exact(
             config.image_size as u32,
             config.image_size as u32,
@@ -136,6 +144,59 @@ pub struct VisionSample {
 pub struct VisionCaptionDataset {
     samples: Vec<VisionSample>,
     cursor: usize,
+    identity: String,
+}
+
+fn image_sha256(path: &Path) -> Result<String, String> {
+    let mut image = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to read image {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = image
+            .read(&mut buf)
+            .map_err(|e| format!("Failed to read image {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("sha256:{:x}", hasher.finalize()))
+}
+
+fn vision_dataset_identity(samples: &[VisionSample]) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    for sample in samples {
+        let caption = sample.caption.as_bytes();
+        hasher.update((caption.len() as u64).to_le_bytes());
+        hasher.update(caption);
+
+        let mut image = std::fs::File::open(&sample.image_path).map_err(|e| {
+            format!(
+                "Failed to read image {} for dataset identity: {e}",
+                sample.image_path.display()
+            )
+        })?;
+        let mut image_hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut image_len = 0u64;
+        loop {
+            let n = image.read(&mut buf).map_err(|e| {
+                format!(
+                    "Failed to read image {} for dataset identity: {e}",
+                    sample.image_path.display()
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            image_len += n as u64;
+            image_hasher.update(&buf[..n]);
+        }
+        hasher.update(image_len.to_le_bytes());
+        hasher.update(image_hasher.finalize());
+    }
+    Ok(format!("sha256:{:x}", hasher.finalize()))
 }
 
 impl VisionCaptionDataset {
@@ -164,12 +225,25 @@ impl VisionCaptionDataset {
                 } else {
                     base_dir.join(img_path)
                 };
-                if !entry.caption.trim().is_empty() && resolved.is_file() {
-                    samples.push(VisionSample {
-                        image_path: resolved,
-                        caption: entry.caption,
-                    });
+                if entry.caption.trim().is_empty() {
+                    return Err(format!(
+                        "Empty caption in vision manifest {} on line {}",
+                        path.display(),
+                        line_idx + 1
+                    ));
                 }
+                if !resolved.is_file() {
+                    return Err(format!(
+                        "Missing image {} referenced by vision manifest {} on line {}",
+                        resolved.display(),
+                        path.display(),
+                        line_idx + 1
+                    ));
+                }
+                samples.push(VisionSample {
+                    image_path: resolved,
+                    caption: entry.caption.trim().to_string(),
+                });
             }
         } else if path.is_dir() {
             let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
@@ -187,17 +261,27 @@ impl VisionCaptionDataset {
                     continue;
                 }
                 let txt_path = p.with_extension("txt");
-                if txt_path.is_file() {
-                    if let Ok(caption) = std::fs::read_to_string(&txt_path) {
-                        let caption = caption.trim().to_string();
-                        if !caption.is_empty() {
-                            samples.push(VisionSample {
-                                image_path: p,
-                                caption,
-                            });
-                        }
-                    }
+                if !txt_path.is_file() {
+                    return Err(format!(
+                        "Missing caption file {} for image {}",
+                        txt_path.display(),
+                        p.display()
+                    ));
                 }
+                let caption = std::fs::read_to_string(&txt_path)
+                    .map_err(|e| format!("Failed to read caption {}: {e}", txt_path.display()))?;
+                let caption = caption.trim().to_string();
+                if caption.is_empty() {
+                    return Err(format!(
+                        "Empty caption file {} for image {}",
+                        txt_path.display(),
+                        p.display()
+                    ));
+                }
+                samples.push(VisionSample {
+                    image_path: p,
+                    caption,
+                });
             }
         } else {
             return Err(format!("Vision dataset path not found: {}", path.display()));
@@ -209,7 +293,20 @@ impl VisionCaptionDataset {
                 path.display()
             ));
         }
-        Ok(Self { samples, cursor: 0 })
+        for sample in &samples {
+            image::open(&sample.image_path).map_err(|e| {
+                format!(
+                    "Unreadable image {} in vision dataset: {e}",
+                    sample.image_path.display()
+                )
+            })?;
+        }
+        let identity = vision_dataset_identity(&samples)?;
+        Ok(Self {
+            samples,
+            cursor: 0,
+            identity,
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -218,6 +315,18 @@ impl VisionCaptionDataset {
 
     pub fn is_empty(&self) -> bool {
         self.samples.is_empty()
+    }
+
+    pub fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    /// Returns raw image fingerprints for split-overlap checks.
+    pub fn image_fingerprints(&self) -> Result<HashSet<String>, String> {
+        self.samples
+            .iter()
+            .map(|sample| image_sha256(&sample.image_path))
+            .collect()
     }
 
     pub fn next_sample(&mut self) -> &VisionSample {
@@ -836,6 +945,7 @@ pub struct VisionCheckpointState {
     pub optimizer_v: Weights,
     pub step: usize,
     pub dataset_cursor: usize,
+    pub dataset_identity: Option<String>,
     pub loss: f32,
 }
 
@@ -848,6 +958,8 @@ struct VisionCheckpointHeader {
     loss: f32,
     #[serde(default)]
     dataset_cursor: usize,
+    #[serde(default)]
+    dataset_identity: Option<String>,
     #[serde(default)]
     weights_file: String,
     #[serde(default)]
@@ -918,6 +1030,7 @@ pub fn save_vision_checkpoint_state(
         step: state.step,
         loss: state.loss,
         dataset_cursor: state.dataset_cursor,
+        dataset_identity: state.dataset_identity.clone(),
         weights_file: weights_file.to_string(),
         weights_sha256: Some(w_sha),
         optimizer_m_file: Some(opt_m_file.to_string()),
@@ -961,6 +1074,7 @@ pub fn load_vision_checkpoint_state(dir: &Path) -> Result<VisionCheckpointState,
         optimizer_v,
         step: header.step,
         dataset_cursor: header.dataset_cursor,
+        dataset_identity: header.dataset_identity,
         loss: header.loss,
     })
 }
@@ -981,6 +1095,7 @@ pub fn save_vision_checkpoint(
             optimizer_v: Weights::new(),
             step,
             dataset_cursor: 0,
+            dataset_identity: None,
             loss,
         },
     )
@@ -1109,6 +1224,45 @@ mod tests {
     }
 
     #[test]
+    fn vision_dataset_rejects_incomplete_pairs_and_has_content_identity() {
+        let dir = std::env::temp_dir().join(format!("zigma_vision_data_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("sample.png");
+        let caption = dir.join("sample.txt");
+        image::RgbImage::from_pixel(4, 2, image::Rgb([180, 120, 60]))
+            .save(&image)
+            .unwrap();
+        std::fs::write(&caption, "a sample caption\n").unwrap();
+
+        let dataset = VisionCaptionDataset::from_path(&dir).unwrap();
+        assert_eq!(dataset.len(), 1);
+        assert!(dataset.identity().starts_with("sha256:"));
+        assert_eq!(dataset.image_fingerprints().unwrap().len(), 1);
+
+        let config = VisionConfig {
+            image_size: 2,
+            patch_size: 1,
+            ..VisionConfig::default()
+        };
+        assert_eq!(load_and_patchify_image(&image, &config).unwrap().len(), 12);
+
+        std::fs::remove_file(&caption).unwrap();
+        let err = VisionCaptionDataset::from_path(&dir).err().unwrap();
+        assert!(err.contains("Missing caption file"));
+
+        let manifest = dir.join("manifest.jsonl");
+        std::fs::write(
+            &manifest,
+            "{\"image\":\"missing.png\",\"caption\":\"caption\"}\n",
+        )
+        .unwrap();
+        let err = VisionCaptionDataset::from_path(&manifest).err().unwrap();
+        assert!(err.contains("Missing image"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn vlm_prefix_loss_masking_ignores_visual_and_prompt_positions_and_rejects_all_masked() {
         let llm_cfg = TransformerConfig {
             vocab_size: 16,
@@ -1209,6 +1363,7 @@ mod tests {
             optimizer_v: opt_v,
             step: 5,
             dataset_cursor: 17,
+            dataset_identity: Some("sha256:test-dataset".into()),
             loss: 1.25,
         };
         save_vision_checkpoint_state(&dir, &state).unwrap();
@@ -1221,6 +1376,10 @@ mod tests {
         assert_eq!(restored.config, v_cfg);
         assert_eq!(restored.step, 5);
         assert_eq!(restored.dataset_cursor, 17);
+        assert_eq!(
+            restored.dataset_identity.as_deref(),
+            Some("sha256:test-dataset")
+        );
         assert_eq!(restored.weights.len(), weights.len());
         assert_eq!(restored.optimizer_m.len(), weights.len());
         assert_eq!(restored.optimizer_v.len(), weights.len());

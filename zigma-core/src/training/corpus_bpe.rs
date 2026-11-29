@@ -105,9 +105,9 @@ impl CorpusBpeTokenizer {
 
     /// Rewrites `corpus` as `u16` token ids for `BinaryTokenStream`.
     ///
-    /// The file is tokenized in chunks cut on UTF-8 boundaries; merges spanning a
-    /// chunk boundary are lost, which affects a negligible fraction of tokens at
-    /// the 8 MiB chunk size used here.
+    /// The file is tokenized in chunks, flushing only at byte-level BPE
+    /// pre-token boundaries. The trailing segment is retained so merges cannot
+    /// be lost at an I/O chunk boundary.
     pub fn tokenize_to_binary(
         &self,
         corpus: &Path,
@@ -141,6 +141,17 @@ impl CorpusBpeTokenizer {
             let mut bin_hasher = Sha256::new();
             let mut chunk = vec![0u8; CHUNK];
             let mut carry: Vec<u8> = Vec::new();
+            let mut write_text = |text: &str| -> Result<(), String> {
+                for id in self.encode_ids(text)? {
+                    let le = (id as u16).to_le_bytes();
+                    writer
+                        .write_all(&le)
+                        .map_err(|e| format!("Failed to write tokens: {e}"))?;
+                    bin_hasher.update(le);
+                    tokens += 1;
+                }
+                Ok(())
+            };
             loop {
                 let read = input
                     .read(&mut chunk)
@@ -151,7 +162,7 @@ impl CorpusBpeTokenizer {
                 carry.extend_from_slice(&chunk[..read]);
                 bytes += read as u64;
                 // Keep the trailing partial UTF-8 sequence for the next chunk.
-                let split = match std::str::from_utf8(&carry) {
+                let utf8_split = match std::str::from_utf8(&carry) {
                     Ok(_) => carry.len(),
                     Err(error) if error.error_len().is_none() => error.valid_up_to(),
                     Err(error) => {
@@ -162,32 +173,39 @@ impl CorpusBpeTokenizer {
                         ))
                     }
                 };
-                if split == 0 {
+                if utf8_split == 0 {
                     continue;
                 }
-                let text = std::str::from_utf8(&carry[..split]).map_err(|e| e.to_string())?;
-                let ids = self.encode_ids(text)?;
-                for id in ids {
-                    let le = (id as u16).to_le_bytes();
-                    writer
-                        .write_all(&le)
-                        .map_err(|e| format!("Failed to write tokens: {e}"))?;
-                    bin_hasher.update(le);
-                    tokens += 1;
+                let valid_text =
+                    std::str::from_utf8(&carry[..utf8_split]).map_err(|e| e.to_string())?;
+                let safe_split = valid_text
+                    .char_indices()
+                    .filter_map(|(idx, ch)| {
+                        if idx > 0
+                            && ch.is_whitespace()
+                            && !valid_text[..idx]
+                                .chars()
+                                .next_back()
+                                .unwrap()
+                                .is_whitespace()
+                        {
+                            Some(idx)
+                        } else {
+                            None
+                        }
+                    })
+                    .next_back()
+                    .unwrap_or(0);
+                if safe_split == 0 {
+                    continue;
                 }
-                carry.drain(..split);
+                write_text(&valid_text[..safe_split])?;
+                carry.drain(..safe_split);
             }
             if !carry.is_empty() {
                 let text = std::str::from_utf8(&carry)
                     .map_err(|e| format!("Corpus ends with an incomplete UTF-8 sequence: {e}"))?;
-                for id in self.encode_ids(text)? {
-                    let le = (id as u16).to_le_bytes();
-                    writer
-                        .write_all(&le)
-                        .map_err(|e| format!("Failed to write tokens: {e}"))?;
-                    bin_hasher.update(le);
-                    tokens += 1;
-                }
+                write_text(text)?;
             }
             writer
                 .flush()
@@ -456,6 +474,35 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .count();
         assert_eq!(leftover_temps, 0);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tokenize_to_binary_matches_whole_corpus_across_chunk_boundaries() {
+        let dir = std::env::temp_dir().join(format!("zigma-bpe-boundary-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let training = dir.join("training.txt");
+        std::fs::write(&training, "abcdefghij ".repeat(10_000)).unwrap();
+        let tokenizer = CorpusBpeTokenizer::train(&training, 512).unwrap();
+
+        let corpus = dir.join("boundary.txt");
+        let text = "abcdefghij".repeat(900_000);
+        assert!(text.len() > 8 * 1024 * 1024);
+        std::fs::write(&corpus, &text).unwrap();
+        let output = dir.join("boundary.bin");
+        let report = tokenizer.tokenize_to_binary(&corpus, &output).unwrap();
+
+        let expected = tokenizer.encode_ids(&text).unwrap();
+        let raw = std::fs::read(&output).unwrap();
+        let actual: Vec<u32> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair) as u32)
+            .collect();
+        assert_eq!(report.tokens as usize, expected.len());
+        assert_eq!(actual, expected);
 
         let _ = std::fs::remove_dir_all(dir);
     }

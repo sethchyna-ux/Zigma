@@ -1,20 +1,21 @@
 # Corpus BPE preparation
 
-Create held-out data before training the tokenizer:
+Create held-out data before training the tokenizer. Use one canonical output
+directory and keep the generated manifest with the artifacts:
 
 ```sh
-python3 scripts/prepare-bpe-split.py data/master_train.txt data/bpe8k-heldout
-cargo run -p zigma-cli -- --train-tokenizer --tokenizer-vocab 8192 --data data/bpe8k-heldout/train.txt --tokenizer-out data/bpe8k-heldout/tokenizer.json
-cargo run -p zigma-cli -- --tokenize-data --tokenizer-path data/bpe8k-heldout/tokenizer.json --data data/bpe8k-heldout/train.txt
-cargo run -p zigma-cli -- --tokenize-data --tokenizer-path data/bpe8k-heldout/tokenizer.json --data data/bpe8k-heldout/validation.txt
+python3 scripts/prepare-bpe-split.py data/master_train.txt data/bpe8k-canonical
+cargo run -p zigma-cli -- --train-tokenizer --tokenizer-vocab 8192 --data data/bpe8k-canonical/train.txt --tokenizer-out data/bpe8k-canonical/tokenizer.json
+cargo run -p zigma-cli -- --tokenize-data --tokenizer-path data/bpe8k-canonical/tokenizer.json --data data/bpe8k-canonical/train.txt
+cargo run -p zigma-cli -- --tokenize-data --tokenizer-path data/bpe8k-canonical/tokenizer.json --data data/bpe8k-canonical/validation.txt
 ```
 
 The split hashes and deduplicates paragraphs. It prevents exact paragraph overlap,
 but is not a document-disjoint split. The manifest records source and split hashes.
 The preparation command refuses to overwrite an existing destination.
 
-Train a fresh model with `--tokenizer-path data/bpe8k-heldout/tokenizer.json`,
-`--data data/bpe8k-heldout/train.bin`, `--val-data data/bpe8k-heldout/validation.bin`,
+Train a fresh model with `--tokenizer-path data/bpe8k-canonical/tokenizer.json`,
+`--data data/bpe8k-canonical/train.bin`, `--val-data data/bpe8k-canonical/validation.bin`,
 `--eval-interval 250`, `--eval-steps 16`, and `--grad-clip 1.0`.
 Do not warm-start byte-level embeddings into a BPE model. Vocabulary size is
 derived from the trained artifact; the requested vocabulary is an upper bound.
@@ -28,14 +29,10 @@ Bits per byte requires summed held-out negative log likelihood divided by
 the evaluated original byte count and ln(2). Whole-corpus compression ratios
 are not exact byte counts for a partial validation window.
 
-## Verified preparation (2026-11-16)
+## Reproducibility requirements
 
-The 8192-token artifact in `data/bpe8k-heldout/tokenizer.json` produced
-5,409,653 training tokens and 97,425 validation tokens. A CPU smoke model
-(d_model=16, two layers, 267,344 parameters) trained through step 2 and
-resumed exactly through step 4 under `checkpoints/bpe8k-smoke-20261116`.
-Checkpoint inspection confirmed cursor advancement, changed weights,
-nonempty optimizer moments, clipping threshold 1.0, and matching tokenizer SHA-256.
-Resume without the tokenizer was rejected. This verifies plumbing, not model
-quality or GPU capacity. Distributed clipping currently applies independently
-to each pipeline stage, not to the combined model-wide norm.
+The manifest records both the raw source SHA-256 and the normalized-source
+SHA-256. The splitter normalizes CRLF and CR line endings to LF before hashing
+paragraphs, preventing mixed line endings from changing the train/validation
+partition. Rebuild the tokenizer and binaries whenever the source or split
+manifest changes.

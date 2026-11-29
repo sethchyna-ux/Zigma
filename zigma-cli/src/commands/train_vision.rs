@@ -181,6 +181,18 @@ fn prepare_vlm_run(args: &Args, matches: &ArgMatches) -> anyhow::Result<Prepared
         .map(VisionCaptionDataset::from_path)
         .transpose()
         .map_err(anyhow::Error::msg)?;
+    if let Some(ref val_ds) = val_dataset {
+        let train_images = dataset.image_fingerprints().map_err(anyhow::Error::msg)?;
+        let val_overlap = val_ds
+            .image_fingerprints()
+            .map_err(anyhow::Error::msg)?
+            .intersection(&train_images)
+            .count();
+        anyhow::ensure!(
+            val_overlap == 0,
+            "Vision train/validation split contains {val_overlap} overlapping image(s)"
+        );
+    }
 
     let ckpt_dir = args
         .checkpoint_dir
@@ -215,7 +227,7 @@ fn prepare_vlm_run(args: &Args, matches: &ArgMatches) -> anyhow::Result<Prepared
     .map_err(anyhow::Error::msg)?;
 
     let is_resume = loaded_resume.is_some();
-    let trainer = if let Some(snapshot) = loaded_resume {
+    let mut trainer = if let Some(snapshot) = loaded_resume {
         anyhow::ensure!(
             tokenizer.vocab_size() <= snapshot.config.vocab_size,
             "Tokenizer '{}' (vocab_size={}) exceeds checkpoint vocab_size ({})",
@@ -308,6 +320,9 @@ fn prepare_vlm_run(args: &Args, matches: &ArgMatches) -> anyhow::Result<Prepared
         Trainer::new(model, train_cfg, &ckpt_dir)?
     };
 
+    trainer.dataset_identity = Some(dataset.identity().to_string());
+    trainer.dataset_path = Some(vision_data_path.display().to_string());
+
     let existing_vision_dir = resolve_existing_vision_dir(
         args,
         &ckpt_dir,
@@ -363,6 +378,21 @@ fn prepare_vlm_run(args: &Args, matches: &ArgMatches) -> anyhow::Result<Prepared
                         loaded_v.config.vision_heads
                     );
                 }
+                let Some(saved_identity) = loaded_v.dataset_identity.as_deref() else {
+                    anyhow::bail!(
+                        "Vision checkpoint {} is legacy and has no dataset identity or vision optimizer state; use --warm-start for weights-only recovery, or create a new checkpoint",
+                        dir.display()
+                    );
+                };
+                anyhow::ensure!(
+                    !loaded_v.optimizer_m.is_empty() && !loaded_v.optimizer_v.is_empty(),
+                    "Vision checkpoint {} is missing optimizer state; use --warm-start for weights-only recovery",
+                    dir.display()
+                );
+                anyhow::ensure!(
+                    saved_identity == dataset.identity(),
+                    "Vision checkpoint dataset identity does not match --vision-data; refusing to resume with a changed dataset"
+                );
                 dataset.set_cursor(loaded_v.dataset_cursor);
                 println!(
                     "Resumed vision checkpoint: {} (step {}, cursor {}, loss {:.4})",
@@ -547,7 +577,13 @@ pub(crate) fn execute_vlm_training(
             let tokens = tokenizer
                 .encode_checked(&caption)
                 .map_err(anyhow::Error::msg)?;
-            step_text_tokens += tokens.len().saturating_sub(1);
+            let max_text = trainer
+                .model
+                .config
+                .max_seq_len
+                .saturating_sub(v_cfg.num_patches());
+            let used_tokens = tokens.len().min(max_text.saturating_add(1));
+            step_text_tokens += used_tokens.saturating_sub(1);
             owned_samples.push((patches, tokens));
         }
 
@@ -668,6 +704,7 @@ pub(crate) fn execute_vlm_training(
                     optimizer_v: vv.clone(),
                     step: completed_step,
                     dataset_cursor: dataset.cursor(),
+                    dataset_identity: Some(dataset.identity().to_string()),
                     loss: final_loss,
                 },
             )
@@ -837,7 +874,13 @@ pub(crate) async fn execute_vlm_training_distributed(
             let tokens = tokenizer
                 .encode_checked(&caption)
                 .map_err(anyhow::Error::msg)?;
-            step_text_tokens += tokens.len().saturating_sub(1);
+            let max_text = trainer
+                .model
+                .config
+                .max_seq_len
+                .saturating_sub(v_cfg.num_patches());
+            let used_tokens = tokens.len().min(max_text.saturating_add(1));
+            step_text_tokens += used_tokens.saturating_sub(1);
             owned_samples.push((patches, tokens));
         }
 
@@ -995,6 +1038,7 @@ pub(crate) async fn execute_vlm_training_distributed(
                     optimizer_v: vv.clone(),
                     step: completed_step,
                     dataset_cursor: dataset.cursor(),
+                    dataset_identity: Some(dataset.identity().to_string()),
                     loss: final_loss,
                 },
             )

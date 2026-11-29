@@ -715,11 +715,12 @@ mod tests {
         assert_eq!(fixture_encoded, vec![9]);
         assert_eq!(tok_custom_fixture.decode(&fixture_encoded), "zigma");
 
-        // If a local heldout tokenizer exists (via ZIGMA_TEST_TOKENIZER_PATH, ZIGMA_TEST_BPE_TOKENIZER, or ./data), test loading it
+        // If a local BPE tokenizer exists (via ZIGMA_TEST_TOKENIZER_PATH,
+        // ZIGMA_TEST_BPE_TOKENIZER, or ./data), test loading it.
         let custom_path = std::env::var_os("ZIGMA_TEST_TOKENIZER_PATH")
             .or_else(|| std::env::var_os("ZIGMA_TEST_BPE_TOKENIZER"))
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("data/bpe8k-heldout/tokenizer.json"));
+            .unwrap_or_else(|| std::path::PathBuf::from("data/bpe8k-canonical/tokenizer.json"));
         if custom_path.is_file() {
             let tok_custom = load_auto_tokenizer(Some(&custom_path), None, 8192);
             assert!(tok_custom.vocab_size() > 256);
