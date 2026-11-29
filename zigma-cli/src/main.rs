@@ -13,6 +13,13 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     let matches = Args::command().get_matches();
     let mut args = Args::from_arg_matches(&matches)?;
+    let rpc_token = args
+        .rpc_token
+        .clone()
+        .or_else(|| std::env::var("ZIGMA_RPC_TOKEN").ok());
+    if let Some(ref token) = rpc_token {
+        std::env::set_var("ZIGMA_RPC_TOKEN", token);
+    }
     validate_execution_modes(&args)?;
     if args.kernel_backend == "existing" {
         eprintln!(

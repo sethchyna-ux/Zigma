@@ -1216,6 +1216,11 @@ impl UiState {
                     self.worker_endpoint = value;
                     applied_flags += 1;
                 }
+                "--rpc-token" | "--auth-token" => {
+                    let value = take_val(&mut index)?;
+                    std::env::set_var("ZIGMA_RPC_TOKEN", &value);
+                    applied_flags += 1;
+                }
                 "--resume" => {
                     self.training.resume = take_val(&mut index)?;
                     self.training.warm_start.clear();

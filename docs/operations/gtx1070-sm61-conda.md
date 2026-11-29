@@ -101,7 +101,7 @@ ZIGMA_RPC_TOKEN="$ZIGMA_RPC_TOKEN" cargo run -p zigma-cli -- \
   --arch-worker http://10.77.0.2:50051
 ```
 
-Set the same `ZIGMA_RPC_TOKEN` value on both worker and coordinator. Set TLS options before
+Set the same `ZIGMA_RPC_TOKEN` value on both worker and coordinator (or bundle it into macOS `Zigma.app` via `scripts/bundle-macos-app.sh --token "<token>"`, see [RPC Token & App Bundle Guide](rpc-token-and-app-bundle.md)). Set TLS options before
 exposing the worker beyond a trusted local network. The Rust `candle-cuda` path and the Python PyTorch wheel
 must each be validated; passing one check does not prove the other is usable.
 

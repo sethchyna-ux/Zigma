@@ -41,6 +41,10 @@ struct Args {
     /// Maximum gRPC message size in MiB (1..=1024; or ZIGMA_RPC_MAX_MESSAGE_MIB env var).
     #[arg(long)]
     max_message_mib: Option<usize>,
+
+    /// Bearer authentication token for worker RPC (or ZIGMA_RPC_TOKEN env var).
+    #[arg(long = "auth-token")]
+    auth_token: Option<String>,
 }
 
 fn validate_worker_bind_policy(
@@ -102,13 +106,26 @@ async fn main() -> anyhow::Result<()> {
                 .saturating_mul(1024 * 1024)
         })
         .unwrap_or_else(configured_grpc_max_message_bytes);
+    let auth_token = args
+        .auth_token
+        .or_else(|| std::env::var("ZIGMA_RPC_TOKEN").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     println!("================================================================================");
     println!("          ZIGMA DISTRIBUTED TRAINING COMPUTE WORKER          ");
     println!("================================================================================");
     println!("Node Identifier:        {}", args.node_id);
     println!("Compute Backend:        Selected per training session");
     println!("Listening Endpoint:     {} (gRPC HTTP/2 Transport)", addr);
-    println!("Authentication:         disabled",);
+    println!(
+        "Authentication:         {}",
+        if auth_token.is_some() {
+            "enabled (bearer token verified)"
+        } else {
+            "disabled"
+        }
+    );
     println!(
         "Transport TLS:          {}",
         if tls_configured {
@@ -140,6 +157,9 @@ async fn main() -> anyhow::Result<()> {
     }
     let mut worker_service =
         DistributedTrainingWorkerService::new(&args.node_id).with_hardware_capability(cap);
+    if let Some(ref tok) = auth_token {
+        worker_service = worker_service.with_auth_token(tok);
+    }
     if !allowed_dirs.is_empty() {
         worker_service = worker_service.with_allowed_model_dirs(allowed_dirs);
     }

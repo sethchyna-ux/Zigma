@@ -395,12 +395,8 @@ async fn run_remote_image_lora(
                 if ev.chunk_eof {
                     if let Some(finished) = artifact_asm.take() {
                         let bytes = finished.finish().map_err(anyhow::Error::msg)?;
-                        if let Some(parent) = cfg.output_path.parent() {
-                            if !parent.as_os_str().is_empty() {
-                                std::fs::create_dir_all(parent)?;
-                            }
-                        }
-                        std::fs::write(&cfg.output_path, &bytes)?;
+                        zigma_core::training::write_file_atomic(&cfg.output_path, &bytes)
+                            .map_err(anyhow::Error::msg)?;
                         println!(
                             "[REMOTE LORA] Wrote streamed Kohya .safetensors ({} bytes) to {}",
                             bytes.len(),

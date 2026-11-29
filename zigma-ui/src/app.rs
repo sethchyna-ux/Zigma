@@ -1253,6 +1253,12 @@ fn command_line(state: &UiState) -> String {
                 _ => "bf16",
             };
             command.push_str(&format!(" --boundary-dtype {boundary_dtype}"));
+            if let Ok(tok) = std::env::var("ZIGMA_RPC_TOKEN") {
+                let trimmed = tok.trim();
+                if !trimmed.is_empty() {
+                    command.push_str(&format!(" --rpc-token {trimmed}"));
+                }
+            }
         }
     }
     if !t.resume.trim().is_empty() {

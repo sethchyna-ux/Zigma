@@ -97,10 +97,21 @@ pub(super) fn handle_probe_node(endpoint: String, tx: mpsc::Sender<UiEvent>) {
                 started.elapsed().as_secs_f64() * 1000.0,
                 normalized_url
             ),
-            Err(error) => format!(
-                "TCP reachable ({:.1} ms), gRPC probe failed: {error}",
-                started.elapsed().as_secs_f64() * 1000.0
-            ),
+            Err(error) => {
+                let diagnostic = if error.contains("Unauthenticated")
+                    || error.contains("missing Authorization")
+                {
+                    format!("{error} (worker requires bearer auth; set ZIGMA_RPC_TOKEN)")
+                } else if error.contains("PermissionDenied") || error.contains("mismatch") {
+                    format!("{error} (ZIGMA_RPC_TOKEN does not match worker)")
+                } else {
+                    error
+                };
+                format!(
+                    "TCP reachable ({:.1} ms), gRPC probe failed: {diagnostic}",
+                    started.elapsed().as_secs_f64() * 1000.0
+                )
+            }
         },
         Err(err) => {
             #[cfg(target_os = "macos")]

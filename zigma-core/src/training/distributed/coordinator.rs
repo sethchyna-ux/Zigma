@@ -27,10 +27,22 @@ const MAX_CHECKPOINT_STREAM_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 #[derive(Clone)]
 pub struct DistributedCoordinatorClient {
     client: DistributedTrainingServiceClient<Channel>,
+    auth_token: Option<String>,
 }
 
 impl DistributedCoordinatorClient {
     pub async fn connect(addr: impl Into<String>) -> Result<Self, DistributedError> {
+        let auth_token = std::env::var("ZIGMA_RPC_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self::connect_with_token(addr, auth_token).await
+    }
+
+    pub async fn connect_with_token(
+        addr: impl Into<String>,
+        auth_token: Option<String>,
+    ) -> Result<Self, DistributedError> {
         let addr_str: String = addr.into();
         let is_https = addr_str.trim().to_ascii_lowercase().starts_with("https://");
         let mut endpoint = Endpoint::from_shared(addr_str)
@@ -75,11 +87,32 @@ impl DistributedCoordinatorClient {
         let client = DistributedTrainingServiceClient::new(channel)
             .max_decoding_message_size(max_bytes)
             .max_encoding_message_size(max_bytes);
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            auth_token: auth_token
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        })
+    }
+
+    pub fn with_auth_token(mut self, token: Option<String>) -> Self {
+        self.auth_token = token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
     }
 
     fn authorized_request<T>(&self, payload: T) -> Result<Request<T>, DistributedError> {
-        Ok(Request::new(payload))
+        let mut req = Request::new(payload);
+        if let Some(ref token) = self.auth_token {
+            let auth_val = format!("Bearer {token}");
+            let meta_val =
+                tonic::metadata::MetadataValue::try_from(auth_val.as_str()).map_err(|e| {
+                    DistributedError::Session(format!("Invalid auth token metadata: {e}"))
+                })?;
+            req.metadata_mut().insert("authorization", meta_val);
+        }
+        Ok(req)
     }
 
     pub async fn probe_worker(&mut self) -> Result<ProbeWorkerResponse, DistributedError> {

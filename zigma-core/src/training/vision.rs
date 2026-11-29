@@ -110,27 +110,23 @@ pub fn load_and_patchify_image(path: &Path, config: &VisionConfig) -> Result<Vec
 
 /// Converts raw `image_size x image_size x 3` RGB bytes into `[num_patches * patch_dim]` floats.
 pub fn patchify_rgb_bytes(rgb: &[u8], config: &VisionConfig) -> Vec<f32> {
-    let grid = config.grid_size();
-    let p = config.patch_size;
-    let c = config.in_channels;
-    let w = config.image_size;
-    let mut out = Vec::with_capacity(config.num_patches() * config.patch_dim());
-    for gy in 0..grid {
-        for gx in 0..grid {
-            for py in 0..p {
-                let y = gy * p + py;
-                for px in 0..p {
-                    let x = gx * p + px;
-                    let base = (y * w + x) * c;
-                    for ch in 0..c {
-                        let byte = rgb.get(base + ch).copied().unwrap_or(0);
-                        out.push((byte as f32 / 127.5) - 1.0);
-                    }
-                }
-            }
-        }
-    }
-    out
+    crate::compute::zig_kernels::patchify_rgb_bytes(
+        rgb,
+        config.image_size,
+        config.patch_size,
+        config.in_channels,
+    )
+    .unwrap_or_else(|_| {
+        let mut out = vec![0.0f32; config.num_patches() * config.patch_dim()];
+        crate::compute::zig_kernels::patchify_rgb_scalar_ref(
+            rgb,
+            config.image_size,
+            config.patch_size,
+            config.in_channels,
+            &mut out,
+        );
+        out
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

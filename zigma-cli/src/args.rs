@@ -275,6 +275,10 @@ pub(crate) struct Args {
     #[arg(long, alias = "worker", value_name = "ADDR")]
     pub(crate) arch_worker: Option<String>,
 
+    /// Bearer authentication token for distributed worker RPC (or ZIGMA_RPC_TOKEN env var).
+    #[arg(long = "rpc-token", value_name = "TOKEN")]
+    pub(crate) rpc_token: Option<String>,
+
     /// Data type used for distributed pipeline boundary activations/gradients: 'f32', 'fp16', or 'bf16'
     #[arg(long, default_value = "f32", value_parser = ["f32", "fp16", "bf16"])]
     pub(crate) boundary_dtype: String,

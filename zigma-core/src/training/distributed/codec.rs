@@ -1,6 +1,5 @@
 use super::DistributedError;
 use crate::zgeneration::TensorWireDtype;
-use half::f16;
 use std::collections::HashMap;
 use tonic::Status;
 
@@ -245,30 +244,12 @@ pub fn unpack_bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
 /// Rejects `NaN`/`Inf` before clamping finite values into `[-65504.0, 65504.0]` so large
 /// magnitudes never become false `f16::INFINITY` while genuine non-finite faults still trip.
 pub fn pack_f32_to_fp16_bytes(src: &[f32]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(src.len() * 2);
-    for &val in src {
-        if !val.is_finite() {
-            return Err("non-finite f32 value encountered while packing FP16 wire tensor".into());
-        }
-        let clamped = val.clamp(-FP16_MAX_FINITE, FP16_MAX_FINITE);
-        out.extend_from_slice(&f16::from_f32(clamped).to_le_bytes());
-    }
-    Ok(out)
+    crate::compute::zig_kernels::pack_fp16_bytes(src)
 }
 
 /// Unpacks little-endian IEEE 754 `fp16` bytes into an `f32` buffer for worker compute.
 pub fn unpack_fp16_bytes_to_f32(bytes: &[u8]) -> Result<Vec<f32>, String> {
-    if !bytes.len().is_multiple_of(2) {
-        return Err(format!(
-            "invalid fp16 byte length {}: must be a multiple of 2",
-            bytes.len()
-        ));
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for &[lo, hi] in bytes.as_chunks::<2>().0 {
-        out.push(f16::from_le_bytes([lo, hi]).to_f32());
-    }
-    Ok(out)
+    crate::compute::zig_kernels::unpack_fp16_bytes(bytes)
 }
 
 /// Reassembles offset-ordered streamed binary frames with strict bounds & EOF validation.

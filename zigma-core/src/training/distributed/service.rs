@@ -61,6 +61,7 @@ pub struct DistributedTrainingWorkerService {
     hardware_capability: WorkerHardwareCapability,
     active_image_lora_jobs: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
     image_lora_runner: Option<ImageLoraRunner>,
+    auth_token: Option<String>,
 }
 
 impl DistributedTrainingWorkerService {
@@ -74,6 +75,7 @@ impl DistributedTrainingWorkerService {
             hardware_capability: detect_local_worker_capability(),
             active_image_lora_jobs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             image_lora_runner: None,
+            auth_token: None,
         }
     }
 
@@ -98,6 +100,39 @@ impl DistributedTrainingWorkerService {
         self.image_lora_runner = Some(runner);
         self
     }
+
+    pub fn with_auth_token(mut self, token: impl Into<String>) -> Self {
+        let t = token.into();
+        let trimmed = t.trim().to_string();
+        if !trimmed.is_empty() {
+            self.auth_token = Some(trimmed);
+        }
+        self
+    }
+
+    fn check_auth<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        if let Some(expected) = &self.auth_token {
+            let auth_header = request.metadata().get("authorization").ok_or_else(|| {
+                Status::unauthenticated(
+                    "Authentication required: missing Authorization metadata header (set ZIGMA_RPC_TOKEN on coordinator)",
+                )
+            })?;
+            let auth_str = auth_header.to_str().map_err(|_| {
+                Status::unauthenticated("Malformed Authorization metadata header: invalid ASCII")
+            })?;
+            let token = auth_str
+                .strip_prefix("Bearer ")
+                .or_else(|| auth_str.strip_prefix("bearer "))
+                .unwrap_or(auth_str)
+                .trim();
+            if token != expected {
+                return Err(Status::permission_denied(
+                    "Authentication failed: ZIGMA_RPC_TOKEN mismatch between coordinator and worker",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[tonic::async_trait]
@@ -111,6 +146,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<ProbeWorkerRequest>,
     ) -> Result<Response<ProbeWorkerResponse>, Status> {
+        self.check_auth(&request)?;
         let lock = self.worker.lock().await;
         let (backend, session_active, step) = lock
             .as_ref()
@@ -132,6 +168,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<InitSessionRequest>,
     ) -> Result<Response<InitSessionResponse>, Status> {
+        self.check_auth(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
@@ -425,6 +462,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<PipelineStepRequest>,
     ) -> Result<Response<PipelineStepResponse>, Status> {
+        self.check_auth(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
@@ -542,6 +580,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<EvaluatePipelineRequest>,
     ) -> Result<Response<EvaluatePipelineResponse>, Status> {
+        self.check_auth(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
@@ -607,6 +646,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<PreparePipelineCommitRequest>,
     ) -> Result<Response<PreparePipelineCommitResponse>, Status> {
+        self.check_auth(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
@@ -634,6 +674,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<DiscardPipelineGradientsRequest>,
     ) -> Result<Response<DiscardPipelineGradientsResponse>, Status> {
+        self.check_auth(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
@@ -656,6 +697,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<CommitPipelineGradientsRequest>,
     ) -> Result<Response<CommitPipelineGradientsResponse>, Status> {
+        self.check_auth(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
@@ -687,6 +729,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<TensorParallelMatmulRequest>,
     ) -> Result<Response<TensorParallelMatmulResponse>, Status> {
+        self.check_auth(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
@@ -764,6 +807,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<WorkerSaveCheckpointRequest>,
     ) -> Result<Response<WorkerSaveCheckpointResponse>, Status> {
+        self.check_auth(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
@@ -825,6 +869,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<StreamCheckpointRequest>,
     ) -> Result<Response<Self::StreamCheckpointChunkStream>, Status> {
+        self.check_auth(&request)?;
         const CHUNK_BYTES: usize = 8 * 1024 * 1024;
         let service = self.clone();
         let bytes = blocking_worker_rpc(async move {
@@ -864,6 +909,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<TerminateSessionRequest>,
     ) -> Result<Response<TerminateSessionResponse>, Status> {
+        self.check_auth(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let mut lock = service.worker.lock().await;
@@ -883,6 +929,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<InitDiffusionWorkerRequest>,
     ) -> Result<Response<InitDiffusionWorkerResponse>, Status> {
+        self.check_auth(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
@@ -898,6 +945,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<StepDiffusionUnetRequest>,
     ) -> Result<Response<StepDiffusionUnetResponse>, Status> {
+        self.check_auth(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
@@ -915,6 +963,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<TerminateDiffusionWorkerRequest>,
     ) -> Result<Response<TerminateDiffusionWorkerResponse>, Status> {
+        self.check_auth(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
             let mut lock = service.diffusion_worker.lock().await;
@@ -933,6 +982,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<TrainImageLoraRequest>,
     ) -> Result<Response<Self::TrainImageLoraStream>, Status> {
+        self.check_auth(&request)?;
         let req = request.into_inner();
         let job_id = if req.job_id.trim().is_empty() {
             format!("lora-{}", uuid::Uuid::new_v4())
@@ -962,7 +1012,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             resolve_worker_safetensors_path(&req.model_path, &self.allowed_model_dirs).ok_or_else(
                 || {
                     Status::not_found(format!(
-                        "Safetensors checkpoint '{}' not found in allowed worker directories",
+                        "Safetensors checkpoint '{}' not found in allowed worker directories (see --allowed-model-dir / ZIGMA_ALLOWED_MODEL_DIRS)",
                         req.model_path
                     ))
                 },
@@ -1006,7 +1056,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             resolve_worker_allowed_dir(&req.image_dir, &self.allowed_model_dirs).ok_or_else(
                 || {
                     Status::invalid_argument(format!(
-                        "Image directory '{}' not found in allowed worker directories",
+                        "Image directory '{}' not found in allowed worker directories (see --allowed-model-dir / ZIGMA_ALLOWED_MODEL_DIRS)",
                         req.image_dir
                     ))
                 },
@@ -1019,7 +1069,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             resolve_worker_output_safetensors_path(&req.output_path, &self.allowed_model_dirs)
                 .ok_or_else(|| {
                     Status::invalid_argument(format!(
-                        "Output path '{}' must reside inside allowed worker directories",
+                        "Output path '{}' must reside inside allowed worker directories (see --allowed-model-dir / ZIGMA_ALLOWED_MODEL_DIRS)",
                         req.output_path
                     ))
                 })?
@@ -1216,6 +1266,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         &self,
         request: Request<CancelImageLoraRequest>,
     ) -> Result<Response<CancelImageLoraResponse>, Status> {
+        self.check_auth(&request)?;
         let req = request.into_inner();
         let jobs = self.active_image_lora_jobs.lock().await;
         if let Some(flag) = jobs.get(req.job_id.trim()) {

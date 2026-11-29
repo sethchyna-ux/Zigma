@@ -112,7 +112,7 @@ pub(crate) fn commit_temp_file_atomic(
 }
 
 /// Writes `bytes` to `target` using a same-directory temp file, `sync_all`, and atomic rename.
-pub(crate) fn write_file_atomic(target: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+pub fn write_file_atomic(target: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
 
     let parent = target

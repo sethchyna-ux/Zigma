@@ -212,15 +212,40 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
                 if state.training.split_mode == "layer" {
                     let total_layers = state.training.layers.parse::<usize>().unwrap_or(2).max(1);
                     let max_split = (total_layers.saturating_sub(1)).max(1);
+                    let current_split = state
+                        .training
+                        .stage_split_layer
+                        .trim()
+                        .parse::<usize>()
+                        .unwrap_or(1);
+                    if current_split < 1 || current_split > max_split {
+                        state.training.stage_split_layer =
+                            current_split.clamp(1, max_split).to_string();
+                    }
+
                     ui.label("Split layer");
-                    drag_num(
-                        ui,
-                        &mut state.training.stage_split_layer,
-                        1..=max_split,
-                        1.0,
-                        None,
-                        None,
-                    );
+                    let split_enabled = !state.training_running && total_layers >= 2;
+                    ui.add_enabled_ui(split_enabled, |ui| {
+                        let response = ui.horizontal(|ui| {
+                            drag_num(
+                                ui,
+                                &mut state.training.stage_split_layer,
+                                1..=max_split,
+                                1.0,
+                                None,
+                                None,
+                            );
+                        });
+                        if state.training_running {
+                            response.response.on_hover_text(
+                                "Pipeline stage split is locked while a training session is active.",
+                            );
+                        } else if total_layers <= 2 {
+                            response.response.on_hover_text(
+                                "Model has 2 layers (L0 & L1) - only 1 pipeline split is possible (L0 <-> L1). Use custom architecture or a larger preset (>= 4 layers) to adjust split position.",
+                            );
+                        }
+                    });
                     let split_val = state
                         .training
                         .stage_split_layer
@@ -230,7 +255,7 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
                     let partition_tag = if total_layers <= 1 {
                         "(need >=2 layers for pipeline split)".to_string()
                     } else if split_val == 1 && total_layers == 2 {
-                        "Stage 0 / Local: L0 (1 layer) <-> Stage 1 / Worker: L1 (1 layer)".to_string()
+                        "Stage 0 / Local: L0 (1 layer) <-> Stage 1 / Worker: L1 (1 layer) [fixed for 2-layer model]".to_string()
                     } else {
                         format!(
                             "Stage 0 / Local: L0..L{} ({} layers) <-> Stage 1 / Worker: L{}..L{} ({} layers)",
@@ -241,11 +266,16 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
                             total_layers.saturating_sub(split_val)
                         )
                     };
-                    ui.label(
+                    let tag_label = ui.label(
                         RichText::new(partition_tag)
                             .color(Color32::from_rgb(130, 220, 255))
                             .size(11.5),
                     );
+                    if total_layers <= 2 {
+                        tag_label.on_hover_text(
+                            "With 2 layers, Stage 0 executes Layer 0 and Stage 1 executes Layer 1. Select a larger preset (e.g. default, 15m, 50m) to unlock multi-layer splits.",
+                        );
+                    }
 
                     let b: usize = state.training.batch_size.parse().unwrap_or(4);
                     let s: usize = state.training.seq_len.parse().unwrap_or(64);
@@ -563,6 +593,12 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
                     state.training.worker = state.worker_endpoint.trim().to_string();
                     state.training.distributed = true;
                 }
+                if std::env::var("ZIGMA_RPC_TOKEN").is_ok_and(|t| !t.trim().is_empty()) {
+                    ui.colored_label(Color32::from_rgb(80, 200, 120), "🔒 Token active")
+                        .on_hover_text(
+                            "ZIGMA_RPC_TOKEN is configured and will be transmitted via gRPC Authorization metadata.",
+                        );
+                }
             });
 
             ui.label("Tokenizer JSON");
@@ -685,28 +721,28 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
             ui.end_row();
 
             ui.label("d_model");
-            ui.add_enabled_ui(is_custom_arch, |ui| {
+            ui.add_enabled_ui(is_custom_arch && !state.training_running, |ui| {
                 drag_num(ui, &mut state.training.d_model, 16..=8192, 16.0, None, None);
             });
 
             ui.label("Layers");
-            ui.add_enabled_ui(is_custom_arch, |ui| {
+            ui.add_enabled_ui(is_custom_arch && !state.training_running, |ui| {
                 drag_num(ui, &mut state.training.layers, 1..=128, 1.0, None, None);
             });
 
             ui.label("Heads");
-            ui.add_enabled_ui(is_custom_arch, |ui| {
+            ui.add_enabled_ui(is_custom_arch && !state.training_running, |ui| {
                 drag_num(ui, &mut state.training.heads, 1..=128, 1.0, None, None);
             });
 
             ui.label("d_ff");
-            ui.add_enabled_ui(is_custom_arch, |ui| {
+            ui.add_enabled_ui(is_custom_arch && !state.training_running, |ui| {
                 drag_num(ui, &mut state.training.d_ff, 32..=32_768, 32.0, None, None);
             });
             ui.end_row();
 
             ui.label("Vocab size");
-            ui.add_enabled_ui(is_custom_arch, |ui| {
+            ui.add_enabled_ui(is_custom_arch && !state.training_running, |ui| {
                 drag_num(
                     ui,
                     &mut state.training.vocab_size,

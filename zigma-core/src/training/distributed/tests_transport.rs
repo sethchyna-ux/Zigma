@@ -1020,4 +1020,100 @@ mod phase4_tests {
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }
+
+    #[tokio::test]
+    async fn bearer_auth_token_verification_and_path_diagnostics() {
+        let auth_token = "zigma_super_secret_test_token_42";
+        let temp_root =
+            std::env::temp_dir().join(format!("zigma_auth_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_root).expect("create test temp root");
+
+        let auth_svc = DistributedTrainingWorkerService::new("test-auth-worker")
+            .with_auth_token(auth_token)
+            .with_allowed_model_dirs(vec![temp_root.clone()]);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test port");
+        let auth_addr = listener.local_addr().expect("local addr");
+        drop(listener);
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(DistributedTrainingServiceServer::new(auth_svc))
+                .serve(auth_addr)
+                .await;
+        });
+
+        let endpoint = format!("http://{auth_addr}");
+        let client_no_auth = loop {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if let Ok(c) = DistributedCoordinatorClient::connect_with_token(&endpoint, None).await {
+                break c;
+            }
+        };
+
+        // 1. Unauthenticated request should fail with Unauthenticated
+        let mut c_unauth = client_no_auth.clone();
+        let unauth_err = c_unauth
+            .probe_worker()
+            .await
+            .expect_err("should reject without token");
+        assert!(
+            unauth_err.to_string().contains("Authentication required")
+                || unauth_err.to_string().contains("missing Authorization"),
+            "expected Unauthenticated error, got: {unauth_err}"
+        );
+
+        // 2. Invalid token should fail with PermissionDenied
+        let mut c_wrong = DistributedCoordinatorClient::connect_with_token(
+            &endpoint,
+            Some("wrong_token_here".into()),
+        )
+        .await
+        .expect("connect with wrong token");
+        let wrong_err = c_wrong
+            .probe_worker()
+            .await
+            .expect_err("should reject wrong token");
+        assert!(
+            wrong_err.to_string().contains("Authentication failed")
+                || wrong_err.to_string().contains("mismatch"),
+            "expected PermissionDenied error, got: {wrong_err}"
+        );
+
+        // 3. Valid token should succeed
+        let mut c_valid =
+            DistributedCoordinatorClient::connect_with_token(&endpoint, Some(auth_token.into()))
+                .await
+                .expect("connect with valid token");
+        let probe = c_valid
+            .probe_worker()
+            .await
+            .expect("valid token probe succeeds");
+        assert_eq!(probe.node_id, "test-auth-worker");
+
+        // 4. Test path outside allowed_model_dirs fails with clear diagnostic mentioning --allowed-model-dir
+        let forbidden_path = std::env::temp_dir()
+            .join(format!("zigma_forbidden_{}", uuid::Uuid::new_v4()))
+            .join("model.safetensors");
+        let dir_err = c_valid
+            .train_image_lora(TrainImageLoraRequest {
+                model_path: forbidden_path.display().to_string(),
+                image_dir: temp_root.display().to_string(),
+                output_path: temp_root.join("out.safetensors").display().to_string(),
+                steps: 1,
+                rank: 4,
+                resolution: 512,
+                learning_rate: 1e-4,
+                alpha: 4.0,
+                ..Default::default()
+            })
+            .await
+            .expect_err("forbidden path must be rejected");
+        assert!(
+            dir_err.to_string().contains("allowed worker directories")
+                && dir_err.to_string().contains("--allowed-model-dir"),
+            "expected clear allowed-model-dir diagnostic, got: {dir_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
 }

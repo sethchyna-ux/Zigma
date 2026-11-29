@@ -90,9 +90,15 @@ On macOS, build and populate `Zigma.app` from your local Cargo release build and
 then launch it:
 
 ```sh
+# Standard release build:
 scripts/bundle-macos-app.sh
 open Zigma.app
+
+# Or bundle with a remote worker authentication token embedded directly into the app:
+scripts/bundle-macos-app.sh --token "<your-shared-token>"
+open Zigma.app
 ```
+See [Remote RPC Token Authentication & App Bundle Guide](docs/operations/rpc-token-and-app-bundle.md) for full details.
 
 `scripts/launch-zircon.sh` builds `zigma-ui` on first use, sets `ZIGMA_CLI_BIN`
 to the matching local CLI binary, and starts the native window. On Linux or from
@@ -200,18 +206,22 @@ cargo run -p zigma-cli -- \
 ## Distributed coordinator and worker
 
 Start a worker on the GPU host. `zigma-node` defaults to worker mode (`--worker`
-is retained as a no-op compatibility flag). Worker RPC is intentionally
-unauthenticated; keep it on a trusted network or enable TLS with
-`--tls-cert` / `--tls-key`:
+is retained as a no-op compatibility flag). Secure worker RPC with a shared bearer
+token (`--auth-token` or `ZIGMA_RPC_TOKEN`) and optional TLS (`--tls-cert` / `--tls-key`):
 
 ```sh
+# On worker host (e.g. Linux GPU node):
 cargo run -p zigma-node -- \
-  --worker --listen 0.0.0.0:50051 --node-id arch-worker-nvidia
+  --worker --listen 0.0.0.0:50051 --node-id arch-worker-nvidia \
+  --auth-token "your-shared-token" \
+  --allowed-model-dir /home/models
 ```
 
-Then point the coordinator at the worker:
+Then point the coordinator at the worker, providing the matching token:
 
 ```sh
+# On coordinator host (CLI):
+export ZIGMA_RPC_TOKEN="your-shared-token"
 cargo run -p zigma-cli -- \
   --train --training-backend wgpu --model-size 50m \
   --data /path/to/train.txt --seq-len 1024 --batch-size 4 \
@@ -219,6 +229,8 @@ cargo run -p zigma-cli -- \
   --checkpoint-dir /shared/checkpoints \
   --arch-worker http://WORKER_IP:50051
 ```
+
+For macOS Desktop UI (`Zigma.app`), build the token directly into the app bundle via `scripts/bundle-macos-app.sh --token "<your-shared-token>"` or save it to `.zigma/rpc_token` or `~/.config/zigma/rpc_token`. See the [Remote RPC Token Authentication & App Bundle Guide](docs/operations/rpc-token-and-app-bundle.md) for full instructions.
 
 The coordinator owns the combined checkpoint directory. Worker snapshots are
 streamed back over `StreamCheckpointChunk` in bounded chunks, so the worker does

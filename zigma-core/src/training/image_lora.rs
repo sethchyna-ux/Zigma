@@ -313,17 +313,7 @@ pub fn collect_image_samples(
 fn dyn_image_to_tensor(img: &DynamicImage, device: &Device) -> Result<Tensor, String> {
     let rgb = img.to_rgb8();
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
-    let plane = w * h;
-    let mut chw = vec![0.0f32; 3 * plane];
-    for y in 0..h {
-        for x in 0..w {
-            let px = rgb.get_pixel(x as u32, y as u32);
-            let idx = y * w + x;
-            chw[idx] = (px[0] as f32 / 127.5) - 1.0;
-            chw[plane + idx] = (px[1] as f32 / 127.5) - 1.0;
-            chw[2 * plane + idx] = (px[2] as f32 / 127.5) - 1.0;
-        }
-    }
+    let chw = crate::compute::zig_kernels::hwc_u8_to_chw_f32(rgb.as_raw(), w, h)?;
     Tensor::from_vec(chw, (1, 3, h, w), device).map_err(|e| e.to_string())
 }
 

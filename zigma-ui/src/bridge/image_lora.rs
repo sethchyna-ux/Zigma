@@ -444,14 +444,8 @@ async fn run_remote_lora(
                 if ev.chunk_eof {
                     if let Some(finished) = artifact_asm.take() {
                         let bytes = finished.finish()?;
-                        if let Some(parent) = output_path.parent() {
-                            if !parent.as_os_str().is_empty() {
-                                std::fs::create_dir_all(parent)
-                                    .map_err(|e| format!("Failed creating output dir: {e}"))?;
-                            }
-                        }
-                        std::fs::write(output_path, bytes)
-                            .map_err(|e| format!("Failed writing LoRA artifact: {e}"))?;
+                        zigma_core::training::write_file_atomic(output_path, &bytes)
+                            .map_err(|e| format!("Failed atomically writing LoRA artifact: {e}"))?;
                     }
                 }
             }

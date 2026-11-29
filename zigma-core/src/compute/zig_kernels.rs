@@ -47,6 +47,16 @@ extern "C" {
     fn zigma_swiglu_f32(gate: *const f32, up: *const f32, len: usize, out: *mut f32);
     fn zigma_pack_bf16(src: *const f32, len: usize, dst_bytes: *mut u8);
     fn zigma_unpack_bf16(src_bytes: *const u8, len_elems: usize, dst: *mut f32);
+    fn zigma_pack_fp16_le(src: *const f32, len: usize, dst_bytes: *mut u8) -> u8;
+    fn zigma_unpack_fp16_le(src_bytes: *const u8, len_elems: usize, dst: *mut f32);
+    fn zigma_hwc_u8_to_chw_f32(src: *const u8, w: usize, h: usize, dst: *mut f32);
+    fn zigma_patchify_rgb_f32(
+        rgb: *const u8,
+        image_size: usize,
+        patch_size: usize,
+        in_channels: usize,
+        dst: *mut f32,
+    );
 }
 
 /// Returns true when the Zig 0.17.1 native SIMD static library was linked at build time.
@@ -469,6 +479,187 @@ pub(crate) fn unpack_bf16_scalar_ref(bytes: &[u8]) -> Vec<f32> {
     out
 }
 
+#[inline]
+pub fn pack_fp16_bytes(src: &[f32]) -> Result<Vec<u8>, String> {
+    if src.is_empty() {
+        return Ok(Vec::new());
+    }
+    #[cfg(has_zig_kernels)]
+    {
+        let mut out = vec![0u8; src.len() * 2];
+        let ok = unsafe { zigma_pack_fp16_le(src.as_ptr(), src.len(), out.as_mut_ptr()) };
+        if ok == 0 {
+            return Err("non-finite f32 value encountered while packing FP16 wire tensor".into());
+        }
+        Ok(out)
+    }
+    #[cfg(not(has_zig_kernels))]
+    {
+        pack_fp16_scalar_ref(src)
+    }
+}
+
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn pack_fp16_scalar_ref(src: &[f32]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(src.len() * 2);
+    for &val in src {
+        if !val.is_finite() {
+            return Err("non-finite f32 value encountered while packing FP16 wire tensor".into());
+        }
+        let clamped = val.clamp(-65504.0, 65504.0);
+        out.extend_from_slice(&half::f16::from_f32(clamped).to_le_bytes());
+    }
+    Ok(out)
+}
+
+#[inline]
+pub fn unpack_fp16_bytes(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(format!(
+            "invalid fp16 byte length {}: must be a multiple of 2",
+            bytes.len()
+        ));
+    }
+    let len_elems = bytes.len() / 2;
+    if len_elems == 0 {
+        return Ok(Vec::new());
+    }
+    #[cfg(has_zig_kernels)]
+    {
+        let mut out = vec![0.0f32; len_elems];
+        unsafe {
+            zigma_unpack_fp16_le(bytes.as_ptr(), len_elems, out.as_mut_ptr());
+        }
+        Ok(out)
+    }
+    #[cfg(not(has_zig_kernels))]
+    {
+        unpack_fp16_scalar_ref(bytes)
+    }
+}
+
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn unpack_fp16_scalar_ref(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    let (chunks, _) = bytes.as_chunks::<2>();
+    let mut out = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        out.push(half::f16::from_le_bytes(*chunk).to_f32());
+    }
+    Ok(out)
+}
+
+pub fn hwc_u8_to_chw_f32(rgb: &[u8], w: usize, h: usize) -> Result<Vec<f32>, String> {
+    if rgb.len() != w * h * 3 {
+        return Err(format!(
+            "RGB buffer size mismatch: expected {} bytes ({}x{}x3), got {}",
+            w * h * 3,
+            w,
+            h,
+            rgb.len()
+        ));
+    }
+    let plane = w * h;
+    let mut chw = vec![0.0f32; 3 * plane];
+    #[cfg(has_zig_kernels)]
+    {
+        unsafe {
+            zigma_hwc_u8_to_chw_f32(rgb.as_ptr(), w, h, chw.as_mut_ptr());
+        }
+    }
+    #[cfg(not(has_zig_kernels))]
+    {
+        hwc_u8_to_chw_scalar_ref(rgb, w, h, &mut chw);
+    }
+    Ok(chw)
+}
+
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn hwc_u8_to_chw_scalar_ref(rgb: &[u8], w: usize, h: usize, chw: &mut [f32]) {
+    let plane = w * h;
+    for idx in 0..plane {
+        let base = idx * 3;
+        chw[idx] = (rgb[base] as f32 / 127.5) - 1.0;
+        chw[plane + idx] = (rgb[base + 1] as f32 / 127.5) - 1.0;
+        chw[2 * plane + idx] = (rgb[base + 2] as f32 / 127.5) - 1.0;
+    }
+}
+
+pub fn patchify_rgb_bytes(
+    rgb: &[u8],
+    image_size: usize,
+    patch_size: usize,
+    in_channels: usize,
+) -> Result<Vec<f32>, String> {
+    if image_size == 0
+        || patch_size == 0
+        || in_channels == 0
+        || !image_size.is_multiple_of(patch_size)
+    {
+        return Err("Invalid image dimensions for patchification".into());
+    }
+    let grid = image_size / patch_size;
+    let num_patches = grid * grid;
+    let patch_dim = patch_size * patch_size * in_channels;
+    let total_elems = num_patches * patch_dim;
+    if rgb.len() != image_size * image_size * in_channels {
+        return Err(format!(
+            "RGB buffer size mismatch: expected {} bytes, got {}",
+            image_size * image_size * in_channels,
+            rgb.len()
+        ));
+    }
+    let mut out = vec![0.0f32; total_elems];
+    #[cfg(has_zig_kernels)]
+    {
+        unsafe {
+            zigma_patchify_rgb_f32(
+                rgb.as_ptr(),
+                image_size,
+                patch_size,
+                in_channels,
+                out.as_mut_ptr(),
+            );
+        }
+    }
+    #[cfg(not(has_zig_kernels))]
+    {
+        patchify_rgb_scalar_ref(rgb, image_size, patch_size, in_channels, &mut out);
+    }
+    Ok(out)
+}
+
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn patchify_rgb_scalar_ref(
+    rgb: &[u8],
+    image_size: usize,
+    patch_size: usize,
+    in_channels: usize,
+    out: &mut [f32],
+) {
+    let grid = image_size / patch_size;
+    let mut out_idx = 0;
+    for gy in 0..grid {
+        for gx in 0..grid {
+            for py in 0..patch_size {
+                let y = gy * patch_size + py;
+                for px in 0..patch_size {
+                    let x = gx * patch_size + px;
+                    let base = (y * image_size + x) * in_channels;
+                    for ch in 0..in_channels {
+                        let byte = rgb.get(base + ch).copied().unwrap_or(0);
+                        out[out_idx] = (byte as f32 / 127.5) - 1.0;
+                        out_idx += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Benchmarks Zig native SIMD kernels vs scalar Rust references and checks numerical parity.
 pub fn benchmark_zig_vs_scalar() -> String {
     use std::fmt::Write;
@@ -777,5 +968,81 @@ mod tests {
         sq_overflow[2] = 1.0e20;
         assert!(check_finite_f32(&sq_overflow));
         assert!(!check_grad_sq_finite_f32(&sq_overflow));
+    }
+
+    #[test]
+    #[allow(clippy::excessive_precision)]
+    fn zig_fp16_matches_scalar_and_clamps() {
+        let vals = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.5,
+            65504.0,
+            -65504.0,
+            100_000.0,
+            -90_000.0,
+            0.00006103515625, // min normal f16
+            0.00000005960464, // subnormal f16
+            std::f32::consts::PI,
+            -42.5,
+            12.345,
+        ];
+        let packed_z = pack_fp16_bytes(&vals).expect("pack zig fp16");
+        let packed_r = pack_fp16_scalar_ref(&vals).expect("pack scalar fp16");
+        assert_eq!(packed_z, packed_r);
+
+        let unpacked_z = unpack_fp16_bytes(&packed_z).expect("unpack zig fp16");
+        let unpacked_r = unpack_fp16_scalar_ref(&packed_r).expect("unpack scalar fp16");
+        for (a, b) in unpacked_z.iter().zip(&unpacked_r) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        assert_eq!(unpacked_z[4], 65504.0);
+        assert_eq!(unpacked_z[5], -65504.0);
+        assert_eq!(unpacked_z[6], 65504.0);
+        assert_eq!(unpacked_z[7], -65504.0);
+
+        // NaN & Inf error out
+        assert!(pack_fp16_bytes(&[1.0, f32::NAN]).is_err());
+        assert!(pack_fp16_bytes(&[1.0, f32::INFINITY]).is_err());
+        assert!(pack_fp16_bytes(&[1.0, f32::NEG_INFINITY]).is_err());
+        assert!(pack_fp16_scalar_ref(&[1.0, f32::NAN]).is_err());
+        assert!(pack_fp16_scalar_ref(&[1.0, f32::INFINITY]).is_err());
+        assert!(pack_fp16_scalar_ref(&[1.0, f32::NEG_INFINITY]).is_err());
+    }
+
+    #[test]
+    fn zig_hwc_u8_to_chw_f32_and_patchify_parity() {
+        let (w, h) = (7usize, 5usize); // non-multiple of 8
+        let mut raw_rgb = Vec::with_capacity(w * h * 3);
+        for i in 0..w * h * 3 {
+            raw_rgb.push((i * 17 % 256) as u8);
+        }
+
+        let chw_z = hwc_u8_to_chw_f32(&raw_rgb, w, h).expect("chw zig");
+        let mut chw_r = vec![0.0f32; 3 * w * h];
+        hwc_u8_to_chw_scalar_ref(&raw_rgb, w, h, &mut chw_r);
+        assert_eq!(chw_z.len(), chw_r.len());
+        for (a, b) in chw_z.iter().zip(&chw_r) {
+            assert!((a - b).abs() < 1e-6);
+        }
+
+        let img_size = 32usize;
+        let p_size = 8usize;
+        let channels = 3usize;
+        let mut square_rgb = Vec::with_capacity(img_size * img_size * channels);
+        for i in 0..img_size * img_size * channels {
+            square_rgb.push((i * 23 % 256) as u8);
+        }
+
+        let patches_z =
+            patchify_rgb_bytes(&square_rgb, img_size, p_size, channels).expect("patchify zig");
+        let mut patches_r =
+            vec![0.0f32; (img_size / p_size) * (img_size / p_size) * (p_size * p_size * channels)];
+        patchify_rgb_scalar_ref(&square_rgb, img_size, p_size, channels, &mut patches_r);
+        assert_eq!(patches_z.len(), patches_r.len());
+        for (a, b) in patches_z.iter().zip(&patches_r) {
+            assert!((a - b).abs() < 1e-6);
+        }
     }
 }

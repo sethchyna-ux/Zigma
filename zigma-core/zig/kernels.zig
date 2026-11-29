@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const Vec8f = @Vector(8, f32);
+const Vec8h = @Vector(8, f16);
 const Vec8u = @Vector(8, u32);
 const Vec8u16 = @Vector(8, u16);
 const Vec8s5 = @Vector(8, u5);
@@ -434,6 +435,153 @@ pub export fn zigma_unpack_bf16(
     }
 }
 
+pub export fn zigma_pack_fp16_le(
+    src_opt: ?[*]const f32,
+    len: usize,
+    dst_bytes_opt: ?[*]u8,
+) callconv(.c) u8 {
+    if (len == 0) return 1;
+    const src = src_opt orelse return 0;
+    const dst_bytes = dst_bytes_opt orelse return 0;
+
+    const abs_mask: Vec8u = @splat(0x7FFF_FFFF);
+    const exp_mask: Vec8u = @splat(0x7F80_0000);
+    const min_bound: Vec8f = @splat(-65504.0);
+    const max_bound: Vec8f = @splat(65504.0);
+
+    var i: usize = 0;
+    while (i + 8 <= len) : (i += 8) {
+        const v = loadVec8f(src, i);
+        const bits: Vec8u = @bitCast(v);
+        const abs_bits = bits & abs_mask;
+        const non_finite = @reduce(.Or, abs_bits >= exp_mask);
+        if (non_finite) return 0;
+
+        const clamped = @min(@max(v, min_bound), max_bound);
+        const h_vec: Vec8h = @floatCast(clamped);
+        const u16_vec: Vec8u16 = @bitCast(h_vec);
+
+        if (comptime builtin.cpu.arch.endian() == .little) {
+            const packed_bytes: [16]u8 = @bitCast(u16_vec);
+            dst_bytes[i * 2 ..][0..16].* = packed_bytes;
+        } else {
+            const lanes: [8]u16 = u16_vec;
+            for (lanes, 0..) |val, k| {
+                std.mem.writeInt(u16, dst_bytes[(i + k) * 2 ..][0..2], val, .little);
+            }
+        }
+    }
+
+    while (i < len) : (i += 1) {
+        const x = src[i];
+        if (!std.math.isFinite(x)) return 0;
+        const clamped = std.math.clamp(x, -65504.0, 65504.0);
+        const h: f16 = @floatCast(clamped);
+        const u: u16 = @bitCast(h);
+        std.mem.writeInt(u16, dst_bytes[i * 2 ..][0..2], u, .little);
+    }
+    return 1;
+}
+
+pub export fn zigma_unpack_fp16_le(
+    src_bytes_opt: ?[*]const u8,
+    len_elems: usize,
+    dst_opt: ?[*]f32,
+) callconv(.c) void {
+    if (len_elems == 0) return;
+    const src_bytes = src_bytes_opt orelse return;
+    const dst = dst_opt orelse return;
+
+    var i: usize = 0;
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        while (i + 8 <= len_elems) : (i += 8) {
+            const raw: [16]u8 = src_bytes[i * 2 ..][0..16].*;
+            const u16_vec: Vec8u16 = @bitCast(raw);
+            const h_vec: Vec8h = @bitCast(u16_vec);
+            const fv: Vec8f = @floatCast(h_vec);
+            storeVec8f(dst, i, fv);
+        }
+    }
+
+    while (i < len_elems) : (i += 1) {
+        const u: u16 = std.mem.readInt(u16, src_bytes[i * 2 ..][0..2], .little);
+        const h: f16 = @bitCast(u);
+        dst[i] = @floatCast(h);
+    }
+}
+
+pub export fn zigma_hwc_u8_to_chw_f32(
+    src_opt: ?[*]const u8,
+    w: usize,
+    h: usize,
+    dst_opt: ?[*]f32,
+) callconv(.c) void {
+    const plane = w * h;
+    if (plane == 0) return;
+    const src = src_opt orelse return;
+    const dst = dst_opt orelse return;
+
+    const scale: Vec8f = @splat(1.0 / 127.5);
+    const ones: Vec8f = @splat(1.0);
+
+    var p: usize = 0;
+    while (p + 8 <= plane) : (p += 8) {
+        var r_raw: [8]f32 = undefined;
+        var g_raw: [8]f32 = undefined;
+        var b_raw: [8]f32 = undefined;
+        inline for (0..8) |k| {
+            const base = (p + k) * 3;
+            r_raw[k] = @floatFromInt(src[base]);
+            g_raw[k] = @floatFromInt(src[base + 1]);
+            b_raw[k] = @floatFromInt(src[base + 2]);
+        }
+        const rv: Vec8f = @as(Vec8f, r_raw) * scale - ones;
+        const gv: Vec8f = @as(Vec8f, g_raw) * scale - ones;
+        const bv: Vec8f = @as(Vec8f, b_raw) * scale - ones;
+
+        storeVec8f(dst, p, rv);
+        storeVec8f(dst, plane + p, gv);
+        storeVec8f(dst, 2 * plane + p, bv);
+    }
+
+    while (p < plane) : (p += 1) {
+        const base = p * 3;
+        dst[p] = @as(f32, @floatFromInt(src[base])) / 127.5 - 1.0;
+        dst[plane + p] = @as(f32, @floatFromInt(src[base + 1])) / 127.5 - 1.0;
+        dst[2 * plane + p] = @as(f32, @floatFromInt(src[base + 2])) / 127.5 - 1.0;
+    }
+}
+
+pub export fn zigma_patchify_rgb_f32(
+    rgb_opt: ?[*]const u8,
+    image_size: usize,
+    patch_size: usize,
+    in_channels: usize,
+    dst_opt: ?[*]f32,
+) callconv(.c) void {
+    if (image_size == 0 or patch_size == 0 or in_channels == 0) return;
+    const rgb = rgb_opt orelse return;
+    const dst = dst_opt orelse return;
+
+    const grid = image_size / patch_size;
+    var out_idx: usize = 0;
+    for (0..grid) |gy| {
+        for (0..grid) |gx| {
+            for (0..patch_size) |py| {
+                const y = gy * patch_size + py;
+                for (0..patch_size) |px| {
+                    const x = gx * patch_size + px;
+                    const base = (y * image_size + x) * in_channels;
+                    for (0..in_channels) |ch| {
+                        dst[out_idx] = @as(f32, @floatFromInt(rgb[base + ch])) / 127.5 - 1.0;
+                        out_idx += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "adamw and grad norm match scalar references on non-aligned sizes" {
     var w = [_]f32{ 0.5, -1.0, 2.0, 0.1, -0.3, 1.2, -0.8, 0.0, 0.25, -0.75, 1.5 };
     var w_ref = w;
@@ -529,4 +677,75 @@ test "bf16 roundtrip preserves nan inf and negative zero" {
     try std.testing.expectApproxEqAbs(@as(f32, 1.5), out[6], 1e-3);
     try std.testing.expectApproxEqAbs(@as(f32, -2.25), out[7], 1e-3);
     try std.testing.expectApproxEqAbs(@as(f32, std.math.pi), out[8], 0.02);
+}
+
+test "fp16 roundtrip clamps boundaries rejects nan and unpacks subnormals" {
+    const vals = [_]f32{
+        0.0,
+        -0.0,
+        1.0,
+        -1.5,
+        65504.0,
+        -65504.0,
+        100_000.0,
+        -90_000.0,
+        0.00006103515625, // min normal f16
+        0.00000005960464, // subnormal f16
+        3.14159265,
+    };
+    var bytes: [vals.len * 2]u8 = @splat(0);
+    var out: [vals.len]f32 = @splat(0.0);
+
+    const ok = zigma_pack_fp16_le(&vals, vals.len, &bytes);
+    try std.testing.expectEqual(@as(u8, 1), ok);
+
+    zigma_unpack_fp16_le(&bytes, vals.len, &out);
+    try std.testing.expectEqual(@as(f32, 0.0), out[0]);
+    try std.testing.expect(std.math.signbit(out[1]) and out[1] == 0.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), out[2], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, -1.5), out[3], 1e-4);
+    try std.testing.expectEqual(@as(f32, 65504.0), out[4]);
+    try std.testing.expectEqual(@as(f32, -65504.0), out[5]);
+    try std.testing.expectEqual(@as(f32, 65504.0), out[6]); // clamped
+    try std.testing.expectEqual(@as(f32, -65504.0), out[7]); // clamped
+    try std.testing.expectApproxEqAbs(vals[8], out[8], 1e-7);
+    try std.testing.expectApproxEqAbs(vals[9], out[9], 1e-8);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.140625), out[10], 1e-3);
+
+    // Verify NaN and Inf rejection
+    const nan_vals = [_]f32{ 1.0, std.math.nan(f32) };
+    var nan_bytes: [4]u8 = @splat(0);
+    try std.testing.expectEqual(@as(u8, 0), zigma_pack_fp16_le(&nan_vals, nan_vals.len, &nan_bytes));
+
+    const inf_vals = [_]f32{ 1.0, std.math.inf(f32) };
+    try std.testing.expectEqual(@as(u8, 0), zigma_pack_fp16_le(&inf_vals, inf_vals.len, &nan_bytes));
+
+    const neg_inf_vals = [_]f32{ 1.0, -std.math.inf(f32) };
+    try std.testing.expectEqual(@as(u8, 0), zigma_pack_fp16_le(&neg_inf_vals, neg_inf_vals.len, &nan_bytes));
+}
+
+test "hwc u8 to chw f32 matches reference" {
+    const raw_rgb = [_]u8{
+        0, 127, 255, // px 0
+        255, 0, 128, // px 1
+        64, 192, 32, // px 2
+        10, 20, 30, // px 3
+        40, 50, 60, // px 4
+        70, 80, 90, // px 5
+        100, 110, 120, // px 6
+        130, 140, 150, // px 7
+        160, 170, 180, // px 8 (tests remainder)
+    };
+    var chw: [9 * 3]f32 = @splat(0.0);
+    zigma_hwc_u8_to_chw_f32(&raw_rgb, 3, 3, &chw);
+
+    for (0..9) |p| {
+        const expected_r = @as(f32, @floatFromInt(raw_rgb[p * 3])) / 127.5 - 1.0;
+        const expected_g = @as(f32, @floatFromInt(raw_rgb[p * 3 + 1])) / 127.5 - 1.0;
+        const expected_b = @as(f32, @floatFromInt(raw_rgb[p * 3 + 2])) / 127.5 - 1.0;
+
+        try std.testing.expectApproxEqAbs(expected_r, chw[p], 1e-6);
+        try std.testing.expectApproxEqAbs(expected_g, chw[9 + p], 1e-6);
+        try std.testing.expectApproxEqAbs(expected_b, chw[18 + p], 1e-6);
+    }
 }
