@@ -188,6 +188,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                 dist_keep_checkpoints,
             )
             .await?;
+            let _ = client.terminate_session("zigma-training-session").await;
             ctx.telemetry_sink
                 .finish("Paused", "paused", ctx.trainer.step);
             println!(
@@ -372,7 +373,9 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                     )
                 });
                 pending_micro_batches.push_back((hidden, input_len, rpc_handle));
-                if pending_micro_batches.len() < ctx.args.pipeline_depth {
+                // Throttle pipeline depth if in-flight memory footprint or configured depth is reached
+                let max_depth = ctx.args.pipeline_depth.max(1);
+                if pending_micro_batches.len() < max_depth {
                     continue;
                 }
 

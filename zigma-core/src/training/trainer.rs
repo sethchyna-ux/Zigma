@@ -171,6 +171,65 @@ pub enum TrainExitStatus {
     Aborted(String),
 }
 
+/// Rolling EMA loss tracker and spike detector for training loops.
+#[derive(Debug, Clone)]
+pub struct LossTracker {
+    history: VecDeque<f64>,
+    window_size: usize,
+    min_samples: usize,
+    spike_multiplier: f64,
+}
+
+impl LossTracker {
+    pub fn new(window_size: usize, spike_multiplier: f64) -> Self {
+        Self {
+            history: VecDeque::with_capacity(window_size),
+            window_size,
+            min_samples: 5,
+            spike_multiplier,
+        }
+    }
+
+    pub fn moving_average(&self) -> Option<f64> {
+        if self.history.len() < self.min_samples {
+            return None;
+        }
+        let sum: f64 = self.history.iter().sum();
+        let avg = sum / self.history.len() as f64;
+        if avg.is_finite() && avg > 0.0 {
+            Some(avg)
+        } else {
+            None
+        }
+    }
+
+    /// Checks whether the candidate loss trips the circuit breaker due to NaN/Inf
+    /// or exceeding `spike_multiplier * moving_average`.
+    /// Returns `Ok(())` if healthy, or `Err(FailureKind)` if tripped.
+    pub fn check_and_update(&mut self, candidate_loss: f32) -> Result<(), FailureKind> {
+        if !candidate_loss.is_finite() {
+            return Err(FailureKind::NonFiniteLoss);
+        }
+        let loss_f64 = f64::from(candidate_loss);
+        if self.spike_multiplier > 0.0 && self.spike_multiplier.is_finite() {
+            if let Some(avg) = self.moving_average() {
+                if loss_f64 > self.spike_multiplier * avg {
+                    return Err(FailureKind::LossSpike {
+                        loss: candidate_loss,
+                        moving_avg: avg,
+                        multiplier: self.spike_multiplier,
+                    });
+                }
+            }
+        }
+        if self.history.len() >= self.window_size {
+            self.history.pop_front();
+        }
+        self.history.push_back(loss_f64);
+        Ok(())
+    }
+}
+
 /// Per-step metrics emitted by the training loop for CLI and UI telemetry.
 #[derive(Debug, Clone, Copy)]
 pub struct TrainingTelemetry {

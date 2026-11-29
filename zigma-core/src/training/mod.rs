@@ -59,8 +59,8 @@ pub use tokenizer::{
     InferenceTokenizerSpec, Tokenizer,
 };
 pub use trainer::{
-    ConfigOverrideRecord, FailureKind, ResumeOverridePolicy, ResumeReport, TrainExitStatus,
-    Trainer, TrainerConfig, TrainingTelemetry,
+    ConfigOverrideRecord, FailureKind, LossTracker, ResumeOverridePolicy, ResumeReport,
+    TrainExitStatus, Trainer, TrainerConfig, TrainingTelemetry,
 };
 pub use vision::{
     build_vlm_masked_targets, generate_vision_caption, init_vision_weights,

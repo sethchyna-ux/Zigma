@@ -542,6 +542,18 @@ impl CheckpointManager {
 
             fs::rename(&temp_json, &ckpt_file)?;
             manifest_renamed = true;
+
+            // Atomically publish manifest.sha256 covering checkpoint.json and tensor file
+            let json_bytes = fs::read(&ckpt_file)?;
+            let json_sha = format!("{:x}", Sha256::digest(&json_bytes));
+            let manifest_str = format!(
+                "{}  checkpoint.json\n{}  {}\n",
+                json_sha, tensors_sha256, gen_tensors_name
+            );
+            let temp_manifest = ckpt_dir.join(format!(".manifest-{}.tmp", uuid::Uuid::new_v4()));
+            fs::write(&temp_manifest, manifest_str.as_bytes())?;
+            fs::rename(&temp_manifest, ckpt_dir.join("manifest.sha256"))?;
+
             File::open(&ckpt_dir)?.sync_all()?;
             File::open(&self.base_dir)?.sync_all()?;
 

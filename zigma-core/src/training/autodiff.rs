@@ -136,6 +136,31 @@ impl DifferentiableModel {
         let [seq, _dm] = x.dims();
         self.layers_batched(x, 1, seq, start, end)
     }
+    pub fn layers_prefix_vlm(
+        &self,
+        x: Tensor<2>,
+        start: usize,
+        end: usize,
+        prefix_len: usize,
+        vlm_grid: Option<usize>,
+    ) -> Tensor<2> {
+        let [seq, _dm] = x.dims();
+        match forward_layers_prefix_vlm_with::<std::convert::Infallible>(
+            &self.config,
+            &self.device,
+            x,
+            1,
+            seq,
+            start,
+            end,
+            prefix_len,
+            vlm_grid,
+            &|name| Ok(self.p(name)),
+        ) {
+            Ok(out) => out,
+            Err(never) => match never {},
+        }
+    }
     pub fn layers_batched(
         &self,
         x: Tensor<2>,
@@ -244,6 +269,28 @@ impl DifferentiableModel {
         start: usize,
         end: usize,
     ) -> Result<f32, String> {
+        self.forward_stage_loss_masked_prefix_vlm_no_grad(
+            activations,
+            masked_targets,
+            seq_len,
+            start,
+            end,
+            0,
+            None,
+        )
+    }
+
+    /// Runs masked stage forward evaluation with prefix-LM masking and optional 2D spatial RoPE.
+    pub fn forward_stage_loss_masked_prefix_vlm_no_grad(
+        &self,
+        activations: &[f32],
+        masked_targets: &[i64],
+        seq_len: usize,
+        start: usize,
+        end: usize,
+        prefix_len: usize,
+        vlm_grid: Option<usize>,
+    ) -> Result<f32, String> {
         if seq_len == 0
             || seq_len > self.config.max_seq_len
             || activations.len() != seq_len * self.config.d_model
@@ -283,7 +330,7 @@ impl DifferentiableModel {
             TensorData::new(activations.to_vec(), [seq_len, self.config.d_model]),
             &eval_device,
         );
-        let hidden = forward_layers_with(
+        let hidden = forward_layers_prefix_vlm_with(
             &self.config,
             &eval_device,
             x,
@@ -291,6 +338,8 @@ impl DifferentiableModel {
             seq_len,
             start,
             end,
+            prefix_len,
+            vlm_grid,
             &param,
         )?;
         let normed = run_norm(hidden, param("final_norm.gamma")?, self.config.rms_norm_eps);
@@ -371,16 +420,98 @@ fn build_rope_tables(
 }
 
 fn build_causal_mask(device: &Device, seq: usize) -> Tensor<4> {
+    build_prefix_causal_mask(device, seq, 0)
+}
+
+/// Builds an additive attention mask for prefix-LM attention.
+///
+/// Tokens within the visual prefix (`0..prefix_len`) attend bidirectionally to all
+/// other visual prefix tokens. Subsequent text tokens (`prefix_len..seq`) attend causally
+/// to all prefix tokens and all preceding text tokens (`k <= q`).
+///
+/// Query `q` cannot attend to Key `k` if:
+/// `!( (q < prefix_len && k < prefix_len) || (k <= q) )`
+/// in which case `f32::NEG_INFINITY` is applied.
+pub fn build_prefix_causal_mask(device: &Device, seq: usize, prefix_len: usize) -> Tensor<4> {
     let mask_data: Vec<f32> = (0..seq * seq)
         .map(|i| {
-            if i % seq > i / seq {
-                f32::NEG_INFINITY
-            } else {
+            let q = i / seq;
+            let k = i % seq;
+            let allowed = (q < prefix_len && k < prefix_len) || (k <= q);
+            if allowed {
                 0.0
+            } else {
+                f32::NEG_INFINITY
             }
         })
         .collect();
     Tensor::<4>::from_data(TensorData::new(mask_data, [1, 1, seq, seq]), device)
+}
+
+/// Builds 2D spatial RoPE tables for Vision-Language sequences.
+///
+/// For visual patch tokens `0..grid * grid`, pairs of rotary embeddings are split into
+/// vertical ($y \in [0, grid)$) and horizontal ($x \in [0, grid)$) spatial frequencies.
+/// For subsequent text tokens, standard 1D sequential RoPE positions (offset by `grid`)
+/// are applied uniformly across all head pairs.
+pub fn build_vlm_rope_tables(
+    config: &TransformerConfig,
+    device: &Device,
+    batch_size: usize,
+    grid: usize,
+    text_seq: usize,
+) -> (Tensor<4>, Tensor<4>) {
+    let heads = config.num_heads;
+    let pairs = config.d_model / heads / 2;
+    let num_patches = grid * grid;
+    let total_seq = num_patches + text_seq;
+    let y_pairs = pairs / 2;
+    let x_pairs = pairs.saturating_sub(y_pairs);
+
+    let mut cos = Vec::with_capacity(total_seq * pairs);
+    let mut sin = Vec::with_capacity(total_seq * pairs);
+
+    // 1. Visual tokens with 2D spatial RoPE frequencies
+    for patch_idx in 0..num_patches {
+        let y_pos = (patch_idx / grid) as f32;
+        let x_pos = (patch_idx % grid) as f32;
+
+        // Vertical frequency pairs
+        for p in 0..y_pairs {
+            let theta = config.rope_theta.powf(-(p as f32) / pairs as f32);
+            let (s, c) = (y_pos * theta).sin_cos();
+            cos.push(c);
+            sin.push(s);
+        }
+        // Horizontal frequency pairs
+        for p in 0..x_pairs {
+            let theta = config
+                .rope_theta
+                .powf(-((y_pairs + p) as f32) / pairs as f32);
+            let (s, c) = (x_pos * theta).sin_cos();
+            cos.push(c);
+            sin.push(s);
+        }
+    }
+
+    // 2. Text tokens with 1D sequential RoPE frequencies
+    for text_pos in 0..text_seq {
+        let pos = (grid + text_pos) as f32;
+        for p in 0..pairs {
+            let theta = config.rope_theta.powf(-(p as f32) / pairs as f32);
+            let (s, c) = (pos * theta).sin_cos();
+            cos.push(c);
+            sin.push(s);
+        }
+    }
+
+    let cos = Tensor::<4>::from_data(TensorData::new(cos, [total_seq, 1, pairs, 1]), device);
+    let sin = Tensor::<4>::from_data(TensorData::new(sin, [total_seq, 1, pairs, 1]), device);
+    if batch_size > 1 {
+        (cos.repeat_dim(0, batch_size), sin.repeat_dim(0, batch_size))
+    } else {
+        (cos, sin)
+    }
 }
 
 fn run_apply_rope_cached(
@@ -404,11 +535,29 @@ fn run_apply_rope_cached(
 fn forward_layers_with<E>(
     config: &TransformerConfig,
     device: &Device,
+    x: Tensor<2>,
+    batch_size: usize,
+    seq: usize,
+    start: usize,
+    end: usize,
+    param: &dyn Fn(&str) -> Result<Tensor<2>, E>,
+) -> Result<Tensor<2>, E> {
+    forward_layers_prefix_vlm_with(
+        config, device, x, batch_size, seq, start, end, 0, None, param,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_layers_prefix_vlm_with<E>(
+    config: &TransformerConfig,
+    device: &Device,
     mut x: Tensor<2>,
     batch_size: usize,
     seq: usize,
     start: usize,
     end: usize,
+    prefix_len: usize,
+    vlm_grid: Option<usize>,
     param: &dyn Fn(&str) -> Result<Tensor<2>, E>,
 ) -> Result<Tensor<2>, E> {
     if start >= end {
@@ -417,8 +566,17 @@ fn forward_layers_with<E>(
     let [total_rows, dm] = x.dims();
     debug_assert_eq!(total_rows, batch_size * seq);
     let hd = dm / config.num_heads;
-    let (cos, sin) = build_rope_tables(config, device, batch_size, seq);
-    let mask = build_causal_mask(device, seq);
+    let (cos, sin) = if let Some(grid) = vlm_grid {
+        let text_seq = seq.saturating_sub(grid * grid);
+        build_vlm_rope_tables(config, device, batch_size, grid, text_seq)
+    } else {
+        build_rope_tables(config, device, batch_size, seq)
+    };
+    let mask = if prefix_len > 0 {
+        build_prefix_causal_mask(device, seq, prefix_len)
+    } else {
+        build_causal_mask(device, seq)
+    };
     let scale = (hd as f32).sqrt();
     for layer in start..end {
         let prefix = format!("layer_{layer}");
@@ -764,12 +922,35 @@ impl DeviceResidentStage {
         start: usize,
         end: usize,
     ) -> Result<f32, String> {
-        self.model.forward_stage_loss_masked_no_grad(
+        self.evaluate_stage_loss_masked_prefix_vlm(
             activations,
             masked_targets,
             seq_len,
             start,
             end,
+            0,
+            None,
+        )
+    }
+
+    pub fn evaluate_stage_loss_masked_prefix_vlm(
+        &self,
+        activations: &[f32],
+        masked_targets: &[i64],
+        seq_len: usize,
+        start: usize,
+        end: usize,
+        prefix_len: usize,
+        vlm_grid: Option<usize>,
+    ) -> Result<f32, String> {
+        self.model.forward_stage_loss_masked_prefix_vlm_no_grad(
+            activations,
+            masked_targets,
+            seq_len,
+            start,
+            end,
+            prefix_len,
+            vlm_grid,
         )
     }
 }

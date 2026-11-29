@@ -41,10 +41,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .arg(&global_cache_dir);
 
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let host_matches_target = target_arch == std::env::consts::ARCH;
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let host_matches_target =
+        target_arch == std::env::consts::ARCH && target_os == std::env::consts::OS;
     let portable = std::env::var_os("ZIGMA_ZIG_PORTABLE").is_some_and(|v| v == "1");
+
     if host_matches_target && !portable {
         cmd.arg("-mcpu=native");
+    } else {
+        let zig_arch = target_arch.as_str();
+        let zig_os = match target_os.as_str() {
+            "macos" | "darwin" => "macos",
+            "linux" => "linux",
+            "windows" => "windows",
+            other => other,
+        };
+        let zig_abi = match (zig_os, target_env.as_str()) {
+            ("linux", "gnu") => "-gnu",
+            ("linux", "musl") => "-musl",
+            ("windows", "gnu") => "-gnu",
+            ("windows", "msvc") => "-msvc",
+            _ => "",
+        };
+        cmd.arg("-target");
+        cmd.arg(format!("{zig_arch}-{zig_os}{zig_abi}"));
     }
 
     match cmd.output() {

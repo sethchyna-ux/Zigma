@@ -557,6 +557,8 @@ pub(crate) fn execute_vlm_training(
     let mut latest_val_loss = trainer.validation_loss;
     let mut completed_step = start_step;
     let mut paused = false;
+    let mut loss_tracker =
+        zigma_core::training::LossTracker::new(20, trainer.config.loss_spike_multiplier);
 
     let micro_batches = args.micro_batches.max(1);
     for step in start_step..total_steps {
@@ -625,6 +627,33 @@ pub(crate) fn execute_vlm_training(
                 return Err(anyhow::anyhow!("{err}"));
             }
         };
+
+        if let Err(trip) = loss_tracker.check_and_update(loss) {
+            let reason = match trip {
+                zigma_core::training::FailureKind::NonFiniteLoss => {
+                    format!(
+                        "Circuit breaker tripped at step {}: non-finite loss ({loss})",
+                        step + 1
+                    )
+                }
+                zigma_core::training::FailureKind::LossSpike {
+                    loss: l,
+                    moving_avg: avg,
+                    multiplier: m,
+                } => {
+                    format!("Circuit breaker tripped at step {}: loss {l:.4} exceeded {m:.2}x moving avg ({avg:.4})", step + 1)
+                }
+                zigma_core::training::FailureKind::NonFiniteGradient => {
+                    format!(
+                        "Circuit breaker tripped at step {}: non-finite gradient",
+                        step + 1
+                    )
+                }
+            };
+            eprintln!("[CIRCUIT BREAKER] {reason}");
+            telemetry_sink.finish("Tripped", "tripped", completed_step);
+            return Err(anyhow::anyhow!("{reason}"));
+        }
 
         completed_step = step + 1;
         final_loss = loss;
@@ -854,6 +883,8 @@ pub(crate) async fn execute_vlm_training_distributed(
     let mut latest_val_loss = trainer.validation_loss;
     let mut completed_step = start_step;
     let mut paused = false;
+    let mut loss_tracker =
+        zigma_core::training::LossTracker::new(20, trainer.config.loss_spike_multiplier);
     let micro_batches = args.micro_batches.max(1);
 
     for step in start_step..total_steps {
@@ -927,6 +958,28 @@ pub(crate) async fn execute_vlm_training_distributed(
 
         completed_step = step + 1;
         final_loss = outcome.loss;
+
+        if let Err(trip) = loss_tracker.check_and_update(final_loss) {
+            let reason = match trip {
+                zigma_core::training::FailureKind::NonFiniteLoss => {
+                    format!("Distributed circuit breaker tripped at step {completed_step}: non-finite loss ({final_loss})")
+                }
+                zigma_core::training::FailureKind::LossSpike {
+                    loss: l,
+                    moving_avg: avg,
+                    multiplier: m,
+                } => {
+                    format!("Distributed circuit breaker tripped at step {completed_step}: loss {l:.4} exceeded {m:.2}x moving avg ({avg:.4})")
+                }
+                zigma_core::training::FailureKind::NonFiniteGradient => {
+                    format!("Distributed circuit breaker tripped at step {completed_step}: non-finite gradient")
+                }
+            };
+            eprintln!("[CIRCUIT BREAKER] {reason}");
+            telemetry_sink.finish("Tripped", "tripped", completed_step);
+            let _ = client.terminate_session(session_id).await;
+            return Err(anyhow::anyhow!("{reason}"));
+        }
         let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let tok_count = (micro_batches * v_cfg.num_patches() + step_text_tokens) as f64;
         let tok_per_sec = if step_ms > 0.0 {

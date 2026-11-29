@@ -150,6 +150,7 @@ struct CachedSampleEntry {
     text_emb: Tensor,
     pooled_emb: Option<Tensor>,
     time_ids: Option<Tensor>,
+    bucket: (usize, usize),
 }
 
 /// Computes Min-SNR-gamma loss weighting `min(SNR, gamma) / SNR` for a DDPM alpha_cumprod.
@@ -1239,6 +1240,7 @@ where
             text_emb,
             pooled_emb,
             time_ids,
+            bucket: (target_w, target_h),
         });
     }
     drop(vae);
@@ -1326,6 +1328,14 @@ where
 
     let alphas_cumprod = build_sd_alpha_cumprod();
     let mut rng = StdRng::seed_from_u64(config.seed.wrapping_add(start_step as u64));
+
+    // Group cached samples by aspect-ratio bucket for structured batching.
+    let mut bucket_map: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    for (idx, sample) in cached_samples.iter().enumerate() {
+        bucket_map.entry(sample.bucket).or_default().push(idx);
+    }
+    let bucket_keys: Vec<(usize, usize)> = bucket_map.keys().copied().collect();
+    let mut loss_tracker = crate::training::trainer::LossTracker::new(20, 3.0);
     on_event(ImageLoraEvent::Stage {
         status: format!(
             "Training {} persistent LoRA layers (rank={}, alpha={}, lr={:.1e}, micro_batches={}) steps {}..={}...",
@@ -1374,7 +1384,14 @@ where
                     config.micro_batches
                 ),
             });
-            let idx = rng.gen_range(0..cached_samples.len());
+            // Sample from a specific aspect-ratio bucket to preserve uniform spatial resolution.
+            let idx = if !bucket_keys.is_empty() {
+                let bucket = bucket_keys[rng.gen_range(0..bucket_keys.len())];
+                let indices = &bucket_map[&bucket];
+                indices[rng.gen_range(0..indices.len())]
+            } else {
+                rng.gen_range(0..cached_samples.len())
+            };
             let timestep = rng.gen_range(0..DDPM_TIMESTEPS);
             let entry = cached_samples
                 .get(idx)
@@ -1511,6 +1528,24 @@ where
         });
         optimizer.step_with_accumulated_grads(&acc_grads, step_lr, config.grad_clip_norm)?;
         final_loss = step_loss_sum as f32;
+        if let Err(trip) = loss_tracker.check_and_update(final_loss) {
+            let reason = match trip {
+                crate::training::trainer::FailureKind::NonFiniteLoss => {
+                    format!("Diffusion LoRA circuit breaker tripped at step {step}: non-finite loss ({final_loss})")
+                }
+                crate::training::trainer::FailureKind::LossSpike {
+                    loss: l,
+                    moving_avg: avg,
+                    multiplier: m,
+                } => {
+                    format!("Diffusion LoRA circuit breaker tripped at step {step}: loss {l:.4} exceeded {m:.2}x moving avg ({avg:.4})")
+                }
+                crate::training::trainer::FailureKind::NonFiniteGradient => {
+                    format!("Diffusion LoRA circuit breaker tripped at step {step}: non-finite gradient")
+                }
+            };
+            return Err(reason);
+        }
         steps_completed = step;
 
         let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;

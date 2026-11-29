@@ -233,6 +233,8 @@ async fn run_remote_image_lora(
     let inline_samples = if cfg.image_dir.is_dir() {
         let samples = collect_image_samples(&cfg.image_dir, &cfg.default_caption)
             .map_err(anyhow::Error::msg)?;
+        let max_msg_bytes = zigma_core::training::distributed::configured_grpc_max_message_bytes();
+        let mut total_dataset_bytes = 0usize;
         let mut entries = Vec::with_capacity(samples.len());
         for s in samples {
             let file_name = s
@@ -242,11 +244,22 @@ async fn run_remote_image_lora(
                 .unwrap_or("sample.png")
                 .to_string();
             let image_bytes = std::fs::read(&s.path)?;
+            total_dataset_bytes = total_dataset_bytes.saturating_add(image_bytes.len());
             entries.push(ImageLoraDatasetEntry {
                 file_name,
                 caption: s.caption,
                 image_bytes,
             });
+        }
+        // Guard against single gRPC payload overflowing configured RPC limits (with safety headroom)
+        let safety_limit = max_msg_bytes.saturating_sub(4 * 1024 * 1024);
+        if total_dataset_bytes > safety_limit {
+            anyhow::bail!(
+                "Inline dataset size ({:.2} MiB) exceeds gRPC message limit ({:.2} MiB); set ZIGMA_RPC_MAX_MESSAGE_MIB or place dataset directly on worker directory: {}",
+                total_dataset_bytes as f64 / (1024.0 * 1024.0),
+                safety_limit as f64 / (1024.0 * 1024.0),
+                cfg.image_dir.display()
+            );
         }
         entries
     } else {

@@ -601,6 +601,31 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
                 }
             });
 
+            ui.label("RPC Auth Token");
+            ui.horizontal(|ui| {
+                let mut token_val = std::env::var("ZIGMA_RPC_TOKEN").unwrap_or_default();
+                let resp = ui.add(
+                    TextEdit::singleline(&mut token_val)
+                        .password(true)
+                        .desired_width(180.0)
+                        .hint_text("Set bearer token"),
+                );
+                if resp.changed() {
+                    std::env::set_var("ZIGMA_RPC_TOKEN", token_val.trim());
+                }
+                if ui.button("Save").on_hover_text("Persist token into .zigma/rpc_token").clicked() {
+                    let token_to_save = token_val.trim();
+                    if !token_to_save.is_empty() {
+                        let _ = std::fs::create_dir_all(".zigma");
+                        let _ = std::fs::write(".zigma/rpc_token", token_to_save);
+                    } else {
+                        let _ = std::fs::remove_file(".zigma/rpc_token");
+                        std::env::remove_var("ZIGMA_RPC_TOKEN");
+                    }
+                }
+            });
+            ui.end_row();
+
             ui.label("Tokenizer JSON");
             if path_with_browse(
                 ui,

@@ -144,7 +144,9 @@ pub async fn distributed_vision_train_step_accumulated(
         };
         let text_embeds = llm_stage1.embeddings(input_tokens);
         let combined = Tensor::cat(vec![visual_embeds, text_embeds], 0);
-        let hidden = llm_stage1.layers(combined, 0, cfg.split_layer);
+        let grid_size = vision_model.config.grid_size();
+        let hidden =
+            llm_stage1.layers_prefix_vlm(combined, 0, cfg.split_layer, n_patches, Some(grid_size));
         let boundary = match values(hidden.clone()) {
             Ok(b) => b,
             Err(err) => {
@@ -399,7 +401,8 @@ pub async fn distributed_vision_eval_loss(
     let visual_embeds = vision_model.encode_patches(patches)?;
     let text_embeds = llm_stage1.embeddings(input_tokens);
     let combined = Tensor::cat(vec![visual_embeds, text_embeds], 0);
-    let hidden = llm_stage1.layers(combined, 0, split_layer);
+    let grid_size = vision_model.config.grid_size();
+    let hidden = llm_stage1.layers_prefix_vlm(combined, 0, split_layer, n_patches, Some(grid_size));
     let boundary = values(hidden)?;
     let masked_targets = build_vlm_masked_targets(n_patches, target_tokens, prompt_mask_len);
 

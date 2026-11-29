@@ -675,7 +675,14 @@ fn prepare_vlm_batch(
     let visual_embeds = vision_model.encode_patches(patches)?;
     let text_embeds = llm_graph.embeddings(input_tokens);
     let combined = Tensor::cat(vec![visual_embeds, text_embeds], 0);
-    let hidden = llm_graph.layers(combined, 0, llm_graph.config.num_layers);
+    let grid_size = vision_model.config.grid_size();
+    let hidden = llm_graph.layers_prefix_vlm(
+        combined,
+        0,
+        llm_graph.config.num_layers,
+        n_patches,
+        Some(grid_size),
+    );
     let logits = llm_graph.head(hidden);
     let masked_targets = build_vlm_masked_targets(n_patches, target_tokens, prompt_mask_len);
     llm_graph.loss_masked(logits, &masked_targets)
@@ -1028,19 +1035,60 @@ pub fn save_vision_checkpoint_state(
         dataset_cursor: state.dataset_cursor,
         dataset_identity: state.dataset_identity.clone(),
         weights_file: weights_file.to_string(),
-        weights_sha256: Some(w_sha),
+        weights_sha256: Some(w_sha.clone()),
         optimizer_m_file: Some(opt_m_file.to_string()),
-        optimizer_m_sha256: Some(m_sha),
+        optimizer_m_sha256: Some(m_sha.clone()),
         optimizer_v_file: Some(opt_v_file.to_string()),
-        optimizer_v_sha256: Some(v_sha),
+        optimizer_v_sha256: Some(v_sha.clone()),
     };
     let meta_json = serde_json::to_string_pretty(&header).map_err(|e| e.to_string())?;
     write_file_atomic(&dir.join("vision_meta.json"), meta_json.as_bytes())?;
+
+    // Write manifest.sha256 covering all components of this vision checkpoint
+    let meta_sha = sha256_hex(meta_json.as_bytes());
+    let manifest_content = format!(
+        "{}  vision_meta.json\n{}  {}\n{}  {}\n{}  {}\n",
+        meta_sha, w_sha, weights_file, m_sha, opt_m_file, v_sha, opt_v_file
+    );
+    write_file_atomic(&dir.join("manifest.sha256"), manifest_content.as_bytes())?;
+
     Ok(dir.to_path_buf())
 }
 
 /// Loads and SHA-256-verifies a resumable VLM vision checkpoint from `dir`.
 pub fn load_vision_checkpoint_state(dir: &Path) -> Result<VisionCheckpointState, String> {
+    // If manifest.sha256 exists, verify file integrity up front
+    let manifest_path = dir.join("manifest.sha256");
+    if manifest_path.is_file() {
+        let manifest_content = std::fs::read_to_string(&manifest_path)
+            .map_err(|e| format!("Failed to read {}: {e}", manifest_path.display()))?;
+        for line in manifest_content.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some((expected_sha, fname)) = line.split_once("  ") {
+                let target_file = dir.join(fname.trim());
+                if !target_file.is_file() {
+                    return Err(format!(
+                        "Checkpoint manifest missing required file: {}",
+                        fname.trim()
+                    ));
+                }
+                let bytes = std::fs::read(&target_file)
+                    .map_err(|e| format!("Failed reading {}: {e}", target_file.display()))?;
+                let actual_sha = sha256_hex(&bytes);
+                if actual_sha != expected_sha.trim() {
+                    return Err(format!(
+                        "SHA-256 mismatch for checkpoint file {}: expected {}, got {actual_sha}",
+                        fname.trim(),
+                        expected_sha.trim()
+                    ));
+                }
+            }
+        }
+    }
+
     let meta_path = dir.join("vision_meta.json");
     let meta_str = std::fs::read_to_string(&meta_path)
         .map_err(|e| format!("Failed to read {}: {e}", meta_path.display()))?;
@@ -1495,5 +1543,54 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(state.vision_weights, &before_v);
         assert_eq!(state.llm_weights, &before_l);
+    }
+
+    #[test]
+    #[allow(clippy::identity_op, clippy::erasing_op)]
+    fn prefix_lm_attention_and_2d_rope_invariance() {
+        use crate::training::autodiff::{build_prefix_causal_mask, build_vlm_rope_tables, values};
+        let dev = Device::flex();
+        let cfg = TransformerConfig {
+            vocab_size: 32,
+            d_model: 32,
+            num_layers: 2,
+            num_heads: 4,
+            max_seq_len: 64,
+            ..Default::default()
+        };
+
+        // 1. Verify prefix-LM mask bidirectional structure:
+        // Seq = 6, prefix = 3.
+        // Queries 0..3 should attend to Keys 0..3 bidirectionally (no -inf)
+        // Query 3 (text token 0) attends to keys 0..3 (k <= q)
+        // Query 4 (text token 1) attends to keys 0..4 (k <= q), cannot attend to key 5 (-inf)
+        let mask = build_prefix_causal_mask(&dev, 6, 3);
+        let mask_vals = values(mask).unwrap();
+        // Index [q, k] -> i = q * 6 + k
+        // Patch 0 attends to Patch 2 (bidirectional)
+        assert_eq!(mask_vals[0 * 6 + 2], 0.0);
+        // Patch 1 attends to Patch 0
+        assert_eq!(mask_vals[1 * 6 + 0], 0.0);
+        // Patch 0 does NOT attend to Text 3 (future text is masked)
+        assert_eq!(mask_vals[0 * 6 + 3], f32::NEG_INFINITY);
+        // Text 3 attends to Patch 0, 1, 2, and Text 3
+        assert_eq!(mask_vals[3 * 6 + 0], 0.0);
+        assert_eq!(mask_vals[3 * 6 + 1], 0.0);
+        assert_eq!(mask_vals[3 * 6 + 2], 0.0);
+        assert_eq!(mask_vals[3 * 6 + 3], 0.0);
+        assert_eq!(mask_vals[3 * 6 + 4], f32::NEG_INFINITY);
+
+        // 2. Verify 2D spatial RoPE table generation
+        let grid = 2; // 4 patches (2x2)
+        let text_len = 4;
+        let (cos, sin) = build_vlm_rope_tables(&cfg, &dev, 1, grid, text_len);
+        let cos_vals = values(cos).unwrap();
+        let sin_vals = values(sin).unwrap();
+        assert_eq!(
+            cos_vals.len(),
+            (grid * grid + text_len) * (cfg.d_model / cfg.num_heads / 2)
+        );
+        assert!(cos_vals.iter().all(|v| v.is_finite()));
+        assert!(sin_vals.iter().all(|v| v.is_finite()));
     }
 }
