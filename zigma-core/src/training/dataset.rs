@@ -1256,6 +1256,14 @@ impl DatasetManager {
         let start = Instant::now();
         let in_ref = input_path.as_ref();
         let out_ref = output_bin_path.as_ref();
+
+        if in_ref == out_ref {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Source input dataset and destination binary output paths must be distinct",
+            ));
+        }
+
         let is_jsonl = in_ref
             .extension()
             .and_then(|e| e.to_str())
@@ -1263,6 +1271,15 @@ impl DatasetManager {
 
         let in_file = std::fs::File::open(in_ref)?;
         let total_bytes = in_file.metadata()?.len() as usize;
+        if total_bytes == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Input dataset {} is empty (0 bytes); refusing to create empty binary dataset",
+                    in_ref.display()
+                ),
+            ));
+        }
         let mut reader = BufReader::with_capacity(128 * 1024, in_file);
 
         let out_parent = out_ref
@@ -1349,11 +1366,11 @@ impl DatasetManager {
                 }
             }
 
-            if is_jsonl && total_tokens == 0 && skipped_lines > 0 {
+            if total_tokens == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
-                        "JSONL conversion produced zero tokens ({skipped_lines} unextractable lines in {})",
+                        "Tokenization produced zero tokens from {} (skipped_lines={skipped_lines}); refusing to create empty binary dataset",
                         in_ref.display()
                     ),
                 ));
@@ -1422,6 +1439,24 @@ impl DatasetManager {
         let in_ref = input_path.as_ref();
         let train_ref = train_path.as_ref();
         let val_ref = val_path.as_ref();
+
+        if in_ref == train_ref || in_ref == val_ref || train_ref == val_ref {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Input dataset, train split destination, and validation split destination must all be distinct paths",
+            ));
+        }
+
+        let in_file = std::fs::File::open(in_ref)?;
+        if in_file.metadata()?.len() == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Input dataset {} is empty (0 bytes); cannot split an empty file",
+                    in_ref.display()
+                ),
+            ));
+        }
 
         let is_jsonl = in_ref
             .extension()
@@ -1642,7 +1677,25 @@ impl DatasetManager {
     ) -> Result<ParagraphSplitStats, std::io::Error> {
         let source_path = source.as_ref();
         let dest = destination_dir.as_ref();
+
         let raw_bytes = std::fs::read(source_path)?;
+        if raw_bytes.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Input corpus {} is empty (0 bytes); cannot split an empty file",
+                    source_path.display()
+                ),
+            ));
+        }
+
+        if source_path == dest.join("train.txt") || source_path == dest.join("validation.txt") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Source corpus cannot be overwritten by split destination files in the same directory",
+            ));
+        }
+
         let mut hasher = Sha256::new();
         hasher.update(&raw_bytes);
         let source_sha256 = format!("{:x}", hasher.finalize());
@@ -1775,51 +1828,122 @@ impl DatasetManager {
         jsonl_path: P1,
         txt_path: P2,
     ) -> Result<ExtractStats, std::io::Error> {
-        let in_file = std::fs::File::open(jsonl_path)?;
-        let mut reader = BufReader::with_capacity(128 * 1024, in_file);
+        let in_ref = jsonl_path.as_ref();
+        let out_ref = txt_path.as_ref();
 
-        let out_file = std::fs::File::create(txt_path)?;
-        let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
-
-        let mut line = String::new();
-        let mut line_number = 0usize;
-        let mut records_extracted = 0usize;
-        let mut lines_skipped = 0usize;
-        let mut output_bytes = 0u64;
-
-        loop {
-            line.clear();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 {
-                break;
-            }
-            line_number += 1;
-            let value: serde_json::Value = serde_json::from_str(&line).map_err(|err| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("Malformed JSONL record at line {line_number}: {err}"),
-                )
-            })?;
-            if let Some(clean_text) = extract_text_from_json_value(&value) {
-                if clean_text.len() >= 10 {
-                    let formatted = format!("{}\n\n", clean_text);
-                    let bytes = formatted.as_bytes();
-                    writer.write_all(bytes)?;
-                    output_bytes += bytes.len() as u64;
-                    records_extracted += 1;
-                    continue;
-                }
-            }
-            lines_skipped += 1;
+        if in_ref == out_ref {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Source JSONL path and destination text path must be distinct",
+            ));
         }
 
-        writer.flush()?;
+        let in_file = std::fs::File::open(in_ref)?;
+        if in_file.metadata()?.len() == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Input JSONL file {} is empty (0 bytes); cannot extract text",
+                    in_ref.display()
+                ),
+            ));
+        }
 
-        Ok(ExtractStats {
-            records_extracted,
-            lines_skipped,
-            output_bytes,
-        })
+        let out_parent = out_ref
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(out_parent)?;
+        let out_name = out_ref
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("extracted.txt");
+        let temp_path = out_parent.join(format!(".{out_name}.{}.tmp", uuid::Uuid::new_v4()));
+
+        let extract_res: Result<ExtractStats, std::io::Error> = (|| {
+            let mut reader = BufReader::with_capacity(128 * 1024, in_file);
+            let out_file = std::fs::File::create(&temp_path)?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
+
+            let mut line = String::new();
+            let mut line_number = 0usize;
+            let mut records_extracted = 0usize;
+            let mut lines_skipped = 0usize;
+            let mut output_bytes = 0u64;
+
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line)?;
+                if n == 0 {
+                    break;
+                }
+                line_number += 1;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "Malformed JSONL record at line {line_number} in {}: {err}",
+                            in_ref.display()
+                        ),
+                    )
+                })?;
+                if let Some(clean_text) = extract_text_from_json_value(&value) {
+                    if clean_text.len() >= 10 {
+                        let formatted = format!("{}\n\n", clean_text);
+                        let bytes = formatted.as_bytes();
+                        writer.write_all(bytes)?;
+                        output_bytes += bytes.len() as u64;
+                        records_extracted += 1;
+                        continue;
+                    }
+                }
+                lines_skipped += 1;
+            }
+
+            if records_extracted == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "JSONL extraction produced zero valid records from {} ({lines_skipped} skipped lines); refusing to write empty document",
+                        in_ref.display()
+                    ),
+                ));
+            }
+
+            writer.flush()?;
+            let handle = writer
+                .into_inner()
+                .map_err(std::io::IntoInnerError::into_error)?;
+            handle.sync_all()?;
+
+            Ok(ExtractStats {
+                records_extracted,
+                lines_skipped,
+                output_bytes,
+            })
+        })();
+
+        let stats = match extract_res {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = std::fs::rename(&temp_path, out_ref) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        if let Ok(dir) = std::fs::File::open(out_parent) {
+            let _ = dir.sync_all();
+        }
+
+        Ok(stats)
     }
 
     /// Validates a pre-tokenized binary dataset (.bin), ensuring alignment and checking bounds.
@@ -1932,29 +2056,129 @@ pub fn extract_text_from_json_line(line: &str) -> Option<String> {
 
 fn extract_text_from_json_value(val: &serde_json::Value) -> Option<String> {
     if let Some(obj) = val.as_object() {
+        // DPO format: prompt + chosen
         if let (Some(p), Some(c)) = (obj.get("prompt"), obj.get("chosen")) {
             if let (Some(ps), Some(cs)) = (p.as_str(), c.as_str()) {
-                return Some(format!("User: {}\nAssistant: {}", ps.trim(), cs.trim()));
+                let (pt, ct) = (ps.trim(), cs.trim());
+                if !pt.is_empty() && !ct.is_empty() {
+                    return Some(format!("User: {}\nAssistant: {}", pt, ct));
+                }
             }
         }
-        if let (Some(inst), Some(out)) = (obj.get("instruction"), obj.get("output")) {
-            if let (Some(is), Some(os)) = (inst.as_str(), out.as_str()) {
-                return Some(format!(
-                    "### Instruction:\n{}\n\n### Response:\n{}",
-                    is.trim(),
-                    os.trim()
-                ));
+        // Alpaca with optional input: instruction + (optional input) + output/response
+        if let Some(inst) = obj.get("instruction").and_then(|v| v.as_str()) {
+            let out = obj
+                .get("output")
+                .or_else(|| obj.get("response"))
+                .and_then(|v| v.as_str());
+            if let Some(out_str) = out {
+                let inst_t = inst.trim();
+                let out_t = out_str.trim();
+                if !inst_t.is_empty() && !out_t.is_empty() {
+                    if let Some(inp) = obj.get("input").and_then(|v| v.as_str()) {
+                        let inp_t = inp.trim();
+                        if !inp_t.is_empty() {
+                            return Some(format!(
+                                "### Instruction:\n{}\n\n### Input:\n{}\n\n### Response:\n{}",
+                                inst_t, inp_t, out_t
+                            ));
+                        }
+                    }
+                    return Some(format!(
+                        "### Instruction:\n{}\n\n### Response:\n{}",
+                        inst_t, out_t
+                    ));
+                }
             }
         }
-        for key in &["text", "content", "response", "caption", "body"] {
+        // Prompt + Completion (standard OpenAI fine-tuning)
+        if let (Some(p), Some(c)) = (obj.get("prompt"), obj.get("completion")) {
+            if let (Some(ps), Some(cs)) = (p.as_str(), c.as_str()) {
+                let (pt, ct) = (ps.trim(), cs.trim());
+                if !pt.is_empty() && !ct.is_empty() {
+                    return Some(format!("Prompt: {}\nCompletion: {}", pt, ct));
+                }
+            }
+        }
+        // Question + Answer
+        if let (Some(q), Some(a)) = (obj.get("question"), obj.get("answer")) {
+            if let (Some(qs), Some(as_)) = (q.as_str(), a.as_str()) {
+                let (qt, at) = (qs.trim(), as_.trim());
+                if !qt.is_empty() && !at.is_empty() {
+                    return Some(format!("Question: {}\nAnswer: {}", qt, at));
+                }
+            }
+        }
+        // Input + Output
+        if let (Some(i), Some(o)) = (obj.get("input"), obj.get("output")) {
+            if let (Some(is), Some(os)) = (i.as_str(), o.as_str()) {
+                let (it, ot) = (is.trim(), os.trim());
+                if !it.is_empty() && !ot.is_empty() {
+                    return Some(format!("Input: {}\nOutput: {}", it, ot));
+                }
+            }
+        }
+        // ChatML / OpenAI Messages array: [{"role": "...", "content": "..."}]
+        if let Some(messages) = obj.get("messages").and_then(|v| v.as_array()) {
+            let mut formatted = Vec::new();
+            for m in messages {
+                if let (Some(role), Some(content)) = (
+                    m.get("role").and_then(|v| v.as_str()),
+                    m.get("content").and_then(|v| v.as_str()),
+                ) {
+                    let c_trim = content.trim();
+                    if !c_trim.is_empty() {
+                        formatted.push(format!("{}: {}", role.trim(), c_trim));
+                    }
+                }
+            }
+            if !formatted.is_empty() {
+                return Some(formatted.join("\n\n"));
+            }
+        }
+        // ShareGPT Conversations array: [{"from": "...", "value": "..."}]
+        if let Some(conversations) = obj.get("conversations").and_then(|v| v.as_array()) {
+            let mut formatted = Vec::new();
+            for c in conversations {
+                if let (Some(from), Some(value)) = (
+                    c.get("from").and_then(|v| v.as_str()),
+                    c.get("value").and_then(|v| v.as_str()),
+                ) {
+                    let v_trim = value.trim();
+                    if !v_trim.is_empty() {
+                        formatted.push(format!("{}: {}", from.trim(), v_trim));
+                    }
+                }
+            }
+            if !formatted.is_empty() {
+                return Some(formatted.join("\n\n"));
+            }
+        }
+        // Raw string keys
+        for key in &[
+            "text",
+            "content",
+            "response",
+            "caption",
+            "body",
+            "clean_text",
+            "document",
+            "article",
+            "story",
+            "code",
+        ] {
             if let Some(v) = obj.get(*key).and_then(|v| v.as_str()) {
-                if !v.trim().is_empty() {
-                    return Some(v.trim().to_string());
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
                 }
             }
         }
     } else if let Some(s) = val.as_str() {
-        return Some(s.trim().to_string());
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
     }
     None
 }
@@ -2520,6 +2744,135 @@ mod tests {
             BinaryDatasetMeta::load_for(&bin),
             Err(DatasetError::MisalignedBinary { .. })
         ));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn extract_jsonl_to_text_rejects_empty_or_non_jsonl_without_leaving_files() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_extract_reject_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        // 1. Empty input
+        let empty_input = temp_dir.join("empty.jsonl");
+        std::fs::write(&empty_input, b"").unwrap();
+        let out_txt = temp_dir.join("empty_out.txt");
+        let err = DatasetManager::extract_jsonl_to_text(&empty_input, &out_txt)
+            .expect_err("empty must fail");
+        assert!(err.to_string().contains("empty"));
+        assert!(!out_txt.exists(), "must not leave output file on disk");
+
+        // 2. Non-JSON plain text
+        let plain_input = temp_dir.join("plain.txt");
+        std::fs::write(
+            &plain_input,
+            "This is regular text, not JSON Lines.\nSecond line.\n",
+        )
+        .unwrap();
+        let plain_out = temp_dir.join("plain_out.txt");
+        let err = DatasetManager::extract_jsonl_to_text(&plain_input, &plain_out)
+            .expect_err("non-json must fail");
+        assert!(
+            err.to_string().contains("line 1") || err.to_string().contains("Failed to parse JSON")
+        );
+        assert!(!plain_out.exists(), "must not leave output file on disk");
+
+        // 3. Self-overwrite
+        let err = DatasetManager::extract_jsonl_to_text(&plain_input, &plain_input)
+            .expect_err("self overwrite must fail");
+        assert!(err.to_string().contains("distinct"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn extract_jsonl_supports_chatml_sharegpt_and_completions() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_extract_formats_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let jsonl_file = temp_dir.join("multi_format.jsonl");
+        let lines = [
+            // ChatML messages
+            r#"{"messages": [{"role": "user", "content": "Hello world"}, {"role": "assistant", "content": "Greetings human"}]}"#,
+            // ShareGPT conversations
+            r#"{"conversations": [{"from": "human", "value": "Solve 2+2"}, {"from": "gpt", "value": "It is 4"}]}"#,
+            // prompt + completion
+            r#"{"prompt": "Write a poem", "completion": "The stars shine bright"}"#,
+            // question + answer
+            r#"{"question": "Capital of France?", "answer": "Paris"}"#,
+            // standard text key
+            r#"{"text": "Simple document entry"}"#,
+        ];
+        std::fs::write(&jsonl_file, lines.join("\n")).unwrap();
+
+        let out_txt = temp_dir.join("clean.txt");
+        let stats = DatasetManager::extract_jsonl_to_text(&jsonl_file, &out_txt).unwrap();
+        assert_eq!(stats.records_extracted, 5);
+        assert!(out_txt.exists());
+
+        let content = std::fs::read_to_string(&out_txt).unwrap();
+        assert!(content.contains("Hello world"));
+        assert!(content.contains("Greetings human"));
+        assert!(content.contains("Solve 2+2"));
+        assert!(content.contains("It is 4"));
+        assert!(content.contains("The stars shine bright"));
+        assert!(content.contains("Paris"));
+        assert!(content.contains("Simple document entry"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn tokenize_and_split_reject_empty_files_and_overlapping_paths() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_tok_split_reject_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let empty = temp_dir.join("empty.txt");
+        std::fs::write(&empty, b"").unwrap();
+
+        let out_bin = temp_dir.join("out.bin");
+        let tok = crate::training::tokenizer::ByteTokenizer;
+
+        // Tokenize empty file must fail
+        let err = DatasetManager::tokenize_to_bin(&empty, &out_bin, &tok, |_, _| {})
+            .expect_err("tokenize empty must fail");
+        assert!(err.to_string().contains("empty"));
+        assert!(!out_bin.exists());
+
+        // Tokenize self-overwrite must fail
+        let valid = temp_dir.join("valid.txt");
+        std::fs::write(&valid, "Valid non-empty corpus text").unwrap();
+        let err = DatasetManager::tokenize_to_bin(&valid, &valid, &tok, |_, _| {})
+            .expect_err("self overwrite must fail");
+        assert!(err.to_string().contains("distinct"));
+
+        // Split empty file must fail
+        let train_out = temp_dir.join("train.txt");
+        let val_out = temp_dir.join("val.txt");
+        let err = DatasetManager::split_corpus(&empty, &train_out, &val_out, 0.9)
+            .expect_err("split empty must fail");
+        assert!(err.to_string().contains("empty"));
+        assert!(!train_out.exists());
+        assert!(!val_out.exists());
+
+        // Split overlapping paths must fail
+        let err = DatasetManager::split_corpus(&valid, &valid, &val_out, 0.9)
+            .expect_err("split overlap must fail");
+        assert!(err.to_string().contains("distinct"));
+
+        let err = DatasetManager::split_corpus(&valid, &train_out, &train_out, 0.9)
+            .expect_err("split same train and val must fail");
+        assert!(err.to_string().contains("distinct"));
+
+        // Split paragraphs on empty file must fail
+        let para_dest = temp_dir.join("paras");
+        let err = DatasetManager::split_corpus_paragraphs(&empty, &para_dest, 0.1)
+            .expect_err("para split empty must fail");
+        assert!(err.to_string().contains("empty"));
+        assert!(!para_dest.exists());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

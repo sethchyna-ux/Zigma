@@ -21,28 +21,41 @@ fn ensure_default_paths(state: &mut UiState, d: &DatasetMetadata, force: bool) {
         .and_then(|s| s.to_str())
         .unwrap_or("dataset");
 
+    let clean_stem = stem
+        .trim_end_matches("_train")
+        .trim_end_matches("_clean")
+        .trim_end_matches("_val");
+    let base_stem = if clean_stem.is_empty() {
+        stem
+    } else {
+        clean_stem
+    };
+
     if force || state.dataset_bin_output_path.trim().is_empty() {
-        let bin_name = if stem == "train_clean" {
+        let bin_name = if stem == "train_clean" || stem == "train" {
             "train.bin".to_string()
-        } else if stem == "val_clean" {
+        } else if stem == "val_clean" || stem == "val" || stem == "validation" {
             "val.bin".to_string()
         } else {
-            format!("{stem}_train.bin")
+            format!("{base_stem}.bin")
         };
         state.dataset_bin_output_path = parent.join(bin_name).display().to_string();
     }
     if force || state.dataset_split_train_path.trim().is_empty() {
         state.dataset_split_train_path = parent
-            .join(format!("{stem}_train.txt"))
+            .join(format!("{base_stem}_train.txt"))
             .display()
             .to_string();
     }
     if force || state.dataset_split_val_path.trim().is_empty() {
-        state.dataset_split_val_path = parent.join(format!("{stem}_val.txt")).display().to_string();
+        state.dataset_split_val_path = parent
+            .join(format!("{base_stem}_val.txt"))
+            .display()
+            .to_string();
     }
     if force || state.dataset_jsonl_output_path.trim().is_empty() {
         state.dataset_jsonl_output_path = parent
-            .join(format!("{stem}_clean.txt"))
+            .join(format!("{base_stem}_clean.txt"))
             .display()
             .to_string();
     }
@@ -576,8 +589,39 @@ fn draw_tokenize_tab(
         });
 
     ui.add_space(6.0);
+    let is_empty = dataset.size_bytes == 0;
+    let is_bin = dataset.format == DatasetFormat::PretokenizedBin
+        || dataset
+            .path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("bin"));
+    let out_bin_path = PathBuf::from(state.dataset_bin_output_path.trim());
+    let is_self_conflict =
+        !state.dataset_bin_output_path.trim().is_empty() && out_bin_path == dataset.path;
+
+    if is_empty {
+        ui.colored_label(
+            Color32::from_rgb(230, 80, 80),
+            "⚠️ Selected file is empty (0 bytes). Cannot tokenize an empty file.",
+        );
+    } else if is_bin {
+        ui.colored_label(
+            Color32::from_rgb(220, 160, 40),
+            "ℹ️ Selected file is already a pre-tokenized binary stream. Tokenization converts text/jsonl into binary.",
+        );
+    } else if is_self_conflict {
+        ui.colored_label(
+            Color32::from_rgb(230, 80, 80),
+            "⚠️ Output binary path cannot overwrite the input corpus.",
+        );
+    }
+
     ui.horizontal_wrapped(|ui| {
-        let can_tokenize = !state.dataset_busy && !state.dataset_bin_output_path.trim().is_empty();
+        let can_tokenize = !state.dataset_busy
+            && !is_empty
+            && !is_bin
+            && !is_self_conflict
+            && !state.dataset_bin_output_path.trim().is_empty();
         if ui
             .add_enabled(
                 can_tokenize,
@@ -760,7 +804,27 @@ fn draw_split_tab(
             });
 
         ui.add_space(6.0);
-        let can_split = !state.dataset_busy && !state.dataset_split_dest_dir.trim().is_empty();
+        let is_empty = dataset.size_bytes == 0;
+        let destination = PathBuf::from(state.dataset_split_dest_dir.trim());
+        let is_dest_same_file =
+            !state.dataset_split_dest_dir.trim().is_empty() && destination == dataset.path;
+
+        if is_empty {
+            ui.colored_label(
+                Color32::from_rgb(230, 80, 80),
+                "⚠️ Selected corpus is empty (0 bytes). Cannot split an empty file.",
+            );
+        } else if is_dest_same_file {
+            ui.colored_label(
+                Color32::from_rgb(230, 80, 80),
+                "⚠️ Destination directory cannot be identical to the input file path.",
+            );
+        }
+
+        let can_split = !state.dataset_busy
+            && !is_empty
+            && !state.dataset_split_dest_dir.trim().is_empty()
+            && !is_dest_same_file;
         if ui
             .add_enabled(
                 can_split,
@@ -827,7 +891,28 @@ fn draw_split_tab(
             });
 
         ui.add_space(6.0);
+        let is_empty = dataset.size_bytes == 0;
+        let train_output = PathBuf::from(state.dataset_split_train_path.trim());
+        let val_output = PathBuf::from(state.dataset_split_val_path.trim());
+        let has_conflict = (!state.dataset_split_train_path.trim().is_empty()
+            && (train_output == dataset.path || train_output == val_output))
+            || (!state.dataset_split_val_path.trim().is_empty() && val_output == dataset.path);
+
+        if is_empty {
+            ui.colored_label(
+                Color32::from_rgb(230, 80, 80),
+                "⚠️ Selected corpus is empty (0 bytes). Cannot split an empty file.",
+            );
+        } else if has_conflict {
+            ui.colored_label(
+                Color32::from_rgb(230, 80, 80),
+                "⚠️ Split outputs cannot overwrite the input corpus or each other.",
+            );
+        }
+
         let can_split = !state.dataset_busy
+            && !is_empty
+            && !has_conflict
             && !state.dataset_split_train_path.trim().is_empty()
             && !state.dataset_split_val_path.trim().is_empty();
 
@@ -886,7 +971,38 @@ fn draw_extract_tab(
         });
 
     ui.add_space(6.0);
-    let can_extract = !state.dataset_busy && !state.dataset_jsonl_output_path.trim().is_empty();
+    let is_jsonl = dataset.format == DatasetFormat::JsonLines
+        || dataset
+            .path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+    let is_empty = dataset.size_bytes == 0;
+    let out_path = PathBuf::from(state.dataset_jsonl_output_path.trim());
+    let is_self_conflict =
+        !state.dataset_jsonl_output_path.trim().is_empty() && out_path == dataset.path;
+
+    if !is_jsonl {
+        ui.colored_label(
+            Color32::from_rgb(220, 160, 40),
+            "⚠️ Selected file is not a JSONL dataset. Extracting on raw text or binary will fail.",
+        );
+    } else if is_empty {
+        ui.colored_label(
+            Color32::from_rgb(230, 80, 80),
+            "⚠️ Selected file is empty (0 bytes). Extraction cannot run.",
+        );
+    } else if is_self_conflict {
+        ui.colored_label(
+            Color32::from_rgb(230, 80, 80),
+            "⚠️ Output clean text path cannot overwrite the input JSONL file.",
+        );
+    }
+
+    let can_extract = !state.dataset_busy
+        && is_jsonl
+        && !is_empty
+        && !is_self_conflict
+        && !state.dataset_jsonl_output_path.trim().is_empty();
     if ui
         .add_enabled(can_extract, egui::Button::new("📜 Extract to Clean Text"))
         .clicked()
@@ -915,12 +1031,24 @@ fn draw_validate_tab(
     ui.label("Verifies byte alignment (multiple of 2 for u16) and verifies that all token IDs are strictly within the model vocab range.");
 
     ui.add_space(4.0);
+    let is_empty = dataset.size_bytes == 0;
+    if is_empty {
+        ui.colored_label(
+            Color32::from_rgb(230, 80, 80),
+            "⚠️ Selected file is empty (0 bytes). Verification requires a non-empty binary file.",
+        );
+    }
+
     let vocab_size = state
         .dataset_target_vocab_size
         .trim()
         .parse::<usize>()
         .unwrap_or(8192);
-    if ui.button("✓ Run Binary Verification").clicked() {
+    let can_validate = !state.dataset_busy && !is_empty;
+    if ui
+        .add_enabled(can_validate, egui::Button::new("✓ Run Binary Verification"))
+        .clicked()
+    {
         state.dataset_status_msg = Some(format!(
             "Validating '{}' with vocab size {}...",
             dataset.file_name, vocab_size

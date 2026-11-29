@@ -115,6 +115,21 @@ impl CorpusBpeTokenizer {
     ) -> Result<TokenizeReport, String> {
         const CHUNK: usize = 8 * 1024 * 1024;
 
+        if corpus == output {
+            return Err(
+                "Source corpus and destination binary output paths must be distinct".into(),
+            );
+        }
+
+        let corpus_meta = std::fs::metadata(corpus)
+            .map_err(|e| format!("Failed to read metadata of {}: {e}", corpus.display()))?;
+        if corpus_meta.len() == 0 {
+            return Err(format!(
+                "Corpus {} is empty (0 bytes); refusing to create empty binary dataset",
+                corpus.display()
+            ));
+        }
+
         let parent = output
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -207,6 +222,14 @@ impl CorpusBpeTokenizer {
                     .map_err(|e| format!("Corpus ends with an incomplete UTF-8 sequence: {e}"))?;
                 write_text(text)?;
             }
+
+            if tokens == 0 {
+                return Err(format!(
+                    "Tokenization of {} produced zero tokens; refusing to create empty binary dataset",
+                    corpus.display()
+                ));
+            }
+
             writer
                 .flush()
                 .map_err(|e| format!("Failed to flush token file: {e}"))?;
