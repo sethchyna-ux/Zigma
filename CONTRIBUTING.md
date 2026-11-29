@@ -98,20 +98,21 @@ not run on Linux; for an Arch/NVIDIA worker, build or copy source and run Cargo
 on the Arch host. Verify:
 
 `zigma-node` defaults to worker mode (`--worker` is retained as a compatibility
-flag). Non-loopback binds require `--auth-token` or `ZIGMA_RPC_TOKEN`:
+flag). Worker RPC is unauthenticated; keep the listener on a trusted network or
+configure TLS with `--tls-cert` and `--tls-key`:
 
 ```sh
 nvidia-smi
 vulkaninfo --summary
-ZIGMA_RPC_TOKEN="<bearer-token>" cargo run -p zigma-node -- \
-  --worker --listen 0.0.0.0:50052 --node-id arch-worker-nvidia
+cargo run -p zigma-node -- \
+  --worker --listen 0.0.0.0:50051 --node-id arch-worker-nvidia
 ```
 
 From the coordinator host, verify the direct-link address and port:
 
 ```sh
 ping WORKER_IP
-nc -vz WORKER_IP 50052
+nc -vz WORKER_IP 50051
 ```
 
 The coordinator owns the combined checkpoint directory and receives worker

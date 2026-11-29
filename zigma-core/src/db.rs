@@ -635,7 +635,7 @@ mod tests {
             preset: "50m".into(),
             backend: "wgpu".into(),
             split_mode: "layer".into(),
-            worker_endpoint: Some("http://10.77.0.2:50052".into()),
+            worker_endpoint: Some("http://10.77.0.2:50051".into()),
             data_path: "data/master_train.txt".into(),
             val_data_path: None,
             checkpoint_dir: "./checkpoints".into(),

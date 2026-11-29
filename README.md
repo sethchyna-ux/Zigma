@@ -200,24 +200,24 @@ cargo run -p zigma-cli -- \
 ## Distributed coordinator and worker
 
 Start a worker on the GPU host. `zigma-node` defaults to worker mode (`--worker`
-is retained as a no-op compatibility flag). Non-loopback binds such as
-`0.0.0.0:50052` require bearer auth via `--auth-token` or `ZIGMA_RPC_TOKEN`, and
-TLS (`--tls-cert` / `--tls-key`) is recommended:
+is retained as a no-op compatibility flag). Worker RPC is intentionally
+unauthenticated; keep it on a trusted network or enable TLS with
+`--tls-cert` / `--tls-key`:
 
 ```sh
-ZIGMA_RPC_TOKEN="<bearer-token>" cargo run -p zigma-node -- \
-  --worker --listen 0.0.0.0:50052 --node-id arch-worker-nvidia
+cargo run -p zigma-node -- \
+  --worker --listen 0.0.0.0:50051 --node-id arch-worker-nvidia
 ```
 
 Then point the coordinator at the worker:
 
 ```sh
-ZIGMA_RPC_TOKEN="<bearer-token>" cargo run -p zigma-cli -- \
+cargo run -p zigma-cli -- \
   --train --training-backend wgpu --model-size 50m \
   --data /path/to/train.txt --seq-len 1024 --batch-size 4 \
   --steps 50000 --checkpoint-interval 2000 --keep-checkpoints 3 \
   --checkpoint-dir /shared/checkpoints \
-  --arch-worker http://WORKER_IP:50052
+  --arch-worker http://WORKER_IP:50051
 ```
 
 The coordinator owns the combined checkpoint directory. Worker snapshots are
@@ -231,7 +231,7 @@ that interface, not a Wi-Fi address. Verify connectivity first:
 
 ```sh
 ping WORKER_IP
-nc -vz WORKER_IP 50052
+nc -vz WORKER_IP 50051
 ```
 
 The worker accepts compact ZGS2 optimizer snapshots up to 1 GiB over gRPC.
@@ -316,7 +316,7 @@ cargo run -p zigma-cli -- --dry-run-plan \
 
 # Load and validate it before a distributed run
 cargo run -p zigma-cli -- --train --from-plan ./plans/dual-gpu.json \
-  --arch-worker http://WORKER_IP:50052
+  --arch-worker http://WORKER_IP:50051
 ```
 
 The planner supports proportional layer placement, row/tensor splitting,
@@ -369,7 +369,6 @@ Common overrides for portable workspace, runtime, and worker configuration:
 
 - `ZIGMA_WORKSPACE_DIR`: Explicit workspace root for UI launchers, tokenizers, and helper scripts.
 - `ZIGMA_CLI_BIN`: Path to `zigma-cli` used by `zigma-ui` and `scripts/launch-zircon.sh`.
-- `ZIGMA_RPC_TOKEN`: Shared bearer token for coordinator/worker gRPC authentication.
 - `ZIGMA_TLS_CERT` / `ZIGMA_TLS_KEY`: PEM certificate and private key paths for `zigma-node` gRPC TLS.
 - `ZIGMA_CLIP_TOKENIZER_DIR`: Directory containing CLIP `vocab.json` and `merges.txt`.
 - `ZIGMA_DEFAULT_SD_MODEL`: Default `.safetensors` Stable Diffusion model path for `zigma-ui`.

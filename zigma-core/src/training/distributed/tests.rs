@@ -269,7 +269,7 @@ fn test_bf16_boundary_quantization_roundtrip() {
 }
 
 #[tokio::test]
-async fn worker_bearer_auth_rejects_unauthenticated_and_accepts_valid_token() {
+async fn worker_accepts_unauthenticated_requests() {
     use tonic::transport::Server;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("Bind ephemeral port");
@@ -277,8 +277,7 @@ async fn worker_bearer_auth_rejects_unauthenticated_and_accepts_valid_token() {
     drop(listener);
 
     let endpoint = format!("http://{local_addr}");
-    let service = DistributedTrainingWorkerService::new("auth-test-node")
-        .with_auth_token(Some("secret-token".into()));
+    let service = DistributedTrainingWorkerService::new("unauthenticated-test-node");
 
     tokio::spawn(async move {
         let _ = Server::builder()
@@ -287,40 +286,20 @@ async fn worker_bearer_auth_rejects_unauthenticated_and_accepts_valid_token() {
             .await;
     });
 
-    let mut unauth_client = None;
+    let mut client = None;
     for _ in 0..20 {
         tokio::time::sleep(tokio::time::Duration::from_millis(25)).await;
-        if let Ok(c) = DistributedCoordinatorClient::connect_with_auth(&endpoint, None).await {
-            unauth_client = Some(c);
+        if let Ok(c) = DistributedCoordinatorClient::connect(&endpoint).await {
+            client = Some(c);
             break;
         }
     }
-    let mut unauth_client = unauth_client.expect("connect unauth client");
-    let err = unauth_client.probe_worker().await.unwrap_err();
-    assert!(
-        matches!(err, DistributedError::Status(status) if status.code() == tonic::Code::Unauthenticated),
-        "expected Unauthenticated without token"
-    );
-
-    let mut wrong_client =
-        DistributedCoordinatorClient::connect_with_auth(&endpoint, Some("wrong-token".into()))
-            .await
-            .expect("connect wrong-token client");
-    let err = wrong_client.probe_worker().await.unwrap_err();
-    assert!(
-        matches!(err, DistributedError::Status(status) if status.code() == tonic::Code::Unauthenticated),
-        "expected Unauthenticated on wrong token"
-    );
-
-    let mut valid_client =
-        DistributedCoordinatorClient::connect_with_auth(&endpoint, Some("secret-token".into()))
-            .await
-            .expect("connect valid-token client");
-    let ok = valid_client
+    let mut client = client.expect("connect unauthenticated client");
+    let ok = client
         .probe_worker()
         .await
-        .expect("authenticated probe succeeds");
-    assert_eq!(ok.node_id, "auth-test-node");
+        .expect("unauthenticated probe succeeds");
+    assert_eq!(ok.node_id, "unauthenticated-test-node");
 }
 
 #[test]

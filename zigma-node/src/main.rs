@@ -26,11 +26,6 @@ struct Args {
     #[arg(long, default_value = "arch-worker-nvidia")]
     node_id: String,
 
-    /// Optional bearer token required on all worker gRPC calls (or ZIGMA_RPC_TOKEN env var).
-    /// Mandatory when binding any non-loopback address.
-    #[arg(long)]
-    auth_token: Option<String>,
-
     /// Path to PEM server certificate for gRPC TLS (or ZIGMA_TLS_CERT env var).
     #[arg(long)]
     tls_cert: Option<PathBuf>,
@@ -49,16 +44,9 @@ struct Args {
 }
 
 fn validate_worker_bind_policy(
-    addr: SocketAddr,
-    auth_token: Option<&str>,
     tls_cert: Option<&Path>,
     tls_key: Option<&Path>,
 ) -> Result<(), String> {
-    if !addr.ip().is_loopback() && auth_token.is_none_or(|t| t.trim().is_empty()) {
-        return Err(format!(
-            "refusing to bind non-loopback address {addr} without --auth-token or ZIGMA_RPC_TOKEN"
-        ));
-    }
     match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => {
             if !cert.is_file() {
@@ -90,11 +78,6 @@ async fn main() -> anyhow::Result<()> {
     let _ = args.worker;
 
     let addr: SocketAddr = args.listen.parse()?;
-    let auth_token = args
-        .auth_token
-        .or_else(|| std::env::var("ZIGMA_RPC_TOKEN").ok())
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
     let tls_cert = args
         .tls_cert
         .or_else(|| std::env::var_os("ZIGMA_TLS_CERT").map(PathBuf::from))
@@ -103,18 +86,12 @@ async fn main() -> anyhow::Result<()> {
         .tls_key
         .or_else(|| std::env::var_os("ZIGMA_TLS_KEY").map(PathBuf::from))
         .filter(|p| !p.as_os_str().is_empty());
-    validate_worker_bind_policy(
-        addr,
-        auth_token.as_deref(),
-        tls_cert.as_deref(),
-        tls_key.as_deref(),
-    )
-    .map_err(anyhow::Error::msg)?;
-    let auth_configured = auth_token.is_some();
+    validate_worker_bind_policy(tls_cert.as_deref(), tls_key.as_deref())
+        .map_err(anyhow::Error::msg)?;
     let tls_configured = tls_cert.is_some() && tls_key.is_some();
     if !addr.ip().is_loopback() && !tls_configured {
         eprintln!(
-            "[SECURITY WARNING] zigma-node is binding non-loopback address {addr} without TLS (--tls-cert / --tls-key); traffic is protected only by bearer auth."
+            "[SECURITY WARNING] zigma-node is binding unauthenticated non-loopback address {addr} without TLS (--tls-cert / --tls-key)."
         );
     }
 
@@ -131,14 +108,7 @@ async fn main() -> anyhow::Result<()> {
     println!("Node Identifier:        {}", args.node_id);
     println!("Compute Backend:        Selected per training session");
     println!("Listening Endpoint:     {} (gRPC HTTP/2 Transport)", addr);
-    println!(
-        "Bearer Auth:            {}",
-        if auth_configured {
-            "enabled"
-        } else {
-            "disabled (loopback only)"
-        }
-    );
+    println!("Authentication:         disabled",);
     println!(
         "Transport TLS:          {}",
         if tls_configured {
@@ -168,9 +138,8 @@ async fn main() -> anyhow::Result<()> {
             allowed_dirs.extend(std::env::split_paths(&raw));
         }
     }
-    let mut worker_service = DistributedTrainingWorkerService::new(&args.node_id)
-        .with_auth_token(auth_token)
-        .with_hardware_capability(cap);
+    let mut worker_service =
+        DistributedTrainingWorkerService::new(&args.node_id).with_hardware_capability(cap);
     if !allowed_dirs.is_empty() {
         worker_service = worker_service.with_allowed_model_dirs(allowed_dirs);
     }
@@ -200,7 +169,6 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use super::{validate_worker_bind_policy, Args};
     use clap::Parser;
-    use std::net::SocketAddr;
 
     #[test]
     fn worker_flag_defaults_and_remains_compatible() {
@@ -209,21 +177,16 @@ mod tests {
         assert_eq!(default_args.listen, "127.0.0.1:50051");
 
         let compat_args =
-            Args::try_parse_from(["zigma-node", "--worker", "--listen", "127.0.0.1:50052"])
+            Args::try_parse_from(["zigma-node", "--worker", "--listen", "127.0.0.1:50051"])
                 .expect("parse --worker compat flag");
         assert!(compat_args.worker);
-        assert_eq!(compat_args.listen, "127.0.0.1:50052");
+        assert_eq!(compat_args.listen, "127.0.0.1:50051");
     }
 
     #[test]
-    fn non_loopback_bind_requires_bearer_token_and_complete_tls_pair() {
-        let non_loopback: SocketAddr = "0.0.0.0:50051".parse().unwrap();
-        let loopback: SocketAddr = "127.0.0.1:50051".parse().unwrap();
-
-        assert!(validate_worker_bind_policy(non_loopback, None, None, None).is_err());
-        assert!(validate_worker_bind_policy(non_loopback, Some("  "), None, None).is_err());
-        assert!(validate_worker_bind_policy(non_loopback, Some("secret"), None, None).is_ok());
-        assert!(validate_worker_bind_policy(loopback, None, None, None).is_ok());
+    fn non_loopback_bind_allows_no_auth_and_requires_complete_tls_pair() {
+        assert!(validate_worker_bind_policy(None, None).is_ok());
+        assert!(validate_worker_bind_policy(None, None).is_ok());
 
         let temp_dir = std::env::temp_dir().join(format!("zigma-tls-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
@@ -232,9 +195,9 @@ mod tests {
         std::fs::write(&cert, b"cert").unwrap();
         std::fs::write(&key, b"key").unwrap();
 
-        assert!(validate_worker_bind_policy(loopback, None, Some(&cert), None).is_err());
-        assert!(validate_worker_bind_policy(loopback, None, None, Some(&key)).is_err());
-        assert!(validate_worker_bind_policy(loopback, None, Some(&cert), Some(&key)).is_ok());
+        assert!(validate_worker_bind_policy(Some(&cert), None).is_err());
+        assert!(validate_worker_bind_policy(None, Some(&key)).is_err());
+        assert!(validate_worker_bind_policy(Some(&cert), Some(&key)).is_ok());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

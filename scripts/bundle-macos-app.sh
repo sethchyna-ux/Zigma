@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export COPYFILE_DISABLE=1
+
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT_DIR"
 
@@ -54,8 +56,18 @@ APP_DIR="$ROOT_DIR/Zigma.app"
 MACOS_DIR="$APP_DIR/Contents/MacOS"
 RESOURCES_DIR="$APP_DIR/Contents/Resources"
 CLIP_DIR="$RESOURCES_DIR/assets/clip_tokenizer"
+INFO_PLIST="$ROOT_DIR/zigma-ui/Info.plist"
+
+if [ ! -f "$INFO_PLIST" ]; then
+    echo "Missing bundle metadata: $INFO_PLIST" >&2
+    exit 1
+fi
+
+rm -rf "$APP_DIR"
 
 mkdir -p "$MACOS_DIR" "$CLIP_DIR"
+
+cp "$INFO_PLIST" "$APP_DIR/Contents/Info.plist"
 
 cp "$UI_BIN" "$MACOS_DIR/Zigma"
 cp "$UI_BIN" "$MACOS_DIR/zigma-ui"
@@ -72,8 +84,24 @@ if [ -f "$ROOT_DIR/zigma-ui/icons/icon.icns" ]; then
     cp "$ROOT_DIR/zigma-ui/icons/icon.icns" "$RESOURCES_DIR/icon.icns"
 fi
 
-if [ "$(uname -s)" = "Darwin" ] && command -v codesign >/dev/null 2>&1; then
+MOUNT_FS=$(mount | awk -v path="$ROOT_DIR" '
+    $3 ~ /^\/Volumes\// && index(path, $3 "/") == 1 {
+        fs = $4
+        gsub(/[(),]/, "", fs)
+        if (length($3) > best_len) {
+            best_len = length($3)
+            best_fs = fs
+        }
+    }
+    END { print best_fs }
+')
+
+if [ "$(uname -s)" = "Darwin" ] && command -v codesign >/dev/null 2>&1 && [ "$MOUNT_FS" != "exfat" ]; then
     codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+elif [ "$MOUNT_FS" = "exfat" ]; then
+    echo "Skipping ad-hoc signing: exFAT cannot preserve macOS code-signing metadata."
 fi
+
+find "$APP_DIR" -name '._*' -type f -delete
 
 echo "Bundled $APP_DIR from target/$PROFILE."

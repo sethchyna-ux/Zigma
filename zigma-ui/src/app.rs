@@ -714,7 +714,7 @@ impl eframe::App for ZigmaApp {
                         egui::TextEdit::singleline(&mut self.state.worker_endpoint)
                             .desired_width(185.0),
                     )
-                    .on_hover_text("Remote gRPC worker endpoint (e.g. http://10.77.0.2:50052)")
+                    .on_hover_text("Remote gRPC worker endpoint (e.g. http://10.77.0.2:50051)")
                     .on_hover_text("Remote gRPC worker endpoint (e.g. http://127.0.0.1:50051)")
                     .changed()
                 {
@@ -1302,7 +1302,7 @@ mod tests {
     #[test]
     fn command_drawer_honors_explicit_topology_toggle() {
         let mut state = UiState::default();
-        state.training.worker = "http://127.0.0.1:50052".into();
+        state.training.worker = "http://127.0.0.1:50051".into();
         state.training.vocab_size = "50257".into();
         state.training.split_mode = "row".into();
         state.training.execution_plan = "./plan.json".into();
@@ -1314,7 +1314,7 @@ mod tests {
         assert!(!command_line(&state).contains("--arch-worker"));
         state.training.distributed = true;
         assert!(command_line(&state).contains("--tensor-split 1,1"));
-        assert!(command_line(&state).contains("--arch-worker http://127.0.0.1:50052"));
+        assert!(command_line(&state).contains("--arch-worker http://127.0.0.1:50051"));
         assert!(command_line(&state).contains("--boundary-dtype bf16"));
         assert!(command_line(&state).contains("--learning-rate 3e-4"));
 
@@ -1356,6 +1356,7 @@ mod tests {
         let cmd = command_line(&state);
         assert!(cmd.contains("--train-vision"));
         assert!(cmd.contains("--vision-data ./data/vlm"));
+        assert!(cmd.contains("--vocab-size 256"));
         assert!(cmd.contains("--freeze-llm"));
         assert!(cmd.contains("--vision-lr 1e-4"));
         assert!(cmd.contains("--boundary-dtype fp16"));

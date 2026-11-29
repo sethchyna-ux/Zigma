@@ -489,9 +489,7 @@ mod phase4_tests {
         let endpoint = format!("http://{addr}");
         for _ in 0..30 {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            if let Ok(client) =
-                DistributedCoordinatorClient::connect_with_auth(&endpoint, None).await
-            {
+            if let Ok(client) = DistributedCoordinatorClient::connect(&endpoint).await {
                 return client;
             }
         }
@@ -970,11 +968,11 @@ mod phase4_tests {
         let endpoint = format!("http://{cancel_addr}");
         let mut c1 = loop {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            if let Ok(c) = DistributedCoordinatorClient::connect_with_auth(&endpoint, None).await {
+            if let Ok(c) = DistributedCoordinatorClient::connect(&endpoint).await {
                 break c;
             }
         };
-        let mut c2 = DistributedCoordinatorClient::connect_with_auth(&endpoint, None)
+        let mut c2 = DistributedCoordinatorClient::connect(&endpoint)
             .await
             .expect("second cancel client");
 

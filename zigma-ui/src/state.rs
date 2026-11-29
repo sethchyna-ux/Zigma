@@ -364,7 +364,9 @@ impl Default for TrainingForm {
             layers: "2".into(),
             heads: "2".into(),
             d_ff: "160".into(),
-            vocab_size: "128".into(),
+            // Byte tokenization requires the full 256-value byte vocabulary.
+            // Keep the fresh UI state valid for both text and VLM launches.
+            vocab_size: "256".into(),
             seed: "42".into(),
             resume: String::new(),
             warm_start: String::new(),
@@ -2271,7 +2273,7 @@ mod tests {
     #[test]
     fn hydrates_training_state_from_cli_command_string() {
         let mut state = UiState::default();
-        let cmd = r#"cargo run -p zigma-cli -- --train --training-backend wgpu --boundary-dtype f32 --learning-rate 1e-4 --model-size 50m --tokenizer-path ./tok.json --seq-len 128 --batch-size 8 --steps 10000 --checkpoint-dir "/tmp/zigma/checkpoints/run 1" --arch-worker http://127.0.0.1:50052"#;
+        let cmd = r#"cargo run -p zigma-cli -- --train --training-backend wgpu --boundary-dtype f32 --learning-rate 1e-4 --model-size 50m --tokenizer-path ./tok.json --seq-len 128 --batch-size 8 --steps 10000 --checkpoint-dir "/tmp/zigma/checkpoints/run 1" --arch-worker http://127.0.0.1:50051"#;
         let parsed = state.hydrate_from_command_str(cmd).expect("parse cmd");
         assert!(parsed >= 9);
         assert_eq!(state.training.backend, "wgpu");
@@ -2286,7 +2288,7 @@ mod tests {
         assert_eq!(state.training.d_model, "512");
         assert_eq!(state.training.layers, "12");
         assert!(state.training.distributed);
-        assert_eq!(state.training.worker, "http://127.0.0.1:50052");
+        assert_eq!(state.training.worker, "http://127.0.0.1:50051");
         assert_eq!(
             state.training.checkpoint_dir,
             "/tmp/zigma/checkpoints/run 1"

@@ -27,21 +27,10 @@ const MAX_CHECKPOINT_STREAM_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 #[derive(Clone)]
 pub struct DistributedCoordinatorClient {
     client: DistributedTrainingServiceClient<Channel>,
-    auth_token: Option<String>,
 }
 
 impl DistributedCoordinatorClient {
     pub async fn connect(addr: impl Into<String>) -> Result<Self, DistributedError> {
-        let token = std::env::var("ZIGMA_RPC_TOKEN")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        Self::connect_with_auth(addr, token).await
-    }
-
-    pub async fn connect_with_auth(
-        addr: impl Into<String>,
-        auth_token: Option<String>,
-    ) -> Result<Self, DistributedError> {
         let addr_str: String = addr.into();
         let is_https = addr_str.trim().to_ascii_lowercase().starts_with("https://");
         let mut endpoint = Endpoint::from_shared(addr_str)
@@ -86,30 +75,11 @@ impl DistributedCoordinatorClient {
         let client = DistributedTrainingServiceClient::new(channel)
             .max_decoding_message_size(max_bytes)
             .max_encoding_message_size(max_bytes);
-        let normalized_token = auth_token.and_then(|t| {
-            let trimmed = t.trim().to_string();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            }
-        });
-        Ok(Self {
-            client,
-            auth_token: normalized_token,
-        })
+        Ok(Self { client })
     }
 
     fn authorized_request<T>(&self, payload: T) -> Result<Request<T>, DistributedError> {
-        let mut req = Request::new(payload);
-        if let Some(ref token) = self.auth_token {
-            let header: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
-                format!("Bearer {token}")
-                    .parse()
-                    .map_err(|_| DistributedError::Session("invalid RPC bearer token".into()))?;
-            req.metadata_mut().insert("authorization", header);
-        }
-        Ok(req)
+        Ok(Request::new(payload))
     }
 
     pub async fn probe_worker(&mut self) -> Result<ProbeWorkerResponse, DistributedError> {
