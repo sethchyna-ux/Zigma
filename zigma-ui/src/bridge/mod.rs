@@ -292,7 +292,10 @@ pub enum UiEvent {
         exit_code: Option<i32>,
     },
     TerminalCwdChanged(PathBuf),
-    Fingerprint(String),
+    Fingerprint {
+        path: PathBuf,
+        hash: String,
+    },
     TrainingLine(String),
     TrainingFinished(String),
     Generation(String),
@@ -540,7 +543,7 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         }
         BridgeCommand::Fingerprint(path) => match paths::fingerprint(&path) {
             Ok(hash) => {
-                let _ = tx.send(UiEvent::Fingerprint(hash));
+                let _ = tx.send(UiEvent::Fingerprint { path, hash });
             }
             Err(error) => {
                 let _ = tx.send(UiEvent::Error(format!("dataset fingerprint: {error}")));

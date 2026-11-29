@@ -182,7 +182,10 @@ pub(super) fn run_preflight_security_gate(
         return Ok(None);
     };
     let hash = fingerprint(data_path).map_err(|err| format!("pre-flight fingerprint: {err}"))?;
-    let _ = tx.send(UiEvent::Fingerprint(hash.clone()));
+    let _ = tx.send(UiEvent::Fingerprint {
+        path: data_path.to_path_buf(),
+        hash: hash.clone(),
+    });
 
     if let Some(ref raw_expected) = launch.expected_data_sha256 {
         let expected_norm = normalize_sha256_digest(raw_expected)?;

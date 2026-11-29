@@ -258,6 +258,13 @@ pub(super) fn handle_build_bpe_8k_dataset(
         );
         if let (Some(v_in), Some(v_out)) = (val_input, val_output) {
             if v_in.is_file() {
+                let val_name = v_out
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("validation.bin")
+                    .to_string();
+                let val_name_for_progress = val_name.clone();
+                let val_name_for_error = val_name.clone();
                 let tx_val = tx.clone();
                 let val_stats = zigma_core::training::dataset::DatasetManager::tokenize_to_bin(
                     &v_in,
@@ -265,14 +272,17 @@ pub(super) fn handle_build_bpe_8k_dataset(
                     tokenizer.as_ref(),
                     move |curr, tot| {
                         let _ = tx_val.send(UiEvent::DatasetOperationProgress {
-                            task: "Tokenizing val.bin".into(),
+                            task: format!("Tokenizing {val_name_for_progress}"),
                             current: curr,
                             total: tot,
                         });
                     },
                 )
-                .map_err(|e| format!("Tokenize val.bin failed: {e}"))?;
-                summary.push_str(&format!(" + val.bin ({} tokens)", val_stats.total_tokens));
+                .map_err(|e| format!("Tokenize {val_name_for_error} failed: {e}"))?;
+                summary.push_str(&format!(
+                    " + {val_name} ({} tokens)",
+                    val_stats.total_tokens
+                ));
             }
         }
         Ok(summary)

@@ -941,6 +941,61 @@ impl BinaryDatasetMeta {
                 path: path_str,
                 detail: format!("invalid binary dataset metadata sidecar: {e}"),
             })?;
+
+        if meta.version != 1 {
+            return Err(DatasetError::MisalignedBinary {
+                path: meta_path.display().to_string(),
+                detail: format!(
+                    "unsupported binary dataset metadata version {}",
+                    meta.version
+                ),
+            });
+        }
+        if meta.vocab_size == 0 {
+            return Err(DatasetError::MisalignedBinary {
+                path: meta_path.display().to_string(),
+                detail: "binary dataset metadata vocab_size must be positive".into(),
+            });
+        }
+
+        let bin_len = std::fs::metadata(bin_path)
+            .map_err(|source| DatasetError::Io {
+                path: bin_path.display().to_string(),
+                source,
+            })?
+            .len();
+        if bin_len == 0 || meta.token_count == 0 {
+            return Err(DatasetError::MisalignedBinary {
+                path: bin_path.display().to_string(),
+                detail: "binary dataset is empty".into(),
+            });
+        }
+        if bin_len % 2 != 0 {
+            return Err(DatasetError::MisalignedBinary {
+                path: bin_path.display().to_string(),
+                detail: format!("byte length {bin_len} is not a multiple of 2"),
+            });
+        }
+        let actual_token_count = bin_len / 2;
+        if meta.token_count != actual_token_count {
+            return Err(DatasetError::MisalignedBinary {
+                path: bin_path.display().to_string(),
+                detail: format!(
+                    "metadata token_count={} does not match binary token count {actual_token_count}",
+                    meta.token_count
+                ),
+            });
+        }
+        let actual_sha256 = try_file_identity(bin_path)?;
+        if meta.bin_sha256 != actual_sha256 {
+            return Err(DatasetError::MisalignedBinary {
+                path: bin_path.display().to_string(),
+                detail: format!(
+                    "metadata bin_sha256={} does not match actual {actual_sha256}",
+                    meta.bin_sha256
+                ),
+            });
+        }
         Ok(Some(meta))
     }
 }
@@ -1228,6 +1283,7 @@ impl DatasetManager {
 
             let mut line = String::new();
             let mut bytes_read = 0usize;
+            let mut line_number = 0usize;
             let mut total_tokens = 0usize;
             let mut skipped_lines = 0usize;
             let mut last_reported = 0usize;
@@ -1239,12 +1295,23 @@ impl DatasetManager {
                     break;
                 }
                 bytes_read += n;
+                line_number += 1;
 
                 let text_to_encode = if is_jsonl {
                     if line.trim().is_empty() {
                         continue;
                     }
-                    match extract_text_from_json_line(&line) {
+                    let value: serde_json::Value = serde_json::from_str(&line).map_err(|err| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "Malformed JSONL record at line {} in {}: {err}",
+                                line_number,
+                                in_ref.display()
+                            ),
+                        )
+                    })?;
+                    match extract_text_from_json_value(&value) {
                         Some(clean) => format!("{clean}\n\n"),
                         None => {
                             skipped_lines += 1;
@@ -1442,7 +1509,29 @@ impl DatasetManager {
                 if canonical.is_empty() {
                     return Ok(());
                 }
-                let digest: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
+                let dedup_text = if is_jsonl {
+                    let value: serde_json::Value =
+                        serde_json::from_str(canonical).map_err(|err| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("Malformed JSONL record in {}: {err}", in_ref.display()),
+                            )
+                        })?;
+                    extract_text_from_json_value(&value)
+                        .filter(|text| !text.trim().is_empty())
+                        .ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "JSONL record in {} has no supported text fields",
+                                    in_ref.display()
+                                ),
+                            )
+                        })?
+                } else {
+                    canonical.to_string()
+                };
+                let digest: [u8; 32] = Sha256::digest(dedup_text.as_bytes()).into();
                 if !seen.insert(digest) {
                     return Ok(());
                 }
@@ -1493,6 +1582,15 @@ impl DatasetManager {
                     }
                     route_record(&line)?;
                 }
+            }
+
+            if train_records == 0 || val_records == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "Split produced an empty partition (train_records={train_records}, val_records={val_records}); provide more distinct records or adjust the ratio"
+                    ),
+                ));
             }
 
             train_writer.flush()?;
@@ -1555,6 +1653,11 @@ impl DatasetManager {
                 format!("UTF-8 decode error: {e}"),
             )
         })?;
+        // Normalize line endings before identifying paragraph boundaries. A
+        // corpus may contain both LF and CRLF separators; choosing one raw
+        // separator would silently merge records from the other convention.
+        let normalized_text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized_sha256 = format!("{:x}", Sha256::digest(normalized_text.as_bytes()));
 
         let mut train: Vec<&str> = Vec::new();
         let mut validation: Vec<&str> = Vec::new();
@@ -1564,7 +1667,7 @@ impl DatasetManager {
         let val_ratio = val_ratio.clamp(0.01, 0.50);
         let val_threshold = (val_ratio * 100.0).round() as u32;
 
-        for paragraph in text.split("\n\n") {
+        for paragraph in normalized_text.split("\n\n") {
             let p_trim = paragraph.trim();
             if p_trim.is_empty() {
                 continue;
@@ -1614,9 +1717,25 @@ impl DatasetManager {
         val_hasher.update(val_data.as_bytes());
         let val_sha256 = format!("{:x}", val_hasher.finalize());
 
+        let source_relative = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| source_path.strip_prefix(cwd).ok())
+            .and_then(|relative| relative.to_str())
+            .map(str::to_string)
+            .or_else(|| {
+                source_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "source".to_string());
+
         let manifest = serde_json::json!({
             "source": source_path.display().to_string(),
+            "source_relative": source_relative,
             "source_sha256": source_sha256,
+            "source_normalized_sha256": normalized_sha256,
+            "normalization": "CRLF and CR converted to LF before splitting; outputs use LF",
             "method": "sha256_paragraph_hash_dedup",
             "splits": {
                 "train": {
@@ -1663,6 +1782,7 @@ impl DatasetManager {
         let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
 
         let mut line = String::new();
+        let mut line_number = 0usize;
         let mut records_extracted = 0usize;
         let mut lines_skipped = 0usize;
         let mut output_bytes = 0u64;
@@ -1673,7 +1793,14 @@ impl DatasetManager {
             if n == 0 {
                 break;
             }
-            if let Some(clean_text) = extract_text_from_json_line(&line) {
+            line_number += 1;
+            let value: serde_json::Value = serde_json::from_str(&line).map_err(|err| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Malformed JSONL record at line {line_number}: {err}"),
+                )
+            })?;
+            if let Some(clean_text) = extract_text_from_json_value(&value) {
                 if clean_text.len() >= 10 {
                     let formatted = format!("{}\n\n", clean_text);
                     let bytes = formatted.as_bytes();
@@ -1702,6 +1829,16 @@ impl DatasetManager {
     ) -> Result<BinValidationStats, std::io::Error> {
         let file = std::fs::File::open(path)?;
         let len = file.metadata()?.len();
+        if len == 0 {
+            return Ok(BinValidationStats {
+                total_tokens: 0,
+                min_token: 0,
+                max_token: 0,
+                vocab_size,
+                is_valid: false,
+                error: Some("Invalid binary file: empty dataset".into()),
+            });
+        }
         if len % 2 != 0 {
             return Ok(BinValidationStats {
                 total_tokens: 0,
@@ -1790,6 +1927,10 @@ impl DatasetManager {
 
 pub fn extract_text_from_json_line(line: &str) -> Option<String> {
     let val: serde_json::Value = serde_json::from_str(line).ok()?;
+    extract_text_from_json_value(&val)
+}
+
+fn extract_text_from_json_value(val: &serde_json::Value) -> Option<String> {
     if let Some(obj) = val.as_object() {
         if let (Some(p), Some(c)) = (obj.get("prompt"), obj.get("chosen")) {
             if let (Some(ps), Some(cs)) = (p.as_str(), c.as_str()) {
@@ -1811,19 +1952,6 @@ pub fn extract_text_from_json_line(line: &str) -> Option<String> {
                     return Some(v.trim().to_string());
                 }
             }
-        }
-        let mut parts = Vec::new();
-        for (k, v) in obj {
-            if k != "rejected" && k != "id" && k != "hash" && k != "source" {
-                if let Some(s) = v.as_str() {
-                    if s.len() > 3 {
-                        parts.push(s.trim());
-                    }
-                }
-            }
-        }
-        if !parts.is_empty() {
-            return Some(parts.join("\n"));
         }
     } else if let Some(s) = val.as_str() {
         return Some(s.trim().to_string());
@@ -1967,6 +2095,27 @@ mod tests {
         assert!(paragraph_dest.join("train.txt").exists());
         assert!(paragraph_dest.join("validation.txt").exists());
         assert!(paragraph_dest.join("manifest.json").exists());
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(paragraph_dest.join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["source"], para_src.display().to_string());
+        assert_eq!(manifest["source_relative"], "para_corpus.txt");
+
+        // Mixed LF/CRLF paragraph separators must not merge records.
+        let mixed_dest = temp_dir.join("mixed_splits_out");
+        let mixed_src = temp_dir.join("mixed_para_corpus.txt");
+        let mut mixed_text = String::new();
+        for i in 0..100 {
+            mixed_text.push_str(&format!("Mixed paragraph #{i}."));
+            mixed_text.push_str(if i % 2 == 0 { "\r\n\r\n" } else { "\n\n" });
+        }
+        std::fs::write(&mixed_src, mixed_text).expect("Write mixed para corpus");
+        let mixed_stats = DatasetManager::split_corpus_paragraphs(&mixed_src, &mixed_dest, 0.20)
+            .expect("Split mixed-newline paragraphs");
+        assert_eq!(mixed_stats.total_paragraphs_seen, 100);
+        assert_eq!(mixed_stats.unique_paragraphs, 100);
+        assert_eq!(mixed_stats.duplicate_paragraphs, 0);
 
         // Test JSONL extraction
         std::fs::write(&jsonl_path, "{\"instruction\": \"What is Zigma?\", \"output\": \"An autonomous ML system.\"}\n{\"text\": \"Pure raw text line in jsonl.\"}\n").expect("Write jsonl");
@@ -2282,5 +2431,96 @@ mod tests {
             BinaryTokenStream::open(&missing_b, 256),
             Err(DatasetError::Io { .. })
         ));
+    }
+
+    #[test]
+    fn jsonl_preparation_rejects_malformed_records_and_deduplicates_semantic_text() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_jsonl_audit_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let malformed = temp_dir.join("malformed.jsonl");
+        std::fs::write(&malformed, "{\"text\":\"valid\"}\n{not-json}\n").unwrap();
+        let bin_path = temp_dir.join("malformed.bin");
+        let tok = crate::training::tokenizer::ByteTokenizer;
+        let err = DatasetManager::tokenize_to_bin(&malformed, &bin_path, &tok, |_, _| {})
+            .expect_err("malformed JSONL must fail conversion");
+        assert!(err.to_string().contains("line 2"));
+        assert!(!bin_path.exists());
+
+        let extracted = temp_dir.join("extracted.txt");
+        let err = DatasetManager::extract_jsonl_to_text(&malformed, &extracted)
+            .expect_err("malformed JSONL must fail extraction");
+        assert!(err.to_string().contains("line 2"));
+
+        let corpus = temp_dir.join("corpus.jsonl");
+        let train = temp_dir.join("train.jsonl");
+        let val = temp_dir.join("val.jsonl");
+        let mut records = String::new();
+        for i in 0..200usize {
+            records.push_str(&format!("{{\"text\":\"record-{i}\",\"id\":{i}}}\n"));
+        }
+        records.push_str("{\"text\":\"record-17\",\"id\":9999}\n");
+        std::fs::write(&corpus, records).unwrap();
+
+        let stats = DatasetManager::split_corpus(&corpus, &train, &val, 0.80).unwrap();
+        assert_eq!(stats.train_records + stats.val_records, 200);
+        assert!(stats.train_records > 0);
+        assert!(stats.val_records > 0);
+
+        let mut texts = std::collections::HashSet::new();
+        for path in [&train, &val] {
+            for line in std::fs::read_to_string(path).unwrap().lines() {
+                let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                let text = value
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap()
+                    .to_string();
+                assert!(
+                    texts.insert(text.clone()),
+                    "duplicate semantic text: {text}"
+                );
+            }
+        }
+        assert_eq!(texts.len(), 200);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn binary_validation_and_sidecar_reject_empty_or_stale_data() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_binary_audit_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let empty = temp_dir.join("empty.bin");
+        std::fs::write(&empty, []).unwrap();
+        let stats = DatasetManager::validate_binary(&empty, 256).unwrap();
+        assert!(!stats.is_valid);
+        assert!(stats.error.unwrap().contains("empty"));
+
+        let bin = temp_dir.join("dataset.bin");
+        std::fs::write(&bin, [1u8, 0, 2, 0]).unwrap();
+        let meta = BinaryDatasetMeta {
+            version: 1,
+            vocab_size: 256,
+            tokenizer_id: "test".into(),
+            tokenizer_kind: "test".into(),
+            token_count: 2,
+            bin_sha256: try_file_identity(&bin).unwrap(),
+        };
+        BinaryDatasetMeta::write_atomic(&bin, &meta).unwrap();
+        assert!(BinaryDatasetMeta::load_for(&bin).unwrap().is_some());
+
+        let mut stale = meta;
+        stale.bin_sha256 = "sha256:stale".into();
+        BinaryDatasetMeta::write_atomic(&bin, &stale).unwrap();
+        assert!(matches!(
+            BinaryDatasetMeta::load_for(&bin),
+            Err(DatasetError::MisalignedBinary { .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

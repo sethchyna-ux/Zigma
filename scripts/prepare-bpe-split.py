@@ -7,7 +7,12 @@ from pathlib import Path
 
 
 def prepare(source: Path, destination: Path):
-    text = source.read_text(encoding="utf-8")
+    raw_bytes = source.read_bytes()
+    text = raw_bytes.decode("utf-8")
+    # Treat line endings as formatting, not as corpus content. The source
+    # corpus currently contains both LF and CRLF paragraph separators.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized_bytes = text.encode("utf-8")
     # Identical paragraphs always belong to the same split, avoiding duplicate
     # leakage. This is paragraph-held-out, not document-held-out evaluation.
     groups = {"train": [], "validation": []}
@@ -25,8 +30,14 @@ def prepare(source: Path, destination: Path):
     if not all(groups.values()):
         raise ValueError("Corpus needs enough distinct paragraphs for both splits")
     destination.mkdir(parents=True, exist_ok=False)
-    manifest = {"source": str(source.resolve()), "source_sha256":
-                hashlib.sha256(source.read_bytes()).hexdigest(),
+    try:
+        source_relative = source.resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        source_relative = source.name
+    manifest = {"source": str(source.resolve()), "source_relative": source_relative,
+                "source_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                "source_normalized_sha256": hashlib.sha256(normalized_bytes).hexdigest(),
+                "normalization": "CRLF and CR converted to LF before splitting; outputs use LF",
                 "method": "SHA256 paragraph split, 5% held out; exact deduplication",
                 "splits": {}}
     for name, paragraphs in groups.items():

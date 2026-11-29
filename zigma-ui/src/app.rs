@@ -202,8 +202,16 @@ impl ZigmaApp {
                     self.state.dataset_status_msg = Some(format!("Error: {err}"));
                     self.state.last_error = Some(err);
                 }
-                UiEvent::Fingerprint(value) => {
-                    self.state.dataset_fingerprint = value;
+                UiEvent::Fingerprint { path, hash } => {
+                    self.state.dataset_fingerprint = hash.clone();
+                    if let Some(dataset) = self
+                        .state
+                        .datasets
+                        .iter_mut()
+                        .find(|dataset| dataset.path == path)
+                    {
+                        dataset.sha256 = Some(hash.clone());
+                    }
                     self.state.checkpoint_verification =
                         "Dataset fingerprint calculated; select a checkpoint to verify.".into();
                 }

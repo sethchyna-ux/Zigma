@@ -616,9 +616,9 @@ fn draw_tokenize_tab(
         }
 
         if ui
-            .button("🚀 Build BPE-8192 (tokenizer.json + train.bin + val.bin)")
+            .button("🚀 Build BPE-8192 (tokenizer + train/validation bins)")
             .on_hover_text(
-                "Trains an 8,192-vocab BPE tokenizer on the selected corpus (or train_clean.txt) and writes tokenizer.json, train.bin, and val.bin",
+                "Trains an 8,192-vocab BPE tokenizer on the canonical split when available, then writes the tokenizer and train/validation binaries",
             )
             .clicked()
         {
@@ -627,7 +627,13 @@ fn draw_tokenize_tab(
                 .parent()
                 .unwrap_or(&dataset.path)
                 .to_path_buf();
-            let bpe_dir = if base_dir.join("train_clean.txt").is_file() {
+            let bpe_dir = if base_dir.join("train.txt").is_file()
+                && base_dir.join("validation.txt").is_file()
+            {
+                base_dir.clone()
+            } else if base_dir.join("bpe8k-canonical/train.txt").is_file() {
+                base_dir.join("bpe8k-canonical")
+            } else if base_dir.join("train_clean.txt").is_file() {
                 base_dir.clone()
             } else if base_dir.join("bpe8k/train_clean.txt").is_file() {
                 base_dir.join("bpe8k")
@@ -637,15 +643,25 @@ fn draw_tokenize_tab(
                 PathBuf::from("data/bpe8k")
             };
 
-            let train_txt = if bpe_dir.join("train_clean.txt").is_file() {
+            let train_txt = if bpe_dir.join("train.txt").is_file() {
+                bpe_dir.join("train.txt")
+            } else if bpe_dir.join("train_clean.txt").is_file() {
                 bpe_dir.join("train_clean.txt")
             } else {
                 dataset.path.clone()
             };
-            let val_txt = bpe_dir.join("val_clean.txt");
+            let val_txt = if bpe_dir.join("validation.txt").is_file() {
+                bpe_dir.join("validation.txt")
+            } else {
+                bpe_dir.join("val_clean.txt")
+            };
             let tok_json = bpe_dir.join("tokenizer.json");
             let train_bin = bpe_dir.join("train.bin");
-            let val_bin = bpe_dir.join("val.bin");
+            let val_bin = if bpe_dir.join("validation.txt").is_file() {
+                bpe_dir.join("validation.bin")
+            } else {
+                bpe_dir.join("val.bin")
+            };
 
             state.dataset_target_vocab_size = "8192".into();
             state.dataset_tokenizer_path = tok_json.display().to_string();

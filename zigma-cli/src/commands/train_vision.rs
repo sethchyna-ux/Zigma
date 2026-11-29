@@ -348,6 +348,10 @@ pub(crate) fn execute_vlm_training(
                     );
                 }
                 dataset.set_cursor(loaded_v.dataset_cursor);
+                anyhow::ensure!(
+                    loaded_v.dataset_identity.as_deref() == Some(dataset.identity()),
+                    "Vision checkpoint dataset identity does not match --vision-data; refusing to resume with a changed dataset"
+                );
                 println!(
                     "Resumed vision checkpoint: {} (step {}, cursor {}, loss {:.4})",
                     dir.display(),
@@ -612,6 +616,7 @@ pub(crate) fn execute_vlm_training(
                     optimizer_v: vv.clone(),
                     step: completed_step,
                     dataset_cursor: dataset.cursor(),
+                    dataset_identity: Some(dataset.identity().to_string()),
                     loss: final_loss,
                 },
             )

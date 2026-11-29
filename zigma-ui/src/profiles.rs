@@ -202,9 +202,9 @@ impl Default for AppProfileStore {
         bpe_training.backend = "wgpu".into();
         bpe_training.tokenizer = "bpe".into();
         bpe_training.vocab_size = "8192".into();
-        bpe_training.tokenizer_path = "data/bpe8k/tokenizer.json".into();
-        bpe_training.data = "data/bpe8k/train.bin".into();
-        bpe_training.val_data = "data/bpe8k/val.bin".into();
+        bpe_training.tokenizer_path = "data/bpe8k-canonical/tokenizer.json".into();
+        bpe_training.data = "data/bpe8k-canonical/train.bin".into();
+        bpe_training.val_data = "data/bpe8k-canonical/validation.bin".into();
         bpe_training.distributed = true;
         bpe_training.worker = std::env::var("ZIGMA_WORKER_ENDPOINT")
             .ok()
@@ -218,7 +218,7 @@ impl Default for AppProfileStore {
         let bpe_profile = AppProfile {
             name: "⭐ BPE-8k 50M Distributed".into(),
             is_favorite: true,
-            datasets_dir: "./data/bpe8k".into(),
+            datasets_dir: "./data/bpe8k-canonical".into(),
             training: bpe_training,
             ..Default::default()
         };
