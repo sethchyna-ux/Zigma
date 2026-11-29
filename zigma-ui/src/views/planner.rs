@@ -707,11 +707,12 @@ fn estimate_placement(state: &UiState) -> HeuristicEstimate {
         let w_mib = ((w_layers as f64 * bytes_per_layer) / (1024.0 * 1024.0)) as f32;
         (c_layers, w_layers, c_mib, w_mib)
     };
-    let boundary_elem_bytes = if state.training.boundary_dtype == "bf16" {
-        2.0
-    } else {
-        4.0
-    };
+    let boundary_elem_bytes =
+        if state.training.boundary_dtype == "bf16" || state.training.boundary_dtype == "fp16" {
+            2.0
+        } else {
+            4.0
+        };
     let boundary_bytes = batch * seq * hidden * boundary_elem_bytes;
     let boundary_kib = boundary_bytes / 1024.0;
     let transfer_ms = (boundary_bytes / (bw * 1_000_000_000.0)) * 1000.0;

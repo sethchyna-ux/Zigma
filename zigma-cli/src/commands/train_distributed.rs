@@ -172,6 +172,22 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         ctx.dataset.seek(ctx.trainer.initial_dataset_cursor)?;
     }
 
+    let device = if ctx.trainer.config.backend == "wgpu" {
+        zigma_core::burn::tensor::Device::wgpu(Default::default())
+    } else {
+        zigma_core::burn::tensor::Device::flex()
+    };
+    let mut weights = ctx.trainer.model.export_weights();
+    let mut graph = zigma_core::training::autodiff::DifferentiableModel::new_for_stage(
+        &ctx.trainer.model.config,
+        &weights,
+        device,
+        0..dist_spec.stage_split_layer,
+        true,
+        false,
+    )
+    .map_err(anyhow::Error::msg)?;
+
     while ctx.trainer.step < ctx.trainer.config.max_steps {
         let step_started = std::time::Instant::now();
         let step_start_cursor = ctx.dataset.cursor();
@@ -180,6 +196,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             .pause_flag
             .load(std::sync::atomic::Ordering::SeqCst)
         {
+            ctx.trainer.model.load_weights(&weights);
             let ckpt_path = save_distributed(
                 ctx.trainer,
                 &mut client,
@@ -222,24 +239,9 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         let mut send_boundary_bytes = 0usize;
         let mut recv_boundary_bytes = 0usize;
         let hidden_dim = ctx.trainer.model.config.d_model;
-        let device = if ctx.trainer.config.backend == "wgpu" {
-            zigma_core::burn::tensor::Device::wgpu(Default::default())
-        } else {
-            zigma_core::burn::tensor::Device::flex()
-        };
-        let mut weights = ctx.trainer.model.export_weights();
         let mut tripped_guard: Option<(FailureKind, String)> = None;
         let mut loop_error: Option<anyhow::Error> = None;
         {
-            let graph = zigma_core::training::autodiff::DifferentiableModel::new_for_stage(
-                &ctx.trainer.model.config,
-                &weights,
-                device,
-                0..dist_spec.stage_split_layer,
-                true,
-                false,
-            )
-            .map_err(anyhow::Error::msg)?;
             let current_step_idx = ctx.trainer.step;
             let mut consume_rpc = |hidden: zigma_core::burn::tensor::Tensor<2>,
                                    input_len: usize,
@@ -418,7 +420,6 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                     }
                 }
             }
-            drop(graph);
         }
 
         if let Some(err) = loop_error {
@@ -554,6 +555,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             let _ = client
                 .discard_pipeline_gradients("zigma-training-session", ctx.trainer.step as u64)
                 .await;
+            ctx.trainer.model.load_weights(&weights);
             let recovery_path = if !ctx.trainer.config.auto_snapshot_on_failure {
                 None
             } else if !ctx.trainer.is_state_finite() {
@@ -645,7 +647,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             ctx.trainer.step,
         )
         .map_err(anyhow::Error::msg)?;
-        ctx.trainer.model.load_weights(&weights);
+        graph.update_weights(&weights).map_err(anyhow::Error::msg)?;
         last_loss = candidate_loss;
         ctx.trainer.last_loss = last_loss;
         ctx.trainer.step += 1;
@@ -663,6 +665,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         let rpc_ms = rpc_elapsed_ms / micro_batches.max(1) as f64;
         let mut step_val_loss = None;
         if ctx.args.eval_interval > 0 && ctx.trainer.step.is_multiple_of(ctx.args.eval_interval) {
+            ctx.trainer.model.load_weights(&weights);
             if let Some(validation_stream) = ctx.validation.as_deref_mut() {
                 let validation_loss = evaluate_distributed(
                     DistributedEvalSpec {
@@ -727,6 +730,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             .step
             .is_multiple_of(ctx.trainer.config.checkpoint_interval_steps)
         {
+            ctx.trainer.model.load_weights(&weights);
             let path = save_distributed(
                 ctx.trainer,
                 &mut client,
@@ -743,6 +747,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
     if !last_saved.as_ref().is_some_and(|(saved_step, saved_path)| {
         *saved_step == ctx.trainer.step && saved_path.is_file()
     }) {
+        ctx.trainer.model.load_weights(&weights);
         save_distributed(
             ctx.trainer,
             &mut client,
