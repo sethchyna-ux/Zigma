@@ -1526,17 +1526,17 @@ mod tests {
         let mask_vals = values(mask).unwrap();
         // Index [q, k] -> i = q * 6 + k
         // Patch 0 attends to Patch 2 (bidirectional)
-        assert_eq!(mask_vals[0 * 6 + 2], 0.0);
+        assert_eq!(mask_vals[2], 0.0);
         // Patch 1 attends to Patch 0
-        assert_eq!(mask_vals[1 * 6 + 0], 0.0);
+        assert_eq!(mask_vals[6], 0.0);
         // Patch 0 does NOT attend to Text 3 (future text is masked)
-        assert_eq!(mask_vals[0 * 6 + 3], f32::NEG_INFINITY);
+        assert_eq!(mask_vals[3], f32::NEG_INFINITY);
         // Text 3 attends to Patch 0, 1, 2, and Text 3
-        assert_eq!(mask_vals[3 * 6 + 0], 0.0);
-        assert_eq!(mask_vals[3 * 6 + 1], 0.0);
-        assert_eq!(mask_vals[3 * 6 + 2], 0.0);
-        assert_eq!(mask_vals[3 * 6 + 3], 0.0);
-        assert_eq!(mask_vals[3 * 6 + 4], f32::NEG_INFINITY);
+        assert_eq!(mask_vals[18], 0.0);
+        assert_eq!(mask_vals[19], 0.0);
+        assert_eq!(mask_vals[20], 0.0);
+        assert_eq!(mask_vals[21], 0.0);
+        assert_eq!(mask_vals[22], f32::NEG_INFINITY);
 
         // 2. Verify 2D spatial RoPE table generation
         let grid = 2; // 4 patches (2x2)

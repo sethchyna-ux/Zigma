@@ -1103,6 +1103,12 @@ impl Trainer {
                     Ok(path) => last_saved = Some((self.step, path)),
                     Err(e) => return TrainExitStatus::Aborted(e.to_string()),
                 }
+                // Memory hygiene: prune cached allocator scratch buffers at checkpoint intervals
+                if self.config.backend == "wgpu" {
+                    let dev = burn::tensor::Device::wgpu(Default::default());
+                    let _ = dev.sync();
+                    dev.memory_cleanup();
+                }
             }
         }
 

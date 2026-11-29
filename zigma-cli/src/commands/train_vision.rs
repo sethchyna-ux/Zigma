@@ -31,6 +31,63 @@ pub(crate) struct VlmRunReport {
     pub(crate) manifest_path: Option<PathBuf>,
 }
 
+type PrefetchedBatch = (Vec<(Vec<f32>, Vec<u32>)>, usize, usize);
+
+/// Spawns a background worker thread that asynchronously reads, crops, and patchifies
+/// images and tokenizes captions ahead of the GPU training loop.
+fn spawn_vlm_prefetch_queue(
+    mut dataset: VisionCaptionDataset,
+    v_cfg: VisionConfig,
+    tokenizer: Arc<dyn Tokenizer>,
+    max_text_len: usize,
+    micro_batches: usize,
+    cancel_flag: Arc<AtomicBool>,
+    buffer_depth: usize,
+) -> std::sync::mpsc::Receiver<Result<PrefetchedBatch, String>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(buffer_depth.max(1));
+    std::thread::spawn(move || {
+        while !cancel_flag.load(Ordering::SeqCst) {
+            let mut owned_samples = Vec::with_capacity(micro_batches);
+            let mut step_text_tokens = 0usize;
+            let mut failed = false;
+
+            for _ in 0..micro_batches {
+                let sample = dataset.next_sample().clone();
+                let patches = match load_and_patchify_image(&sample.image_path, &v_cfg) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        failed = true;
+                        break;
+                    }
+                };
+                let tokens = match tokenizer.encode_checked(&sample.caption) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        failed = true;
+                        break;
+                    }
+                };
+                let used_tokens = tokens.len().min(max_text_len.saturating_add(1));
+                step_text_tokens += used_tokens.saturating_sub(1);
+                owned_samples.push((patches, tokens));
+            }
+            if failed {
+                break;
+            }
+            let cursor = dataset.cursor();
+            if tx
+                .send(Ok((owned_samples, step_text_tokens, cursor)))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    rx
+}
+
 fn infer_tokenizer_strategy<'a>(
     args: &'a Args,
     matches: &ArgMatches,
@@ -482,7 +539,7 @@ pub(crate) fn execute_vlm_training(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("--train-vision requires --vision-data DIR"))?;
     let PreparedVlmRun {
-        mut dataset,
+        dataset,
         val_dataset,
         ckpt_dir,
         vision_output_dir,
@@ -561,33 +618,35 @@ pub(crate) fn execute_vlm_training(
         zigma_core::training::LossTracker::new(20, trainer.config.loss_spike_multiplier);
 
     let micro_batches = args.micro_batches.max(1);
+    let dataset_identity = dataset.identity().to_string();
+    let max_text_len = trainer
+        .model
+        .config
+        .max_seq_len
+        .saturating_sub(v_cfg.num_patches());
+    let prefetch_rx = spawn_vlm_prefetch_queue(
+        dataset,
+        v_cfg.clone(),
+        Arc::clone(&tokenizer),
+        max_text_len,
+        micro_batches,
+        Arc::clone(&cancel_flag),
+        2,
+    );
+    let mut last_dataset_cursor;
+
     for step in start_step..total_steps {
         if cancel_flag.load(Ordering::SeqCst) {
             paused = true;
             break;
         }
         let t0 = Instant::now();
-        let mut owned_samples = Vec::with_capacity(micro_batches);
-        let mut step_text_tokens = 0usize;
-        for _ in 0..micro_batches {
-            let (patches, caption) = {
-                let sample = dataset.next_sample();
-                let patches = load_and_patchify_image(&sample.image_path, &v_cfg)
-                    .map_err(anyhow::Error::msg)?;
-                (patches, sample.caption.clone())
-            };
-            let tokens = tokenizer
-                .encode_checked(&caption)
-                .map_err(anyhow::Error::msg)?;
-            let max_text = trainer
-                .model
-                .config
-                .max_seq_len
-                .saturating_sub(v_cfg.num_patches());
-            let used_tokens = tokens.len().min(max_text.saturating_add(1));
-            step_text_tokens += used_tokens.saturating_sub(1);
-            owned_samples.push((patches, tokens));
-        }
+        let (owned_samples, step_text_tokens, cursor) = match prefetch_rx.recv() {
+            Ok(Ok(data)) => data,
+            Ok(Err(e)) => anyhow::bail!("VLM batch prefetch failed: {e}"),
+            Err(_) => break,
+        };
+        last_dataset_cursor = cursor;
 
         let step_result = {
             let batch_views: Vec<VlmMicroBatch<'_>> = owned_samples
@@ -720,7 +779,7 @@ pub(crate) fn execute_vlm_training(
             trainer.last_loss = final_loss;
             trainer.validation_loss = latest_val_loss;
             trainer.save_state_with_retention(
-                dataset.cursor() as u64,
+                last_dataset_cursor as u64,
                 final_loss,
                 args.keep_checkpoints,
             )?;
@@ -732,8 +791,8 @@ pub(crate) fn execute_vlm_training(
                     optimizer_m: vm.clone(),
                     optimizer_v: vv.clone(),
                     step: completed_step,
-                    dataset_cursor: dataset.cursor(),
-                    dataset_identity: Some(dataset.identity().to_string()),
+                    dataset_cursor: last_dataset_cursor,
+                    dataset_identity: Some(dataset_identity.clone()),
                     loss: final_loss,
                 },
             )
@@ -777,7 +836,7 @@ pub(crate) async fn execute_vlm_training_distributed(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("--train-vision requires --vision-data DIR"))?;
     let PreparedVlmRun {
-        mut dataset,
+        dataset,
         val_dataset,
         ckpt_dir,
         vision_output_dir,
@@ -887,33 +946,35 @@ pub(crate) async fn execute_vlm_training_distributed(
         zigma_core::training::LossTracker::new(20, trainer.config.loss_spike_multiplier);
     let micro_batches = args.micro_batches.max(1);
 
+    let dataset_identity = dataset.identity().to_string();
+    let max_text_len = trainer
+        .model
+        .config
+        .max_seq_len
+        .saturating_sub(v_cfg.num_patches());
+    let prefetch_rx = spawn_vlm_prefetch_queue(
+        dataset,
+        v_cfg.clone(),
+        Arc::clone(&tokenizer),
+        max_text_len,
+        micro_batches,
+        Arc::clone(&cancel_flag),
+        2,
+    );
+    let mut last_dataset_cursor;
+
     for step in start_step..total_steps {
         if cancel_flag.load(Ordering::SeqCst) {
             paused = true;
             break;
         }
         let t0 = Instant::now();
-        let mut owned_samples = Vec::with_capacity(micro_batches);
-        let mut step_text_tokens = 0usize;
-        for _ in 0..micro_batches {
-            let (patches, caption) = {
-                let sample = dataset.next_sample();
-                let patches = load_and_patchify_image(&sample.image_path, &v_cfg)
-                    .map_err(anyhow::Error::msg)?;
-                (patches, sample.caption.clone())
-            };
-            let tokens = tokenizer
-                .encode_checked(&caption)
-                .map_err(anyhow::Error::msg)?;
-            let max_text = trainer
-                .model
-                .config
-                .max_seq_len
-                .saturating_sub(v_cfg.num_patches());
-            let used_tokens = tokens.len().min(max_text.saturating_add(1));
-            step_text_tokens += used_tokens.saturating_sub(1);
-            owned_samples.push((patches, tokens));
-        }
+        let (owned_samples, step_text_tokens, cursor) = match prefetch_rx.recv() {
+            Ok(Ok(data)) => data,
+            Ok(Err(e)) => anyhow::bail!("VLM batch prefetch failed: {e}"),
+            Err(_) => break,
+        };
+        last_dataset_cursor = cursor;
 
         let batch_views: Vec<VlmMicroBatch<'_>> = owned_samples
             .iter()
@@ -1078,7 +1139,7 @@ pub(crate) async fn execute_vlm_training_distributed(
             trainer.last_loss = final_loss;
             trainer.validation_loss = latest_val_loss;
             trainer.save_state_with_retention(
-                dataset.cursor() as u64,
+                last_dataset_cursor as u64,
                 final_loss,
                 args.keep_checkpoints,
             )?;
@@ -1090,8 +1151,8 @@ pub(crate) async fn execute_vlm_training_distributed(
                     optimizer_m: vm.clone(),
                     optimizer_v: vv.clone(),
                     step: completed_step,
-                    dataset_cursor: dataset.cursor(),
-                    dataset_identity: Some(dataset.identity().to_string()),
+                    dataset_cursor: last_dataset_cursor,
+                    dataset_identity: Some(dataset_identity.clone()),
                     loss: final_loss,
                 },
             )

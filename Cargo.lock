@@ -11743,6 +11743,7 @@ dependencies = [
  "candle-transformers",
  "chrono",
  "clap",
+ "fs2",
  "futures",
  "half",
  "image",

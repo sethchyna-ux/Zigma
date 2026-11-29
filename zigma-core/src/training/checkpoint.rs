@@ -24,6 +24,12 @@ pub enum CheckpointError {
 
     #[error("Resume configuration mismatch: {0}")]
     ResumeConfigMismatch(String),
+
+    #[error("Insufficient disk space to persist checkpoint: required {required_bytes} bytes, available {available_bytes} bytes")]
+    InsufficientDiskSpace {
+        required_bytes: u64,
+        available_bytes: u64,
+    },
 }
 
 /// A complete, standalone training snapshot allowing instant pause and resume.
@@ -443,6 +449,27 @@ impl CheckpointManager {
         let dir_existed = ckpt_dir.exists();
         if !dir_existed {
             fs::create_dir_all(&ckpt_dir)?;
+        }
+
+        // Pre-flight check estimated footprint against available filesystem bytes
+        let mut estimated_floats: usize = 0;
+        for m in [ckpt.weights, ckpt.optimizer_m, ckpt.optimizer_v] {
+            for v in m.values() {
+                estimated_floats = estimated_floats.saturating_add(v.len());
+            }
+        }
+        let estimated_bytes = (estimated_floats as u64)
+            .saturating_mul(4)
+            .saturating_add(1024 * 1024);
+        if let Ok(space) = fs2::available_space(&ckpt_dir) {
+            // Require 1.5x buffer so previous checkpoint is not endangered before atomic switch
+            let required_headroom = estimated_bytes.saturating_mul(3) / 2;
+            if space < required_headroom {
+                return Err(CheckpointError::InsufficientDiskSpace {
+                    required_bytes: required_headroom,
+                    available_bytes: space,
+                });
+            }
         }
 
         let ckpt_file = ckpt_dir.join("checkpoint.json");
