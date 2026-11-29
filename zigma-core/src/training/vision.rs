@@ -17,7 +17,7 @@ use burn::tensor::{activation, Device, Tensor, TensorData};
 use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -66,6 +66,9 @@ impl VisionConfig {
         if self.image_size == 0 || self.patch_size == 0 || self.in_channels == 0 {
             return Err("image_size, patch_size, and in_channels must be positive".into());
         }
+        if self.in_channels != 3 {
+            return Err("vision image loading currently supports exactly 3 RGB channels".into());
+        }
         if !self.image_size.is_multiple_of(self.patch_size) {
             return Err(format!(
                 "image_size ({}) must be divisible by patch_size ({})",
@@ -85,13 +88,17 @@ impl VisionConfig {
     }
 }
 
-/// Loads an image file, resizes to `image_size x image_size`, normalizes RGB to `[-1, 1]`,
+/// Loads an image file, center-crops to a square, resizes to `image_size x image_size`, normalizes RGB to `[-1, 1]`,
 /// and returns flattened patches `[num_patches * patch_dim]`.
 pub fn load_and_patchify_image(path: &Path, config: &VisionConfig) -> Result<Vec<f32>, String> {
     config.validate()?;
     let img =
         image::open(path).map_err(|e| format!("Failed to open image {}: {e}", path.display()))?;
-    let resized = img
+    let side = img.width().min(img.height());
+    let left = (img.width() - side) / 2;
+    let top = (img.height() - side) / 2;
+    let cropped = img.crop_imm(left, top, side, side);
+    let resized = cropped
         .resize_exact(
             config.image_size as u32,
             config.image_size as u32,
@@ -138,6 +145,23 @@ pub struct VisionCaptionDataset {
     samples: Vec<VisionSample>,
     cursor: usize,
     identity: String,
+}
+
+fn image_sha256(path: &Path) -> Result<String, String> {
+    let mut image = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to read image {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = image
+            .read(&mut buf)
+            .map_err(|e| format!("Failed to read image {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("sha256:{:x}", hasher.finalize()))
 }
 
 fn vision_dataset_identity(samples: &[VisionSample]) -> Result<String, String> {
@@ -269,6 +293,14 @@ impl VisionCaptionDataset {
                 path.display()
             ));
         }
+        for sample in &samples {
+            image::open(&sample.image_path).map_err(|e| {
+                format!(
+                    "Unreadable image {} in vision dataset: {e}",
+                    sample.image_path.display()
+                )
+            })?;
+        }
         let identity = vision_dataset_identity(&samples)?;
         Ok(Self {
             samples,
@@ -287,6 +319,14 @@ impl VisionCaptionDataset {
 
     pub fn identity(&self) -> &str {
         &self.identity
+    }
+
+    /// Returns raw image fingerprints for split-overlap checks.
+    pub fn image_fingerprints(&self) -> Result<HashSet<String>, String> {
+        self.samples
+            .iter()
+            .map(|sample| image_sha256(&sample.image_path))
+            .collect()
     }
 
     pub fn next_sample(&mut self) -> &VisionSample {
@@ -1189,12 +1229,22 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let image = dir.join("sample.png");
         let caption = dir.join("sample.txt");
-        std::fs::write(&image, b"image-bytes").unwrap();
+        image::RgbImage::from_pixel(4, 2, image::Rgb([180, 120, 60]))
+            .save(&image)
+            .unwrap();
         std::fs::write(&caption, "a sample caption\n").unwrap();
 
         let dataset = VisionCaptionDataset::from_path(&dir).unwrap();
         assert_eq!(dataset.len(), 1);
         assert!(dataset.identity().starts_with("sha256:"));
+        assert_eq!(dataset.image_fingerprints().unwrap().len(), 1);
+
+        let config = VisionConfig {
+            image_size: 2,
+            patch_size: 1,
+            ..VisionConfig::default()
+        };
+        assert_eq!(load_and_patchify_image(&image, &config).unwrap().len(), 12);
 
         std::fs::remove_file(&caption).unwrap();
         let err = VisionCaptionDataset::from_path(&dir).err().unwrap();

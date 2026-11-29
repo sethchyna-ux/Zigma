@@ -18,6 +18,7 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -210,7 +211,10 @@ pub fn compute_aspect_bucket(orig_w: u32, orig_h: u32, target_resolution: usize)
     (round_q(raw_w), round_q(raw_h))
 }
 
-fn select_training_device(is_sdxl: bool, prefer_cuda_sdxl: bool) -> (Device, &'static str) {
+fn select_training_device(
+    is_sdxl: bool,
+    prefer_cuda_sdxl: bool,
+) -> (Device, &'static str, Option<String>) {
     #[cfg(target_os = "macos")]
     {
         if let Ok(dev) = Device::new_metal(0) {
@@ -221,6 +225,7 @@ fn select_training_device(is_sdxl: bool, prefer_cuda_sdxl: bool) -> (Device, &'s
                 } else {
                     "Apple M4 Metal (Candle F32 LoRA)"
                 },
+                None,
             );
         }
     }
@@ -228,13 +233,20 @@ fn select_training_device(is_sdxl: bool, prefer_cuda_sdxl: bool) -> (Device, &'s
     {
         // Pascal sm_61 defaults SDXL LoRA to Mac M4 / CPU unless explicit CUDA opt-in.
         if !is_sdxl || prefer_cuda_sdxl {
-            if let Ok(dev) = Device::new_cuda(0) {
-                return (dev, "NVIDIA CUDA (Candle F32 LoRA)");
+            match Device::new_cuda(0) {
+                Ok(dev) => return (dev, "NVIDIA CUDA (Candle F32 LoRA)", None),
+                Err(err) => {
+                    return (
+                        Device::Cpu,
+                        "CPU (Candle F32 LoRA)",
+                        Some(format!("CUDA device initialization failed: {err}")),
+                    );
+                }
             }
         }
     }
     let _ = (is_sdxl, prefer_cuda_sdxl);
-    (Device::Cpu, "CPU (Candle F32 LoRA)")
+    (Device::Cpu, "CPU (Candle F32 LoRA)", None)
 }
 
 fn is_supported_image(path: &Path) -> bool {
@@ -566,12 +578,54 @@ struct LoraResumeMeta {
     is_sdxl: bool,
     rank: usize,
     alpha: f32,
+    #[serde(default)]
+    dataset_sha256: Option<String>,
+    #[serde(default)]
+    base_model_sha256: Option<String>,
+    #[serde(default)]
+    resolution: Option<usize>,
+    #[serde(default)]
+    micro_batches: Option<usize>,
     weights_file: String,
     weights_sha256: String,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to open {} for SHA-256: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 1024 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Failed to hash {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("sha256:{:x}", hasher.finalize()))
+}
+
+fn image_dataset_sha256(samples: &[ImageTrainingSample]) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    for sample in samples {
+        let caption = sample.caption.as_bytes();
+        hasher.update((caption.len() as u64).to_le_bytes());
+        hasher.update(caption);
+
+        let image_hash = sha256_file(&sample.path)?;
+        let image_len = std::fs::metadata(&sample.path)
+            .map_err(|e| format!("Failed to stat {}: {e}", sample.path.display()))?
+            .len();
+        hasher.update(image_len.to_le_bytes());
+        hasher.update(image_hash.as_bytes());
+    }
+    Ok(format!("sha256:{:x}", hasher.finalize()))
 }
 
 fn resume_sidecar_paths(output_path: &Path) -> (PathBuf, PathBuf) {
@@ -604,6 +658,10 @@ fn save_lora_resume_state(
     is_sdxl: bool,
     rank: usize,
     alpha: f32,
+    dataset_sha256: &str,
+    base_model_sha256: &str,
+    resolution: usize,
+    micro_batches: usize,
 ) -> Result<(), String> {
     let (meta_path, bin_path) = resume_sidecar_paths(output_path);
     let mut map: HashMap<String, Vec<f32>> = HashMap::with_capacity(opt.vars.len() * 3);
@@ -631,6 +689,10 @@ fn save_lora_resume_state(
         is_sdxl,
         rank,
         alpha,
+        dataset_sha256: Some(dataset_sha256.to_string()),
+        base_model_sha256: Some(base_model_sha256.to_string()),
+        resolution: Some(resolution),
+        micro_batches: Some(micro_batches),
         weights_file: file_name,
         weights_sha256: sha,
     };
@@ -643,6 +705,11 @@ fn load_lora_resume_state(
     opt: &mut LoraAdamW,
     is_sdxl: bool,
     rank: usize,
+    alpha: f32,
+    dataset_sha256: &str,
+    base_model_sha256: &str,
+    resolution: usize,
+    micro_batches: usize,
 ) -> Result<(usize, f32), String> {
     let (meta_path, bin_fallback) =
         if resume_path.extension().and_then(|e| e.to_str()) == Some("json") {
@@ -666,6 +733,21 @@ fn load_lora_resume_state(
             "LoRA resume mismatch (saved sdxl={} rank={}, requested sdxl={} rank={})",
             meta.is_sdxl, meta.rank, is_sdxl, rank
         ));
+    }
+    if (meta.alpha - alpha).abs() > f32::EPSILON {
+        return Err(format!(
+            "LoRA resume alpha mismatch (saved {}, requested {})",
+            meta.alpha, alpha
+        ));
+    }
+    if meta.dataset_sha256.as_deref() != Some(dataset_sha256)
+        || meta.base_model_sha256.as_deref() != Some(base_model_sha256)
+        || meta.resolution != Some(resolution)
+        || meta.micro_batches != Some(micro_batches)
+    {
+        return Err(
+            "LoRA resume provenance mismatch (dataset, base model, resolution, or micro-batches changed; legacy sidecars must be restarted; use the exported adapter separately for weights-only inference)".into(),
+        );
     }
     let bin_path = meta_path
         .parent()
@@ -883,6 +965,8 @@ where
 
     let resolution = (config.resolution / 8).max(8) * 8;
     let samples = collect_image_samples(&config.image_dir, &config.default_caption)?;
+    let dataset_sha256 = image_dataset_sha256(&samples)?;
+    let base_model_sha256 = sha256_file(&config.model_path)?;
     on_event(ImageLoraEvent::DatasetLoaded {
         image_count: samples.len(),
     });
@@ -916,7 +1000,15 @@ where
         ));
     }
 
-    let (device, device_label) = select_training_device(is_sdxl, config.prefer_cuda_sdxl);
+    let (device, device_label, device_note) =
+        select_training_device(is_sdxl, config.prefer_cuda_sdxl);
+    if let Some(note) = device_note {
+        on_event(ImageLoraEvent::Stage {
+            status: format!(
+                "{note}; falling back to CPU. Check the worker CUDA runtime before training."
+            ),
+        });
+    }
     on_event(ImageLoraEvent::Stage {
         status: format!(
             "Memory-mapping {} ({}) on {device_label}...",
@@ -1190,6 +1282,7 @@ where
     } else {
         DType::F32
     };
+    let model_dtype = base_storage_dtype;
     let unet_cfg = if is_sdxl {
         sdxl_unet_config(Some(1))
     } else {
@@ -1214,8 +1307,17 @@ where
     let mut start_step = 0usize;
     let mut final_loss = 0.0f32;
     if let Some(ref resume_path) = config.resume_lora {
-        let (loaded_step, loaded_loss) =
-            load_lora_resume_state(resume_path, &mut optimizer, is_sdxl, config.rank)?;
+        let (loaded_step, loaded_loss) = load_lora_resume_state(
+            resume_path,
+            &mut optimizer,
+            is_sdxl,
+            config.rank,
+            config.alpha,
+            &dataset_sha256,
+            &base_model_sha256,
+            resolution,
+            config.micro_batches,
+        )?;
         start_step = loaded_step;
         final_loss = loaded_loss;
         on_event(ImageLoraEvent::Stage {
@@ -1266,7 +1368,22 @@ where
         let mut step_loss_sum = 0.0f64;
         let inv_micro = 1.0f64 / config.micro_batches as f64;
 
-        for _ in 0..config.micro_batches {
+        on_event(ImageLoraEvent::Stage {
+            status: format!(
+                "Step {step}/{total}: preparing {} micro-batch(es)...",
+                config.micro_batches,
+                total = config.steps
+            ),
+        });
+
+        for micro_batch in 0..config.micro_batches {
+            on_event(ImageLoraEvent::Stage {
+                status: format!(
+                    "Step {step}: UNet forward {}/{}...",
+                    micro_batch + 1,
+                    config.micro_batches
+                ),
+            });
             let idx = rng.gen_range(0..cached_samples.len());
             let timestep = rng.gen_range(0..DDPM_TIMESTEPS);
             let entry = cached_samples
@@ -1276,6 +1393,13 @@ where
                 Some(flipped) if rng.gen_bool(0.5) => flipped,
                 _ => &entry.latent,
             };
+            let latent = if latent.dtype() == model_dtype {
+                latent.clone()
+            } else {
+                latent
+                    .to_dtype(model_dtype)
+                    .map_err(|e| format!("Failed casting latent to {:?}: {e}", model_dtype))?
+            };
             let drop_caption =
                 config.caption_dropout > 0.0 && rng.gen::<f64>() < config.caption_dropout;
             let (text_emb, pooled_opt) = if drop_caption {
@@ -1283,13 +1407,54 @@ where
             } else {
                 (&entry.text_emb, entry.pooled_emb.as_ref())
             };
-            let sdxl_cond = match (pooled_opt, entry.time_ids.as_ref()) {
+            let text_emb = if text_emb.dtype() == model_dtype {
+                text_emb.clone()
+            } else {
+                text_emb.to_dtype(model_dtype).map_err(|e| {
+                    format!("Failed casting text conditioning to {:?}: {e}", model_dtype)
+                })?
+            };
+            let pooled = pooled_opt
+                .map(|p| {
+                    if p.dtype() == model_dtype {
+                        Ok(p.clone())
+                    } else {
+                        p.to_dtype(model_dtype).map_err(|e| {
+                            format!(
+                                "Failed casting pooled conditioning to {:?}: {e}",
+                                model_dtype
+                            )
+                        })
+                    }
+                })
+                .transpose()?;
+            let sdxl_time_ids = entry
+                .time_ids
+                .as_ref()
+                .map(|t| {
+                    if t.dtype() == model_dtype {
+                        Ok(t.clone())
+                    } else {
+                        t.to_dtype(model_dtype).map_err(|e| {
+                            format!("Failed casting SDXL time IDs to {:?}: {e}", model_dtype)
+                        })
+                    }
+                })
+                .transpose()?;
+            let sdxl_cond = match (pooled.as_ref(), sdxl_time_ids.as_ref()) {
                 (Some(p), Some(t)) => Some((p, t)),
                 _ => None,
             };
 
             let noise = Tensor::randn(0.0f32, 1.0f32, latent.shape(), &device)
                 .map_err(|e| e.to_string())?;
+            let noise = if model_dtype == DType::F32 {
+                noise
+            } else {
+                noise
+                    .to_dtype(model_dtype)
+                    .map_err(|e| format!("Failed casting noise to {:?}: {e}", model_dtype))?
+            };
             let alpha_t = *alphas_cumprod
                 .get(timestep)
                 .ok_or_else(|| format!("Timestep {timestep} out of range"))?;
@@ -1300,7 +1465,7 @@ where
             .map_err(|e| e.to_string())?;
 
             let pred = unet
-                .forward(&noisy_latent, timestep as f64, text_emb, sdxl_cond)
+                .forward(&noisy_latent, timestep as f64, &text_emb, sdxl_cond)
                 .map_err(|e| format!("Persistent LoRA UNet forward error: {e}"))?;
             let mse = (&pred - &noise)
                 .map_err(|e| e.to_string())?
@@ -1312,7 +1477,10 @@ where
                 Some(gamma) => min_snr_weight(alpha_t, gamma),
                 None => 1.0,
             };
-            let loss_scalar = (mse * (snr_w * inv_micro)).map_err(|e| e.to_string())?;
+            let loss_scalar = (mse * (snr_w * inv_micro))
+                .map_err(|e| e.to_string())?
+                .to_dtype(DType::F32)
+                .map_err(|e| e.to_string())?;
             let mb_loss = loss_scalar.to_scalar::<f32>().map_err(|e| e.to_string())?;
             if !mb_loss.is_finite() {
                 return Err(format!(
@@ -1321,6 +1489,13 @@ where
             }
             step_loss_sum += f64::from(mb_loss);
 
+            on_event(ImageLoraEvent::Stage {
+                status: format!(
+                    "Step {step}: backward {}/{}...",
+                    micro_batch + 1,
+                    config.micro_batches
+                ),
+            });
             let grads = loss_scalar
                 .backward()
                 .map_err(|e| format!("LoRA UNet backward error: {e}"))?;
@@ -1341,6 +1516,9 @@ where
             }
         }
 
+        on_event(ImageLoraEvent::Stage {
+            status: format!("Step {step}: optimizer update..."),
+        });
         optimizer.step_with_accumulated_grads(&acc_grads, step_lr, config.grad_clip_norm)?;
         final_loss = step_loss_sum as f32;
         steps_completed = step;
@@ -1387,6 +1565,10 @@ where
         is_sdxl,
         config.rank,
         config.alpha,
+        &dataset_sha256,
+        &base_model_sha256,
+        resolution,
+        config.micro_batches,
     )?;
 
     if stopped_early {

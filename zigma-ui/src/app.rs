@@ -722,7 +722,7 @@ impl eframe::App for ZigmaApp {
                         egui::TextEdit::singleline(&mut self.state.worker_endpoint)
                             .desired_width(185.0),
                     )
-                    .on_hover_text("Remote gRPC worker endpoint (e.g. http://10.77.0.2:50052)")
+                    .on_hover_text("Remote gRPC worker endpoint (e.g. http://10.77.0.2:50051)")
                     .on_hover_text("Remote gRPC worker endpoint (e.g. http://127.0.0.1:50051)")
                     .changed()
                 {

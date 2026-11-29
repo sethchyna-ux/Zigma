@@ -8,12 +8,12 @@ use zigma_core::compute::GpuAdapterSummary;
 #[test]
 fn normalizes_worker_endpoints_with_and_without_scheme() {
     assert_eq!(
-        normalize_worker_endpoint("10.77.0.2:50052"),
-        ("http://10.77.0.2:50052".into(), "10.77.0.2:50052".into())
+        normalize_worker_endpoint("10.77.0.2:50051"),
+        ("http://10.77.0.2:50051".into(), "10.77.0.2:50051".into())
     );
     assert_eq!(
-        normalize_worker_endpoint("  http://10.77.0.2:50052/  "),
-        ("http://10.77.0.2:50052".into(), "10.77.0.2:50052".into())
+        normalize_worker_endpoint("  http://10.77.0.2:50051/  "),
+        ("http://10.77.0.2:50051".into(), "10.77.0.2:50051".into())
     );
     assert_eq!(
         normalize_worker_endpoint("https://worker.local:50052/"),

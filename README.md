@@ -201,12 +201,12 @@ cargo run -p zigma-cli -- \
 
 Start a worker on the GPU host. `zigma-node` defaults to worker mode (`--worker`
 is retained as a no-op compatibility flag). Non-loopback binds such as
-`0.0.0.0:50052` require bearer auth via `--auth-token` or `ZIGMA_RPC_TOKEN`, and
+`10.77.0.2:50051` requires bearer auth via `--auth-token` or `ZIGMA_RPC_TOKEN`, and
 TLS (`--tls-cert` / `--tls-key`) is recommended:
 
 ```sh
 ZIGMA_RPC_TOKEN="<bearer-token>" cargo run -p zigma-node -- \
-  --worker --listen 0.0.0.0:50052 --node-id arch-worker-nvidia
+  --worker --listen 10.77.0.2:50051 --node-id arch-worker-nvidia
 ```
 
 Then point the coordinator at the worker:
@@ -217,7 +217,7 @@ ZIGMA_RPC_TOKEN="<bearer-token>" cargo run -p zigma-cli -- \
   --data /path/to/train.txt --seq-len 1024 --batch-size 4 \
   --steps 50000 --checkpoint-interval 2000 --keep-checkpoints 3 \
   --checkpoint-dir /shared/checkpoints \
-  --arch-worker http://WORKER_IP:50052
+  --arch-worker http://10.77.0.2:50051
 ```
 
 The coordinator owns the combined checkpoint directory. Worker snapshots are
@@ -230,8 +230,8 @@ For a direct Ethernet link, use the link-local or static address assigned to
 that interface, not a Wi-Fi address. Verify connectivity first:
 
 ```sh
-ping WORKER_IP
-nc -vz WORKER_IP 50052
+ping 10.77.0.2
+nc -vz 10.77.0.2 50051
 ```
 
 The worker accepts compact ZGS2 optimizer snapshots up to 1 GiB over gRPC.
@@ -316,7 +316,7 @@ cargo run -p zigma-cli -- --dry-run-plan \
 
 # Load and validate it before a distributed run
 cargo run -p zigma-cli -- --train --from-plan ./plans/dual-gpu.json \
-  --arch-worker http://WORKER_IP:50052
+  --arch-worker http://10.77.0.2:50051
 ```
 
 The planner supports proportional layer placement, row/tensor splitting,
@@ -393,8 +393,10 @@ Common overrides for portable workspace, runtime, and worker configuration:
 - [Custom WGSL compiler and rollout](docs/architecture/custom-wgsl-compiler.md)
 - [Multi-GPU split mechanics](docs/architecture/multi-gpu-split-mode-mechanics.md)
 - [Automatic parameter placement](docs/architecture/auto-fit-parameter-placement-strategy.md)
+- [GTX 1070 `sm_61` Conda and custom PyTorch wheel](docs/operations/gtx1070-sm61-conda.md)
 - [Tenant context isolation and memory zeroization](docs/architecture/tenant-context-isolation-and-memory-zeroization.md)
 - [Cryptographic envelope encryption and audit signing](docs/architecture/cryptographic-envelope-encryption-and-audit-signing.md)
 - [Real-time PII redaction and differential privacy](docs/architecture/real-time-pii-redaction-and-differential-privacy.md)
 - [Testing and deterministic evaluation](docs/testing/GOLDEN_TRAJECTORIES_AND_EVALUATION.md)
+- [Vision and image-LoRA training](docs/training/vision-and-image-lora.md)
 - [Contributor and development instructions](CONTRIBUTING.md)

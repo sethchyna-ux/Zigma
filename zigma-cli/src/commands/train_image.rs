@@ -1,5 +1,6 @@
 use crate::args::Args;
 use crate::telemetry::{CliTelemetrySink, StepTelemetryInput, TelemetryRunMeta};
+use std::io::Write;
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -124,6 +125,7 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
         let outcome = train_sd15_image_lora(&cfg, |event| match event {
             ImageLoraEvent::Stage { status } => {
                 println!("[IMAGE LORA] {status}");
+                let _ = std::io::stdout().flush();
             }
             ImageLoraEvent::DatasetLoaded { image_count } => {
                 println!("[IMAGE LORA] Dataset ready: {image_count} training image(s)");

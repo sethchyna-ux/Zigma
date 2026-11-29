@@ -48,8 +48,8 @@ The long run stopped around step 9,400 because the link-local gRPC connection ti
 ## Recommended next step
 
 1. Configure persistent static addressing on Mac `en4` and Arch `eno1`.
-2. Verify `nc -vz 10.77.0.2 50052` from the Mac.
-3. Resume from the step-9,000 checkpoint using `http://10.77.0.2:50052` and checkpoint every 500 steps.
+2. Verify `nc -vz 10.77.0.2 50051` from the Mac.
+3. Resume from the step-9,000 checkpoint using `http://10.77.0.2:50051` and checkpoint every 500 steps.
 4. After completion, compare `--micro-batches 2` and `4` for throughput and GPU utilization, using the updated 7.5 GiB worker VRAM ceiling.
 5. Add a held-out validation corpus to the next benchmark so quality is measured alongside training loss.
 
