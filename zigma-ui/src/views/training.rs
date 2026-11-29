@@ -345,6 +345,16 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
         {
             state.training.expected_data_sha256 = state.dataset_fingerprint.clone();
         }
+        if ui
+            .add_enabled(
+                !state.training.expected_data_sha256.trim().is_empty(),
+                egui::Button::new("Clear"),
+            )
+            .on_hover_text("Clear expected SHA-256 restriction")
+            .clicked()
+        {
+            state.training.expected_data_sha256.clear();
+        }
     });
 
     ui.separator();
@@ -371,7 +381,10 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
                         let is_active = state.training.data == path_str;
                         let item_text = format!("{} ({})", d.file_name, d.format.badge_name());
                         if ui.selectable_label(is_active, item_text).clicked() {
-                            state.training.data = path_str;
+                            if state.training.data != path_str {
+                                state.training.data = path_str;
+                                state.training.expected_data_sha256.clear();
+                            }
                             if let Some(ref hash) = d.sha256 {
                                 state.dataset_fingerprint = hash.clone();
                             }
@@ -476,14 +489,16 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
                 ui.end_row();
             } else {
                 ui.label("Training data");
-                path_with_browse(
+                if path_with_browse(
                     ui,
                     &mut state.training.data,
                     275.0,
                     "data/train.txt or .bin",
                     "Choose training data",
                     false,
-                );
+                ) {
+                    state.training.expected_data_sha256.clear();
+                }
 
                 ui.label("Validation data");
                 path_with_browse(

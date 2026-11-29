@@ -114,7 +114,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     );
                 }
                 if let Some(file) = crate::file_dialog::take("checkpoints.dataset_file") {
-                    state.training.data = file.display().to_string();
+                    let path_str = file.display().to_string();
+                    if state.training.data != path_str {
+                        state.training.data = path_str;
+                        state.training.expected_data_sha256.clear();
+                    }
                 }
                 if ui
                     .button("🔑 Fingerprint")

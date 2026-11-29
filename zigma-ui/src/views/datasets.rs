@@ -299,7 +299,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                     .on_hover_text("Use as Training Data in Training Studio")
                                     .clicked()
                                 {
-                                    state.training.data = path_str.clone();
+                                    if state.training.data != path_str {
+                                        state.training.data = path_str.clone();
+                                        state.training.expected_data_sha256.clear();
+                                    }
                                     if let Some(ref hash) = d.sha256 {
                                         state.dataset_fingerprint = hash.clone();
                                     }
@@ -480,7 +483,10 @@ fn draw_overview_tab(
     ui.horizontal(|ui| {
         let path_str = dataset.path.display().to_string();
         if ui.button("Set as Active Training Data").clicked() {
-            state.training.data = path_str.clone();
+            if state.training.data != path_str {
+                state.training.data = path_str.clone();
+                state.training.expected_data_sha256.clear();
+            }
             if let Some(ref hash) = dataset.sha256 {
                 state.dataset_fingerprint = hash.clone();
             }

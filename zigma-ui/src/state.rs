@@ -928,8 +928,9 @@ impl UiState {
             self.training.seq_len = meta.config.max_seq_len.to_string();
         }
         if let Some(ref data_path) = meta.dataset_path {
-            if Path::new(data_path).exists() {
+            if Path::new(data_path).exists() && self.training.data != *data_path {
                 self.training.data = data_path.clone();
+                self.training.expected_data_sha256.clear();
             }
         }
         if let Some(step_dir) = resolved.parent() {

@@ -184,6 +184,7 @@ pub(super) fn draw_live_viewport_and_gallery(
                     .clicked()
             {
                 state.training.data = "data/image_studio_liked_prompts.txt".into();
+                state.training.expected_data_sha256.clear();
                 state.view = View::Training;
             }
         });
