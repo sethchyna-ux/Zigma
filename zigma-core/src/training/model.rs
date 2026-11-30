@@ -120,6 +120,22 @@ impl TransformerConfig {
         }
     }
 
+    /// Creates a 3.3-Million parameter model optimized for sub-300ms distributed LAN training.
+    /// Balanced architecture: 4 layers (2 on Mac, 2 on Arch GPU), d_model 256, d_ff 680, 4 heads.
+    pub fn config_fast_300ms(vocab_size: usize) -> Self {
+        Self {
+            vocab_size,
+            d_model: 256,
+            num_layers: 4,
+            num_heads: 4,
+            num_kv_heads: 4,
+            d_ff: 680,
+            max_seq_len: 128,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+        }
+    }
+
     /// Parameter count calculation.
     pub fn parameter_count(&self) -> usize {
         let embedding_params = self.vocab_size * self.d_model;

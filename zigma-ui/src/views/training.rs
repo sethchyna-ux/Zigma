@@ -97,7 +97,15 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
         egui::ComboBox::from_id_salt("model-preset")
             .selected_text(&state.training.model_size)
             .show_ui(ui, |ui| {
-                for preset in ["micro", "default", "15m", "15m-bpe", "50m", "custom"] {
+                for preset in [
+                    "fast-300ms",
+                    "micro",
+                    "default",
+                    "15m",
+                    "15m-bpe",
+                    "50m",
+                    "custom",
+                ] {
                     if ui
                         .selectable_value(&mut state.training.model_size, preset.into(), preset)
                         .clicked()

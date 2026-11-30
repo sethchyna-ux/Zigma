@@ -152,6 +152,7 @@ pub(crate) async fn run(
         }
         if cli_provided(matches, "model_size") {
             let preset_cfg = match args.model_size.to_lowercase().as_str() {
+                "fast-300ms" => TransformerConfig::config_fast_300ms(snapshot.config.vocab_size),
                 "50m" => TransformerConfig::config_50m(snapshot.config.vocab_size),
                 "15m" => TransformerConfig::config_15m_char(snapshot.config.vocab_size),
                 "15m-bpe" => TransformerConfig::config_15m_bpe(),
@@ -570,6 +571,7 @@ pub(crate) async fn run(
         restored
     } else {
         let mut model_cfg = match args.model_size.to_lowercase().as_str() {
+            "fast-300ms" => TransformerConfig::config_fast_300ms(vocab_size),
             "50m" => TransformerConfig::config_50m(vocab_size),
             "15m" => TransformerConfig::config_15m_char(vocab_size),
             "15m-bpe" => TransformerConfig::config_15m_bpe(),

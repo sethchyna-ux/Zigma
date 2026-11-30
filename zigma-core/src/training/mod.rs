@@ -13,7 +13,7 @@ pub mod tokenizer;
 pub mod trainer;
 pub mod vision;
 
-pub use autodiff::{DifferentiableModel, Weights, IGNORE_INDEX};
+pub use autodiff::{DeviceResidentStage, DifferentiableModel, Weights, IGNORE_INDEX};
 pub use checkpoint::{
     BorrowedCheckpoint, CheckpointIntegrityReport, CheckpointManager, CheckpointMetadata,
     TrainingCheckpoint,

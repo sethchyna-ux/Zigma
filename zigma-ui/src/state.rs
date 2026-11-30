@@ -396,6 +396,7 @@ impl TrainingForm {
     pub fn apply_preset(&mut self, preset: &str) {
         let values = match preset {
             "micro" => (64, 2, 2, 160, 128, 64),
+            "fast-300ms" => (256, 4, 4, 680, 256, 128),
             "default" => (256, 4, 4, 680, 256, 256),
             "15m" => (384, 8, 6, 1024, 256, 128),
             "15m-bpe" => (128, 6, 4, 340, 50257, 256),
