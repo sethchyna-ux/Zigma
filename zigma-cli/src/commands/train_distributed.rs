@@ -8,7 +8,7 @@ use zigma_core::compute::{MultiGpuExecutionPlan, SplitMode};
 use zigma_core::training::{
     autodiff, boundary_dtype_label, parse_boundary_dtype, DistributedCoordinatorClient,
     DistributedError, DistributedTrainingSpec, FailureKind, NodeHardwareProfile, TokenStream,
-    Trainer, TransformerLm,
+    Trainer, TransformerConfig,
 };
 use zigma_core::zgeneration::TensorWireDtype;
 
@@ -726,9 +726,15 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             sync_coordinator_resident_to_trainer(&resident, ctx.trainer)?;
             resident.host_synced = true;
             if let Some(validation_stream) = ctx.validation.as_deref_mut() {
+                println!(
+                    "[EVAL] Running distributed evaluation at step {} ({} steps)...",
+                    ctx.trainer.step, ctx.args.eval_steps
+                );
+                let t_eval = std::time::Instant::now();
                 let validation_loss = evaluate_distributed(
                     DistributedEvalSpec {
-                        model: &ctx.trainer.model,
+                        resident: &resident,
+                        model_config: &ctx.trainer.model.config,
                         seq_len: ctx.trainer.config.seq_len,
                         stage_split_layer: dist_spec.stage_split_layer,
                         step: ctx.trainer.step as u64,
@@ -745,11 +751,13 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                 })?;
                 ctx.trainer.validation_loss = Some(validation_loss);
                 step_val_loss = Some(validation_loss);
+                let eval_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
                 println!(
-                    "[EVAL step {:05}] ctx.validation loss: {:.4} perplexity: {:.4}",
+                    "[EVAL step {:05}] validation loss: {:.4} | perplexity: {:.4} | elapsed: {:.1} ms",
                     ctx.trainer.step,
                     validation_loss,
-                    validation_loss.exp()
+                    validation_loss.exp(),
+                    eval_ms
                 );
             }
         }
@@ -829,7 +837,8 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
 }
 
 struct DistributedEvalSpec<'a> {
-    model: &'a TransformerLm,
+    resident: &'a zigma_core::training::DeviceResidentStage,
+    model_config: &'a TransformerConfig,
     seq_len: usize,
     stage_split_layer: usize,
     step: u64,
@@ -850,15 +859,21 @@ async fn evaluate_distributed(
             let (inputs, targets) = validation
                 .next_batch(spec.seq_len)
                 .map_err(|e| anyhow::anyhow!("distributed validation stream error: {e}"))?;
-            zigma_core::training::autodiff::validate_batch(&spec.model.config, &inputs, &targets)
+            zigma_core::training::autodiff::validate_batch(spec.model_config, &inputs, &targets)
                 .map_err(anyhow::Error::msg)?;
-            let boundary = spec.model.forward_stage1(&inputs, spec.stage_split_layer);
+            let hidden = spec.resident.model.layers(
+                spec.resident.model.embeddings(&inputs),
+                0,
+                spec.stage_split_layer,
+            );
+            let boundary = zigma_core::training::autodiff::values(hidden)
+                .map_err(anyhow::Error::msg)?;
             let loss = client
                 .evaluate_pipeline_with_wire_dtype(
                     "zigma-training-session",
                     spec.step,
                     inputs.len(),
-                    spec.model.config.d_model,
+                    spec.model_config.d_model,
                     boundary,
                     targets,
                     spec.wire_dtype,
@@ -881,9 +896,20 @@ async fn save_distributed(
     loss: f32,
     keep: usize,
 ) -> anyhow::Result<PathBuf> {
+    println!(
+        "[CHECKPOINT] Requesting worker checkpoint snapshot for step {}...",
+        trainer.step
+    );
+    let t_stream = std::time::Instant::now();
     let snapshot_json = client
         .stream_checkpoint_snapshot("zigma-training-session", trainer.step as u64)
         .await?;
+    let stream_ms = t_stream.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[CHECKPOINT] Received worker snapshot in {:.1} ms ({:.2} MB)",
+        stream_ms,
+        snapshot_json.len() as f64 / (1024.0 * 1024.0)
+    );
     let snapshot: zigma_core::training::checkpoint::WorkerSnapshot =
         zigma_core::training::distributed::decode_snapshot(&snapshot_json)
             .map_err(anyhow::Error::msg)?;
@@ -894,5 +920,22 @@ async fn save_distributed(
     trainer.model.load_weights(&snapshot.weights);
     trainer.worker_snapshot = Some(snapshot);
     trainer.worker_snapshot_hash = Some(format!("sha256:{:x}", Sha256::digest(&snapshot_json)));
-    Ok(trainer.save_state_with_retention(cursor, loss, keep)?)
+
+    println!("[CHECKPOINT] Writing checkpoint to disk asynchronously (keep={keep})...");
+    let t_disk = std::time::Instant::now();
+    let trainer_clone = trainer.clone();
+    let path = tokio::task::spawn_blocking(move || {
+        trainer_clone.save_state_with_retention(cursor, loss, keep)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("checkpoint background save task failed: {e}"))?
+    .map_err(anyhow::Error::msg)?;
+    let disk_ms = t_disk.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[CHECKPOINT] Persisted step {} to {} in {:.1} ms",
+        trainer.step,
+        path.display(),
+        disk_ms
+    );
+    Ok(path)
 }

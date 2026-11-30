@@ -172,8 +172,8 @@ async fn main() -> anyhow::Result<()> {
         .tcp_keepalive(Some(std::time::Duration::from_secs(10)))
         .initial_stream_window_size(16 * 1024 * 1024)
         .initial_connection_window_size(32 * 1024 * 1024)
-        .http2_keepalive_interval(Some(std::time::Duration::from_secs(10)))
-        .http2_keepalive_timeout(Some(std::time::Duration::from_secs(20)))
+        .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
+        .http2_keepalive_timeout(Some(std::time::Duration::from_secs(120)))
         .timeout(std::time::Duration::from_secs(300));
     if let (Some(cert_path), Some(key_path)) = (tls_cert.as_ref(), tls_key.as_ref()) {
         let cert_pem = std::fs::read(cert_path)?;

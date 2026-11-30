@@ -243,6 +243,7 @@ pub struct TrainingTelemetry {
 }
 
 /// End-to-end training orchestrator with AdamW optimizer and pausable checkpointing.
+#[derive(Clone)]
 pub struct Trainer {
     pub model: TransformerLm,
     pub dataset_identity: Option<String>,

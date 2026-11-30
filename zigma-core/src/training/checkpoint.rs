@@ -381,6 +381,7 @@ fn read_tensor_map(
 }
 
 /// Checkpoint Manager handling automated disk persistence, listing, and state loading.
+#[derive(Debug, Clone)]
 pub struct CheckpointManager {
     base_dir: PathBuf,
 }

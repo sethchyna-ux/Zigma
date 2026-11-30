@@ -55,8 +55,8 @@ impl DistributedCoordinatorClient {
             .tcp_keepalive(Some(Duration::from_secs(10)))
             .initial_stream_window_size(16 * 1024 * 1024)
             .initial_connection_window_size(32 * 1024 * 1024)
-            .http2_keep_alive_interval(Duration::from_secs(10))
-            .keep_alive_timeout(Duration::from_secs(20))
+            .http2_keep_alive_interval(Duration::from_secs(15))
+            .keep_alive_timeout(Duration::from_secs(120))
             // Keep the HTTP/2 stream alive while the peer is busy in a long
             // GPU kernel or checkpoint operation.
             .keep_alive_while_idle(true);
