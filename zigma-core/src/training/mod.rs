@@ -11,6 +11,8 @@ pub mod model;
 pub mod run_registry;
 pub mod tokenizer;
 pub mod trainer;
+pub mod video_dataset;
+pub mod video_lora;
 pub mod vision;
 
 pub use autodiff::{DeviceResidentStage, DifferentiableModel, Weights, IGNORE_INDEX};
@@ -70,6 +72,14 @@ pub use vision::{
     VisionCaptionDataset, VisionCaptionRequest, VisionCheckpointState, VisionConfig,
     VisionEncoderModel, VisionSample, VlmAccumulatedStepConfig, VlmMicroBatch, VlmTrainState,
     VlmTrainStepInput,
+};
+pub use video_dataset::{
+    collect_video_samples, compute_video_dataset_sha256, load_and_preprocess_video_clip,
+    select_temporal_frame_indices, PreprocessedVideoClip, VideoClipSource, VideoTrainingSample,
+};
+pub use video_lora::{
+    train_video_lora, LoraSpatiotemporalUNet, LoraTemporalModule, VideoLoraConfig, VideoLoraEvent,
+    VideoLoraSummary, VideoTrainTarget,
 };
 
 /// Stages a temporary file inside `target`'s parent directory, flushes + `sync_all`s it,

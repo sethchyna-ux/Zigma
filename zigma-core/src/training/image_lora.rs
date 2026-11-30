@@ -212,7 +212,7 @@ pub fn compute_aspect_bucket(orig_w: u32, orig_h: u32, target_resolution: usize)
     (round_q(raw_w), round_q(raw_h))
 }
 
-fn select_training_device(
+pub(crate) fn select_training_device(
     is_sdxl: bool,
     prefer_cuda_sdxl: bool,
 ) -> (Device, &'static str, Option<String>) {
@@ -311,7 +311,7 @@ pub fn collect_image_samples(
     Ok(samples)
 }
 
-fn dyn_image_to_tensor(img: &DynamicImage, device: &Device) -> Result<Tensor, String> {
+pub(crate) fn dyn_image_to_tensor(img: &DynamicImage, device: &Device) -> Result<Tensor, String> {
     let rgb = img.to_rgb8();
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
     let chw = crate::compute::zig_kernels::hwc_u8_to_chw_f32(rgb.as_raw(), w, h)?;
@@ -383,7 +383,7 @@ pub fn unet_key_to_kohya_base(unet_key: &str) -> String {
     format!("lora_unet_{}", stem.replace('.', "_"))
 }
 
-fn build_sd_alpha_cumprod() -> Vec<f64> {
+pub(crate) fn build_sd_alpha_cumprod() -> Vec<f64> {
     let beta_start = 0.00085f64.sqrt();
     let beta_end = 0.012f64.sqrt();
     let mut alphas_cumprod = Vec::with_capacity(DDPM_TIMESTEPS);
@@ -401,7 +401,7 @@ fn check_cancelled(flag: &Option<Arc<AtomicBool>>) -> bool {
     flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
 }
 
-fn save_safetensors_atomic(tensors: &HashMap<String, Tensor>, target: &Path) -> Result<(), String> {
+pub(crate) fn save_safetensors_atomic(tensors: &HashMap<String, Tensor>, target: &Path) -> Result<(), String> {
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -470,6 +470,55 @@ impl LoraAdamW {
 
     pub fn step_count(&self) -> usize {
         self.step_t
+    }
+
+    pub(crate) fn export_state_map(&self) -> Result<HashMap<String, Vec<f32>>, String> {
+        let mut map: HashMap<String, Vec<f32>> = HashMap::with_capacity(self.vars.len() * 3);
+        for (name, var) in &self.vars {
+            map.insert(format!("w::{name}"), tensor_to_f32_vec(var.as_tensor())?);
+            if let Some(m_t) = self.m.get(name) {
+                map.insert(format!("m::{name}"), tensor_to_f32_vec(m_t)?);
+            }
+            if let Some(v_t) = self.v.get(name) {
+                map.insert(format!("v::{name}"), tensor_to_f32_vec(v_t)?);
+            }
+        }
+        Ok(map)
+    }
+
+    pub(crate) fn import_state_map(
+        &mut self,
+        step: usize,
+        map: &HashMap<String, Vec<f32>>,
+    ) -> Result<(), String> {
+        for (name, var) in &self.vars {
+            let dev = var.device().clone();
+            let shape = var.shape().clone();
+            let elem_count = shape.elem_count();
+            if let Some(w_vec) = map.get(&format!("w::{name}")) {
+                if w_vec.len() == elem_count {
+                    let t = Tensor::from_vec(w_vec.clone(), shape.clone(), &dev)
+                        .map_err(|e| e.to_string())?;
+                    var.set(&t).map_err(|e| e.to_string())?;
+                }
+            }
+            if let Some(m_vec) = map.get(&format!("m::{name}")) {
+                if m_vec.len() == elem_count {
+                    let t = Tensor::from_vec(m_vec.clone(), shape.clone(), &dev)
+                        .map_err(|e| e.to_string())?;
+                    self.m.insert(name.clone(), t);
+                }
+            }
+            if let Some(v_vec) = map.get(&format!("v::{name}")) {
+                if v_vec.len() == elem_count {
+                    let t = Tensor::from_vec(v_vec.clone(), shape, &dev)
+                        .map_err(|e| e.to_string())?;
+                    self.v.insert(name.clone(), t);
+                }
+            }
+        }
+        self.step_t = step;
+        Ok(())
     }
 
     pub fn step_with_accumulated_grads(
@@ -585,7 +634,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
     let mut file = std::fs::File::open(path)
         .map_err(|e| format!("Failed to open {} for SHA-256: {e}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -784,7 +833,7 @@ fn load_lora_resume_state(
     Ok((meta.step, meta.loss))
 }
 
-fn encode_clip_penultimate(
+pub(crate) fn encode_clip_penultimate(
     tok: &tokenizers::Tokenizer,
     clip: &ClipTextTransformer,
     prompt: &str,
@@ -814,7 +863,7 @@ fn encode_clip_penultimate(
     Ok((penultimate, eos_idx))
 }
 
-fn encode_sdxl_clip2_penultimate_and_pooled(
+pub(crate) fn encode_sdxl_clip2_penultimate_and_pooled(
     tok: &tokenizers::Tokenizer,
     clip2: &ClipTextTransformer,
     text_projection: Option<&Tensor>,

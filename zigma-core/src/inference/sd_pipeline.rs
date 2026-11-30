@@ -206,7 +206,7 @@ where
     }
 }
 
-fn select_candle_device() -> (Device, DType, &'static str) {
+pub(crate) fn select_candle_device() -> (Device, DType, &'static str) {
     #[cfg(target_os = "macos")]
     {
         if let Ok(dev) = Device::new_metal(0) {
@@ -811,7 +811,7 @@ pub fn kohya_base_to_unet_weight_key(base: &str) -> Option<String> {
     Some(format!("{candidate}.weight"))
 }
 
-fn apply_lora_to_maps(
+pub(crate) fn apply_lora_to_maps(
     lora_path: &Path,
     scale: f32,
     clip_map: &mut HashMap<String, Tensor>,
@@ -916,7 +916,7 @@ fn apply_lora_to_maps(
     Ok(applied)
 }
 
-fn latent_to_quick_preview(latent: &Tensor) -> Result<SdImageBuffer, String> {
+pub(crate) fn latent_to_quick_preview(latent: &Tensor) -> Result<SdImageBuffer, String> {
     let lat = latent
         .i(0)
         .and_then(|t| t.to_dtype(DType::F32))
@@ -958,7 +958,7 @@ fn latent_to_quick_preview(latent: &Tensor) -> Result<SdImageBuffer, String> {
     })
 }
 
-fn tensor_to_rgba(img: &Tensor) -> Result<SdImageBuffer, String> {
+pub(crate) fn tensor_to_rgba(img: &Tensor) -> Result<SdImageBuffer, String> {
     let img = img
         .i(0)
         .and_then(|t| t.to_dtype(DType::F32))
