@@ -240,6 +240,11 @@ pub enum BridgeCommand {
         tokenizer_path: Option<PathBuf>,
         vocab_size: usize,
     },
+    TrainTokenizer {
+        input: PathBuf,
+        output: PathBuf,
+        vocab_size: usize,
+    },
     SplitDataset {
         input: PathBuf,
         train_output: PathBuf,
@@ -695,6 +700,11 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
             tokenizer_path,
             vocab_size,
         } => datasets::handle_tokenize_dataset(input, output, tokenizer_path, vocab_size, tx),
+        BridgeCommand::TrainTokenizer {
+            input,
+            output,
+            vocab_size,
+        } => datasets::handle_train_tokenizer(input, output, vocab_size, tx),
         BridgeCommand::SplitDataset {
             input,
             train_output,

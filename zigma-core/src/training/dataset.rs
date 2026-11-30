@@ -1186,6 +1186,58 @@ impl DatasetManager {
                 ));
             }
 
+            let (tokenizer_artifact_rel, artifact_sha256) = if let Some(artifact) =
+                tokenizer_artifact
+            {
+                if !artifact.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("Tokenizer artifact not found: {}", artifact.display()),
+                    ));
+                }
+                let requested_name = artifact
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("tokenizer.json");
+                let artifact_name = if [
+                    source_name.as_str(),
+                    bin_name.as_str(),
+                    manifest_name.as_str(),
+                ]
+                .contains(&requested_name)
+                {
+                    "tokenizer.json"
+                } else {
+                    requested_name
+                };
+                let imported_artifact = temp_dir.join(artifact_name);
+                let source_artifact_sha256 =
+                    try_file_identity(artifact).map_err(dataset_error_to_io)?;
+                std::fs::copy(artifact, &imported_artifact)?;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .open(&imported_artifact)?
+                    .sync_all()?;
+                let copied_artifact_sha256 =
+                    try_file_identity(&imported_artifact).map_err(dataset_error_to_io)?;
+                if copied_artifact_sha256 != source_artifact_sha256 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "SHA-256 verification failed after copying tokenizer artifact {} (source {source_artifact_sha256}, copy {copied_artifact_sha256})",
+                            artifact.display()
+                        ),
+                    ));
+                }
+                (
+                    Some(PathBuf::from(artifact_name)),
+                    Some(copied_artifact_sha256),
+                )
+            } else {
+                (None, None)
+            };
+
             let stats =
                 Self::tokenize_to_bin(&imported_source, &tokenized_path, tokenizer, progress)?;
             let binary_meta = BinaryDatasetMeta::load_for(&tokenized_path)
@@ -1196,10 +1248,6 @@ impl DatasetManager {
                         "Tokenized dataset metadata was not created",
                     )
                 })?;
-            let artifact_sha256 = tokenizer_artifact
-                .map(try_file_identity)
-                .transpose()
-                .map_err(dataset_error_to_io)?;
             let created_unix_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1218,7 +1266,7 @@ impl DatasetManager {
                 tokenizer_kind: tokenizer.kind().to_string(),
                 tokenizer_id: tokenizer.identity(),
                 tokenizer_vocab_size: tokenizer.vocab_size(),
-                tokenizer_artifact: tokenizer_artifact.map(Path::to_path_buf),
+                tokenizer_artifact: tokenizer_artifact_rel,
                 tokenizer_artifact_sha256: artifact_sha256,
                 tokenized_file: PathBuf::from(&bin_name),
                 tokenized_meta_file: PathBuf::from(format!("{bin_name}.meta.json")),
@@ -3164,6 +3212,63 @@ mod tests {
         )
         .expect_err("an existing dataset label must not be overwritten");
         assert_eq!(collision.kind(), std::io::ErrorKind::AlreadyExists);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn one_click_import_copies_custom_tokenizer_artifact_portably() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "test_dataset_import_tokenizer_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let source_dir = temp_dir.join("incoming");
+        let catalog_dir = temp_dir.join("catalog");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let source = source_dir.join("train.txt");
+        std::fs::write(
+            &source,
+            "the quick brown fox jumps over the lazy dog. ".repeat(300),
+        )
+        .unwrap();
+        let tokenizer_path = source_dir.join("custom-tokenizer.json");
+        let tokenizer =
+            crate::training::corpus_bpe::CorpusBpeTokenizer::train(&source, 512).unwrap();
+        tokenizer.save(&tokenizer_path).unwrap();
+
+        let result = DatasetManager::import_and_tokenize(
+            &source,
+            &catalog_dir,
+            "Portable Tokenizer Dataset",
+            "corpus-bpe",
+            &tokenizer,
+            Some(&tokenizer_path),
+            |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(
+            result.manifest.tokenizer_artifact,
+            Some(PathBuf::from("custom-tokenizer.json"))
+        );
+        assert!(!result
+            .manifest
+            .tokenizer_artifact
+            .as_ref()
+            .unwrap()
+            .is_absolute());
+        let copied = result
+            .dataset_dir
+            .join(result.manifest.tokenizer_artifact.as_ref().unwrap());
+        assert!(copied.is_file());
+        assert_eq!(
+            try_file_identity(&copied).unwrap(),
+            result
+                .manifest
+                .tokenizer_artifact_sha256
+                .as_deref()
+                .unwrap()
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

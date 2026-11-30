@@ -778,6 +778,21 @@ fn draw_tokenize_tab(
     let out_bin_path = PathBuf::from(state.dataset_bin_output_path.trim());
     let is_self_conflict =
         !state.dataset_bin_output_path.trim().is_empty() && out_bin_path == dataset.path;
+    let requested_tokenizer_vocab = state
+        .dataset_target_vocab_size
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(0);
+    let default_tokenizer_path = dataset
+        .path
+        .parent()
+        .unwrap_or(&dataset.path)
+        .join("tokenizer.json");
+    let tokenizer_output_path = if state.dataset_tokenizer_path.trim().is_empty() {
+        default_tokenizer_path
+    } else {
+        PathBuf::from(state.dataset_tokenizer_path.trim())
+    };
 
     if is_empty {
         ui.colored_label(
@@ -793,6 +808,14 @@ fn draw_tokenize_tab(
         ui.colored_label(
             Color32::from_rgb(230, 80, 80),
             "⚠️ Output binary path cannot overwrite the input corpus.",
+        );
+    }
+    if requested_tokenizer_vocab > 0
+        && !(512..=zigma_core::training::MAX_BINARY_VOCAB).contains(&requested_tokenizer_vocab)
+    {
+        ui.colored_label(
+            Color32::from_rgb(230, 160, 60),
+            "Custom BPE vocabulary must be between 512 and 65,536 tokens.",
         );
     }
 
@@ -836,6 +859,38 @@ fn draw_tokenize_tab(
                 output,
                 tokenizer_path,
                 vocab_size,
+            });
+        }
+
+        let can_train_tokenizer = !state.dataset_busy
+            && !is_empty
+            && !is_bin
+            && requested_tokenizer_vocab >= 512
+            && requested_tokenizer_vocab <= zigma_core::training::MAX_BINARY_VOCAB
+            && tokenizer_output_path != dataset.path;
+        if ui
+            .add_enabled(
+                can_train_tokenizer,
+                egui::Button::new("🧠 Train Custom BPE JSON"),
+            )
+            .on_hover_text(
+                "Fit a byte-level BPE on this training corpus only, save tokenizer.json, and verify it can be reloaded",
+            )
+            .clicked()
+        {
+            let input = dataset.path.clone();
+            let output = tokenizer_output_path.clone();
+            state.dataset_tokenizer_path = output.display().to_string();
+            state.dataset_busy = true;
+            state.dataset_progress = (0, 0);
+            state.dataset_status_msg = Some(format!(
+                "Training custom BPE tokenizer ({requested_tokenizer_vocab} tokens) from '{}'...",
+                dataset.file_name
+            ));
+            bridge.send(BridgeCommand::TrainTokenizer {
+                input,
+                output,
+                vocab_size: requested_tokenizer_vocab,
             });
         }
 

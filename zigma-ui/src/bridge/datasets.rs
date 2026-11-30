@@ -125,6 +125,77 @@ pub(super) fn handle_tokenize_dataset(
     }
 }
 
+pub(super) fn handle_train_tokenizer(
+    input: PathBuf,
+    output: PathBuf,
+    vocab_size: usize,
+    tx: mpsc::Sender<UiEvent>,
+) {
+    let outcome = (|| -> Result<String, String> {
+        if !input.is_file() {
+            return Err(format!(
+                "Tokenizer training corpus not found: {}",
+                input.display()
+            ));
+        }
+        if input == output {
+            return Err("Tokenizer JSON output must be different from the training corpus".into());
+        }
+        if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "Failed to create tokenizer output directory {}: {error}",
+                    parent.display()
+                )
+            })?;
+        }
+
+        let _ = tx.send(UiEvent::DatasetOperationProgress {
+            task: format!("Training BPE-{vocab_size} tokenizer"),
+            current: 0,
+            total: 1,
+        });
+        let tokenizer = CorpusBpeTokenizer::train(&input, vocab_size)?;
+        tokenizer.save(&output)?;
+
+        // Reload the artifact before reporting success so the UI never presents
+        // an unreadable or incomplete tokenizer.json as ready for training.
+        let reloaded = CorpusBpeTokenizer::from_file(&output)?;
+        if reloaded.vocab_size() != tokenizer.vocab_size() {
+            return Err(format!(
+                "Tokenizer round-trip changed vocabulary size (trained {}, saved {})",
+                tokenizer.vocab_size(),
+                reloaded.vocab_size()
+            ));
+        }
+        let _ = tx.send(UiEvent::DatasetOperationProgress {
+            task: "Tokenizer JSON verified".into(),
+            current: 1,
+            total: 1,
+        });
+        Ok(format!(
+            "Trained and verified {} (vocab={}) from {}",
+            output.display(),
+            reloaded.vocab_size(),
+            input.display()
+        ))
+    })();
+
+    match outcome {
+        Ok(message) => {
+            let _ = tx.send(UiEvent::DatasetOperationFinished(message));
+            if let Some(parent) = output.parent() {
+                let _ = tx.send(UiEvent::Datasets(DatasetManager::scan_directory(parent)));
+            }
+        }
+        Err(error) => {
+            let _ = tx.send(UiEvent::DatasetOperationError(format!(
+                "Tokenizer training failed: {error}"
+            )));
+        }
+    }
+}
+
 pub(super) fn handle_split_dataset(
     input: PathBuf,
     train_output: PathBuf,
@@ -354,5 +425,56 @@ pub(super) fn handle_build_bpe_8k_dataset(
         Err(err) => {
             let _ = tx.send(UiEvent::DatasetOperationError(err));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn train_tokenizer_handler_writes_and_verifies_json() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "zigma-ui-tokenizer-test-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let corpus = dir.join("train.txt");
+        let output = dir.join("tokenizer.json");
+        std::fs::write(
+            &corpus,
+            "the quick brown fox jumps over the lazy dog. ".repeat(300),
+        )
+        .unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        handle_train_tokenizer(corpus, output.clone(), 512, tx);
+
+        let events: Vec<UiEvent> = rx.try_iter().collect();
+        assert!(output.is_file());
+        let tokenizer = CorpusBpeTokenizer::from_file(&output).unwrap();
+        assert!(
+            tokenizer.vocab_size() > 256 && tokenizer.vocab_size() <= 512,
+            "trained vocab size {} is outside the requested range",
+            tokenizer.vocab_size()
+        );
+        assert!(!tokenizer
+            .encode_ids("the quick brown fox")
+            .unwrap()
+            .is_empty());
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UiEvent::DatasetOperationFinished(message)
+                if message.contains("verified") && message.contains("tokenizer.json")
+        )));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, UiEvent::DatasetOperationError(_))));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

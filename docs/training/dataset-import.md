@@ -26,9 +26,24 @@ product-support-2026/
 
 The dataset manifest records the human label, original and imported source,
 source SHA-256, tokenizer strategy, tokenizer identity, tokenizer artifact
-SHA-256 when applicable, vocabulary size, token count, and binary SHA-256.
+SHA-256 when applicable, vocabulary size, token count, and binary SHA-256. When
+an artifact is supplied, the import copies it into the catalog entry and stores
+a relative artifact filename, so the imported dataset remains portable.
 Reusing a label is rejected so previous imports cannot be replaced silently.
 
 Split training, validation, and test data before training a corpus tokenizer.
 Fit the tokenizer on the training split only, then import each split with the
 same tokenizer artifact. This keeps held-out evaluation independent.
+
+## Create a custom tokenizer in the UI
+
+In Dataset & Corpus Manager, select the training corpus in the dataset table,
+open **Tokenize to .bin**, set **Target Vocab Size** to a value from 512 to
+65,536, and choose the output `tokenizer.json` path. Click **Train Custom BPE
+JSON**. The UI reloads the saved artifact before reporting success and adds it
+to the dataset catalog. Use the same tokenizer path when starting text or VLM
+training, and use **Start Pre-Tokenization** to create the matching `.bin`
+stream.
+
+The selected file is the tokenizer's training corpus. Select a training split,
+not a validation or test file, to avoid vocabulary leakage.

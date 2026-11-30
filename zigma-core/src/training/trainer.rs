@@ -1354,6 +1354,68 @@ mod tests {
     }
 
     #[test]
+    fn learnable_corpus_reduces_training_and_validation_loss() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "test_trainer_learning_probe_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cfg = TransformerConfig {
+            vocab_size: 8,
+            d_model: 16,
+            num_layers: 1,
+            num_heads: 2,
+            num_kv_heads: 2,
+            d_ff: 32,
+            max_seq_len: 8,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+        };
+        let train_cfg = TrainerConfig {
+            learning_rate: 1e-2,
+            max_steps: 40,
+            checkpoint_interval_steps: 40,
+            seq_len: 8,
+            batch_size: 1,
+            ..Default::default()
+        };
+        let mut trainer = Trainer::new(TransformerLm::new_seeded(cfg, 7), train_cfg, &temp_dir)
+            .expect("create trainer");
+        let mut train = SyntheticTokenDataset::new(10_000, 8);
+        let mut validation = SyntheticTokenDataset::new(10_000, 8);
+        let mut train_losses = Vec::new();
+        let mut validation_losses = Vec::new();
+
+        let status = trainer.train_with_validation_and_telemetry(
+            &mut train,
+            Some(&mut validation),
+            5,
+            4,
+            |telemetry| {
+                train_losses.push(telemetry.loss);
+                if let Some(loss) = telemetry.validation_loss {
+                    validation_losses.push(loss);
+                }
+            },
+        );
+
+        assert!(matches!(
+            status,
+            TrainExitStatus::Completed { final_step: 40, .. }
+        ));
+        assert_eq!(train_losses.len(), 40);
+        assert_eq!(validation_losses.len(), 8);
+        assert!(train_losses
+            .last()
+            .is_some_and(|loss| *loss < train_losses[0] * 0.25));
+        assert!(validation_losses
+            .last()
+            .is_some_and(|loss| *loss < validation_losses[0] * 0.25));
+        assert!(trainer.is_state_finite());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
     fn resume_policy_exact_rejects_and_allow_all_safe_reports_overrides() {
         let dir = std::env::temp_dir().join(format!("test_resume_policy_{}", uuid::Uuid::new_v4()));
         let cfg = TransformerConfig::micro_config();
