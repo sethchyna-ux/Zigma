@@ -371,8 +371,7 @@ pub fn draw(
                         .show(ui, |plot_ui| {
                             if !state.image_studio.lora_trainer.loss_points.is_empty() {
                                 plot_ui.line(
-                                    Line::new(points)
-                                        .name("loss")
+                                    Line::new("loss", points)
                                         .color(Color32::from_rgb(90, 200, 250))
                                         .width(2.0_f32),
                                 );

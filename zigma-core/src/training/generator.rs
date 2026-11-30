@@ -2,7 +2,7 @@ use crate::compute::{GpuModelSession, WgpuComputeError, WgpuEngine};
 use crate::training::kv_cache::ModelKvCache;
 use crate::training::model::{TransformerConfig, TransformerLm};
 use crate::training::tokenizer::Tokenizer;
-use rand::Rng;
+use rand::RngExt;
 
 /// Sampling strategy and constraint configuration for autoregressive generation.
 #[derive(Debug, Clone)]
@@ -475,8 +475,8 @@ impl<'a> TextGenerator<'a> {
         }
 
         // 6. Categorical multinomial draw
-        let mut rng = rand::thread_rng();
-        let mut r: f32 = rng.gen_range(0.0..1.0);
+        let mut rng = rand::rng();
+        let mut r: f32 = rng.random_range(0.0..1.0);
         let mut selected = candidates[0].0 as u32;
 
         for &(token, prob) in &candidates {

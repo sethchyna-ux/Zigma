@@ -1,7 +1,6 @@
 #![allow(clippy::needless_range_loop)]
 
-use rand::RngCore;
-use rand::SeedableRng;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -197,7 +196,7 @@ impl ParamMatrix {
         let size = rows * cols;
         let mut data = Vec::with_capacity(size);
 
-        let mut rng = rand::rngs::StdRng::from_entropy();
+        let mut rng = rand::rng();
         // Kaiming / Xavier uniform initialization
         for _ in 0..size {
             let u = (rng.next_u32() as f32) / (u32::MAX as f32);
@@ -1438,7 +1437,7 @@ impl TransformerLm {
     }
 
     pub fn new_seeded(config: TransformerConfig, seed: u64) -> Self {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let mut model = Self::new_zeros(config);
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
         let scale = (2.0 / model.config.d_model as f32).sqrt();
@@ -1457,7 +1456,7 @@ impl TransformerLm {
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         for (_, data) in entries {
             for v in data {
-                *v = rng.gen_range(-scale..scale);
+                *v = rng.random_range(-scale..scale);
             }
         }
         model

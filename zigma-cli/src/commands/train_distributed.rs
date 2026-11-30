@@ -866,8 +866,8 @@ async fn evaluate_distributed(
                 0,
                 spec.stage_split_layer,
             );
-            let boundary = zigma_core::training::autodiff::values(hidden)
-                .map_err(anyhow::Error::msg)?;
+            let boundary =
+                zigma_core::training::autodiff::values(hidden).map_err(anyhow::Error::msg)?;
             let loss = client
                 .evaluate_pipeline_with_wire_dtype(
                     "zigma-training-session",

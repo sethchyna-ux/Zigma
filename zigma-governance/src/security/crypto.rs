@@ -3,7 +3,7 @@ use aes_gcm::{
     Aes256Gcm, Key, Nonce,
 };
 use hmac::{Hmac, Mac};
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::SysRng, TryRng};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::HashMap;
@@ -60,7 +60,9 @@ impl RootKeyEncryptionKey {
     /// Generates a new cryptographically secure Root KEK using OsRng.
     pub fn generate(key_id: impl Into<String>) -> Self {
         let mut key = [0u8; KEY_SIZE_BYTES];
-        OsRng.fill_bytes(&mut key);
+        SysRng
+            .try_fill_bytes(&mut key)
+            .expect("operating-system random source unavailable");
         Self {
             key_id: key_id.into(),
             key_material: Zeroizing::new(key),
@@ -104,7 +106,9 @@ impl TenantDataEncryptionKey {
     /// Generates a new cryptographically secure tenant DEK.
     pub fn generate(tenant_id: TenantId) -> Self {
         let mut key = [0u8; KEY_SIZE_BYTES];
-        OsRng.fill_bytes(&mut key);
+        SysRng
+            .try_fill_bytes(&mut key)
+            .expect("operating-system random source unavailable");
         Self {
             tenant_id,
             key_material: Zeroizing::new(key),
@@ -227,7 +231,9 @@ impl EnvelopeEncryptor {
         let dek = TenantDataEncryptionKey::generate(tenant_id.clone());
 
         let mut dek_nonce = [0u8; NONCE_SIZE_BYTES];
-        OsRng.fill_bytes(&mut dek_nonce);
+        SysRng
+            .try_fill_bytes(&mut dek_nonce)
+            .expect("operating-system random source unavailable");
 
         let kek_cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(kek.key_material.as_ref()));
         let nonce = Nonce::from_slice(&dek_nonce);
@@ -303,7 +309,9 @@ impl EnvelopeEncryptor {
         let (dek, wrapped_dek, dek_nonce, kek_id) = self.wrap_new_dek(tenant_id)?;
 
         let mut payload_nonce = [0u8; NONCE_SIZE_BYTES];
-        OsRng.fill_bytes(&mut payload_nonce);
+        SysRng
+            .try_fill_bytes(&mut payload_nonce)
+            .expect("operating-system random source unavailable");
 
         let dek_cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(dek.key_material.as_ref()));
         let nonce = Nonce::from_slice(&payload_nonce);
@@ -386,7 +394,9 @@ impl EnvelopeEncryptor {
             .ok_or_else(|| CryptoError::UnknownKekId(target_kek_id.to_string()))?;
 
         let mut new_dek_nonce = [0u8; NONCE_SIZE_BYTES];
-        OsRng.fill_bytes(&mut new_dek_nonce);
+        SysRng
+            .try_fill_bytes(&mut new_dek_nonce)
+            .expect("operating-system random source unavailable");
 
         let kek_cipher =
             Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(new_kek.key_material.as_ref()));
@@ -426,7 +436,9 @@ impl AuditSigner {
     /// Generates a cryptographically strong random 256-bit HMAC signing key.
     pub fn generate_key_bytes() -> [u8; 32] {
         let mut key = [0u8; 32];
-        OsRng.fill_bytes(&mut key);
+        SysRng
+            .try_fill_bytes(&mut key)
+            .expect("operating-system random source unavailable");
         key
     }
 

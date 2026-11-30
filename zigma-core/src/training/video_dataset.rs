@@ -283,9 +283,12 @@ fn probe_video_dimensions_ffprobe(path: &Path) -> Result<(u32, u32), String> {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let first_line = text.lines().next().unwrap_or("").trim();
-    let (w_str, h_str) = first_line
-        .split_once('x')
-        .ok_or_else(|| format!("Unexpected ffprobe geometry '{first_line}' for {}", path.display()))?;
+    let (w_str, h_str) = first_line.split_once('x').ok_or_else(|| {
+        format!(
+            "Unexpected ffprobe geometry '{first_line}' for {}",
+            path.display()
+        )
+    })?;
     let w: u32 = w_str
         .trim()
         .parse()
@@ -295,7 +298,10 @@ fn probe_video_dimensions_ffprobe(path: &Path) -> Result<(u32, u32), String> {
         .parse()
         .map_err(|_| format!("Invalid video height '{h_str}'"))?;
     if w == 0 || h == 0 {
-        return Err(format!("Zero video dimensions {w}x{h} in {}", path.display()));
+        return Err(format!(
+            "Zero video dimensions {w}x{h} in {}",
+            path.display()
+        ));
     }
     Ok((w, h))
 }
@@ -515,8 +521,13 @@ mod tests {
                         255,
                     ]);
                 }
-                enc.encode_frame(Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(80, 1)))
-                    .unwrap();
+                enc.encode_frame(Frame::from_parts(
+                    img,
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(80, 1),
+                ))
+                .unwrap();
             }
         }
         std::fs::write(dir.join("clip_a.txt"), "neon synthwave pan").unwrap();

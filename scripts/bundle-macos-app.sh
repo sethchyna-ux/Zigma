@@ -8,7 +8,6 @@ cd "$ROOT_DIR"
 
 PROFILE="release"
 SKIP_BUILD=0
-RPC_TOKEN="${ZIGMA_RPC_TOKEN:-}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -24,16 +23,8 @@ while [ $# -gt 0 ]; do
             SKIP_BUILD=1
             shift
             ;;
-        --token)
-            if [ $# -lt 2 ]; then
-                echo "Error: --token requires a token argument" >&2
-                exit 1
-            fi
-            RPC_TOKEN="$2"
-            shift 2
-            ;;
         -h|--help)
-            echo "Usage: $0 [--release|--debug] [--skip-build] [--token <ZIGMA_RPC_TOKEN>]"
+            echo "Usage: $0 [--release|--debug] [--skip-build]"
             exit 0
             ;;
         *)
@@ -94,18 +85,6 @@ if [ -f "$ROOT_DIR/assets/clip_tokenizer/merges.txt" ]; then
 fi
 if [ -f "$ROOT_DIR/zigma-ui/icons/icon.icns" ]; then
     cp "$ROOT_DIR/zigma-ui/icons/icon.icns" "$RESOURCES_DIR/icon.icns"
-fi
-
-if [ -n "$RPC_TOKEN" ]; then
-    echo "Embedding ZIGMA_RPC_TOKEN into app bundle..."
-    printf "%s" "$RPC_TOKEN" > "$RESOURCES_DIR/rpc_token"
-    chmod 600 "$RESOURCES_DIR/rpc_token"
-
-    if command -v /usr/libexec/PlistBuddy >/dev/null 2>&1; then
-        /usr/libexec/PlistBuddy -c "Add :LSEnvironment dict" "$APP_DIR/Contents/Info.plist" 2>/dev/null || true
-        /usr/libexec/PlistBuddy -c "Set :LSEnvironment:ZIGMA_RPC_TOKEN $RPC_TOKEN" "$APP_DIR/Contents/Info.plist" 2>/dev/null || \
-            /usr/libexec/PlistBuddy -c "Add :LSEnvironment:ZIGMA_RPC_TOKEN string $RPC_TOKEN" "$APP_DIR/Contents/Info.plist"
-    fi
 fi
 
 MOUNT_FS=$(mount | awk -v path="$ROOT_DIR" '

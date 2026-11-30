@@ -9,7 +9,7 @@
 //! 5. Differential Privacy Laplace noise generator for numeric embeddings and metrics.
 //! 6. Per-tenant privacy budget tracking ($\epsilon, \delta$ accounting) preventing inference extraction.
 
-use rand::{rngs::OsRng, rngs::StdRng, RngCore, SeedableRng};
+use rand::Rng;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -534,7 +534,7 @@ impl PrivacyFilter {
         self.budget_manager.consume(tenant_id, epsilon, 0.0)?;
 
         let scale = sensitivity / epsilon;
-        let mut rng = StdRng::from_rng(OsRng).unwrap_or_else(|_| StdRng::from_entropy());
+        let mut rng = rand::rng();
         let mut perturbed = Vec::with_capacity(vector.len());
 
         for &val in vector {
@@ -592,7 +592,7 @@ pub fn is_valid_luhn(digits_only: &str) -> bool {
 }
 
 /// Samples from Laplace distribution with mean 0 and parameter scale using inverse CDF.
-fn sample_laplace(rng: &mut impl RngCore, scale: f64) -> f64 {
+fn sample_laplace(rng: &mut impl Rng, scale: f64) -> f64 {
     // Generate uniform random float in (-0.5, 0.5)
     let mut buf = [0u8; 8];
     rng.fill_bytes(&mut buf);

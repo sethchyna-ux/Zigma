@@ -13,6 +13,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  CARGO_BUILD_JOBS: 1
+  CARGO_INCREMENTAL: 0
 
 jobs:
   fmt-and-lint:

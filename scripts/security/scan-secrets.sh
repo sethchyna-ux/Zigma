@@ -60,6 +60,7 @@ FORBIDDEN_FILES=(
     '.*\.key$'
     '.*\.pfx$'
     '.*\.p12$'
+    '(^|/)rpc_token$'
 )
 
 VIOLATIONS_FOUND=0
@@ -71,7 +72,7 @@ is_ignored_path() {
        [[ "$file" =~ \.png$ ]] || [[ "$file" =~ \.jpg$ ]] || [[ "$file" =~ \.jpeg$ ]] || \
        [[ "$file" =~ \.m4a$ ]] || [[ "$file" =~ \.mp4$ ]] || [[ "$file" =~ \.icns$ ]] || \
        [[ "$file" =~ \.safetensors$ ]] || [[ "$file" =~ (^|/)\._ ]] || \
-       [[ "$file" =~ Zigma\.app/ ]] || [[ "$file" =~ Zircon\.app/ ]] || [[ "$file" =~ Cargo\.lock$ ]] || \
+       [[ "$file" =~ (Zigma|Zircon)\.app/Contents/MacOS/ ]] || [[ "$file" =~ Cargo\.lock$ ]] || \
        [[ "$file" =~ tests/fixtures/ ]] || [[ "$file" =~ evals/ ]] || \
        [[ "$file" =~ tests/security/test_secret_gate\.sh$ ]]; then
         return 0
@@ -188,7 +189,7 @@ scan_staged() {
     fi
 
     while IFS= read -r file; do
-        if [ -n "$file" ]; then
+        if [ -n "$file" ] && [ -f "$file" ]; then
             if is_ignored_path "$file"; then
                 continue
             fi
@@ -210,7 +211,7 @@ scan_all() {
     fi
 
     while IFS= read -r file; do
-        if [ -n "$file" ]; then
+        if [ -n "$file" ] && [ -f "$file" ]; then
             if is_ignored_path "$file"; then
                 continue
             fi

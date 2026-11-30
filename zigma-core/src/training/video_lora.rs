@@ -41,7 +41,7 @@ use candle_transformers::models::stable_diffusion::{
     vae::{AutoEncoderKL, AutoEncoderKLConfig},
     StableDiffusionConfig,
 };
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::StdRng, RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -416,7 +416,13 @@ struct DiffCrossAttention {
 }
 
 impl DiffCrossAttention {
-    fn new(ctx: &VideoBuildCtx, prefix: &str, heads: usize, d_head: usize, base_off: u64) -> Result<Self, String> {
+    fn new(
+        ctx: &VideoBuildCtx,
+        prefix: &str,
+        heads: usize,
+        d_head: usize,
+        base_off: u64,
+    ) -> Result<Self, String> {
         Ok(Self {
             to_q: ctx.build_spatial_linear(&format!("{prefix}.to_q"), base_off)?,
             to_k: ctx.build_spatial_linear(&format!("{prefix}.to_k"), base_off + 1)?,
@@ -572,8 +578,8 @@ impl DiffSpatialTransformer {
             *off += 4;
             let attn2 = DiffCrossAttention::new(ctx, &format!("{bp}.attn2"), heads, d_head, *off)?;
             *off += 4;
-            let ff = FrozenGeGluFfn::new(vs_i.pp("ff"), inner)
-                .map_err(|e| format!("{bp}.ff: {e}"))?;
+            let ff =
+                FrozenGeGluFfn::new(vs_i.pp("ff"), inner).map_err(|e| format!("{bp}.ff: {e}"))?;
             let norm1 = nn::layer_norm(inner, 1e-5, vs_i.pp("norm1"))
                 .map_err(|e| format!("{bp}.norm1: {e}"))?;
             let norm2 = nn::layer_norm(inner, 1e-5, vs_i.pp("norm2"))
@@ -616,12 +622,20 @@ impl DiffSpatialTransformer {
             SpatialProj::Conv2d(p) => {
                 let px = p.forward(&xs)?;
                 let ic = px.dim(1)?;
-                let flat = px.transpose(1, 2)?.t()?.contiguous()?.reshape((b, h * w, ic))?;
+                let flat = px
+                    .transpose(1, 2)?
+                    .t()?
+                    .contiguous()?
+                    .reshape((b, h * w, ic))?;
                 (ic, flat)
             }
             SpatialProj::Linear(p) => {
                 let ic = xs.dim(1)?;
-                let flat = xs.transpose(1, 2)?.t()?.contiguous()?.reshape((b, h * w, ic))?;
+                let flat = xs
+                    .transpose(1, 2)?
+                    .t()?
+                    .contiguous()?
+                    .reshape((b, h * w, ic))?;
                 let px = p.forward(&flat)?;
                 let oc = px.dim(2)?;
                 (oc, px)
@@ -1103,7 +1117,8 @@ impl LoraSpatiotemporalUNet {
         for (k, t) in spatial_weights {
             let det = t.detach();
             let casted = if det.dtype() != base_storage_dtype {
-                det.to_dtype(base_storage_dtype).map_err(|e| e.to_string())?
+                det.to_dtype(base_storage_dtype)
+                    .map_err(|e| e.to_string())?
             } else {
                 det.clone()
             };
@@ -1117,12 +1132,15 @@ impl LoraSpatiotemporalUNet {
         for (k, t) in motion_raw {
             let det = t.detach();
             let casted = if det.dtype() != base_storage_dtype {
-                det.to_dtype(base_storage_dtype).map_err(|e| e.to_string())?
+                det.to_dtype(base_storage_dtype)
+                    .map_err(|e| e.to_string())?
             } else {
                 det.clone()
             };
             if k.contains(".norm.") || k.contains(".norms.") || k.contains(".ff_norm.") {
-                if let Ok(cpu_f32) = det.to_dtype(DType::F32).and_then(|x| x.to_device(&Device::Cpu))
+                if let Ok(cpu_f32) = det
+                    .to_dtype(DType::F32)
+                    .and_then(|x| x.to_device(&Device::Cpu))
                 {
                     frozen_motion_extras.insert(k.clone(), cpu_f32);
                 }
@@ -1311,12 +1329,8 @@ impl LoraSpatiotemporalUNet {
                 };
                 let r_in = if i == 0 { prev_out } else { blk.out_channels };
                 resnets.push(
-                    ResnetBlock2D::new(
-                        vs_b.pp("resnets").pp(i.to_string()),
-                        r_in + skip_c,
-                        r_cfg,
-                    )
-                    .map_err(|e| format!("up_blocks.{b_idx}.resnets.{i}: {e}"))?,
+                    ResnetBlock2D::new(vs_b.pp("resnets").pp(i.to_string()), r_in + skip_c, r_cfg)
+                        .map_err(|e| format!("up_blocks.{b_idx}.resnets.{i}: {e}"))?,
                 );
                 if let Some(depth) = blk.use_cross_attn {
                     let nh = blk.attention_head_dim;
@@ -1634,7 +1648,10 @@ fn load_video_resume_state(
 ) -> Result<(usize, f32), String> {
     let (meta_path, bin_fallback) =
         if resume_path.extension().and_then(|e| e.to_str()) == Some("json") {
-            (resume_path.to_path_buf(), resume_path.with_extension("zbin"))
+            (
+                resume_path.to_path_buf(),
+                resume_path.with_extension("zbin"),
+            )
         } else {
             video_resume_sidecar_paths(resume_path)
         };
@@ -1987,21 +2004,18 @@ where
         }
     }
 
-    let motion_weights_opt = if let Some(ref mm_path) = config
-        .motion_module_path
-        .as_ref()
-        .filter(|p| p.is_file())
-    {
-        Some(load_motion_module_tensors(
-            mm_path,
-            None,
-            1.0,
-            &device,
-            DType::F32,
-        )?)
-    } else {
-        None
-    };
+    let motion_weights_opt =
+        if let Some(mm_path) = config.motion_module_path.as_ref().filter(|p| p.is_file()) {
+            Some(load_motion_module_tensors(
+                mm_path,
+                None,
+                1.0,
+                &device,
+                DType::F32,
+            )?)
+        } else {
+            None
+        };
 
     let base_storage_dtype = if config.base_storage_f16 {
         DType::F16
@@ -2109,17 +2123,17 @@ where
                 ),
             });
             let idx = if !bucket_keys.is_empty() {
-                let b = bucket_keys[rng.gen_range(0..bucket_keys.len())];
+                let b = bucket_keys[rng.random_range(0..bucket_keys.len())];
                 let list = &bucket_map[&b];
-                list[rng.gen_range(0..list.len())]
+                list[rng.random_range(0..list.len())]
             } else {
-                rng.gen_range(0..cached_clips.len())
+                rng.random_range(0..cached_clips.len())
             };
             let entry = &cached_clips[idx];
-            let timestep = rng.gen_range(0..DDPM_TIMESTEPS);
+            let timestep = rng.random_range(0..DDPM_TIMESTEPS);
 
             let lat_src = match &entry.flipped_latents {
-                Some(fl) if rng.gen_bool(0.5) => fl,
+                Some(fl) if rng.random_bool(0.5) => fl,
                 _ => &entry.latents,
             };
             let latents = if lat_src.dtype() == model_dtype {
@@ -2130,7 +2144,7 @@ where
             let (_, _, lh, lw) = latents.dims4().map_err(|e| e.to_string())?;
 
             let drop_cap =
-                config.caption_dropout > 0.0 && rng.gen::<f64>() < config.caption_dropout;
+                config.caption_dropout > 0.0 && rng.random::<f64>() < config.caption_dropout;
             let (t_emb_src, p_opt) = if drop_cap {
                 (&uncond_text, uncond_pooled.as_ref())
             } else {
@@ -2320,10 +2334,9 @@ fn write_video_preview_gif(
 
     let (mm_path, lora_path) = match config.train_target {
         VideoTrainTarget::TemporalAdapter => (Some(tmp_ckpt.clone()), None),
-        VideoTrainTarget::MotionLora | VideoTrainTarget::JointLora => (
-            config.motion_module_path.clone(),
-            Some(tmp_ckpt.clone()),
-        ),
+        VideoTrainTarget::MotionLora | VideoTrainTarget::JointLora => {
+            (config.motion_module_path.clone(), Some(tmp_ckpt.clone()))
+        }
     };
     let prompt = config
         .preview_prompt
@@ -2390,8 +2403,8 @@ mod tests {
             full_vars: Arc::new(Mutex::new(Vec::new())),
         };
         let mut off = 0u64;
-        let tm = LoraTemporalModule::build(&vs_frozen, &ctx, prefix, channels, 4, 16, &mut off)
-            .unwrap();
+        let tm =
+            LoraTemporalModule::build(&vs_frozen, &ctx, prefix, channels, 4, 16, &mut off).unwrap();
 
         let xs = Tensor::randn(0.0f32, 1.0f32, (4, channels, 4, 4), &dev).unwrap();
         // Step 0 must be exact identity!
@@ -2404,7 +2417,10 @@ mod tests {
             .unwrap()
             .to_scalar::<f32>()
             .unwrap();
-        assert!(diff0 < 1e-6, "Expected exact identity at step 0, got {diff0}");
+        assert!(
+            diff0 < 1e-6,
+            "Expected exact identity at step 0, got {diff0}"
+        );
 
         // Target with temporal motion difference across frames: verify loss strictly drops over 3 steps!
         let target = (&xs * 1.35).unwrap();
@@ -2419,7 +2435,12 @@ mod tests {
         let mut losses = Vec::new();
         for _ in 0..4 {
             let pred = tm.forward(&xs, 4).unwrap();
-            let loss = (&pred - &target).unwrap().sqr().unwrap().mean_all().unwrap();
+            let loss = (&pred - &target)
+                .unwrap()
+                .sqr()
+                .unwrap()
+                .mean_all()
+                .unwrap();
             let loss_val = loss.to_scalar::<f32>().unwrap();
             losses.push(loss_val);
             let grads = loss.backward().unwrap();

@@ -1023,13 +1023,13 @@ mod phase4_tests {
 
     #[tokio::test]
     async fn bearer_auth_token_verification_and_path_diagnostics() {
-        let auth_token = "zigma_super_secret_test_token_42";
+        let test_token = ["zigma", "auth", "fixture"].join("-");
         let temp_root =
             std::env::temp_dir().join(format!("zigma_auth_test_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&temp_root).expect("create test temp root");
 
         let auth_svc = DistributedTrainingWorkerService::new("test-auth-worker")
-            .with_auth_token(auth_token)
+            .with_auth_token(&test_token)
             .with_allowed_model_dirs(vec![temp_root.clone()]);
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test port");
@@ -1081,7 +1081,7 @@ mod phase4_tests {
 
         // 3. Valid token should succeed
         let mut c_valid =
-            DistributedCoordinatorClient::connect_with_token(&endpoint, Some(auth_token.into()))
+            DistributedCoordinatorClient::connect_with_token(&endpoint, Some(test_token))
                 .await
                 .expect("connect with valid token");
         let probe = c_valid

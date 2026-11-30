@@ -93,16 +93,14 @@ then launch it:
 # Standard release build:
 scripts/bundle-macos-app.sh
 open Zigma.app
-
-# Or bundle with a remote worker authentication token embedded directly into the app:
-scripts/bundle-macos-app.sh --token "<your-shared-token>"
-open Zigma.app
 ```
 See [Remote RPC Token Authentication & App Bundle Guide](docs/operations/rpc-token-and-app-bundle.md) for full details.
 
-`scripts/launch-zircon.sh` builds `zigma-ui` on first use, sets `ZIGMA_CLI_BIN`
-to the matching local CLI binary, and starts the native window. On Linux or from
-a terminal, run `scripts/launch-zircon.sh` directly.
+On Linux or from a terminal, build and launch the native UI directly:
+
+```sh
+cargo run -p zigma-ui
+```
 
 ## First commands
 
@@ -230,7 +228,7 @@ cargo run -p zigma-cli -- \
   --arch-worker http://WORKER_IP:50051
 ```
 
-For macOS Desktop UI (`Zigma.app`), build the token directly into the app bundle via `scripts/bundle-macos-app.sh --token "<your-shared-token>"` or save it to `.zigma/rpc_token` or `~/.config/zigma/rpc_token`. See the [Remote RPC Token Authentication & App Bundle Guide](docs/operations/rpc-token-and-app-bundle.md) for full instructions.
+For macOS Desktop UI (`Zigma.app`), save the token to `.zigma/rpc_token` or `~/.config/zigma/rpc_token`; tokens are never embedded in distributable app bundles. See the [Remote RPC Token Authentication & App Bundle Guide](docs/operations/rpc-token-and-app-bundle.md) for full instructions.
 
 The coordinator owns the combined checkpoint directory. Worker snapshots are
 streamed back over `StreamCheckpointChunk` in bounded chunks, so the worker does
@@ -380,7 +378,7 @@ cargo deny check
 Common overrides for portable workspace, runtime, and worker configuration:
 
 - `ZIGMA_WORKSPACE_DIR`: Explicit workspace root for UI launchers, tokenizers, and helper scripts.
-- `ZIGMA_CLI_BIN`: Path to `zigma-cli` used by `zigma-ui` and `scripts/launch-zircon.sh`.
+- `ZIGMA_CLI_BIN`: Path to `zigma-cli` used by `zigma-ui`.
 - `ZIGMA_TLS_CERT` / `ZIGMA_TLS_KEY`: PEM certificate and private key paths for `zigma-node` gRPC TLS.
 - `ZIGMA_CLIP_TOKENIZER_DIR`: Directory containing CLIP `vocab.json` and `merges.txt`.
 - `ZIGMA_DEFAULT_SD_MODEL`: Default `.safetensors` Stable Diffusion model path for `zigma-ui`.

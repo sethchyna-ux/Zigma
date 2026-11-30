@@ -13,7 +13,7 @@ use candle_transformers::models::stable_diffusion::{
     vae::AutoEncoderKL,
     StableDiffusionConfig,
 };
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::StdRng, RngExt, SeedableRng};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tokenizers::models::bpe::BPE;
@@ -1340,8 +1340,8 @@ where
     let mut rng = StdRng::seed_from_u64(params.seed);
     let mut noise_vec = Vec::with_capacity(n_elems);
     while noise_vec.len() < n_elems {
-        let u1: f32 = rng.gen::<f32>().max(1e-7);
-        let u2: f32 = rng.gen::<f32>();
+        let u1: f32 = rng.random::<f32>().max(1e-7);
+        let u2: f32 = rng.random::<f32>();
         let mag = (-2.0 * u1.ln()).sqrt();
         let angle = 2.0 * std::f32::consts::PI * u2;
         noise_vec.push(mag * angle.cos());

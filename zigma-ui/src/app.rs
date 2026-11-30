@@ -560,7 +560,8 @@ impl Drop for ZigmaApp {
 }
 
 impl eframe::App for ZigmaApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = root_ui.ctx().clone();
         self.apply_events();
 
         if self.logo_texture.is_none() {
@@ -678,7 +679,7 @@ impl eframe::App for ZigmaApp {
         let repaint_ms = if is_active { 100 } else { 1000 };
         ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
 
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+        egui::Panel::top("header").show(root_ui, |ui| {
             let adapter_ok = !self.state.hardware.contains("pending")
                 && !self.state.hardware.contains("unavailable");
             let adapter_err = self.state.hardware.contains("unavailable");
@@ -905,9 +906,9 @@ impl eframe::App for ZigmaApp {
             draw_global_profile_bar(ui, &mut self.state, &self.bridge, &mut self.profile_store);
         });
 
-        egui::SidePanel::left("navigation")
+        egui::Panel::left("navigation")
             .resizable(false)
-            .show(ctx, |ui| {
+            .show(root_ui, |ui| {
                 if let Some(ref logo) = self.logo_texture {
                     ui.add_space(4.0);
                     ui.add(egui::Image::new(logo).max_width(155.0));
@@ -954,23 +955,23 @@ impl eframe::App for ZigmaApp {
                 }
             });
 
-        let collapse_id = egui::Id::new("zigma_bottom_drawer_collapsed");
+        let collapse_id = egui::Id::unique("zigma_bottom_drawer_collapsed");
         let mut is_collapsed = ctx
             .data(|d| d.get_temp::<bool>(collapse_id))
             .unwrap_or(false);
 
         let bottom_panel = if is_collapsed {
-            egui::TopBottomPanel::bottom("bottom_console")
+            egui::Panel::bottom("bottom_console")
                 .resizable(false)
-                .exact_height(28.0)
+                .exact_size(28.0)
         } else {
-            egui::TopBottomPanel::bottom("bottom_console")
+            egui::Panel::bottom("bottom_console")
                 .resizable(true)
-                .min_height(36.0)
-                .default_height(220.0)
+                .min_size(36.0)
+                .default_size(220.0)
         };
 
-        bottom_panel.show(ctx, |ui| {
+        bottom_panel.show(root_ui, |ui| {
             ui.horizontal(|ui| {
                 if ui
                     .small_button(if is_collapsed {
@@ -1064,7 +1065,7 @@ impl eframe::App for ZigmaApp {
             }
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| match self.state.view {
+        egui::CentralPanel::default().show(root_ui, |ui| match self.state.view {
             View::Training => views::training::draw(ui, &mut self.state, &self.bridge),
             View::Checkpoints => views::checkpoints::draw(ui, &mut self.state, &self.bridge),
             View::Datasets => views::datasets::draw(ui, &mut self.state, &self.bridge),

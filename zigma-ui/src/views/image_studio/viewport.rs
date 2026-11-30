@@ -82,7 +82,7 @@ pub(super) fn draw_live_viewport_and_gallery(
                 ui.centered_and_justified(|ui| {
                     if let Some(tex) = preview_texture {
                         let max_sz = Vec2::new(ui.available_width() - 12.0, vp_height - 12.0);
-                        ui.add(egui::Image::new(tex).max_size(max_sz).rounding(6.0));
+                        ui.add(egui::Image::new(tex).max_size(max_sz).corner_radius(6.0));
                     } else {
                         ui.label(
                             RichText::new(

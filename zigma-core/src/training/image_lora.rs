@@ -14,7 +14,7 @@ use candle_transformers::models::stable_diffusion::{
     StableDiffusionConfig,
 };
 use image::{imageops::FilterType, DynamicImage};
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::StdRng, RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -401,7 +401,10 @@ fn check_cancelled(flag: &Option<Arc<AtomicBool>>) -> bool {
     flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
 }
 
-pub(crate) fn save_safetensors_atomic(tensors: &HashMap<String, Tensor>, target: &Path) -> Result<(), String> {
+pub(crate) fn save_safetensors_atomic(
+    tensors: &HashMap<String, Tensor>,
+    target: &Path,
+) -> Result<(), String> {
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -511,8 +514,8 @@ impl LoraAdamW {
             }
             if let Some(v_vec) = map.get(&format!("v::{name}")) {
                 if v_vec.len() == elem_count {
-                    let t = Tensor::from_vec(v_vec.clone(), shape, &dev)
-                        .map_err(|e| e.to_string())?;
+                    let t =
+                        Tensor::from_vec(v_vec.clone(), shape, &dev).map_err(|e| e.to_string())?;
                     self.v.insert(name.clone(), t);
                 }
             }
@@ -1435,18 +1438,18 @@ where
             });
             // Sample from a specific aspect-ratio bucket to preserve uniform spatial resolution.
             let idx = if !bucket_keys.is_empty() {
-                let bucket = bucket_keys[rng.gen_range(0..bucket_keys.len())];
+                let bucket = bucket_keys[rng.random_range(0..bucket_keys.len())];
                 let indices = &bucket_map[&bucket];
-                indices[rng.gen_range(0..indices.len())]
+                indices[rng.random_range(0..indices.len())]
             } else {
-                rng.gen_range(0..cached_samples.len())
+                rng.random_range(0..cached_samples.len())
             };
-            let timestep = rng.gen_range(0..DDPM_TIMESTEPS);
+            let timestep = rng.random_range(0..DDPM_TIMESTEPS);
             let entry = cached_samples
                 .get(idx)
                 .ok_or_else(|| format!("Sample index {idx} out of bounds"))?;
             let latent = match &entry.flipped_latent {
-                Some(flipped) if rng.gen_bool(0.5) => flipped,
+                Some(flipped) if rng.random_bool(0.5) => flipped,
                 _ => &entry.latent,
             };
             let latent = if latent.dtype() == model_dtype {
@@ -1457,7 +1460,7 @@ where
                     .map_err(|e| format!("Failed casting latent to {:?}: {e}", model_dtype))?
             };
             let drop_caption =
-                config.caption_dropout > 0.0 && rng.gen::<f64>() < config.caption_dropout;
+                config.caption_dropout > 0.0 && rng.random::<f64>() < config.caption_dropout;
             let (text_emb, pooled_opt) = if drop_caption {
                 (&uncond_text, uncond_pooled.as_ref())
             } else {

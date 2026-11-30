@@ -8,7 +8,7 @@
 
 use candle::{DType, Device, Module, Result as CandleResult, Tensor, D};
 use candle_nn as nn;
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::StdRng, RngExt, SeedableRng};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -18,7 +18,10 @@ pub const DEFAULT_TEMPORAL_SLICE_SIZE: usize = 512;
 
 /// Folds a 4D frame-batched spatial tensor `[B * F, C, H, W]` into a 3D temporal sequence
 /// tensor `[B * H * W, F, C]` without scrambling spatial or frame coordinates.
-pub fn fold_spatial_to_temporal(xs: &Tensor, num_frames: usize) -> CandleResult<(Tensor, usize, usize, usize)> {
+pub fn fold_spatial_to_temporal(
+    xs: &Tensor,
+    num_frames: usize,
+) -> CandleResult<(Tensor, usize, usize, usize)> {
     if num_frames == 0 {
         return Err(candle::Error::Msg("num_frames must be >= 1".into()));
     }
@@ -100,8 +103,8 @@ pub fn sample_correlated_video_noise(
     let next_gauss = |count: usize, rng: &mut StdRng| -> Vec<f32> {
         let mut out = Vec::with_capacity(count);
         while out.len() < count {
-            let u1 = rng.gen::<f32>().clamp(1e-7, 1.0);
-            let u2 = rng.gen::<f32>();
+            let u1 = rng.random::<f32>().clamp(1e-7, 1.0);
+            let u2 = rng.random::<f32>();
             let mag = (-2.0 * u1.ln()).sqrt();
             let theta = 2.0 * std::f32::consts::PI * u2;
             out.push(mag * theta.cos());
@@ -161,12 +164,13 @@ pub fn kohya_base_to_motion_weight_key(base: &str) -> Option<String> {
     }
     let rest = base.strip_prefix("lora_unet_")?;
     let mapped = rest
+        .replace("mid_block_motion_modules_", "mid_block.motion_modules.")
         .replace("down_blocks_", "down_blocks.")
         .replace("mid_block_", "mid_block.")
         .replace("up_blocks_", "up_blocks.")
         .replace("_motion_modules_", ".motion_modules.")
         .replace("_temporal_transformer_", ".temporal_transformer.")
-        .replace("_transformer_blocks_", ".transformer_blocks.")
+        .replace("transformer_blocks_", "transformer_blocks.")
         .replace("_attention_blocks_", ".attention_blocks.")
         .replace("_norms_", ".norms.")
         .replace("_ff_norm", ".ff_norm")
@@ -196,11 +200,7 @@ impl TemporalGeGlu {
         let chunks = self.proj.forward(xs)?.chunk(2, D::Minus1)?;
         let (a, b) = match chunks.as_slice() {
             [first, second] => (first, second),
-            _ => {
-                return Err(candle::Error::Msg(
-                    "TemporalGeGlu chunk(2) failed".into(),
-                ))
-            }
+            _ => return Err(candle::Error::Msg("TemporalGeGlu chunk(2) failed".into())),
         };
         a * b.gelu()?
     }
@@ -362,9 +362,7 @@ impl TemporalTransformerBlock {
         let vs_norms = vs.pp("norms");
         for idx in 0..num_attn_blocks {
             let pe_key1 = format!("{block_prefix}.attention_blocks.{idx}.pos_encoder.pe");
-            let pe_key2 = format!(
-                "{block_prefix}.attention_blocks.{idx}.processor.pos_encoder.pe"
-            );
+            let pe_key2 = format!("{block_prefix}.attention_blocks.{idx}.processor.pos_encoder.pe");
             let pos_pe = raw_map
                 .get(&pe_key1)
                 .or_else(|| raw_map.get(&pe_key2))
@@ -437,11 +435,16 @@ impl VanillaTemporalModule {
 
         let norm = nn::group_norm(32, channels, 1e-6, vs.pp("norm"))
             .map_err(|e| format!("Failed building {tt_prefix}.norm: {e}"))?;
-        let proj_in = linear_or_1x1_conv(raw_map, &format!("{tt_prefix}.proj_in"), channels, channels)
-            .map_err(|e| format!("Failed building {tt_prefix}.proj_in: {e}"))?;
-        let proj_out =
-            linear_or_1x1_conv(raw_map, &format!("{tt_prefix}.proj_out"), channels, channels)
-                .map_err(|e| format!("Failed building {tt_prefix}.proj_out: {e}"))?;
+        let proj_in =
+            linear_or_1x1_conv(raw_map, &format!("{tt_prefix}.proj_in"), channels, channels)
+                .map_err(|e| format!("Failed building {tt_prefix}.proj_in: {e}"))?;
+        let proj_out = linear_or_1x1_conv(
+            raw_map,
+            &format!("{tt_prefix}.proj_out"),
+            channels,
+            channels,
+        )
+        .map_err(|e| format!("Failed building {tt_prefix}.proj_out: {e}"))?;
 
         // Detect depth of transformer_blocks (1 in AnimateDiff v1/v2/v3) and attention_blocks (2 in AnimateDiff)
         let mut depth = 0usize;
@@ -584,8 +587,8 @@ pub fn build_zero_init_temporal_tensors(
         let total = rows * cols;
         let mut vals = Vec::with_capacity(total);
         while vals.len() < total {
-            let u1 = rng.gen::<f64>().clamp(1e-7, 1.0);
-            let u2 = rng.gen::<f64>();
+            let u1 = rng.random::<f64>().clamp(1e-7, 1.0);
+            let u2 = rng.random::<f64>();
             let mag = (-2.0 * u1.ln()).sqrt() * std_dev;
             let theta = 2.0 * std::f64::consts::PI * u2;
             vals.push((mag * theta.cos()) as f32);
@@ -639,10 +642,7 @@ pub fn build_zero_init_temporal_tensors(
         format!("{tb}.ff.net.0.proj.weight"),
         rand_w(ff_inner * 2, channels, &mut rng)?,
     );
-    map.insert(
-        format!("{tb}.ff.net.0.proj.bias"),
-        zeros_1d(ff_inner * 2)?,
-    );
+    map.insert(format!("{tb}.ff.net.0.proj.bias"), zeros_1d(ff_inner * 2)?);
     map.insert(
         format!("{tb}.ff.net.2.weight"),
         rand_w(channels, ff_inner, &mut rng)?,
@@ -668,8 +668,13 @@ pub fn load_motion_module_tensors(
     device: &Device,
     dtype: DType,
 ) -> Result<HashMap<String, Tensor>, String> {
-    let mmap = unsafe { candle::safetensors::MmapedSafetensors::new(motion_path) }
-        .map_err(|e| format!("Failed to mmap motion module {}: {e}", motion_path.display()))?;
+    let mmap =
+        unsafe { candle::safetensors::MmapedSafetensors::new(motion_path) }.map_err(|e| {
+            format!(
+                "Failed to mmap motion module {}: {e}",
+                motion_path.display()
+            )
+        })?;
     let mut map = HashMap::new();
     for (raw_name, _) in mmap.tensors() {
         let tensor = mmap.load(&raw_name, device).map_err(|e| e.to_string())?;
@@ -764,9 +769,13 @@ mod tests {
         assert_eq!(folded.dims(), &[b * h * w, f, c]);
 
         // Verify a specific spatial coordinate (b=1, s=(1*3+2)=5, f=2, c=3) matches (bf=1*3+2=5, c=3, h=1, w=2)
-        let s_idx = 1 * (h * w) + (1 * w + 2);
+        let s_idx = h * w + w + 2;
         let folded_val = folded.i((s_idx, 2, 3)).unwrap().to_scalar::<f32>().unwrap();
-        let orig_val = orig.i((1 * f + 2, 3, 1, 2)).unwrap().to_scalar::<f32>().unwrap();
+        let orig_val = orig
+            .i((f + 2, 3, 1, 2))
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
         assert_eq!(folded_val, orig_val);
 
         let restored = unfold_temporal_to_spatial(&folded, b, f, h, w).unwrap();
@@ -777,17 +786,9 @@ mod tests {
     #[test]
     fn zero_initialized_temporal_module_is_exact_identity() {
         let dev = Device::Cpu;
-        let tm = VanillaTemporalModule::new_zero_initialized(
-            32,
-            4,
-            2,
-            16,
-            1.0,
-            42,
-            DType::F32,
-            &dev,
-        )
-        .unwrap();
+        let tm =
+            VanillaTemporalModule::new_zero_initialized(32, 4, 2, 16, 1.0, 42, DType::F32, &dev)
+                .unwrap();
         let xs = Tensor::randn(0.0f32, 1.0f32, (4, 32, 6, 6), &dev).unwrap();
         let out = tm.forward(&xs, 4).unwrap();
         let max_diff = (&out - &xs)

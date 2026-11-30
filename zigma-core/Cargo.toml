@@ -17,16 +17,17 @@ tokio = { version = "1", features = ["full"] }
 wgpu = "30"
 bytemuck = "1"
 half = "2.7"
-tonic = { version = "0.11", features = ["transport", "tls"] }
-prost = "0.12"
+tonic = { version = "0.14", features = ["transport", "tls-ring"] }
+tonic-prost = "0.14"
+prost = "0.14"
 # Hybrid ML stack – Burn provides high‑level model handling, Candle gives raw tensor ops.
 burn = { version = "0.22", features = ["flex", "wgpu", "autodiff"] }
-candle = { package = "candle-core", version = "0.11" }
-candle-nn = "0.11"
-candle-transformers = "0.11"
+candle = { package = "candle-core", version = "0.11.1" }
+candle-nn = "0.11.1"
+candle-transformers = "0.11.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "1"
+thiserror = "2"
 tracing = "0.1"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
@@ -34,9 +35,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 sha2 = "0.10"
 futures = "0.3"
 zigma-cubecl-macros = { path = "../zigma-cubecl-macros" }
-rand = "0.8"
+rand = "0.10"
 tiktoken-rs = "0.12.1"
-tokenizers = { version = "0.22", default-features = false }
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 
 naga = { version = "30", features = ["wgsl-in"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -45,13 +46,13 @@ image = { version = "0.25", default-features = false, features = ["png", "gif", 
 fs2 = "0.4.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-candle = { package = "candle-core", version = "0.11", features = ["metal"] }
-candle-nn = { version = "0.11", features = ["metal"] }
-candle-transformers = { version = "0.11", features = ["metal"] }
+candle = { package = "candle-core", version = "0.11.1", features = ["metal"] }
+candle-nn = { version = "0.11.1", features = ["metal"] }
+candle-transformers = { version = "0.11.1", features = ["metal"] }
 objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice"] }
 
 [build-dependencies]
-tonic-build = "0.11"
+tonic-prost-build = "0.14"
 
 [dev-dependencies]
 zeroize = "1.9.1"

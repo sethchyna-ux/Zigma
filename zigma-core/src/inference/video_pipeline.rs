@@ -118,7 +118,13 @@ struct SpatialCrossAttention {
 }
 
 impl SpatialCrossAttention {
-    fn new(vs: VarBuilder, query_dim: usize, context_dim: usize, heads: usize, d_head: usize) -> CandleResult<Self> {
+    fn new(
+        vs: VarBuilder,
+        query_dim: usize,
+        context_dim: usize,
+        heads: usize,
+        d_head: usize,
+    ) -> CandleResult<Self> {
         let inner = heads * d_head;
         let to_q = nn::linear_no_bias(query_dim, inner, vs.pp("to_q"))?;
         let to_k = nn::linear_no_bias(context_dim, inner, vs.pp("to_k"))?;
@@ -207,7 +213,13 @@ struct SpatialTransformerBlock {
 }
 
 impl SpatialTransformerBlock {
-    fn new(vs: VarBuilder, dim: usize, context_dim: usize, heads: usize, d_head: usize) -> CandleResult<Self> {
+    fn new(
+        vs: VarBuilder,
+        dim: usize,
+        context_dim: usize,
+        heads: usize,
+        d_head: usize,
+    ) -> CandleResult<Self> {
         Ok(Self {
             attn1: SpatialCrossAttention::new(vs.pp("attn1"), dim, dim, heads, d_head)?,
             ff: SpatialFeedForward::new(vs.pp("ff"), dim, 4)?,
@@ -220,7 +232,10 @@ impl SpatialTransformerBlock {
 
     fn forward(&self, xs: &Tensor, context: &Tensor) -> CandleResult<Tensor> {
         let xs = (self.attn1.forward(&self.norm1.forward(xs)?, None)? + xs)?;
-        let xs = (self.attn2.forward(&self.norm2.forward(&xs)?, Some(context))? + xs)?;
+        let xs = (self
+            .attn2
+            .forward(&self.norm2.forward(&xs)?, Some(context))?
+            + xs)?;
         self.ff.forward(&self.norm3.forward(&xs)?)? + xs
     }
 }
@@ -256,7 +271,13 @@ impl SpatialTransformer2D {
         let proj_in = if use_linear {
             SpatialProj::Linear(nn::linear(in_channels, inner, vs.pp("proj_in"))?)
         } else {
-            SpatialProj::Conv2d(nn::conv2d(in_channels, inner, 1, Default::default(), vs.pp("proj_in"))?)
+            SpatialProj::Conv2d(nn::conv2d(
+                in_channels,
+                inner,
+                1,
+                Default::default(),
+                vs.pp("proj_in"),
+            )?)
         };
         let vs_tb = vs.pp("transformer_blocks");
         let mut blocks = Vec::with_capacity(depth);
@@ -272,7 +293,13 @@ impl SpatialTransformer2D {
         let proj_out = if use_linear {
             SpatialProj::Linear(nn::linear(inner, in_channels, vs.pp("proj_out"))?)
         } else {
-            SpatialProj::Conv2d(nn::conv2d(inner, in_channels, 1, Default::default(), vs.pp("proj_out"))?)
+            SpatialProj::Conv2d(nn::conv2d(
+                inner,
+                in_channels,
+                1,
+                Default::default(),
+                vs.pp("proj_out"),
+            )?)
         };
         Ok(Self {
             norm,
@@ -290,12 +317,20 @@ impl SpatialTransformer2D {
             SpatialProj::Conv2d(p) => {
                 let p_xs = p.forward(&xs)?;
                 let inner = p_xs.dim(1)?;
-                let flat = p_xs.transpose(1, 2)?.t()?.contiguous()?.reshape((b, h * w, inner))?;
+                let flat = p_xs
+                    .transpose(1, 2)?
+                    .t()?
+                    .contiguous()?
+                    .reshape((b, h * w, inner))?;
                 (inner, flat)
             }
             SpatialProj::Linear(p) => {
                 let ic = xs.dim(1)?;
-                let flat = xs.transpose(1, 2)?.t()?.contiguous()?.reshape((b, h * w, ic))?;
+                let flat = xs
+                    .transpose(1, 2)?
+                    .t()?
+                    .contiguous()?
+                    .reshape((b, h * w, ic))?;
                 let p_xs = p.forward(&flat)?;
                 let inner = p_xs.dim(2)?;
                 (inner, p_xs)
@@ -457,8 +492,9 @@ impl SpatiotemporalUNet {
         let conv_in = nn::conv2d(4, b_channels, 3, conv_cfg, vs.pp("conv_in"))
             .map_err(|e| format!("conv_in: {e}"))?;
         let time_proj = Timesteps::new(b_channels, config.flip_sin_to_cos, config.freq_shift);
-        let time_embedding = TimestepEmbedding::new(vs.pp("time_embedding"), b_channels, time_embed_dim)
-            .map_err(|e| format!("time_embedding: {e}"))?;
+        let time_embedding =
+            TimestepEmbedding::new(vs.pp("time_embedding"), b_channels, time_embed_dim)
+                .map_err(|e| format!("time_embedding: {e}"))?;
 
         let (add_time_proj, add_embedding) = if has_add_embedding {
             let ap = Timesteps::new(256, config.flip_sin_to_cos, config.freq_shift);
@@ -469,7 +505,10 @@ impl SpatiotemporalUNet {
             (None, None)
         };
 
-        let build_motion = |prefix: &str, channels: usize, offset: u64| -> Result<Option<VanillaTemporalModule>, String> {
+        let build_motion = |prefix: &str,
+                            channels: usize,
+                            offset: u64|
+         -> Result<Option<VanillaTemporalModule>, String> {
             if let Some(loaded) = VanillaTemporalModule::from_tensor_map(
                 motion_map,
                 prefix,
@@ -992,7 +1031,10 @@ where
     let anchor_latent = if let Some(ref i2v_path) = params.i2v_source_image {
         on_event(SdPipelineEvent::StageStarted {
             stage: SdPipelineStage::LatentInit,
-            status: format!("Encoding I2V anchor image {} into VAE latent space...", i2v_path.display()),
+            status: format!(
+                "Encoding I2V anchor image {} into VAE latent space...",
+                i2v_path.display()
+            ),
         });
         let mut vae_enc_map = HashMap::new();
         for name in &all_names {
@@ -1019,7 +1061,8 @@ where
             vae_cfg,
         )
         .map_err(|e| format!("VAE build error: {e}"))?;
-        let z0 = encode_i2v_anchor_latent(i2v_path, &vae, width, height, vae_scale, dtype, &device)?;
+        let z0 =
+            encode_i2v_anchor_latent(i2v_path, &vae, width, height, vae_scale, dtype, &device)?;
         drop(vae);
         Some(z0)
     } else {
@@ -1055,21 +1098,18 @@ where
         }
     }
 
-    let mut motion_map = if let Some(ref mm_path) = params
-        .motion_module_path
-        .as_ref()
-        .filter(|p| p.is_file())
-    {
-        load_motion_module_tensors(
-            mm_path,
-            params.lora_path.as_deref(),
-            params.lora_scale,
-            &device,
-            dtype,
-        )?
-    } else {
-        HashMap::new()
-    };
+    let mut motion_map =
+        if let Some(mm_path) = params.motion_module_path.as_ref().filter(|p| p.is_file()) {
+            load_motion_module_tensors(
+                mm_path,
+                params.lora_path.as_deref(),
+                params.lora_scale,
+                &device,
+                dtype,
+            )?
+        } else {
+            HashMap::new()
+        };
 
     // If user passed a Motion LoRA in `motion_module_path` (or `lora_path`) without base temporal weights,
     // seed deterministic temporal bases first and apply Motion LoRA deltas!
@@ -1127,7 +1167,7 @@ where
                 seed_idx += 1;
             }
         }
-        if let Some(ref mm_path) = params.motion_module_path.as_ref().filter(|p| p.is_file()) {
+        if let Some(mm_path) = params.motion_module_path.as_ref().filter(|p| p.is_file()) {
             let _ = apply_motion_lora_to_map(
                 mm_path,
                 params.lora_scale,
@@ -1136,7 +1176,7 @@ where
                 dtype,
             )?;
         }
-        if let Some(ref lp) = params.lora_path.as_ref().filter(|p| p.is_file()) {
+        if let Some(lp) = params.lora_path.as_ref().filter(|p| p.is_file()) {
             let _ = apply_motion_lora_to_map(
                 lp,
                 params.lora_scale,
@@ -1148,7 +1188,7 @@ where
         motion_map = seeded_motion;
     }
 
-    if let Some(ref lp) = params.lora_path.as_ref().filter(|p| p.is_file()) {
+    if let Some(lp) = params.lora_path.as_ref().filter(|p| p.is_file()) {
         on_event(SdPipelineEvent::StageStarted {
             stage: SdPipelineStage::LoraApply,
             status: format!("Applying spatial/motion LoRA {}...", lp.display()),
@@ -1214,7 +1254,9 @@ where
             let noisy_z0 = scheduler
                 .add_noise(z0, f0_noise, first_t)
                 .map_err(|e| e.to_string())?;
-            let rest = latents.narrow(0, 1, num_frames - 1).map_err(|e| e.to_string())?;
+            let rest = latents
+                .narrow(0, 1, num_frames - 1)
+                .map_err(|e| e.to_string())?;
             latents = Tensor::cat(&[&noisy_z0, &rest], 0).map_err(|e| e.to_string())?;
         }
     }
@@ -1326,8 +1368,13 @@ where
         use_quant_conv: true,
         use_post_quant_conv: true,
     };
-    let vae = AutoEncoderKL::new(VarBuilder::from_tensors(vae_map, dtype, &device), 3, 3, vae_cfg)
-        .map_err(|e| format!("VAE decode init error: {e}"))?;
+    let vae = AutoEncoderKL::new(
+        VarBuilder::from_tensors(vae_map, dtype, &device),
+        3,
+        3,
+        vae_cfg,
+    )
+    .map_err(|e| format!("VAE decode init error: {e}"))?;
 
     let mut frames = Vec::with_capacity(num_frames);
     let mut frames_png = Vec::with_capacity(num_frames);

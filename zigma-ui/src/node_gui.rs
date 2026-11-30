@@ -134,7 +134,8 @@ impl ZigmaNodeGuiApp {
 }
 
 impl eframe::App for ZigmaNodeGuiApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = root_ui.ctx().clone();
         if self.last_telemetry_poll.elapsed() >= Duration::from_millis(1500) {
             self.last_telemetry_poll = Instant::now();
             self.poll_hardware_telemetry();
@@ -142,7 +143,7 @@ impl eframe::App for ZigmaNodeGuiApp {
         }
 
         // Header Panel
-        egui::TopBottomPanel::top("node_header").show(ctx, |ui| {
+        egui::Panel::top("node_header").show(root_ui, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.heading(egui::RichText::new("🖥️ ZIGMA NODE COCKPIT").strong().color(egui::Color32::from_rgb(80, 200, 255)));
@@ -162,7 +163,7 @@ impl eframe::App for ZigmaNodeGuiApp {
         });
 
         // Bottom Footer
-        egui::TopBottomPanel::bottom("node_footer").show(ctx, |ui| {
+        egui::Panel::bottom("node_footer").show(root_ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!("Coordinator Link: {}", self.coordinator_addr));
                 ui.separator();
@@ -176,7 +177,7 @@ impl eframe::App for ZigmaNodeGuiApp {
         });
 
         // Central Content Area
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(root_ui, |ui| {
             ui.columns(2, |columns| {
                 // Left Column: GPU Hardware & Pipeline Stage
                 columns[0].vertical(|ui| {
@@ -296,7 +297,7 @@ impl eframe::App for ZigmaNodeGuiApp {
                         ui.separator();
 
                         let plot_data: PlotPoints = self.latency_history.iter().map(|&(s, l)| [s, l]).collect();
-                        let line = Line::new(plot_data)
+                        let line = Line::new("Stage latency", plot_data)
                             .color(egui::Color32::from_rgb(80, 200, 255))
                             .width(2.0_f32);
 

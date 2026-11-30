@@ -14,7 +14,7 @@ use candle_transformers::models::stable_diffusion::{
     resnet::{ResnetBlock2D, ResnetBlock2DConfig},
     unet_2d::{BlockConfig, UNet2DConditionModelConfig},
 };
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::StdRng, RngExt, SeedableRng};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -56,8 +56,8 @@ impl LoraLinear {
         let mut down_vec = Vec::with_capacity(rank * in_dim);
         // Box-Muller deterministic Kaiming-style init for portable CPU/Metal/CUDA parity.
         while down_vec.len() < rank * in_dim {
-            let u1 = rng.gen::<f64>().clamp(1e-7, 1.0);
-            let u2 = rng.gen::<f64>();
+            let u1 = rng.random::<f64>().clamp(1e-7, 1.0);
+            let u2 = rng.random::<f64>();
             let mag = (-2.0 * u1.ln()).sqrt() * std_dev;
             let theta = 2.0 * std::f64::consts::PI * u2;
             down_vec.push((mag * theta.cos()) as f32);

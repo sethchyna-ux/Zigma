@@ -1081,25 +1081,31 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
         .show(ui, |plot_ui| {
             if !state.cached_raw_plot.is_empty() {
                 plot_ui.line(
-                    Line::new(PlotPoints::from(state.cached_raw_plot.clone()))
-                        .name("Train Loss (Raw)")
-                        .color(Color32::from_rgba_unmultiplied(100, 160, 255, 95)),
+                    Line::new(
+                        "Train Loss (Raw)",
+                        PlotPoints::from(state.cached_raw_plot.clone()),
+                    )
+                    .color(Color32::from_rgba_unmultiplied(100, 160, 255, 95)),
                 );
             }
             if !state.cached_ema_plot.is_empty() && state.ema_alpha > 0.0 {
                 plot_ui.line(
-                    Line::new(PlotPoints::from(state.cached_ema_plot.clone()))
-                        .name(format!("Train Loss (EMA {:.2})", state.ema_alpha))
-                        .color(Color32::from_rgb(80, 200, 255))
-                        .width(2.0_f32),
+                    Line::new(
+                        format!("Train Loss (EMA {:.2})", state.ema_alpha),
+                        PlotPoints::from(state.cached_ema_plot.clone()),
+                    )
+                    .color(Color32::from_rgb(80, 200, 255))
+                    .width(2.0_f32),
                 );
             }
             if !state.cached_val_plot.is_empty() {
                 plot_ui.line(
-                    Line::new(PlotPoints::from(state.cached_val_plot.clone()))
-                        .name("Validation Loss")
-                        .color(Color32::from_rgb(255, 165, 70))
-                        .width(2.0_f32),
+                    Line::new(
+                        "Validation Loss",
+                        PlotPoints::from(state.cached_val_plot.clone()),
+                    )
+                    .color(Color32::from_rgb(255, 165, 70))
+                    .width(2.0_f32),
                 );
             }
         });

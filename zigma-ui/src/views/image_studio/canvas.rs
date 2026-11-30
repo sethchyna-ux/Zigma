@@ -346,6 +346,7 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
         rect,
         6.0,
         Stroke::new(1.0_f32, Color32::from_rgb(48, 54, 66)),
+        egui::StrokeKind::Inside,
     );
 
     if canvas_resp.dragged_by(egui::PointerButton::Middle)
@@ -378,17 +379,17 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
         for (label, kind) in add_node_palette_items() {
             if ui.button(label).clicked() {
                 spawn_studio_node(state, kind, world_pos);
-                ui.close_menu();
+                ui.close();
             }
         }
         ui.separator();
         if ui.button("🔍 Fit Graph to Canvas").clicked() {
             state.image_studio.needs_auto_fit = true;
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("🎯 Center Canvas Pan").clicked() {
             state.image_studio.canvas_pan = [0.0, 0.0];
-            ui.close_menu();
+            ui.close();
         }
     });
 
@@ -453,7 +454,7 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
 
         let node_resp = ui.interact(
             node_rect,
-            egui::Id::new(("comfy_node", node.id)),
+            egui::Id::unique(("comfy_node", node.id)),
             Sense::click_and_drag(),
         );
 
@@ -501,25 +502,25 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
                         state.image_studio.expanded_prompt.clear();
                     }
                 }
-                ui.close_menu();
+                ui.close();
             }
             if ui.button("🔌 Disconnect All Wires").clicked() {
                 state
                     .image_studio
                     .edges
                     .retain(|e| e.from_node != node.id && e.to_node != node.id);
-                ui.close_menu();
+                ui.close();
             }
             if ui.button("⧉ Duplicate Node").clicked() {
                 node_to_clone = Some((node.kind, [node.pos[0] + 28.0, node.pos[1] + 28.0]));
-                ui.close_menu();
+                ui.close();
             }
             if ui
                 .button(RichText::new("🗑 Delete Node").color(Color32::from_rgb(245, 110, 110)))
                 .clicked()
             {
                 node_to_delete = Some(node.id);
-                ui.close_menu();
+                ui.close();
             }
         });
 
@@ -549,7 +550,7 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
         } else {
             Stroke::new(1.0_f32, Color32::from_rgb(62, 68, 82))
         };
-        painter.rect_stroke(node_rect, corner, border_stroke);
+        painter.rect_stroke(node_rect, corner, border_stroke, egui::StrokeKind::Inside);
 
         let raw_title = if is_bypassed {
             format!("🔇 {}", node.title)
@@ -610,7 +611,7 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
             let in_rect = Rect::from_center_size(p_pos, Vec2::splat(14.0 * zoom));
             let in_resp = ui.interact(
                 in_rect,
-                egui::Id::new(("comfy_in_port", node.id, in_idx)),
+                egui::Id::unique(("comfy_in_port", node.id, in_idx)),
                 Sense::click(),
             );
             if in_resp.secondary_clicked() {
@@ -663,7 +664,7 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
             let port_rect = Rect::from_center_size(p_pos, Vec2::splat(15.0 * zoom));
             let port_resp = ui.interact(
                 port_rect,
-                egui::Id::new(("comfy_out_port", node.id, out_idx)),
+                egui::Id::unique(("comfy_out_port", node.id, out_idx)),
                 Sense::drag(),
             );
             if port_resp.drag_started() {
@@ -714,7 +715,7 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
         remove_studio_node(state, del_id);
     }
 
-    if !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(Key::Delete)) {
+    if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(Key::Delete)) {
         if let Some(sel_id) = state.image_studio.selected_node {
             remove_studio_node(state, sel_id);
         }

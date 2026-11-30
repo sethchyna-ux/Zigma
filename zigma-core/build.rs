@@ -10,10 +10,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-env-changed=ZIGMA_DISABLE_ZIG");
     println!("cargo:rerun-if-env-changed=ZIGMA_ZIG_PORTABLE");
 
-    tonic_build::configure()
+    tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
-        .compile(&["../proto/zgeneration.proto"], &["../proto"])?;
+        .compile_protos(&["../proto/zgeneration.proto"], &["../proto"])?;
 
     if std::env::var_os("ZIGMA_DISABLE_ZIG").is_some_and(|v| v == "1") {
         return Ok(());
