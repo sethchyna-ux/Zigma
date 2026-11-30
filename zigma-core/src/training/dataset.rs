@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -829,6 +829,7 @@ pub enum DatasetFormat {
     PretokenizedBin,
     JsonLines,
     JsonCorpus,
+    DatasetManifest,
     TokenizerSpec,
     WeightsSafetensors,
     Unknown(String),
@@ -841,6 +842,7 @@ impl DatasetFormat {
             DatasetFormat::PretokenizedBin => "Binary (.bin u16)",
             DatasetFormat::JsonLines => "JSON Lines (.jsonl)",
             DatasetFormat::JsonCorpus => "JSON Corpus (.json)",
+            DatasetFormat::DatasetManifest => "Dataset Manifest",
             DatasetFormat::TokenizerSpec => "Tokenizer Spec",
             DatasetFormat::WeightsSafetensors => "Safetensors",
             DatasetFormat::Unknown(ext) => ext.as_str(),
@@ -871,6 +873,41 @@ pub struct TokenizeStats {
     pub tok_per_sec: f64,
     #[serde(default)]
     pub skipped_lines: usize,
+}
+
+/// Durable catalog record created by the one-click dataset import pipeline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatasetImportManifest {
+    pub version: u32,
+    pub dataset_id: String,
+    pub label: String,
+    pub created_unix_ms: u64,
+    pub original_source: PathBuf,
+    pub imported_source: PathBuf,
+    pub source_format: String,
+    pub source_size_bytes: u64,
+    pub source_sha256: String,
+    pub tokenizer_strategy: String,
+    pub tokenizer_kind: String,
+    pub tokenizer_id: String,
+    pub tokenizer_vocab_size: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer_artifact: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer_artifact_sha256: Option<String>,
+    pub tokenized_file: PathBuf,
+    pub tokenized_meta_file: PathBuf,
+    pub tokenized_sha256: String,
+    pub token_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatasetImportResult {
+    pub dataset_dir: PathBuf,
+    pub manifest_path: PathBuf,
+    pub imported_source_path: PathBuf,
+    pub tokenized_path: PathBuf,
+    pub manifest: DatasetImportManifest,
 }
 
 /// Sidecar manifest written alongside `.bin` token datasets (`<name>.bin.meta.json`).
@@ -1040,7 +1077,192 @@ pub struct BinValidationStats {
 
 pub struct DatasetManager;
 
+fn dataset_error_to_io(error: DatasetError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+}
+
+fn dataset_slug(label: &str) -> Result<String, std::io::Error> {
+    let mut slug = String::new();
+    let mut last_was_separator = false;
+    for character in label.trim().chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character.to_ascii_lowercase());
+            last_was_separator = false;
+        } else if matches!(character, '-' | '_' | ' ' | '.')
+            && !slug.is_empty()
+            && !last_was_separator
+        {
+            slug.push('-');
+            last_was_separator = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Dataset label must contain at least one ASCII letter or number",
+        ));
+    }
+    Ok(slug)
+}
+
 impl DatasetManager {
+    /// Copies, verifies, tokenizes, and catalogs a text/JSONL source as one atomic import.
+    /// Existing catalog entries are never overwritten and the original source is untouched.
+    pub fn import_and_tokenize<P1: AsRef<Path>, P2: AsRef<Path>, F>(
+        source: P1,
+        catalog_dir: P2,
+        label: &str,
+        tokenizer_strategy: &str,
+        tokenizer: &dyn Tokenizer,
+        tokenizer_artifact: Option<&Path>,
+        progress: F,
+    ) -> Result<DatasetImportResult, std::io::Error>
+    where
+        F: FnMut(usize, usize),
+    {
+        let source = source.as_ref();
+        let catalog_dir = catalog_dir.as_ref();
+        if !source.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Dataset source not found: {}", source.display()),
+            ));
+        }
+        let extension = source
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(extension.as_str(), "txt" | "text" | "md" | "jsonl") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "One-click import supports text, Markdown, and JSONL sources; got .{extension}"
+                ),
+            ));
+        }
+
+        let dataset_id = dataset_slug(label)?;
+        std::fs::create_dir_all(catalog_dir)?;
+        let final_dir = catalog_dir.join(&dataset_id);
+        if final_dir.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "Dataset label '{dataset_id}' already exists at {}; choose a new label",
+                    final_dir.display()
+                ),
+            ));
+        }
+
+        let temp_dir =
+            catalog_dir.join(format!(".{dataset_id}.{}.importing", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&temp_dir)?;
+        let import_result = (|| -> Result<DatasetImportResult, std::io::Error> {
+            let source_name = format!("{dataset_id}.source.{extension}");
+            let bin_name = format!("{dataset_id}.tokens.bin");
+            let manifest_name = format!("{dataset_id}.dataset.json");
+            let imported_source = temp_dir.join(&source_name);
+            let tokenized_path = temp_dir.join(&bin_name);
+
+            let source_sha256 = try_file_identity(source).map_err(dataset_error_to_io)?;
+            let source_size_bytes = std::fs::metadata(source)?.len();
+            std::fs::copy(source, &imported_source)?;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .open(&imported_source)?
+                .sync_all()?;
+            let copied_sha256 = try_file_identity(&imported_source).map_err(dataset_error_to_io)?;
+            if copied_sha256 != source_sha256 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "SHA-256 verification failed after copying {} (source {source_sha256}, copy {copied_sha256})",
+                        source.display()
+                    ),
+                ));
+            }
+
+            let stats =
+                Self::tokenize_to_bin(&imported_source, &tokenized_path, tokenizer, progress)?;
+            let binary_meta = BinaryDatasetMeta::load_for(&tokenized_path)
+                .map_err(dataset_error_to_io)?
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "Tokenized dataset metadata was not created",
+                    )
+                })?;
+            let artifact_sha256 = tokenizer_artifact
+                .map(try_file_identity)
+                .transpose()
+                .map_err(dataset_error_to_io)?;
+            let created_unix_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let manifest = DatasetImportManifest {
+                version: 1,
+                dataset_id: dataset_id.clone(),
+                label: label.trim().to_string(),
+                created_unix_ms,
+                original_source: source.to_path_buf(),
+                imported_source: PathBuf::from(&source_name),
+                source_format: extension.clone(),
+                source_size_bytes,
+                source_sha256,
+                tokenizer_strategy: tokenizer_strategy.to_string(),
+                tokenizer_kind: tokenizer.kind().to_string(),
+                tokenizer_id: tokenizer.identity(),
+                tokenizer_vocab_size: tokenizer.vocab_size(),
+                tokenizer_artifact: tokenizer_artifact.map(Path::to_path_buf),
+                tokenizer_artifact_sha256: artifact_sha256,
+                tokenized_file: PathBuf::from(&bin_name),
+                tokenized_meta_file: PathBuf::from(format!("{bin_name}.meta.json")),
+                tokenized_sha256: binary_meta.bin_sha256,
+                token_count: stats.total_tokens as u64,
+            };
+            let manifest_path = temp_dir.join(&manifest_name);
+            let bytes = serde_json::to_vec_pretty(&manifest)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+            let mut manifest_file = std::fs::File::create(&manifest_path)?;
+            manifest_file.write_all(&bytes)?;
+            manifest_file.write_all(b"\n")?;
+            manifest_file.sync_all()?;
+            if let Ok(dir) = std::fs::File::open(&temp_dir) {
+                let _ = dir.sync_all();
+            }
+
+            Ok(DatasetImportResult {
+                dataset_dir: final_dir.clone(),
+                manifest_path: final_dir.join(&manifest_name),
+                imported_source_path: final_dir.join(&source_name),
+                tokenized_path: final_dir.join(&bin_name),
+                manifest,
+            })
+        })();
+
+        match import_result {
+            Ok(result) => {
+                if let Err(err) = std::fs::rename(&temp_dir, &final_dir) {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    return Err(err);
+                }
+                if let Ok(dir) = std::fs::File::open(catalog_dir) {
+                    let _ = dir.sync_all();
+                }
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&temp_dir);
+                Err(err)
+            }
+        }
+    }
+
     /// Scans a directory for datasets (txt, bin, jsonl, json, safetensors, vocab).
     pub fn scan_directory<P: AsRef<Path>>(dir: P) -> Vec<DatasetMetadata> {
         let dir_ref = dir.as_ref();
@@ -1098,9 +1320,10 @@ impl DatasetManager {
                 DatasetFormat::RawText => 1,
                 DatasetFormat::JsonLines => 2,
                 DatasetFormat::JsonCorpus => 3,
-                DatasetFormat::TokenizerSpec => 4,
-                DatasetFormat::WeightsSafetensors => 5,
-                DatasetFormat::Unknown(_) => 6,
+                DatasetFormat::DatasetManifest => 4,
+                DatasetFormat::TokenizerSpec => 5,
+                DatasetFormat::WeightsSafetensors => 6,
+                DatasetFormat::Unknown(_) => 7,
             };
             rank(&a.format)
                 .cmp(&rank(&b.format))
@@ -1134,7 +1357,9 @@ impl DatasetManager {
             "txt" | "text" | "md" => DatasetFormat::RawText,
             "jsonl" => DatasetFormat::JsonLines,
             "json" => {
-                if file_name.contains("vocab") || file_name.contains("tokenizer") {
+                if file_name.ends_with(".dataset.json") {
+                    DatasetFormat::DatasetManifest
+                } else if file_name.contains("vocab") || file_name.contains("tokenizer") {
                     DatasetFormat::TokenizerSpec
                 } else {
                     DatasetFormat::JsonCorpus
@@ -1206,7 +1431,9 @@ impl DatasetManager {
                     token_count_estimate = size_bytes / 4;
                 }
             }
-            DatasetFormat::JsonCorpus | DatasetFormat::TokenizerSpec => {
+            DatasetFormat::JsonCorpus
+            | DatasetFormat::DatasetManifest
+            | DatasetFormat::TokenizerSpec => {
                 if let Ok(mut f) = std::fs::File::open(p) {
                     let mut buf = vec![0u8; 1024.min(size_bytes as usize)];
                     if let Ok(n) = f.read(&mut buf) {
@@ -2873,6 +3100,70 @@ mod tests {
             .expect_err("para split empty must fail");
         assert!(err.to_string().contains("empty"));
         assert!(!para_dest.exists());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn one_click_import_verifies_copy_labels_outputs_and_refuses_collisions() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_dataset_import_{}", uuid::Uuid::new_v4()));
+        let source_dir = temp_dir.join("incoming");
+        let catalog_dir = temp_dir.join("catalog");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let source = source_dir.join("raw corpus.txt");
+        let original = "First training record.\nSecond training record.\n";
+        std::fs::write(&source, original).unwrap();
+
+        let tokenizer = crate::training::tokenizer::ByteTokenizer;
+        let result = DatasetManager::import_and_tokenize(
+            &source,
+            &catalog_dir,
+            "My Clear Dataset 01",
+            "byte",
+            &tokenizer,
+            None,
+            |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(result.manifest.dataset_id, "my-clear-dataset-01");
+        assert_eq!(result.manifest.label, "My Clear Dataset 01");
+        assert_eq!(
+            result.manifest.source_sha256,
+            try_file_identity(&source).unwrap()
+        );
+        assert_eq!(
+            result.manifest.tokenized_sha256,
+            try_file_identity(&result.tokenized_path).unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&result.imported_source_path).unwrap(),
+            original
+        );
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+        assert!(result.manifest_path.is_file());
+        assert_eq!(
+            DatasetManager::inspect_file(&result.manifest_path, false)
+                .unwrap()
+                .format,
+            DatasetFormat::DatasetManifest
+        );
+        assert!(BinaryDatasetMeta::load_for(&result.tokenized_path)
+            .unwrap()
+            .is_some());
+
+        let collision = DatasetManager::import_and_tokenize(
+            &source,
+            &catalog_dir,
+            "My Clear Dataset 01",
+            "byte",
+            &tokenizer,
+            None,
+            |_, _| {},
+        )
+        .expect_err("an existing dataset label must not be overwritten");
+        assert_eq!(collision.kind(), std::io::ErrorKind::AlreadyExists);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

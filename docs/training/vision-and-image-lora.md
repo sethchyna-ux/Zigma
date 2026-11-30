@@ -25,6 +25,10 @@ images are decoded during dataset loading. It computes an ordered SHA-256
 identity from each caption and image byte stream. The identity is saved with
 the vision checkpoint and exact resume refuses a changed dataset.
 
+VLM captions use the same [modular tokenizer system](modular-tokenizers.md) as
+text training and inference. Reuse the exact tokenizer artifact across those
+workflows so checkpoint identities and vocabulary sizes remain compatible.
+
 Run the non-destructive dataset audit before training:
 
 ```sh

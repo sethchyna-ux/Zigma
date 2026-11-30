@@ -23,9 +23,9 @@ pub use checkpoint::{
 pub use corpus_bpe::{CorpusBpeTokenizer, TokenizeReport, MAX_BINARY_VOCAB};
 pub use dataset::{
     file_identity, try_file_identity, BinValidationStats, BinaryDatasetMeta, BinaryTokenStream,
-    DatasetError, DatasetFormat, DatasetManager, DatasetMetadata, ExtractStats, FileTokenStream,
-    ParagraphSplitStats, SplitStats, SyntheticTokenDataset, TokenStream, TokenizeStats,
-    TokenizedTextStream,
+    DatasetError, DatasetFormat, DatasetImportManifest, DatasetImportResult, DatasetManager,
+    DatasetMetadata, ExtractStats, FileTokenStream, ParagraphSplitStats, SplitStats,
+    SyntheticTokenDataset, TokenStream, TokenizeStats, TokenizedTextStream,
 };
 pub use distributed::{
     boundary_dtype_label, configured_grpc_max_message_bytes, detect_local_worker_capability,
@@ -57,8 +57,9 @@ pub use run_registry::{
 };
 pub use tokenizer::{
     load_auto_tokenizer, resolve_converter_tokenizer, resolve_inference_tokenizer,
-    resolve_training_tokenizer, BpeTokenizer, ByteTokenizer, CharTokenizer, HfTokenizer,
-    InferenceTokenizerSpec, Tokenizer,
+    resolve_training_tokenizer, BpeTokenizer, ByteTokenizer, CharTokenizer, HfModelKind,
+    HfTokenizer, InferenceTokenizerSpec, ModularTokenizer, Tokenizer, TokenizerConfig,
+    TokenizerKind, TokenizerRegistry,
 };
 pub use trainer::{
     ConfigOverrideRecord, FailureKind, LossTracker, ResumeOverridePolicy, ResumeReport,

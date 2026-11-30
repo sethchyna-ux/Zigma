@@ -4,7 +4,9 @@ use crate::state::{compute_ema, lttb_downsample, UiState, View};
 use eframe::egui::{self, Color32, RichText, TextEdit};
 use egui_plot::{Corner, Legend, Line, Plot, PlotPoints};
 use std::path::PathBuf;
-use zigma_core::training::TransformerConfig;
+use zigma_core::training::{
+    ModularTokenizer, Tokenizer, TokenizerConfig, TokenizerKind, TransformerConfig,
+};
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     ui.heading("Training & distributed pipeline studio");
@@ -129,14 +131,28 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
         egui::ComboBox::from_id_salt("tokenizer")
             .selected_text(&state.training.tokenizer)
             .show_ui(ui, |ui| {
-                for value in ["byte", "char", "bpe"] {
+                for value in [
+                    "auto",
+                    "byte",
+                    "char",
+                    "bpe",
+                    "gpt2-bpe",
+                    "hf",
+                    "hf-bpe",
+                    "wordpiece",
+                    "unigram",
+                    "wordlevel",
+                    "corpus-bpe",
+                ] {
                     if ui
                         .selectable_value(&mut state.training.tokenizer, value.into(), value)
                         .clicked()
                     {
                         match value {
                             "byte" => state.training.vocab_size = "256".into(),
-                            "bpe" => state.training.vocab_size = "50257".into(),
+                            "bpe" | "gpt2-bpe" => {
+                                state.training.vocab_size = "50257".into()
+                            }
                             _ => {}
                         }
                     }
@@ -413,23 +429,21 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
         .show(ui, |ui| {
             if state.training.training_mode == "vlm" {
                 ui.label("Vision data");
-                path_with_browse(
+                path_with_file_or_folder_browse(
                     ui,
                     &mut state.training.vision_data,
                     275.0,
                     "data/vision folder or captions.jsonl",
                     "Choose VLM vision dataset folder or manifest",
-                    false,
                 );
 
                 ui.label("Val vision data");
-                path_with_browse(
+                path_with_file_or_folder_browse(
                     ui,
                     &mut state.training.val_vision_data,
                     275.0,
                     "optional val vision folder or .jsonl",
                     "Choose validation VLM dataset",
-                    false,
                 );
                 ui.end_row();
 
@@ -660,16 +674,20 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
             ) {
                 let trimmed = state.training.tokenizer_path.trim();
                 if !trimmed.is_empty() {
-                    let fname = std::path::Path::new(trimmed)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    state.training.tokenizer = if fname.contains("vocab") {
-                        "char".into()
-                    } else {
-                        "bpe".into()
-                    };
+                    let config = TokenizerConfig::new(
+                        TokenizerKind::Auto,
+                        Some(std::path::PathBuf::from(trimmed)),
+                    );
+                    match ModularTokenizer::load(config) {
+                        Ok(tokenizer) => {
+                            state.training.tokenizer = "auto".into();
+                            state.training.vocab_size = tokenizer.vocab_size().to_string();
+                            state.last_error = None;
+                        }
+                        Err(error) => {
+                            state.last_error = Some(format!("Tokenizer: {error}"));
+                        }
+                    }
                 }
             }
             ui.end_row();
@@ -1138,6 +1156,41 @@ fn path_with_browse(
             }
         }
         if let Some(path) = crate::file_dialog::take(&dialog_key) {
+            *value = path.display().to_string();
+            picked = true;
+        }
+    });
+    picked
+}
+
+fn path_with_file_or_folder_browse(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    width: f32,
+    hint: &str,
+    dialog_title: &str,
+) -> bool {
+    let mut picked = false;
+    ui.horizontal(|ui| {
+        let response = ui.add(
+            TextEdit::singleline(value)
+                .desired_width(width)
+                .hint_text(hint),
+        );
+        if response.lost_focus() && !value.trim().is_empty() {
+            picked = true;
+        }
+        let folder_key = format!("training.folder:{dialog_title}");
+        let file_key = format!("training.file:{dialog_title}");
+        if ui.small_button("Folder…").clicked() {
+            crate::file_dialog::pick_folder(ui.ctx(), &folder_key, Some(dialog_title));
+        }
+        if ui.small_button("Manifest…").clicked() {
+            crate::file_dialog::pick_file(ui.ctx(), &file_key, Some(dialog_title), &[]);
+        }
+        if let Some(path) =
+            crate::file_dialog::take(&folder_key).or_else(|| crate::file_dialog::take(&file_key))
+        {
             *value = path.display().to_string();
             picked = true;
         }

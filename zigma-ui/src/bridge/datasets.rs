@@ -1,11 +1,66 @@
 use super::UiEvent;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::mpsc;
-use zigma_core::training::{resolve_converter_tokenizer, CorpusBpeTokenizer};
+use zigma_core::training::{
+    resolve_converter_tokenizer, CorpusBpeTokenizer, DatasetManager, ModularTokenizer, Tokenizer,
+    TokenizerConfig, TokenizerKind,
+};
 
 pub(super) fn handle_scan_datasets(dir: PathBuf, tx: &mpsc::Sender<UiEvent>) {
     let datasets = zigma_core::training::dataset::DatasetManager::scan_directory(&dir);
     let _ = tx.send(UiEvent::Datasets(datasets));
+}
+
+pub(super) fn handle_import_dataset(
+    source: PathBuf,
+    catalog_dir: PathBuf,
+    label: String,
+    tokenizer_strategy: String,
+    tokenizer_path: Option<PathBuf>,
+    tx: mpsc::Sender<UiEvent>,
+) {
+    let outcome = (|| -> Result<String, String> {
+        let kind = TokenizerKind::from_str(&tokenizer_strategy)?;
+        let tokenizer = ModularTokenizer::load(TokenizerConfig::new(kind, tokenizer_path.clone()))?;
+        let tx_progress = tx.clone();
+        let result = DatasetManager::import_and_tokenize(
+            &source,
+            &catalog_dir,
+            &label,
+            &tokenizer_strategy,
+            &tokenizer,
+            tokenizer_path.as_deref(),
+            move |current, total| {
+                let _ = tx_progress.send(UiEvent::DatasetOperationProgress {
+                    task: "Importing and tokenizing".into(),
+                    current,
+                    total,
+                });
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(format!(
+            "Imported '{}' with verified SHA-256 and {} tokens via {} -> {}",
+            result.manifest.label,
+            result.manifest.token_count,
+            tokenizer.identity(),
+            result.dataset_dir.display()
+        ))
+    })();
+
+    match outcome {
+        Ok(message) => {
+            let _ = tx.send(UiEvent::DatasetOperationFinished(message));
+            let datasets = DatasetManager::scan_directory(&catalog_dir);
+            let _ = tx.send(UiEvent::Datasets(datasets));
+        }
+        Err(error) => {
+            let _ = tx.send(UiEvent::DatasetOperationError(format!(
+                "Dataset import failed: {error}"
+            )));
+        }
+    }
 }
 
 pub(super) fn handle_tokenize_dataset(

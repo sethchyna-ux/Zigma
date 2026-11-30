@@ -199,6 +199,24 @@ fn parses_and_validates_vision_and_image_lora_cli_flags() {
     assert_eq!(vlm_args.vision_layers, 2);
     assert_eq!(vlm_args.vision_heads, 4);
 
+    for strategy in [
+        "auto",
+        "byte",
+        "char",
+        "bpe",
+        "gpt2-bpe",
+        "hf",
+        "hf-bpe",
+        "wordpiece",
+        "unigram",
+        "wordlevel",
+        "corpus-bpe",
+    ] {
+        let args = parse_ok(&["zigma-cli", "--tokenizer", strategy])
+            .unwrap_or_else(|error| panic!("strategy {strategy} should parse: {error}"));
+        assert_eq!(args.tokenizer, strategy);
+    }
+
     let lora_args = parse_ok(&[
         "zigma-cli",
         "--train-image-lora",

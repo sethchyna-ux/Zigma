@@ -3,7 +3,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use tiktoken_rs::CoreBPE;
 
@@ -31,6 +32,152 @@ pub trait Tokenizer: Send + Sync {
     /// Fallible encoding that surfaces tokenizer errors instead of returning an empty vector.
     fn encode_checked(&self, text: &str) -> Result<Vec<u32>, String> {
         Ok(self.encode(text))
+    }
+}
+
+/// Tokenizer strategies supported by every text-bearing Zigma workflow.
+///
+/// `Bpe` is the backward-compatible strategy: it selects GPT-2 BPE without an
+/// artifact and a Hugging Face tokenizer when an artifact is supplied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TokenizerKind {
+    Auto,
+    Byte,
+    Char,
+    Bpe,
+    Gpt2Bpe,
+    HuggingFace,
+    HfBpe,
+    WordPiece,
+    Unigram,
+    WordLevel,
+    CorpusBpe,
+}
+
+impl TokenizerKind {
+    pub const CLI_VALUES: &'static [&'static str] = &[
+        "auto",
+        "byte",
+        "char",
+        "bpe",
+        "gpt2-bpe",
+        "hf",
+        "hf-bpe",
+        "wordpiece",
+        "unigram",
+        "wordlevel",
+        "corpus-bpe",
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Byte => "byte",
+            Self::Char => "char",
+            Self::Bpe => "bpe",
+            Self::Gpt2Bpe => "gpt2-bpe",
+            Self::HuggingFace => "hf",
+            Self::HfBpe => "hf-bpe",
+            Self::WordPiece => "wordpiece",
+            Self::Unigram => "unigram",
+            Self::WordLevel => "wordlevel",
+            Self::CorpusBpe => "corpus-bpe",
+        }
+    }
+}
+
+impl std::fmt::Display for TokenizerKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TokenizerKind {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "byte" | "bytes" | "byte-level" => Ok(Self::Byte),
+            "char" | "character" | "characters" => Ok(Self::Char),
+            "bpe" => Ok(Self::Bpe),
+            "gpt2" | "gpt-2" | "gpt2-bpe" | "r50k" | "r50k-base" => Ok(Self::Gpt2Bpe),
+            "hf" | "huggingface" | "hugging-face" => Ok(Self::HuggingFace),
+            "hf-bpe" | "huggingface-bpe" => Ok(Self::HfBpe),
+            "wordpiece" | "word-piece" | "hf-wordpiece" => Ok(Self::WordPiece),
+            "unigram" | "hf-unigram" | "sentencepiece" | "sentence-piece" => Ok(Self::Unigram),
+            "wordlevel" | "word-level" | "hf-wordlevel" => Ok(Self::WordLevel),
+            "corpus-bpe" | "custom-bpe" => Ok(Self::CorpusBpe),
+            other => Err(format!(
+                "Unsupported tokenizer strategy '{other}'; expected one of: {}",
+                Self::CLI_VALUES.join(", ")
+            )),
+        }
+    }
+}
+
+/// Serializable tokenizer selection shared by training, vision captions,
+/// dataset conversion, and inference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenizerConfig {
+    pub kind: TokenizerKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<PathBuf>,
+}
+
+impl TokenizerConfig {
+    pub fn new(kind: TokenizerKind, artifact: Option<PathBuf>) -> Self {
+        Self { kind, artifact }
+    }
+
+    pub fn from_legacy(strategy: &str, artifact: Option<&Path>) -> Result<Self, String> {
+        Ok(Self {
+            kind: TokenizerKind::from_str(strategy)?,
+            artifact: artifact.map(Path::to_path_buf),
+        })
+    }
+}
+
+/// Hugging Face model family detected from `tokenizer.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HfModelKind {
+    Bpe,
+    WordPiece,
+    Unigram,
+    WordLevel,
+    Unknown,
+}
+
+impl HfModelKind {
+    fn from_tokenizer_json(bytes: &[u8]) -> Self {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return Self::Unknown;
+        };
+        match value
+            .get("model")
+            .and_then(|model| model.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "bpe" => Self::Bpe,
+            "wordpiece" => Self::WordPiece,
+            "unigram" => Self::Unigram,
+            "wordlevel" => Self::WordLevel,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn tokenizer_kind(self) -> &'static str {
+        match self {
+            Self::Bpe => "hf-bpe",
+            Self::WordPiece => "hf-wordpiece",
+            Self::Unigram => "hf-unigram",
+            Self::WordLevel => "hf-wordlevel",
+            Self::Unknown => "hf",
+        }
     }
 }
 
@@ -252,6 +399,7 @@ impl Tokenizer for BpeTokenizer {
 pub struct HfTokenizer {
     inner: tokenizers::Tokenizer,
     artifact_sha256: String,
+    model_kind: HfModelKind,
 }
 
 impl HfTokenizer {
@@ -259,12 +407,18 @@ impl HfTokenizer {
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, std::io::Error> {
         let bytes = std::fs::read(path.as_ref())?;
         let artifact_sha256 = format!("sha256:{:x}", Sha256::digest(&bytes));
+        let model_kind = HfModelKind::from_tokenizer_json(&bytes);
         let inner = tokenizers::Tokenizer::from_bytes(&bytes)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         Ok(Self {
             inner,
             artifact_sha256,
+            model_kind,
         })
+    }
+
+    pub fn model_kind(&self) -> HfModelKind {
+        self.model_kind
     }
 }
 
@@ -282,7 +436,7 @@ impl Tokenizer for HfTokenizer {
     }
 
     fn kind(&self) -> &'static str {
-        "hf-bpe"
+        self.model_kind.tokenizer_kind()
     }
 
     fn identity(&self) -> String {
@@ -297,6 +451,171 @@ impl Tokenizer for HfTokenizer {
     }
 }
 
+/// Concrete facade used when callers want one tokenizer type while retaining
+/// pluggable implementations underneath.
+#[derive(Clone)]
+pub struct ModularTokenizer {
+    config: TokenizerConfig,
+    inner: Arc<dyn Tokenizer>,
+}
+
+impl ModularTokenizer {
+    pub fn load(config: TokenizerConfig) -> Result<Self, String> {
+        TokenizerRegistry::resolve(config)
+    }
+
+    pub fn config(&self) -> &TokenizerConfig {
+        &self.config
+    }
+}
+
+impl Tokenizer for ModularTokenizer {
+    fn encode(&self, text: &str) -> Vec<u32> {
+        self.inner.encode(text)
+    }
+
+    fn decode(&self, tokens: &[u32]) -> String {
+        self.inner.decode(tokens)
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+
+    fn kind(&self) -> &'static str {
+        self.inner.kind()
+    }
+
+    fn identity(&self) -> String {
+        self.inner.identity()
+    }
+
+    fn encode_checked(&self, text: &str) -> Result<Vec<u32>, String> {
+        self.inner.encode_checked(text)
+    }
+}
+
+/// Central tokenizer registry. New tokenization strategies are added here once
+/// and immediately become available to text training, VLM captions, conversion,
+/// checkpoint resume, and inference.
+pub struct TokenizerRegistry;
+
+impl TokenizerRegistry {
+    pub fn resolve(config: TokenizerConfig) -> Result<ModularTokenizer, String> {
+        let inner = Self::resolve_inner(&config)?;
+        Ok(ModularTokenizer { config, inner })
+    }
+
+    fn artifact(config: &TokenizerConfig) -> Result<&Path, String> {
+        let path = config.artifact.as_deref().ok_or_else(|| {
+            format!(
+                "Tokenizer strategy '{}' requires --tokenizer-path FILE",
+                config.kind
+            )
+        })?;
+        if !path.is_file() {
+            return Err(format!("Tokenizer artifact not found: {}", path.display()));
+        }
+        Ok(path)
+    }
+
+    fn load_hf(
+        config: &TokenizerConfig,
+        expected: Option<HfModelKind>,
+    ) -> Result<Arc<dyn Tokenizer>, String> {
+        let path = Self::artifact(config)?;
+        let tokenizer = HfTokenizer::from_file(path).map_err(|e| {
+            format!(
+                "Failed to load Hugging Face tokenizer {}: {e}",
+                path.display()
+            )
+        })?;
+        if let Some(expected) = expected {
+            if tokenizer.model_kind() != expected {
+                return Err(format!(
+                    "Tokenizer {} contains {:?}, but strategy '{}' requires {:?}",
+                    path.display(),
+                    tokenizer.model_kind(),
+                    config.kind,
+                    expected
+                ));
+            }
+        }
+        Ok(Arc::new(tokenizer))
+    }
+
+    fn resolve_inner(config: &TokenizerConfig) -> Result<Arc<dyn Tokenizer>, String> {
+        match config.kind {
+            TokenizerKind::Auto => {
+                let Some(path) = config.artifact.as_deref() else {
+                    return Ok(Arc::new(ByteTokenizer));
+                };
+                if !path.is_file() {
+                    return Err(format!("Tokenizer artifact not found: {}", path.display()));
+                }
+                let bytes = std::fs::read(path)
+                    .map_err(|e| format!("Failed to read tokenizer {}: {e}", path.display()))?;
+                let is_char_vocab = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|value| value.get("chars").cloned())
+                    .is_some_and(|chars| chars.is_array());
+                if is_char_vocab {
+                    return CharTokenizer::from_file(path)
+                        .map(|tokenizer| Arc::new(tokenizer) as Arc<dyn Tokenizer>)
+                        .map_err(|e| {
+                            format!("Failed to load character tokenizer {}: {e}", path.display())
+                        });
+                }
+                Self::load_hf(config, None)
+            }
+            TokenizerKind::Byte => {
+                if config.artifact.is_some() {
+                    return Err(
+                        "Cannot combine byte tokenization with --tokenizer-path; use --tokenizer auto to detect the artifact"
+                            .into(),
+                    );
+                }
+                Ok(Arc::new(ByteTokenizer))
+            }
+            TokenizerKind::Char => {
+                let path = Self::artifact(config)?;
+                CharTokenizer::from_file(path)
+                    .map(|tokenizer| Arc::new(tokenizer) as Arc<dyn Tokenizer>)
+                    .map_err(|e| {
+                        format!("Failed to load character tokenizer {}: {e}", path.display())
+                    })
+            }
+            TokenizerKind::Bpe => {
+                if config.artifact.is_some() {
+                    Self::load_hf(config, None)
+                } else {
+                    BpeTokenizer::new_gpt2()
+                        .map(|tokenizer| Arc::new(tokenizer) as Arc<dyn Tokenizer>)
+                        .map_err(|e| format!("Failed to initialize GPT-2 BPE tokenizer: {e}"))
+                }
+            }
+            TokenizerKind::Gpt2Bpe => {
+                if config.artifact.is_some() {
+                    return Err(
+                        "GPT-2 BPE is built in and does not accept --tokenizer-path; use --tokenizer hf or auto for an artifact"
+                            .into(),
+                    );
+                }
+                BpeTokenizer::new_gpt2()
+                    .map(|tokenizer| Arc::new(tokenizer) as Arc<dyn Tokenizer>)
+                    .map_err(|e| format!("Failed to initialize GPT-2 BPE tokenizer: {e}"))
+            }
+            TokenizerKind::HuggingFace => Self::load_hf(config, None),
+            TokenizerKind::HfBpe | TokenizerKind::CorpusBpe => {
+                Self::load_hf(config, Some(HfModelKind::Bpe))
+            }
+            TokenizerKind::WordPiece => Self::load_hf(config, Some(HfModelKind::WordPiece)),
+            TokenizerKind::Unigram => Self::load_hf(config, Some(HfModelKind::Unigram)),
+            TokenizerKind::WordLevel => Self::load_hf(config, Some(HfModelKind::WordLevel)),
+        }
+    }
+}
+
 /// Resolves the training tokenizer strictly from CLI/UI strategy and artifact path,
 /// failing loudly rather than silently falling back to byte-level tokenization.
 pub fn resolve_training_tokenizer(
@@ -304,52 +623,15 @@ pub fn resolve_training_tokenizer(
     explicit_path: Option<&Path>,
     explicit_strategy_from_cli: bool,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let normalized = strategy.trim().to_ascii_lowercase();
-    if let Some(path) = explicit_path {
-        if !path.is_file() {
-            return Err(format!("Tokenizer artifact not found: {}", path.display()));
-        }
-        return match normalized.as_str() {
-            "char" => CharTokenizer::from_file(path)
-                .map(|t| Arc::new(t) as Arc<dyn Tokenizer>)
-                .map_err(|e| format!("Failed to load character tokenizer {}: {e}", path.display())),
-            "bpe" => HfTokenizer::from_file(path)
-                .map(|t| Arc::new(t) as Arc<dyn Tokenizer>)
-                .map_err(|e| format!("Failed to load BPE tokenizer {}: {e}", path.display())),
-            "byte" => {
-                if explicit_strategy_from_cli {
-                    return Err(
-                        "Cannot combine --tokenizer byte with --tokenizer-path / --vocab-file; use --tokenizer bpe or --tokenizer char"
-                            .into(),
-                    );
-                }
-                if let Ok(tok) = HfTokenizer::from_file(path) {
-                    return Ok(Arc::new(tok));
-                }
-                if let Ok(tok) = CharTokenizer::from_file(path) {
-                    return Ok(Arc::new(tok));
-                }
-                Err(format!(
-                    "Failed to parse tokenizer artifact {} as BPE tokenizer.json or character vocab.json",
-                    path.display()
-                ))
-            }
-            other => Err(format!(
-                "Unsupported tokenizer strategy '{other}'; expected 'byte', 'char', or 'bpe'"
-            )),
-        };
+    let mut config = TokenizerConfig::from_legacy(strategy, explicit_path)?;
+    // Preserve the historical behavior where an artifact path without an
+    // explicitly selected strategy was auto-detected instead of rejected by
+    // the default `byte` strategy.
+    if explicit_path.is_some() && !explicit_strategy_from_cli && config.kind == TokenizerKind::Byte
+    {
+        config.kind = TokenizerKind::Auto;
     }
-
-    match normalized.as_str() {
-        "byte" => Ok(Arc::new(ByteTokenizer)),
-        "bpe" => BpeTokenizer::new_gpt2()
-            .map(|t| Arc::new(t) as Arc<dyn Tokenizer>)
-            .map_err(|e| format!("Failed to initialize GPT-2 BPE tokenizer: {e}")),
-        "char" => Err("--tokenizer char requires --vocab-file or --tokenizer-path".into()),
-        other => Err(format!(
-            "Unsupported tokenizer strategy '{other}'; expected 'byte', 'char', or 'bpe'"
-        )),
-    }
+    ModularTokenizer::load(config).map(|tokenizer| Arc::new(tokenizer) as Arc<dyn Tokenizer>)
 }
 
 /// Resolves the tokenizer for dataset pre-tokenization (`.bin` conversion) strictly
@@ -738,6 +1020,65 @@ mod tests {
         assert_eq!(tok.encode_checked("cab").unwrap(), vec![2, 0, 1]);
         let err = tok.encode_checked("ca!b").unwrap_err();
         assert!(err.contains("not in character tokenizer vocabulary"));
+    }
+
+    #[test]
+    fn tokenizer_kind_aliases_and_hf_models_are_detected() {
+        assert_eq!(
+            TokenizerKind::from_str("bytes").unwrap(),
+            TokenizerKind::Byte
+        );
+        assert_eq!(
+            TokenizerKind::from_str("sentencepiece").unwrap(),
+            TokenizerKind::Unigram
+        );
+        assert_eq!(
+            TokenizerKind::from_str("gpt-2").unwrap(),
+            TokenizerKind::Gpt2Bpe
+        );
+        assert!(TokenizerKind::from_str("not-a-tokenizer").is_err());
+
+        for (model, expected) in [
+            ("BPE", HfModelKind::Bpe),
+            ("WordPiece", HfModelKind::WordPiece),
+            ("Unigram", HfModelKind::Unigram),
+            ("WordLevel", HfModelKind::WordLevel),
+        ] {
+            let json = format!(r#"{{"model":{{"type":"{model}"}}}}"#);
+            assert_eq!(HfModelKind::from_tokenizer_json(json.as_bytes()), expected);
+        }
+    }
+
+    #[test]
+    fn modular_registry_auto_detects_character_vocab_and_preserves_identity() {
+        let dir = std::env::temp_dir().join(format!("zigma-modular-tok-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vocab_path = dir.join("vocab.json");
+        std::fs::write(
+            &vocab_path,
+            r#"{"type":"char","chars":["a","b"," "],"vocab_size":3}"#,
+        )
+        .unwrap();
+
+        let tokenizer =
+            ModularTokenizer::load(TokenizerConfig::new(TokenizerKind::Auto, Some(vocab_path)))
+                .unwrap();
+        assert_eq!(tokenizer.kind(), "char");
+        assert_eq!(
+            tokenizer.encode_checked("ab ba").unwrap(),
+            vec![0, 1, 2, 1, 0]
+        );
+        assert!(tokenizer.identity().starts_with("char:v1:3:sha256:"));
+
+        let byte = ModularTokenizer::load(TokenizerConfig::new(TokenizerKind::Auto, None)).unwrap();
+        assert_eq!(byte.kind(), "byte");
+        assert!(ModularTokenizer::load(TokenizerConfig::new(
+            TokenizerKind::Gpt2Bpe,
+            Some(dir.join("tokenizer.json")),
+        ))
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

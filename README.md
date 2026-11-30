@@ -135,6 +135,12 @@ uses vocabulary size 256 unless overridden. Exact resume records the canonical
 dataset path and identity in the checkpoint; `--data` is auto-populated from
 that metadata when omitted, while an explicit path is still verified.
 
+The desktop Dataset & Corpus Manager also provides a
+[one-click verified import](docs/training/dataset-import.md) that copies and
+SHA-checks new text/JSONL data, applies any supported
+[modular tokenizer](docs/training/modular-tokenizers.md), and writes clearly
+labeled source, binary, metadata, and manifest files.
+
 For local training, enable deterministic held-out evaluation with a separate
 stream. The latest validation loss is stored in checkpoint metadata and its
 perplexity is printed at completion:
@@ -398,6 +404,8 @@ Common overrides for portable workspace, runtime, and worker configuration:
 
 ## Further reading
 
+- [One-click dataset imports](docs/training/dataset-import.md)
+- [Modular tokenizers](docs/training/modular-tokenizers.md)
 - [Training and heterogeneous cluster architecture](docs/architecture/from-scratch-pausable-model-training-and-heterogeneous-cluster.md)
 - [Custom WGSL compiler and rollout](docs/architecture/custom-wgsl-compiler.md)
 - [Multi-GPU split mechanics](docs/architecture/multi-gpu-split-mode-mechanics.md)

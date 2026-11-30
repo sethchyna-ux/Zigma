@@ -3,6 +3,7 @@ use crate::state::{UiState, View};
 use eframe::egui::{self, Color32, RichText, TextEdit};
 use std::path::PathBuf;
 use zigma_core::training::dataset::{DatasetFormat, DatasetMetadata};
+use zigma_core::training::TokenizerKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DatasetTab {
@@ -67,6 +68,174 @@ fn ensure_default_paths(state: &mut UiState, d: &DatasetMetadata, force: bool) {
     }
 }
 
+fn preview_dataset_slug(label: &str) -> String {
+    let mut slug = String::new();
+    let mut separator = false;
+    for character in label.trim().chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character.to_ascii_lowercase());
+            separator = false;
+        } else if matches!(character, '-' | '_' | ' ' | '.') && !slug.is_empty() && !separator {
+            slug.push('-');
+            separator = true;
+        }
+    }
+    slug.trim_end_matches('-').to_string()
+}
+
+fn draw_import_panel(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("One-click dataset import")
+                    .strong()
+                    .color(Color32::from_rgb(100, 200, 240)),
+            );
+            ui.label("Copy → verify SHA-256 → tokenize → label manifest");
+        });
+        ui.add_space(3.0);
+        egui::Grid::new("dataset_one_click_import_grid")
+            .num_columns(2)
+            .spacing([12.0, 5.0])
+            .show(ui, |ui| {
+                ui.label("New data file:");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut state.dataset_import_source)
+                            .desired_width(360.0)
+                            .hint_text("Text, Markdown, or JSONL file"),
+                    );
+                    if ui.button("Choose…").clicked() {
+                        crate::file_dialog::pick_file(
+                            ui.ctx(),
+                            "datasets.import_source",
+                            Some("Choose a dataset to import"),
+                            &[],
+                        );
+                    }
+                    if let Some(path) = crate::file_dialog::take("datasets.import_source") {
+                        state.dataset_import_source = path.display().to_string();
+                        if state.dataset_import_label.trim().is_empty() {
+                            state.dataset_import_label = path
+                                .file_stem()
+                                .and_then(|value| value.to_str())
+                                .unwrap_or("new-dataset")
+                                .to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Dataset label:");
+                ui.add(
+                    TextEdit::singleline(&mut state.dataset_import_label)
+                        .desired_width(360.0)
+                        .hint_text("Clear name used for every generated file"),
+                );
+                ui.end_row();
+
+                ui.label("Tokenizer:");
+                egui::ComboBox::from_id_salt("dataset_import_tokenizer")
+                    .selected_text(&state.dataset_import_tokenizer)
+                    .show_ui(ui, |ui| {
+                        for strategy in TokenizerKind::CLI_VALUES {
+                            ui.selectable_value(
+                                &mut state.dataset_import_tokenizer,
+                                (*strategy).to_string(),
+                                *strategy,
+                            );
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Tokenizer artifact:");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut state.dataset_import_tokenizer_path)
+                            .desired_width(360.0)
+                            .hint_text("tokenizer.json or vocab.json when required"),
+                    );
+                    if ui.button("Choose…").clicked() {
+                        crate::file_dialog::pick_file(
+                            ui.ctx(),
+                            "datasets.import_tokenizer",
+                            Some("Choose tokenizer artifact"),
+                            &[],
+                        );
+                    }
+                    if let Some(path) = crate::file_dialog::take("datasets.import_tokenizer") {
+                        state.dataset_import_tokenizer_path = path.display().to_string();
+                    }
+                });
+                ui.end_row();
+            });
+
+        let slug = preview_dataset_slug(&state.dataset_import_label);
+        let requires_artifact = matches!(
+            state.dataset_import_tokenizer.as_str(),
+            "char" | "hf" | "hf-bpe" | "wordpiece" | "unigram" | "wordlevel" | "corpus-bpe"
+        );
+        let artifact_missing = requires_artifact
+            && state.dataset_import_tokenizer_path.trim().is_empty();
+        if !slug.is_empty() {
+            let target = PathBuf::from(state.datasets_dir.trim()).join(&slug);
+            ui.label(
+                RichText::new(format!(
+                    "Creates {slug}.source.<ext>, {slug}.tokens.bin, its metadata, and {slug}.dataset.json in {}",
+                    target.display()
+                ))
+                .monospace()
+                .size(11.0),
+            );
+        }
+        if artifact_missing {
+            ui.colored_label(
+                Color32::from_rgb(230, 160, 60),
+                "This tokenizer strategy requires an artifact file.",
+            );
+        }
+
+        let can_import = !state.dataset_busy
+            && !state.dataset_import_source.trim().is_empty()
+            && !state.datasets_dir.trim().is_empty()
+            && !slug.is_empty()
+            && !artifact_missing;
+        if ui
+            .add_enabled(
+                can_import,
+                egui::Button::new("Import + verify SHA + tokenize"),
+            )
+            .clicked()
+        {
+            let strategy = state.dataset_import_tokenizer.clone();
+            let accepts_artifact = !matches!(strategy.as_str(), "byte" | "gpt2-bpe");
+            let tokenizer_path = if accepts_artifact
+                && !state.dataset_import_tokenizer_path.trim().is_empty()
+            {
+                Some(PathBuf::from(
+                    state.dataset_import_tokenizer_path.trim(),
+                ))
+            } else {
+                None
+            };
+            state.dataset_busy = true;
+            state.dataset_progress = (0, 0);
+            state.dataset_status_msg = Some(format!(
+                "Importing '{}' as '{}'...",
+                state.dataset_import_source.trim(),
+                state.dataset_import_label.trim()
+            ));
+            bridge.send(BridgeCommand::ImportDataset {
+                source: PathBuf::from(state.dataset_import_source.trim()),
+                catalog_dir: PathBuf::from(state.datasets_dir.trim()),
+                label: state.dataset_import_label.trim().to_string(),
+                tokenizer_strategy: strategy,
+                tokenizer_path,
+            });
+        }
+    });
+}
+
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     ui.heading("Dataset & Corpus Manager");
     ui.add_space(4.0);
@@ -123,6 +292,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         }
     });
 
+    ui.add_space(4.0);
+    draw_import_panel(ui, state, bridge);
     ui.add_space(4.0);
 
     // --- SUMMARY STATS & STATUS PILLS ---
@@ -245,6 +416,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 }
                                 DatasetFormat::JsonCorpus => {
                                     (Color32::from_rgb(220, 140, 200), d.format.badge_name())
+                                }
+                                DatasetFormat::DatasetManifest => {
+                                    (Color32::from_rgb(110, 190, 210), d.format.badge_name())
                                 }
                                 DatasetFormat::TokenizerSpec => {
                                     (Color32::from_rgb(240, 130, 60), d.format.badge_name())

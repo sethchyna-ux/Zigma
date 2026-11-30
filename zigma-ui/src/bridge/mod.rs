@@ -227,6 +227,13 @@ pub enum BridgeCommand {
     RunKernelProbe,
     RunDeterministicSuite,
     ScanDatasets(PathBuf),
+    ImportDataset {
+        source: PathBuf,
+        catalog_dir: PathBuf,
+        label: String,
+        tokenizer_strategy: String,
+        tokenizer_path: Option<PathBuf>,
+    },
     TokenizeDataset {
         input: PathBuf,
         output: PathBuf,
@@ -668,6 +675,20 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         BridgeCommand::RunKernelProbe => probes::run_kernel_probe(tx),
         BridgeCommand::RunDeterministicSuite => probes::run_deterministic_suite(tx),
         BridgeCommand::ScanDatasets(dir) => datasets::handle_scan_datasets(dir, &tx),
+        BridgeCommand::ImportDataset {
+            source,
+            catalog_dir,
+            label,
+            tokenizer_strategy,
+            tokenizer_path,
+        } => datasets::handle_import_dataset(
+            source,
+            catalog_dir,
+            label,
+            tokenizer_strategy,
+            tokenizer_path,
+            tx,
+        ),
         BridgeCommand::TokenizeDataset {
             input,
             output,

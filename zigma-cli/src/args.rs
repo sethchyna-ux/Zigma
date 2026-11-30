@@ -163,8 +163,25 @@ pub(crate) struct Args {
     #[arg(long, default_value = "micro")]
     pub(crate) model_size: String,
 
-    /// Tokenizer strategy: 'byte' (default 256), 'char' (character vocabulary from vocab.json), or 'bpe' (GPT-2 BPE)
-    #[arg(long, default_value = "byte", value_parser = ["byte", "char", "bpe"])]
+    /// Tokenizer strategy shared by training, VLM, conversion, and inference.
+    /// `bpe` keeps legacy behavior; `auto` detects char/Hugging Face artifacts.
+    #[arg(
+        long,
+        default_value = "byte",
+        value_parser = [
+            "auto",
+            "byte",
+            "char",
+            "bpe",
+            "gpt2-bpe",
+            "hf",
+            "hf-bpe",
+            "wordpiece",
+            "unigram",
+            "wordlevel",
+            "corpus-bpe"
+        ]
+    )]
     pub(crate) tokenizer: String,
 
     /// Path to a vocab.json file (for character tokenizer or custom vocabulary)
