@@ -2,6 +2,12 @@
 
 Zigma protects distributed gRPC communication between coordinators (`zigma-cli`, `zigma-ui`, `Zigma.app`) and compute workers (`zigma-node`) via HTTP/2 `Authorization: Bearer <token>` metadata headers.
 
+Bearer authentication is optional. A worker with no configured token can be
+used for loopback development. A non-loopback listener without TLS prints a
+security warning; use both TLS and a bearer token when the worker crosses a
+trusted-host boundary. The token is an application secret, not a dataset or
+model identity.
+
 When authentication is enabled on the worker, every gRPC method—including worker health probes, session initialization, pipeline activations/gradients, checkpoint chunk streaming, and diffusion LoRA training—verifies that the transmitted bearer token strictly matches the worker's configured secret.
 
 ---
@@ -71,15 +77,20 @@ cargo run -p zigma-cli -- \
 
 ## 3. Passing the Token to the macOS App (`Zigma.app`)
 
-macOS GUI applications launched via Finder, Dock, or Spotlight do **not** inherit shell environment variables from `~/.zshrc` or `~/.bash_profile`. To prevent credential disclosure, Zigma never embeds tokens in `Info.plist` or app resources.
+macOS GUI applications launched via Finder, Dock, or Spotlight do **not** inherit shell environment variables from `~/.zshrc` or `~/.bash_profile`. The bundle script does not copy tokens into `Info.plist` or app resources.
 
-### Method 1: Launch with `open --env` (macOS 13+)
+### Method 1: Launch with an environment variable
 
-On macOS Ventura, Sonoma, and Sequoia, `open` supports the `--env` parameter:
+For a terminal launch, set the variable on the executable process:
 
 ```sh
-open Zigma.app --env ZIGMA_RPC_TOKEN="your-secure-shared-token"
+ZIGMA_RPC_TOKEN="your-secure-shared-token" \
+  Zigma.app/Contents/MacOS/Zigma
 ```
+
+If your macOS version supports environment forwarding through `open`, the
+equivalent `open --env ZIGMA_RPC_TOKEN=... Zigma.app` form may be used, but the
+file-based methods below are more reliable for Finder-launched sessions.
 
 ---
 

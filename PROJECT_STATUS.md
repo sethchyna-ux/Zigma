@@ -1,60 +1,86 @@
-# Zigma Project Status
+# Zigma project status
 
-Status date: 2026-11-13
+Status date: 2026-11-30
 
-## Overall
+This page is an evidence-backed snapshot of the current tree. It is not a
+roadmap and does not treat every architecture document as a shipped feature.
+See the [documentation map](docs/README.md) for the source of truth by area.
 
-The approved Zigma architecture and Zircon UI implementation are complete and committed. Workspace formatting, strict Clippy, workspace tests, and secret scanning passed.
+## Implemented and exercised
 
-## Implemented
+- Rust workspace crates for model training, inference, datasets, distributed
+  worker RPC, planning, governance, persistence, CLI, and Desktop UI.
+- CPU and WGPU text training with checkpointed optimizer/trainer state,
+  held-out evaluation, validation-aware retention, and exact local resume.
+- Layer-pipeline distributed training with bounded gRPC checkpoint streaming,
+  micro-batch accumulation, boundary dtype selection, and restart/resume tests.
+- Dataset preparation safeguards: tokenizer identity, dataset identity, binary
+  sidecar token counts, byte lengths, and SHA-256 verification; empty binaries
+  and malformed JSONL are rejected.
+- Modular tokenizer resolution across conversion, training, VLM captions,
+  checkpoint resume, and inference, including portable custom artifacts.
+- Corpus BPE conversion that preserves pre-tokenization parity across large
+  chunk boundaries.
+- VLM image-caption loading with required readable non-empty pairs, train/val
+  overlap checks, ordered dataset identity, and checkpoint-protected resume.
+- Image-LoRA training/export with resumable metadata and a verified CUDA
+  `sm_61` smoke path on the remote GTX 1070 worker.
+- Custom WGSL/Naga/WGPU correctness probes and a CPU reference comparison path.
+- Planner artifacts for layer/row placement, link budgets, and selected offload
+  assumptions.
+- Zigma Desktop UI with the Training, Checkpoints, Datasets & Corpus,
+  Inference/WGSL, Image Studio, Compute Planner, and Security Center surfaces;
+  macOS native menus and zoom actions are included in the bundle.
+- Secret scanning, formatting, focused training tests, and UI tests are
+  available as repository gates.
 
-- Shared-filesystem-free distributed checkpoint streaming over gRPC.
-- Executable planner artifacts with runtime layer placement and link preflight.
-- Distributed micro-batch gradient accumulation and pipeline telemetry.
-- Held-out validation, perplexity metadata, and validation-aware checkpoint retention.
-- Custom WGSL kernels for FMA, GEMM, reductions, RMSNorm/RoPE, causal attention, and KV-cache execution.
-- Dataset-aware exact resume, execution-plan identity checks, and checkpoint resharding.
-- Native Zircon GUI with training, checkpoint, inference/kernel, planner, security, telemetry, and CLI-equivalence views.
-- Clickable macOS launcher: `Zigma.app` (generated via `scripts/bundle-macos-app.sh`) and `Zircon.command`.
-- Durable local project memory: `PROJECT_MEMORY.md` (untracked/gitignored).
+## Experimental or bounded paths
 
-## Training validation
+- Row/tensor-parallel execution and custom inference kernels require backend,
+  topology, and numerical verification for the target hardware.
+- CUDA image-LoRA on the Pascal worker requires the Python 3.11 custom PyTorch
+  wheel with `sm_61` kernels and the CUDA 12.6 Rust runtime described in the
+  [worker guide](docs/operations/gtx1070-sm61-conda.md).
+- Image Studio contains graph authoring and supported diffusion paths, but
+  neural motion-module execution is intentionally rejected by the validator.
+- Host/disk offload is supported for planning and paged generation; it is not
+  a blanket training accelerator.
 
-- Remote micro-model WGPU training passed over the Mac/Arch pipeline.
-- Real corpus validation passed using `/path/to/Zigma/data/master_train.txt` (28.22 MB / 26.91 MiB, byte-level streaming).
-- 50M model distributed training reached step 9,400 with loss values below 1.0 at several checkpoints.
-- Deterministic checkpoint generation test passed from the step-8,500 checkpoint on Apple Metal and produced recognizable text.
+## Unsupported in the current build
 
-## Current checkpoint
+- RPC image-inference and generation-job execution.
+- Generation-node mode; use `zigma-node --worker` for distributed training.
+- Runtime LoRA patches on row-parallel generation.
+- Video-LoRA over a remote worker.
+- Direct PTX/SPIR-V compilation through the custom compiler; use WGSL/WGPU.
 
-The latest safe checkpoint for continuation is:
+## Verification commands
 
-```text
-/path/to/Zigma/checkpoints/remote-50m-resume/step_00009000/checkpoint.json
+```sh
+cargo fmt --all -- --check
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+bash scripts/security/scan-secrets.sh --all
+cargo deny check
 ```
 
-The long run stopped around step 9,400 because the link-local gRPC connection timed out. Checkpoints through step 9,000 are complete.
+Focused checks and read-only dataset audits are collected in the [testing
+guide](docs/testing/README.md). For a macOS app build, run:
 
-## Networking state
+```sh
+bash scripts/bundle-macos-app.sh --release
+plutil -lint Zigma.app/Contents/Info.plist
+codesign --verify --deep --strict Zigma.app
+```
 
-- SSH to Arch: `WORKER_USER@WORKER_IP`.
-- Direct Ethernet Mac interface: `en4`.
-- Direct Ethernet Arch interface: `eno1`.
-- Recommended stable training addresses: Mac `10.77.0.1/30`, Arch `10.77.0.2/30`.
-- The previous link-local setup (`169.254.*`) was unstable because routes and ARP entries changed. Configure the static `/30` addresses on both interfaces before resuming.
-- Worker service: `0.0.0.0:50052`, node ID `validated-gtx1070`.
-- The gRPC transport now enables TCP_NODELAY and HTTP/2 keepalive while idle so long GPU/checkpoint operations do not silently age out the stream.
+The bundle script skips ad-hoc signing on exFAT because that filesystem cannot
+preserve the required macOS signing metadata.
 
-## Recommended next step
+## Operational notes
 
-1. Configure persistent static addressing on Mac `en4` and Arch `eno1`.
-2. Verify `nc -vz 10.77.0.2 50051` from the Mac.
-3. Resume from the step-9,000 checkpoint using `http://10.77.0.2:50051` and checkpoint every 500 steps.
-4. After completion, compare `--micro-batches 2` and `4` for throughput and GPU utilization, using the updated 7.5 GiB worker VRAM ceiling.
-5. Add a held-out validation corpus to the next benchmark so quality is measured alongside training loss.
-
-## Recent commits
-
-- `2ad4cc3` — document project training and recovery state
-- `e0e2b77` — clarify dataset size units
-- `353936a` — add clickable Zircon macOS app bundle
+The validated Pascal worker endpoint is `10.77.0.2:50051`. The recommended
+static direct-link layout is Mac `10.77.0.1/30` to worker `10.77.0.2/30`; verify
+the port before starting a run. Worker bearer authentication is optional for
+local development but should be combined with TLS for non-loopback deployment.
+Never put a real token, private key, dataset, checkpoint, or model weight in
+the repository.

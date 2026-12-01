@@ -3,7 +3,8 @@
 Zigma is a Rust-native AI execution and training platform. It combines a
 decoder-only Transformer trainer, GPU inference, heterogeneous multi-GPU
 execution, a custom WGSL kernel toolchain, checkpointed long-running jobs, and
-security/governance guardrails in one Cargo workspace.
+security/governance helpers in one Cargo workspace. The default path is local;
+remote GPUs join as explicit `zigma-node` workers over gRPC.
 
 The project is local-first: a Mac or Linux machine can run the coordinator, and
 additional GPUs can join as explicit worker nodes over gRPC. The same model and
@@ -40,15 +41,17 @@ checkpoint formats work for CPU, WGPU/Metal, and WGPU/Vulkan execution.
 - **Planning and memory placement.** The compute planner models layer or row
   splitting, VRAM/host-RAM/disk offload, interconnect constraints, and LoRA
   application modes.
-- **Security and governance.** Secret scanning, encrypted envelopes, audit
-  signatures, PII redaction, tenant isolation, differential privacy helpers,
-  deterministic evaluation, and CI policy gates are part of the workspace.
+- **Security and governance helpers.** Secret scanning, encrypted envelopes,
+  audit signatures, PII redaction, tenant isolation, differential privacy
+  helpers, deterministic evaluation, and CI policy gates are part of the
+  workspace. These primitives do not replace deployment-specific security or
+  privacy review.
 - **Zigma Desktop Studio (`zigma-ui` / `Zigma.app`).** Unified macOS & Linux
   desktop workbench with app-wide profiles (`.zigma/zigma_profiles.json`),
-  Training Studio, Datasets & BPE-8192 Corpus Manager, Inference / WGSL
-  playground, Comfy-style Node-Graph Image & Video Studio (T2I, T2V, I2V with
-  Candle/Metal + optional GTX 1070 CFG split), Compute Planner, Security
-  Center, and a single collapsible bottom Terminal & CLI Sync drawer.
+  Training Studio, Datasets & Corpus Manager, Inference / WGSL playground,
+  experimental Image Studio, Compute Planner, Security Center, and a single
+  collapsible bottom Terminal & CLI Sync drawer. The Image Studio graph
+  validator currently rejects neural motion-module execution.
 - **VRAM-efficient autodiff & WGPU flushing.** Balanced gradient checkpointing,
   per-micro-batch graph scoping, and explicit device/WGPU buffer reclamation
   prevent VRAM stacking across training and diffusion sessions.
@@ -69,6 +72,10 @@ checkpoint formats work for CPU, WGPU/Metal, and WGPU/Vulkan execution.
 | `docs/testing/` | Deterministic evaluation and test guidance |
 | `scripts/` | macOS app bundling, security hooks, secret scanning, and distributed resume checks |
 | `.github/workflows/ci.yml` | GitHub Actions CI for formatting, strict Clippy, CPU workspace tests, secret scanning, and `cargo-deny` |
+
+The complete documentation map is in [`docs/README.md`](docs/README.md). It
+labels architecture records and unsupported paths so design notes are not
+mistaken for shipped behavior.
 
 ## Requirements
 
@@ -94,7 +101,10 @@ then launch it:
 scripts/bundle-macos-app.sh
 open Zigma.app
 ```
-See [Remote RPC Token Authentication & App Bundle Guide](docs/operations/rpc-token-and-app-bundle.md) for full details.
+Use `bash scripts/bundle-macos-app.sh --debug` for a faster debug bundle or
+`--skip-build` when `target/release/zigma-ui` and `target/release/zigma-cli`
+already exist. See the [Desktop UI guide](docs/ui/desktop-ui.md) and [RPC token
+and app bundle guide](docs/operations/rpc-token-and-app-bundle.md) for details.
 
 On Linux or from a terminal, build and launch the native UI directly:
 
@@ -128,7 +138,25 @@ cargo run -p zigma-cli -- \
   --checkpoint-interval 20 --checkpoint-dir ./checkpoints/wgpu-smoke
 ```
 
+## Desktop workflow
+
+`zigma-ui` exposes the same training and inference paths through Training,
+Checkpoints, Datasets & Corpus, Inference / WGSL, Image Studio, Compute
+Planner, and Security Center surfaces. The compact Runtime header holds
+workspace, CLI, worker, and token settings; the bottom drawer contains the
+Terminal and CLI Sync tools. On macOS the native View menu provides Zoom In,
+Zoom Out, Reset Zoom, and Full Screen (`⌘+`, `⌘−`, `⌘0`).
+
+See the [Desktop UI guide](docs/ui/desktop-ui.md) for the bundle layout,
+credential discovery, graph limitations, and UI verification commands.
+
 ## Training with real data
+
+Follow the [dataset preparation guide](docs/training/dataset-preparation.md)
+before converting or training on a new corpus. The required order is split and
+deduplicate first, fit a tokenizer on the training split only, convert each
+split with the same artifact, validate the binary sidecars, and then train with
+held-out evaluation.
 
 Use a text corpus or binary token stream with `--data`. Byte-level training
 uses vocabulary size 256 unless overridden. Exact resume records the canonical
@@ -140,6 +168,11 @@ The desktop Dataset & Corpus Manager also provides a
 SHA-checks new text/JSONL data, applies any supported
 [modular tokenizer](docs/training/modular-tokenizers.md), and writes clearly
 labeled source, binary, metadata, and manifest files.
+
+`--validate-dataset` rejects empty binaries, stale sidecars, byte-length
+mismatches, and SHA-256 mismatches. A successful validation proves artifact
+integrity; it does not prove that the corpus is deduplicated or free of
+semantic leakage.
 
 For local training, enable deterministic held-out evaluation with a separate
 stream. The latest validation loss is stored in checkpoint metadata and its
@@ -210,8 +243,10 @@ cargo run -p zigma-cli -- \
 ## Distributed coordinator and worker
 
 Start a worker on the GPU host. `zigma-node` defaults to worker mode (`--worker`
-is retained as a no-op compatibility flag). Secure worker RPC with a shared bearer
-token (`--auth-token` or `ZIGMA_RPC_TOKEN`) and optional TLS (`--tls-cert` / `--tls-key`):
+is retained as a no-op compatibility flag). Local development may run without
+authentication; for a non-loopback worker, use a shared bearer token
+(`--auth-token` or `ZIGMA_RPC_TOKEN`) and preferably TLS (`--tls-cert` /
+`--tls-key`):
 
 ```sh
 # On worker host (e.g. Linux GPU node):
@@ -397,6 +432,13 @@ Common overrides for portable workspace, runtime, and worker configuration:
   separate benchmarks.
 - Distributed execution is checkpoint-recoverable, not a transactional
   two-phase commit protocol.
+- RPC image inference and generation-job execution are not implemented; the
+  worker is currently the distributed training service.
+- Generation-node mode, MotionModuleLoader execution, runtime LoRA patches on
+  row-parallel generation, and remote video-LoRA training are unsupported in
+  the current build.
+- Host/disk offload is available to planning and paged generation paths; it is
+  not a general Burn autodiff training mode.
 - Training quality depends on corpus curation, tokenizer choice, validation
   data, and run length; falling training loss alone is not a quality metric.
 - Image and arbitrary binary assets are not automatically usable by the current
@@ -404,6 +446,10 @@ Common overrides for portable workspace, runtime, and worker configuration:
 
 ## Further reading
 
+- [Documentation map](docs/README.md)
+- [CLI reference](docs/reference/cli.md)
+- [Desktop UI guide](docs/ui/desktop-ui.md)
+- [Dataset preparation](docs/training/dataset-preparation.md)
 - [One-click dataset imports](docs/training/dataset-import.md)
 - [Modular tokenizers](docs/training/modular-tokenizers.md)
 - [Training and heterogeneous cluster architecture](docs/architecture/from-scratch-pausable-model-training-and-heterogeneous-cluster.md)
