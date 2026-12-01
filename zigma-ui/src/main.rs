@@ -2,8 +2,11 @@ mod app;
 mod bridge;
 mod file_dialog;
 mod image_graph;
+#[cfg(target_os = "macos")]
+mod macos_menu;
 mod profiles;
 mod state;
+mod theme;
 mod views;
 
 fn ensure_writable_workspace_cwd() {
@@ -108,6 +111,10 @@ fn main() -> Result<(), eframe::Error> {
     eframe::run_native(
         "Zigma",
         options,
-        Box::new(|_cc| Ok(Box::new(app::ZigmaApp::new()))),
+        Box::new(|_cc| {
+            #[cfg(target_os = "macos")]
+            macos_menu::install();
+            Ok(Box::new(app::ZigmaApp::new()))
+        }),
     )
 }

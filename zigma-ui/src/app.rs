@@ -1,6 +1,7 @@
 use crate::bridge::{Bridge, BridgeCommand, UiEvent};
 use crate::profiles::{draw_global_profile_bar, AppProfileStore};
 use crate::state::{DiscoveredRun, PersistedWorkspaceState, UiState, View};
+use crate::theme;
 use crate::views;
 use eframe::egui;
 use std::path::PathBuf;
@@ -562,6 +563,14 @@ impl Drop for ZigmaApp {
 impl eframe::App for ZigmaApp {
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root_ui.ctx().clone();
+        theme::apply(&ctx);
+        #[cfg(target_os = "macos")]
+        match crate::macos_menu::take_action() {
+            Some(1) => egui::gui_zoom::zoom_in(&ctx),
+            Some(2) => egui::gui_zoom::zoom_out(&ctx),
+            Some(3) => ctx.set_zoom_factor(1.0),
+            _ => {}
+        }
         self.apply_events();
 
         if self.logo_texture.is_none() {
@@ -679,6 +688,11 @@ impl eframe::App for ZigmaApp {
         let repaint_ms = if is_active { 100 } else { 1000 };
         ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
 
+        let runtime_drawer_id = egui::Id::unique("runtime_controls_open");
+        let mut runtime_controls_open = ctx
+            .data(|d| d.get_temp::<bool>(runtime_drawer_id))
+            .unwrap_or(false);
+
         egui::Panel::top("header").show(root_ui, |ui| {
             let adapter_ok = !self.state.hardware.contains("pending")
                 && !self.state.hardware.contains("unavailable");
@@ -687,9 +701,45 @@ impl eframe::App for ZigmaApp {
             let worker_err = self.state.worker_status.starts_with("unreachable")
                 || self.state.worker_status.contains("failed");
 
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("Zigma");
+            ui.horizontal(|ui| {
+                ui.heading(egui::RichText::new("Zigma").strong());
                 ui.separator();
+                ui.label(egui::RichText::new(self.state.view.label()).strong());
+                ui.add_space(8.0);
+                status_dot(ui, adapter_color(adapter_ok, adapter_err), false);
+                ui.small(if adapter_err { "GPU unavailable" } else { "GPU ready" });
+                status_dot(ui, worker_color(worker_ok, worker_err), self.state.training_running);
+                ui.small(if worker_ok { "Worker online" } else { "Worker idle" });
+                if ui
+                    .button(if runtime_controls_open { "Runtime" } else { "Runtime ▸" })
+                    .on_hover_text("Show worker, CLI session, profiles, and run controls")
+                    .clicked()
+                {
+                    runtime_controls_open = !runtime_controls_open;
+                    ctx.data_mut(|d| d.insert_temp(runtime_drawer_id, runtime_controls_open));
+                }
+                let alive_count = self
+                    .state
+                    .discovered_cli_runs
+                    .iter()
+                    .filter(|run| run.is_alive)
+                    .count();
+                if alive_count > 0 {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(104, 220, 150),
+                        format!("● {alive_count} active run{}", if alive_count == 1 { "" } else { "s" }),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.small(format!("Zoom {:.0}%", ctx.zoom_factor() * 100.0));
+                });
+            });
+
+            if !runtime_controls_open {
+                return;
+            }
+
+            ui.horizontal_wrapped(|ui| {
                 let adapter_color = if adapter_ok {
                     egui::Color32::from_rgb(46, 204, 113)
                 } else if adapter_err {
@@ -908,6 +958,7 @@ impl eframe::App for ZigmaApp {
 
         egui::Panel::left("navigation")
             .resizable(false)
+            .exact_size(206.0)
             .show(root_ui, |ui| {
                 if let Some(ref logo) = self.logo_texture {
                     ui.add_space(4.0);
@@ -1096,6 +1147,26 @@ pub fn status_dot(ui: &mut egui::Ui, color: egui::Color32, pulse_ring: bool) {
         ui.painter().circle_filled(center, 6.0, ring_color);
     }
     ui.painter().circle_filled(center, 3.8, color);
+}
+
+fn adapter_color(ready: bool, error: bool) -> egui::Color32 {
+    if ready {
+        egui::Color32::from_rgb(104, 220, 150)
+    } else if error {
+        egui::Color32::from_rgb(240, 174, 84)
+    } else {
+        egui::Color32::from_rgb(138, 151, 169)
+    }
+}
+
+fn worker_color(ready: bool, error: bool) -> egui::Color32 {
+    if ready {
+        egui::Color32::from_rgb(104, 220, 150)
+    } else if error {
+        egui::Color32::from_rgb(240, 174, 84)
+    } else {
+        egui::Color32::from_rgb(138, 151, 169)
+    }
 }
 
 fn parse_loss(line: &str) -> Option<(usize, f32)> {

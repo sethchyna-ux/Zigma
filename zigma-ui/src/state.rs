@@ -14,6 +14,20 @@ pub enum View {
     Security,
 }
 
+impl View {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Training => "Training",
+            Self::Checkpoints => "Checkpoints",
+            Self::Datasets => "Datasets",
+            Self::Inference => "Inference",
+            Self::ImageStudio => "Image Studio",
+            Self::Planner => "Planner",
+            Self::Security => "Security",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BottomDrawerTab {
     Terminal,
