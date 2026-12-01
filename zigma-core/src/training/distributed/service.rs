@@ -17,19 +17,24 @@ use crate::training::image_lora::{
     ImageLoraSummary,
 };
 use crate::training::model::TransformerConfig;
+use crate::training::video_lora::{
+    train_video_lora as run_video_lora_training, VideoLoraConfig, VideoLoraEvent, VideoTrainTarget,
+};
 use crate::zgeneration::distributed_training_service_server::DistributedTrainingService;
 use crate::zgeneration::{
-    CancelImageLoraRequest, CancelImageLoraResponse, CheckpointChunk,
-    CommitPipelineGradientsRequest, CommitPipelineGradientsResponse,
-    DiscardPipelineGradientsRequest, DiscardPipelineGradientsResponse, EvaluatePipelineRequest,
-    EvaluatePipelineResponse, ImageLoraEventKind, InitDiffusionWorkerRequest,
-    InitDiffusionWorkerResponse, InitSessionRequest, InitSessionResponse, PipelineStepRequest,
-    PipelineStepResponse, PreparePipelineCommitRequest, PreparePipelineCommitResponse,
-    ProbeWorkerRequest, ProbeWorkerResponse, StepDiffusionUnetRequest, StepDiffusionUnetResponse,
+    CancelImageLoraRequest, CancelImageLoraResponse, CancelVideoLoraRequest,
+    CancelVideoLoraResponse, CheckpointChunk, CommitPipelineGradientsRequest,
+    CommitPipelineGradientsResponse, DiscardPipelineGradientsRequest,
+    DiscardPipelineGradientsResponse, EvaluatePipelineRequest, EvaluatePipelineResponse,
+    ImageLoraEventKind, InitDiffusionWorkerRequest, InitDiffusionWorkerResponse,
+    InitSessionRequest, InitSessionResponse, PipelineStepRequest, PipelineStepResponse,
+    PreparePipelineCommitRequest, PreparePipelineCommitResponse, ProbeWorkerRequest,
+    ProbeWorkerResponse, StepDiffusionUnetRequest, StepDiffusionUnetResponse,
     StreamCheckpointRequest, TensorParallelMatmulRequest, TensorParallelMatmulResponse,
     TensorWireDtype, TerminateDiffusionWorkerRequest, TerminateDiffusionWorkerResponse,
     TerminateSessionRequest, TerminateSessionResponse, TrainImageLoraEvent, TrainImageLoraRequest,
-    WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
+    TrainVideoLoraEvent, TrainVideoLoraRequest, VideoLoraEventKind, WorkerSaveCheckpointRequest,
+    WorkerSaveCheckpointResponse,
 };
 use futures::Stream;
 use std::collections::HashMap;
@@ -60,6 +65,7 @@ pub struct DistributedTrainingWorkerService {
     allowed_model_dirs: Vec<std::path::PathBuf>,
     hardware_capability: WorkerHardwareCapability,
     active_image_lora_jobs: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    active_video_lora_jobs: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
     image_lora_runner: Option<ImageLoraRunner>,
     auth_token: Option<String>,
 }
@@ -74,6 +80,7 @@ impl DistributedTrainingWorkerService {
             allowed_model_dirs: default_allowed_model_dirs(),
             hardware_capability: detect_local_worker_capability(),
             active_image_lora_jobs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            active_video_lora_jobs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             image_lora_runner: None,
             auth_token: None,
         }
@@ -141,6 +148,8 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         Pin<Box<dyn Stream<Item = Result<CheckpointChunk, Status>> + Send + 'static>>;
     type TrainImageLoraStream =
         Pin<Box<dyn Stream<Item = Result<TrainImageLoraEvent, Status>> + Send + 'static>>;
+    type TrainVideoLoraStream =
+        Pin<Box<dyn Stream<Item = Result<TrainVideoLoraEvent, Status>> + Send + 'static>>;
 
     async fn probe_worker(
         &self,
@@ -1282,6 +1291,331 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             }))
         }
     }
+
+    async fn train_video_lora(
+        &self,
+        request: Request<TrainVideoLoraRequest>,
+    ) -> Result<Response<Self::TrainVideoLoraStream>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        let job_id = if req.job_id.trim().is_empty() {
+            format!("vlora-{}", uuid::Uuid::new_v4())
+        } else {
+            req.job_id.trim().to_string()
+        };
+        if req.steps == 0
+            || req.rank == 0
+            || req.resolution == 0
+            || !req.resolution.is_multiple_of(8)
+            || req.num_frames < 2
+        {
+            return Err(Status::invalid_argument(
+                "invalid TrainVideoLora parameters (steps, rank, resolution, num_frames >= 2)",
+            ));
+        }
+        if !req.learning_rate.is_finite()
+            || req.learning_rate <= 0.0
+            || !req.alpha.is_finite()
+            || req.alpha <= 0.0
+        {
+            return Err(Status::invalid_argument(
+                "TrainVideoLora learning_rate and alpha must be finite and positive",
+            ));
+        }
+        let train_target = if req.train_target.trim().is_empty() {
+            VideoTrainTarget::MotionLora
+        } else {
+            VideoTrainTarget::parse(&req.train_target).map_err(Status::invalid_argument)?
+        };
+
+        let resolved_model =
+            resolve_worker_safetensors_path(&req.model_path, &self.allowed_model_dirs).ok_or_else(
+                || {
+                    Status::not_found(format!(
+                        "Safetensors checkpoint '{}' not found in allowed worker directories",
+                        req.model_path
+                    ))
+                },
+            )?;
+        let resolved_motion = if req.motion_module_path.trim().is_empty() {
+            None
+        } else {
+            Some(
+                resolve_worker_safetensors_path(&req.motion_module_path, &self.allowed_model_dirs)
+                    .ok_or_else(|| {
+                        Status::not_found(format!(
+                            "Motion module '{}' not found in allowed worker directories",
+                            req.motion_module_path
+                        ))
+                    })?,
+            )
+        };
+
+        let job_dir =
+            std::env::temp_dir().join(format!("zigma_worker_vlora_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&job_dir)
+            .map_err(|e| Status::internal(format!("Failed creating worker temp dir: {e}")))?;
+        let mut temp_guard = TempJobDirGuard(Some(job_dir.clone()));
+
+        let effective_video_dir = if !req.inline_samples.is_empty() {
+            let ds_dir = job_dir.join("dataset");
+            std::fs::create_dir_all(&ds_dir).map_err(|e| {
+                Status::internal(format!("Failed creating video dataset staging dir: {e}"))
+            })?;
+            for (idx, entry) in req.inline_samples.iter().enumerate() {
+                let raw_name = Path::new(&entry.file_name)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("clip_{idx:04}.gif"));
+                let vid_path = ds_dir.join(&raw_name);
+                std::fs::write(&vid_path, &entry.video_bytes)
+                    .map_err(|e| Status::internal(format!("Failed writing inline clip: {e}")))?;
+                if !entry.caption.trim().is_empty() {
+                    let txt_path = vid_path.with_extension("txt");
+                    std::fs::write(&txt_path, entry.caption.trim()).map_err(|e| {
+                        Status::internal(format!("Failed writing inline caption: {e}"))
+                    })?;
+                }
+            }
+            ds_dir
+        } else {
+            resolve_worker_allowed_dir(&req.video_dir, &self.allowed_model_dirs).ok_or_else(
+                || {
+                    Status::invalid_argument(format!(
+                        "Video directory '{}' not found in allowed worker directories",
+                        req.video_dir
+                    ))
+                },
+            )?
+        };
+
+        let staged_output_path = if req.stream_artifact || req.output_path.trim().is_empty() {
+            job_dir.join("output_video_lora.safetensors")
+        } else {
+            resolve_worker_output_safetensors_path(&req.output_path, &self.allowed_model_dirs)
+                .ok_or_else(|| {
+                    Status::invalid_argument(format!(
+                        "Output path '{}' must reside inside allowed worker directories",
+                        req.output_path
+                    ))
+                })?
+        };
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut jobs = self.active_video_lora_jobs.lock().await;
+            jobs.insert(job_id.clone(), Arc::clone(&cancel_flag));
+        }
+
+        let cfg = VideoLoraConfig {
+            model_path: resolved_model,
+            motion_module_path: resolved_motion,
+            video_dir: effective_video_dir,
+            output_path: staged_output_path,
+            train_target,
+            default_caption: if req.default_caption.trim().is_empty() {
+                "cinematic video motion".into()
+            } else {
+                req.default_caption.clone()
+            },
+            resolution: req.resolution as usize,
+            num_frames: req.num_frames as usize,
+            frame_stride: req.frame_stride.max(1) as usize,
+            fps: req.fps.max(1),
+            noise_offset_alpha: f64::from(req.noise_offset_alpha),
+            micro_batches: req.micro_batches.max(1) as usize,
+            steps: req.steps as usize,
+            learning_rate: req.learning_rate,
+            grad_clip_norm: req.grad_clip_norm,
+            warmup_steps: req.warmup_steps as usize,
+            rank: req.rank as usize,
+            alpha: req.alpha,
+            min_snr_gamma: (req.min_snr_gamma > 0.0).then_some(req.min_snr_gamma),
+            caption_dropout: req.caption_dropout,
+            random_flip: req.random_flip,
+            aspect_bucketing: req.aspect_bucketing,
+            base_storage_f16: req.base_storage_f16,
+            resume_lora: (!req.resume_lora.trim().is_empty())
+                .then(|| {
+                    resolve_worker_safetensors_path(&req.resume_lora, &self.allowed_model_dirs)
+                })
+                .flatten(),
+            preview_interval: req.preview_interval as usize,
+            preview_prompt: (!req.preview_prompt.trim().is_empty()).then_some(req.preview_prompt),
+            preview_dir: Some(job_dir.join("previews")),
+            prefer_cuda_sdxl: req.allow_cuda_sdxl,
+            seed: req.seed,
+            cancel_flag: Some(Arc::clone(&cancel_flag)),
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<TrainVideoLoraEvent, Status>>(64);
+        let jobs_map = Arc::clone(&self.active_video_lora_jobs);
+        let stream_artifact = req.stream_artifact;
+        let requested_output = req.output_path;
+        let job_id_task = job_id.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let _cleanup = temp_guard.take();
+            let job_id_cb = job_id_task.clone();
+            let tx_cb = tx.clone();
+            let last_tensor_count = Arc::new(AtomicUsize::new(0));
+            let last_tensor_count_cb = Arc::clone(&last_tensor_count);
+
+            let callback = Box::new(move |ev: VideoLoraEvent| match ev {
+                VideoLoraEvent::Stage { status } => {
+                    let _ = tx_cb.blocking_send(Ok(TrainVideoLoraEvent {
+                        job_id: job_id_cb.clone(),
+                        kind: VideoLoraEventKind::VideoLoraEventStage as i32,
+                        status,
+                        ..Default::default()
+                    }));
+                }
+                VideoLoraEvent::DatasetLoaded {
+                    clip_count,
+                    num_frames,
+                } => {
+                    let _ = tx_cb.blocking_send(Ok(TrainVideoLoraEvent {
+                        job_id: job_id_cb.clone(),
+                        kind: VideoLoraEventKind::VideoLoraEventDatasetLoaded as i32,
+                        clip_count: clip_count as u32,
+                        num_frames: num_frames as u32,
+                        ..Default::default()
+                    }));
+                }
+                VideoLoraEvent::Step {
+                    step,
+                    total_steps,
+                    loss,
+                    lr,
+                    step_ms,
+                } => {
+                    let _ = tx_cb.blocking_send(Ok(TrainVideoLoraEvent {
+                        job_id: job_id_cb.clone(),
+                        kind: VideoLoraEventKind::VideoLoraEventStep as i32,
+                        step: step as u32,
+                        total_steps: total_steps as u32,
+                        loss,
+                        learning_rate: lr,
+                        step_ms,
+                        ..Default::default()
+                    }));
+                }
+                VideoLoraEvent::Preview {
+                    step, gif_bytes, ..
+                } => {
+                    send_chunked_video_lora_event(
+                        &tx_cb,
+                        &job_id_cb,
+                        VideoLoraEventKind::VideoLoraEventPreviewGif,
+                        step as u32,
+                        &gif_bytes,
+                    );
+                }
+                VideoLoraEvent::Saved {
+                    output_path,
+                    tensor_count,
+                } => {
+                    last_tensor_count_cb.store(tensor_count, Ordering::Relaxed);
+                    let _ = tx_cb.blocking_send(Ok(TrainVideoLoraEvent {
+                        job_id: job_id_cb.clone(),
+                        kind: VideoLoraEventKind::VideoLoraEventStage as i32,
+                        status: format!(
+                            "Exported {tensor_count} video LoRA tensors at {}",
+                            output_path.display()
+                        ),
+                        trainable_tensors: tensor_count as u32,
+                        ..Default::default()
+                    }));
+                }
+            });
+
+            match run_video_lora_training(&cfg, callback) {
+                Ok(summary) => {
+                    if stream_artifact {
+                        match std::fs::read(&summary.output_path) {
+                            Ok(bytes) => {
+                                send_chunked_video_lora_event(
+                                    &tx,
+                                    &job_id_task,
+                                    VideoLoraEventKind::VideoLoraEventArtifactChunk,
+                                    summary.steps_completed as u32,
+                                    &bytes,
+                                );
+                            }
+                            Err(err) => {
+                                let _ = tx.blocking_send(Ok(TrainVideoLoraEvent {
+                                    job_id: job_id_task.clone(),
+                                    kind: VideoLoraEventKind::VideoLoraEventError as i32,
+                                    status: format!(
+                                        "Failed reading staged video LoRA artifact: {err}"
+                                    ),
+                                    ..Default::default()
+                                }));
+                                cleanup_active_job(&jobs_map, &job_id_task);
+                                return;
+                            }
+                        }
+                    }
+                    let reported_out = if requested_output.trim().is_empty() {
+                        summary.output_path.display().to_string()
+                    } else {
+                        requested_output
+                    };
+                    let _ = tx.blocking_send(Ok(TrainVideoLoraEvent {
+                        job_id: job_id_task.clone(),
+                        kind: VideoLoraEventKind::VideoLoraEventCompleted as i32,
+                        step: summary.steps_completed as u32,
+                        total_steps: cfg.steps as u32,
+                        loss: summary.final_loss,
+                        clip_count: summary.clip_count as u32,
+                        num_frames: summary.num_frames as u32,
+                        output_path: reported_out,
+                        trainable_tensors: summary.trainable_tensors as u32,
+                        device_label: summary.device_label,
+                        status: "completed".into(),
+                        ..Default::default()
+                    }));
+                }
+                Err(err) => {
+                    let _ = tx.blocking_send(Ok(TrainVideoLoraEvent {
+                        job_id: job_id_task.clone(),
+                        kind: VideoLoraEventKind::VideoLoraEventError as i32,
+                        status: err,
+                        ..Default::default()
+                    }));
+                }
+            }
+            cleanup_active_job(&jobs_map, &job_id_task);
+        });
+
+        let stream = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn cancel_video_lora(
+        &self,
+        request: Request<CancelVideoLoraRequest>,
+    ) -> Result<Response<CancelVideoLoraResponse>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        let jobs = self.active_video_lora_jobs.lock().await;
+        if let Some(flag) = jobs.get(req.job_id.trim()) {
+            flag.store(true, Ordering::SeqCst);
+            Ok(Response::new(CancelVideoLoraResponse {
+                cancelled: true,
+                message: format!("Cancellation signalled for video job '{}'", req.job_id),
+            }))
+        } else {
+            Ok(Response::new(CancelVideoLoraResponse {
+                cancelled: false,
+                message: format!("No active TrainVideoLora job '{}'", req.job_id),
+            }))
+        }
+    }
 }
 
 struct TempJobDirGuard(Option<PathBuf>);
@@ -1328,6 +1662,31 @@ fn send_chunked_lora_event(
         let start = (idx * IMAGE_LORA_STREAM_CHUNK_BYTES).min(bytes.len());
         let end = ((idx + 1) * IMAGE_LORA_STREAM_CHUNK_BYTES).min(bytes.len());
         let _ = tx.blocking_send(Ok(TrainImageLoraEvent {
+            job_id: job_id.to_string(),
+            kind: kind as i32,
+            step,
+            chunk_data: bytes[start..end].to_vec(),
+            chunk_offset: start as u64,
+            chunk_total_size: total_size,
+            chunk_eof: idx + 1 == chunk_count,
+            ..Default::default()
+        }));
+    }
+}
+
+fn send_chunked_video_lora_event(
+    tx: &tokio::sync::mpsc::Sender<Result<TrainVideoLoraEvent, Status>>,
+    job_id: &str,
+    kind: VideoLoraEventKind,
+    step: u32,
+    bytes: &[u8],
+) {
+    let total_size = bytes.len() as u64;
+    let chunk_count = bytes.len().div_ceil(IMAGE_LORA_STREAM_CHUNK_BYTES).max(1);
+    for idx in 0..chunk_count {
+        let start = (idx * IMAGE_LORA_STREAM_CHUNK_BYTES).min(bytes.len());
+        let end = ((idx + 1) * IMAGE_LORA_STREAM_CHUNK_BYTES).min(bytes.len());
+        let _ = tx.blocking_send(Ok(TrainVideoLoraEvent {
             job_id: job_id.to_string(),
             kind: kind as i32,
             step,
@@ -1433,12 +1792,12 @@ fn resolve_worker_output_safetensors_path(raw: &str, allowed_dirs: &[PathBuf]) -
 pub(super) async fn blocking_worker_rpc<T: Send + 'static>(
     work: impl std::future::Future<Output = Result<T, Status>> + Send + 'static,
 ) -> Result<T, Status> {
-    static WORKER_TX: std::sync::OnceLock<
-        Result<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>, String>,
-    > = std::sync::OnceLock::new();
+    type WorkerJob = Box<dyn FnOnce() + Send>;
+    static WORKER_TX: std::sync::OnceLock<Result<std::sync::mpsc::Sender<WorkerJob>, String>> =
+        std::sync::OnceLock::new();
     let tx = WORKER_TX
         .get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            let (tx, rx) = std::sync::mpsc::channel::<WorkerJob>();
             std::thread::Builder::new()
                 .name("zigma-gpu-worker".into())
                 .spawn(move || {

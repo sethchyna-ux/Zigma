@@ -28,6 +28,8 @@ service DistributedTrainingService {
   rpc TerminateDiffusionWorker (TerminateDiffusionWorkerRequest) returns (TerminateDiffusionWorkerResponse);
   rpc TrainImageLora (TrainImageLoraRequest) returns (stream TrainImageLoraEvent);
   rpc CancelImageLora (CancelImageLoraRequest) returns (CancelImageLoraResponse);
+  rpc TrainVideoLora (TrainVideoLoraRequest) returns (stream TrainVideoLoraEvent);
+  rpc CancelVideoLora (CancelVideoLoraRequest) returns (CancelVideoLoraResponse);
 }
 
 message ProbeWorkerRequest {
@@ -272,6 +274,7 @@ message StepDiffusionUnetRequest {
   uint32 height = 5;
   uint32 width = 6;
   bytes latent_f32 = 7;
+  uint32 num_frames = 8;
 }
 
 message StepDiffusionUnetResponse {
@@ -356,6 +359,85 @@ message CancelImageLoraRequest {
 }
 
 message CancelImageLoraResponse {
+  bool cancelled = 1;
+  string message = 2;
+}
+
+message VideoLoraDatasetEntry {
+  string file_name = 1;
+  string caption = 2;
+  bytes video_bytes = 3;
+}
+
+message TrainVideoLoraRequest {
+  string job_id = 1;
+  string model_path = 2;
+  string motion_module_path = 3;
+  string video_dir = 4;
+  string output_path = 5;
+  string train_target = 6;
+  string default_caption = 7;
+  uint32 resolution = 8;
+  uint32 num_frames = 9;
+  uint32 frame_stride = 10;
+  uint32 fps = 11;
+  float noise_offset_alpha = 12;
+  uint32 micro_batches = 13;
+  uint32 steps = 14;
+  double learning_rate = 15;
+  double grad_clip_norm = 16;
+  uint32 warmup_steps = 17;
+  uint32 rank = 18;
+  float alpha = 19;
+  double min_snr_gamma = 20;
+  double caption_dropout = 21;
+  bool random_flip = 22;
+  bool aspect_bucketing = 23;
+  bool base_storage_f16 = 24;
+  string resume_lora = 25;
+  uint32 preview_interval = 26;
+  string preview_prompt = 27;
+  bool allow_cuda_sdxl = 28;
+  uint64 seed = 29;
+  repeated VideoLoraDatasetEntry inline_samples = 30;
+  bool stream_artifact = 31;
+}
+
+enum VideoLoraEventKind {
+  VIDEO_LORA_EVENT_STAGE = 0;
+  VIDEO_LORA_EVENT_DATASET_LOADED = 1;
+  VIDEO_LORA_EVENT_STEP = 2;
+  VIDEO_LORA_EVENT_PREVIEW_GIF = 3;
+  VIDEO_LORA_EVENT_ARTIFACT_CHUNK = 4;
+  VIDEO_LORA_EVENT_COMPLETED = 5;
+  VIDEO_LORA_EVENT_ERROR = 6;
+}
+
+message TrainVideoLoraEvent {
+  string job_id = 1;
+  VideoLoraEventKind kind = 2;
+  string status = 3;
+  uint32 clip_count = 4;
+  uint32 num_frames = 5;
+  uint32 step = 6;
+  uint32 total_steps = 7;
+  float loss = 8;
+  double learning_rate = 9;
+  double step_ms = 10;
+  bytes chunk_data = 11;
+  uint64 chunk_offset = 12;
+  uint64 chunk_total_size = 13;
+  bool chunk_eof = 14;
+  string output_path = 15;
+  uint32 trainable_tensors = 16;
+  string device_label = 17;
+}
+
+message CancelVideoLoraRequest {
+  string job_id = 1;
+}
+
+message CancelVideoLoraResponse {
   bool cancelled = 1;
   string message = 2;
 }

@@ -1653,7 +1653,12 @@ pub struct GraphEdge {
 
 #[derive(Debug, Clone)]
 pub struct ImageLoraTrainerState {
+    pub mode: String, // "image" or "video"
     pub model_path: String,
+    pub motion_module_path: String,
+    pub video_train_target: String, // "motion-lora", "joint-lora", "temporal-adapter"
+    pub num_frames: String,
+    pub frame_stride: String,
     pub image_dir: String,
     pub output_path: String,
     pub default_caption: String,
@@ -1684,7 +1689,12 @@ pub struct ImageLoraTrainerState {
 impl Default for ImageLoraTrainerState {
     fn default() -> Self {
         Self {
+            mode: "image".into(),
             model_path: "models/CyberRealistic_FINAL_FP16.safetensors".into(),
+            motion_module_path: String::new(),
+            video_train_target: "motion-lora".into(),
+            num_frames: "8".into(),
+            frame_stride: "2".into(),
             image_dir: "data/images".into(),
             output_path: "models/trained_image_lora.safetensors".into(),
             default_caption: "photo".into(),

@@ -7,6 +7,7 @@ use std::collections::HashSet;
 pub struct CompiledImageGraph {
     pub checkpoint_node_id: Option<usize>,
     pub lora_node_id: Option<usize>,
+    pub motion_module_node_id: Option<usize>,
     pub llm_expander_node_id: Option<usize>,
     pub clip_pos_node_id: Option<usize>,
     pub clip_neg_node_id: Option<usize>,
@@ -64,24 +65,6 @@ pub fn compile_image_graph(
     let export_2d_camera_motion = matches!(sink.kind, StudioNodeKind::VideoCombineSave);
     let save_to_disk = !is_bypassed(sink.id);
 
-    // Reject unbypassed legacy MotionModuleLoader anywhere in the active graph path.
-    for edge in edges {
-        if let Ok(src) = find_node(edge.from_node) {
-            if src.kind == StudioNodeKind::MotionModuleLoader && !is_bypassed(src.id) {
-                return Err(
-                    "MotionModuleLoader node is unsupported because no neural motion module backend is implemented; remove or bypass it".into(),
-                );
-            }
-        }
-        if let Ok(dst) = find_node(edge.to_node) {
-            if dst.kind == StudioNodeKind::MotionModuleLoader && !is_bypassed(dst.id) {
-                return Err(
-                    "MotionModuleLoader node is unsupported because no neural motion module backend is implemented; remove or bypass it".into(),
-                );
-            }
-        }
-    }
-
     // sink(0: images) <- VaeDecode
     let img_edge = incoming_edge(sink.id, 0, PortType::Image)
         .ok_or_else(|| format!("Output node '{}' has no connected IMAGE input", sink.title))?;
@@ -137,32 +120,13 @@ pub fn compile_image_graph(
     }
     let i2v_anchor_mode = latent_node.kind == StudioNodeKind::LoadI2vImage;
 
-    if i2v_anchor_mode {
-        let mut execution_order = vec![latent_node.id, sampler_node.id, vae_node.id, sink.id];
-        execution_order.dedup();
-        return Ok(CompiledImageGraph {
-            checkpoint_node_id: None,
-            lora_node_id: None,
-            llm_expander_node_id: None,
-            clip_pos_node_id: None,
-            clip_neg_node_id: None,
-            latent_node_id: latent_node.id,
-            i2v_anchor_mode: true,
-            sampler_node_id: sampler_node.id,
-            vae_node_id: vae_node.id,
-            output_node_id: sink.id,
-            export_2d_camera_motion,
-            save_to_disk,
-            execution_order,
-        });
-    }
-
-    // Helper: trace MODEL or CLIP upstream through optional LoraPatcher (or bypassed MotionModuleLoader) back to CheckpointLoader.
+    // Helper: trace MODEL or CLIP upstream through optional LoraPatcher / MotionModuleLoader back to CheckpointLoader.
     let trace_ckpt_and_lora = |start_node_id: usize,
                                port: PortType|
-     -> Result<(usize, Option<usize>), String> {
+     -> Result<(usize, Option<usize>, Option<usize>), String> {
         let mut cursor = start_node_id;
         let mut active_lora = None;
+        let mut active_motion_module = None;
         let mut visited = HashSet::new();
         loop {
             if !visited.insert(cursor) {
@@ -177,7 +141,7 @@ pub fn compile_image_graph(
                             node.title
                         ));
                     }
-                    return Ok((node.id, active_lora));
+                    return Ok((node.id, active_lora, active_motion_module));
                 }
                 StudioNodeKind::LoraPatcher => {
                     if !is_bypassed(node.id) {
@@ -194,12 +158,10 @@ pub fn compile_image_graph(
                 }
                 StudioNodeKind::MotionModuleLoader => {
                     if !is_bypassed(node.id) {
-                        return Err(
-                            "MotionModuleLoader node is unsupported because no neural motion module backend is implemented; remove or bypass it".into(),
-                        );
+                        active_motion_module = Some(node.id);
                     }
                     let prev = incoming_edge(node.id, 0, PortType::Model).ok_or_else(|| {
-                        "Bypassed MotionModuleLoader has no upstream MODEL input".to_string()
+                        "MotionModuleLoader has no upstream MODEL input".to_string()
                     })?;
                     cursor = prev.from_node;
                 }
@@ -213,6 +175,48 @@ pub fn compile_image_graph(
         }
     };
 
+    if i2v_anchor_mode {
+        // Optional neural I2V path when CheckpointLoader + active MotionModuleLoader are wired into KSampler(0: model).
+        let (ckpt_id, lora_id, motion_id) =
+            if let Some(model_edge) = incoming_edge(sampler_node.id, 0, PortType::Model) {
+                if let Ok((c, l, m)) = trace_ckpt_and_lora(model_edge.from_node, PortType::Model) {
+                    (Some(c), l, m)
+                } else {
+                    (None, None, None)
+                }
+            } else {
+                (None, None, None)
+            };
+        let mut execution_order = Vec::new();
+        if let Some(c) = ckpt_id {
+            execution_order.push(c);
+        }
+        if let Some(l) = lora_id {
+            execution_order.push(l);
+        }
+        if let Some(m) = motion_id {
+            execution_order.push(m);
+        }
+        execution_order.extend([latent_node.id, sampler_node.id, vae_node.id, sink.id]);
+        execution_order.dedup();
+        return Ok(CompiledImageGraph {
+            checkpoint_node_id: ckpt_id,
+            lora_node_id: lora_id,
+            motion_module_node_id: motion_id,
+            llm_expander_node_id: None,
+            clip_pos_node_id: None,
+            clip_neg_node_id: None,
+            latent_node_id: latent_node.id,
+            i2v_anchor_mode: true,
+            sampler_node_id: sampler_node.id,
+            vae_node_id: vae_node.id,
+            output_node_id: sink.id,
+            export_2d_camera_motion,
+            save_to_disk,
+            execution_order,
+        });
+    }
+
     // VaeDecode(1: vae) <- CheckpointLoader
     let vae_edge = incoming_edge(vae_node.id, 1, PortType::Vae)
         .ok_or_else(|| "VAE Decode has no connected VAE input from CheckpointLoader".to_string())?;
@@ -221,10 +225,10 @@ pub fn compile_image_graph(
         return Err("VAE Decode VAE input must connect to an active CheckpointLoader".into());
     }
 
-    // KSampler(0: model) <- (optional LoraPatcher) <- CheckpointLoader
+    // KSampler(0: model) <- (optional MotionModuleLoader / LoraPatcher) <- CheckpointLoader
     let model_edge = incoming_edge(sampler_node.id, 0, PortType::Model)
         .ok_or_else(|| "KSampler has no connected MODEL input".to_string())?;
-    let (model_ckpt_id, model_lora_id) =
+    let (model_ckpt_id, model_lora_id, model_motion_id) =
         trace_ckpt_and_lora(model_edge.from_node, PortType::Model)?;
     if model_ckpt_id != vae_ckpt.id {
         return Err(
@@ -244,7 +248,7 @@ pub fn compile_image_graph(
     }
     let pos_clip_edge = incoming_edge(pos_node.id, 0, PortType::Clip)
         .ok_or_else(|| "CLIP Text Encode (+) has no connected CLIP input".to_string())?;
-    let (pos_ckpt_id, _) = trace_ckpt_and_lora(pos_clip_edge.from_node, PortType::Clip)?;
+    let (pos_ckpt_id, _, _) = trace_ckpt_and_lora(pos_clip_edge.from_node, PortType::Clip)?;
     if pos_ckpt_id != model_ckpt_id {
         return Err("CLIP Text Encode (+) must share the active CheckpointLoader".into());
     }
@@ -280,7 +284,7 @@ pub fn compile_image_graph(
         } else {
             let neg_clip_edge = incoming_edge(neg_node.id, 0, PortType::Clip)
                 .ok_or_else(|| "CLIP Text Encode (-) has no connected CLIP input".to_string())?;
-            let (neg_ckpt_id, _) = trace_ckpt_and_lora(neg_clip_edge.from_node, PortType::Clip)?;
+            let (neg_ckpt_id, _, _) = trace_ckpt_and_lora(neg_clip_edge.from_node, PortType::Clip)?;
             if neg_ckpt_id != model_ckpt_id {
                 return Err("CLIP Text Encode (-) must share the active CheckpointLoader".into());
             }
@@ -293,6 +297,9 @@ pub fn compile_image_graph(
     let mut execution_order = vec![model_ckpt_id];
     if let Some(lora_id) = model_lora_id {
         execution_order.push(lora_id);
+    }
+    if let Some(motion_id) = model_motion_id {
+        execution_order.push(motion_id);
     }
     if let Some(llm_id) = llm_expander_node_id {
         execution_order.push(llm_id);
@@ -309,6 +316,7 @@ pub fn compile_image_graph(
     Ok(CompiledImageGraph {
         checkpoint_node_id: Some(model_ckpt_id),
         lora_node_id: model_lora_id,
+        motion_module_node_id: model_motion_id,
         llm_expander_node_id,
         clip_pos_node_id: Some(pos_node.id),
         clip_neg_node_id,
@@ -398,7 +406,7 @@ mod tests {
         let err = compile_image_graph(&nodes, &broken_edges, &[]).unwrap_err();
         assert!(err.contains("VAE Decode"));
 
-        // Active MotionModuleLoader must fail explicitly.
+        // Active MotionModuleLoader wired between CheckpointLoader -> KSampler compiles cleanly.
         let mut mm_nodes = nodes;
         mm_nodes.push(StudioNode {
             id: 9,
@@ -411,7 +419,17 @@ mod tests {
             outputs: vec![],
             last_ms: None,
         });
-        let mut mm_edges = edges;
+        let mut mm_edges: Vec<GraphEdge> = edges
+            .into_iter()
+            .filter(|e| !(e.to_node == 6 && e.to_input == 0))
+            .collect();
+        mm_edges.push(GraphEdge {
+            from_node: 1,
+            from_output: 0,
+            to_node: 9,
+            to_input: 0,
+            port_type: PortType::Model,
+        });
         mm_edges.push(GraphEdge {
             from_node: 9,
             from_output: 0,
@@ -419,7 +437,11 @@ mod tests {
             to_input: 0,
             port_type: PortType::Model,
         });
-        let mm_err = compile_image_graph(&mm_nodes, &mm_edges, &[]).unwrap_err();
-        assert!(mm_err.contains("MotionModuleLoader"));
+        let compiled_mm = compile_image_graph(&mm_nodes, &mm_edges, &[])
+            .expect("active MotionModuleLoader must compile");
+        assert_eq!(compiled_mm.motion_module_node_id, Some(9));
+        let bypassed_mm = compile_image_graph(&mm_nodes, &mm_edges, &[9])
+            .expect("bypassed MotionModuleLoader must compile");
+        assert_eq!(bypassed_mm.motion_module_node_id, None);
     }
 }

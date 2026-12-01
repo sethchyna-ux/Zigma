@@ -80,6 +80,11 @@ pub struct TrainingLaunch {
 
 #[derive(Debug, Clone)]
 pub struct ImageLoraLaunch {
+    pub is_video: bool,
+    pub motion_module_path: Option<PathBuf>,
+    pub video_train_target: String,
+    pub num_frames: usize,
+    pub frame_stride: usize,
     pub model_path: PathBuf,
     pub image_dir: PathBuf,
     pub output_path: PathBuf,
@@ -293,6 +298,7 @@ pub struct ImageWorkflowLaunch {
     pub prompt: String,
     pub negative_prompt: String,
     pub model_path: String,
+    pub motion_module_path: Option<PathBuf>,
     pub i2v_source_image_path: Option<PathBuf>,
     pub lora_path: Option<String>,
     pub lora_scale: f32,

@@ -6,15 +6,16 @@ use super::{configured_grpc_max_message_bytes, DistributedError};
 use crate::training::model::TransformerConfig;
 use crate::zgeneration::distributed_training_service_client::DistributedTrainingServiceClient;
 use crate::zgeneration::{
-    CancelImageLoraRequest, CancelImageLoraResponse, CommitPipelineGradientsRequest,
-    CommitPipelineGradientsResponse, DiscardPipelineGradientsRequest,
-    DiscardPipelineGradientsResponse, EvaluatePipelineRequest, InitDiffusionWorkerRequest,
-    InitDiffusionWorkerResponse, InitSessionRequest, InitSessionResponse, PipelineStepRequest,
-    PreparePipelineCommitRequest, PreparePipelineCommitResponse, ProbeWorkerRequest,
-    ProbeWorkerResponse, StepDiffusionUnetRequest, StepDiffusionUnetResponse,
-    StreamCheckpointRequest, TensorParallelMatmulRequest, TensorWireDtype,
-    TerminateDiffusionWorkerRequest, TerminateSessionRequest, TrainImageLoraEvent,
-    TrainImageLoraRequest, WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
+    CancelImageLoraRequest, CancelImageLoraResponse, CancelVideoLoraRequest,
+    CancelVideoLoraResponse, CommitPipelineGradientsRequest, CommitPipelineGradientsResponse,
+    DiscardPipelineGradientsRequest, DiscardPipelineGradientsResponse, EvaluatePipelineRequest,
+    InitDiffusionWorkerRequest, InitDiffusionWorkerResponse, InitSessionRequest,
+    InitSessionResponse, PipelineStepRequest, PreparePipelineCommitRequest,
+    PreparePipelineCommitResponse, ProbeWorkerRequest, ProbeWorkerResponse,
+    StepDiffusionUnetRequest, StepDiffusionUnetResponse, StreamCheckpointRequest,
+    TensorParallelMatmulRequest, TensorWireDtype, TerminateDiffusionWorkerRequest,
+    TerminateSessionRequest, TrainImageLoraEvent, TrainImageLoraRequest, TrainVideoLoraEvent,
+    TrainVideoLoraRequest, WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -980,6 +981,7 @@ impl DistributedCoordinatorClient {
             height,
             width,
             latent_f32,
+            num_frames: 0,
         })?;
         let resp = self.client.step_diffusion_unet(req).await?.into_inner();
         Ok(resp)
@@ -1016,5 +1018,23 @@ impl DistributedCoordinatorClient {
             job_id: job_id.to_string(),
         })?;
         Ok(self.client.cancel_image_lora(req).await?.into_inner())
+    }
+
+    pub async fn train_video_lora(
+        &mut self,
+        request: TrainVideoLoraRequest,
+    ) -> Result<tonic::Streaming<TrainVideoLoraEvent>, DistributedError> {
+        let req = self.authorized_request(request)?;
+        Ok(self.client.train_video_lora(req).await?.into_inner())
+    }
+
+    pub async fn cancel_video_lora(
+        &mut self,
+        job_id: &str,
+    ) -> Result<CancelVideoLoraResponse, DistributedError> {
+        let req = self.authorized_request(CancelVideoLoraRequest {
+            job_id: job_id.to_string(),
+        })?;
+        Ok(self.client.cancel_video_lora(req).await?.into_inner())
     }
 }

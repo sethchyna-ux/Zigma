@@ -63,7 +63,6 @@ fn consume_rpc_step(
             if !loss.is_finite() {
                 return Ok(Some((
                     FailureKind::NonFiniteLoss,
-                    
                     format!(
                         "Runtime guard tripped at step {}: worker returned non-finite loss ({loss})",
                         current_step_idx + 1

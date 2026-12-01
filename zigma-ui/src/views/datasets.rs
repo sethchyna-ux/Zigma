@@ -865,8 +865,7 @@ fn draw_tokenize_tab(
         let can_train_tokenizer = !state.dataset_busy
             && !is_empty
             && !is_bin
-            && requested_tokenizer_vocab >= 512
-            && requested_tokenizer_vocab <= zigma_core::training::MAX_BINARY_VOCAB
+            && (512..=zigma_core::training::MAX_BINARY_VOCAB).contains(&requested_tokenizer_vocab)
             && tokenizer_output_path != dataset.path;
         if ui
             .add_enabled(

@@ -6,7 +6,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use zigma_core::training::distributed::{
+    configured_grpc_max_message_bytes, ChunkedBlobAssembler, DistributedCoordinatorClient,
+};
+use zigma_core::training::video_dataset::collect_video_samples;
 use zigma_core::training::{train_video_lora, VideoLoraConfig, VideoLoraEvent, VideoTrainTarget};
+use zigma_core::zgeneration::{TrainVideoLoraRequest, VideoLoraDatasetEntry, VideoLoraEventKind};
 
 pub(crate) fn build_video_lora_config(args: &Args) -> anyhow::Result<VideoLoraConfig> {
     let defaults = VideoLoraConfig::default();
@@ -66,10 +71,6 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
     if !args.train_video_lora {
         return Ok(false);
     }
-    anyhow::ensure!(
-        args.arch_worker.is_none(),
-        "--train-video-lora over --arch-worker is not available in this build; run locally"
-    );
 
     println!("================================================================================");
     println!("             ZIGMA VIDEO / MOTION LORA & TEMPORAL ADAPTER TRAINING              ");
@@ -86,6 +87,10 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
             ctrl_c_flag.store(true, Ordering::SeqCst);
         }
     });
+
+    if let Some(worker_addr) = args.arch_worker.as_deref() {
+        return run_remote_video_lora(args, worker_addr, cfg, cancel_flag).await;
+    }
 
     println!("Base Checkpoint:        {}", cfg.model_path.display());
     println!("Video Directory:        {}", cfg.video_dir.display());
@@ -225,3 +230,274 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
     }
 }
 
+async fn run_remote_video_lora(
+    args: &Args,
+    worker_addr: &str,
+    cfg: VideoLoraConfig,
+    cancel_flag: Arc<AtomicBool>,
+) -> anyhow::Result<bool> {
+    println!("Remote Worker:          {worker_addr}");
+    println!("Base Checkpoint:        {}", cfg.model_path.display());
+    println!("Video Directory:        {}", cfg.video_dir.display());
+    println!("Output:                 {}", cfg.output_path.display());
+
+    let ckpt_dir = cfg
+        .output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let data_label = cfg.video_dir.display().to_string();
+    let mut telemetry_sink = CliTelemetrySink::start_with_meta(
+        args,
+        &TelemetryRunMeta {
+            preset: "video_lora_remote",
+            backend: "remote_worker",
+            split_mode: "remote",
+            data_path: &data_label,
+            val_data_path: None,
+        },
+        &ckpt_dir,
+        cfg.steps,
+        (cfg.micro_batches * cfg.num_frames) as u64,
+    );
+
+    let mut client =
+        DistributedCoordinatorClient::connect_with_token(worker_addr, args.rpc_token.clone())
+            .await?;
+
+    let max_msg_bytes = configured_grpc_max_message_bytes();
+    let inline_samples = if cfg.video_dir.is_dir() {
+        let samples = collect_video_samples(&cfg.video_dir, &cfg.default_caption)
+            .map_err(anyhow::Error::msg)?;
+        let mut entries = Vec::with_capacity(samples.len());
+        let mut total_bytes = 0usize;
+        for s in samples {
+            let clip_path = s.source.display_path();
+            if clip_path.is_file() {
+                let file_name = clip_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("clip.gif")
+                    .to_string();
+                let video_bytes = std::fs::read(clip_path)?;
+                total_bytes = total_bytes.saturating_add(video_bytes.len());
+                entries.push(VideoLoraDatasetEntry {
+                    file_name,
+                    caption: s.caption,
+                    video_bytes,
+                });
+            }
+        }
+        let safety_limit = max_msg_bytes.saturating_sub(4 * 1024 * 1024);
+        if total_bytes > safety_limit {
+            anyhow::bail!(
+                "Inline video dataset size ({:.2} MiB) exceeds gRPC message limit ({:.2} MiB); place clips directly on worker directory",
+                total_bytes as f64 / (1024.0 * 1024.0),
+                safety_limit as f64 / (1024.0 * 1024.0),
+            );
+        }
+        entries
+    } else {
+        Vec::new()
+    };
+
+    let job_id = format!("cli-vlora-{}", std::process::id());
+    let mut cancel_client = client.clone();
+    let cancel_job_id = job_id.clone();
+    let cancel_watch = Arc::clone(&cancel_flag);
+    let cancel_done = Arc::new(AtomicBool::new(false));
+    let cancel_done_task = Arc::clone(&cancel_done);
+    tokio::spawn(async move {
+        while !cancel_done_task.load(Ordering::Relaxed) {
+            if cancel_watch.load(Ordering::SeqCst) {
+                let _ = cancel_client.cancel_video_lora(&cancel_job_id).await;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    });
+
+    let mut stream = client
+        .train_video_lora(TrainVideoLoraRequest {
+            job_id: job_id.clone(),
+            model_path: cfg.model_path.display().to_string(),
+            motion_module_path: cfg
+                .motion_module_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            video_dir: cfg.video_dir.display().to_string(),
+            output_path: cfg.output_path.display().to_string(),
+            train_target: cfg.train_target.as_str().to_string(),
+            default_caption: cfg.default_caption.clone(),
+            resolution: cfg.resolution as u32,
+            num_frames: cfg.num_frames as u32,
+            frame_stride: cfg.frame_stride as u32,
+            fps: cfg.fps,
+            noise_offset_alpha: cfg.noise_offset_alpha as f32,
+            micro_batches: cfg.micro_batches as u32,
+            steps: cfg.steps as u32,
+            learning_rate: cfg.learning_rate,
+            grad_clip_norm: cfg.grad_clip_norm,
+            warmup_steps: cfg.warmup_steps as u32,
+            rank: cfg.rank as u32,
+            alpha: cfg.alpha,
+            min_snr_gamma: cfg.min_snr_gamma.unwrap_or(0.0),
+            caption_dropout: cfg.caption_dropout,
+            random_flip: cfg.random_flip,
+            aspect_bucketing: cfg.aspect_bucketing,
+            base_storage_f16: cfg.base_storage_f16,
+            resume_lora: cfg
+                .resume_lora
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            preview_interval: cfg.preview_interval as u32,
+            preview_prompt: cfg.preview_prompt.clone().unwrap_or_default(),
+            allow_cuda_sdxl: cfg.prefer_cuda_sdxl,
+            seed: cfg.seed,
+            inline_samples,
+            stream_artifact: true,
+        })
+        .await?;
+
+    let mut last_step = 0usize;
+    let mut final_loss = 0.0f32;
+    let mut artifact_asm: Option<ChunkedBlobAssembler> = None;
+    let mut preview_asm: Option<(u32, ChunkedBlobAssembler)> = None;
+
+    while let Some(ev) = stream.message().await? {
+        let kind = VideoLoraEventKind::try_from(ev.kind)
+            .unwrap_or(VideoLoraEventKind::VideoLoraEventStage);
+        match kind {
+            VideoLoraEventKind::VideoLoraEventStage => {
+                println!("[REMOTE VIDEO LORA] {}", ev.status);
+            }
+            VideoLoraEventKind::VideoLoraEventDatasetLoaded => {
+                println!(
+                    "[REMOTE VIDEO LORA] Dataset ready on worker: {} clip(s) x {} frames",
+                    ev.clip_count, ev.num_frames
+                );
+            }
+            VideoLoraEventKind::VideoLoraEventStep => {
+                last_step = ev.step as usize;
+                final_loss = ev.loss;
+                let clips_per_sec = if ev.step_ms > 0.0 {
+                    1000.0 / ev.step_ms
+                } else {
+                    0.0
+                };
+                telemetry_sink.record_step(StepTelemetryInput {
+                    step: last_step,
+                    max_steps: ev.total_steps as usize,
+                    train_loss: ev.loss,
+                    val_loss: None,
+                    tok_per_sec: clips_per_sec,
+                    step_time_ms: ev.step_ms,
+                    learning_rate: ev.learning_rate,
+                    gradient_norm: 0.0,
+                    boundary_kib: 0.0,
+                    rpc_ms: 0.0,
+                });
+                if last_step == 1
+                    || last_step.is_multiple_of(10)
+                    || last_step == ev.total_steps as usize
+                {
+                    println!(
+                        "[REMOTE VIDEO STEP {:05}/{}] loss: {:.4} | {:.1} ms | lr {:.3e}",
+                        last_step, ev.total_steps, ev.loss, ev.step_ms, ev.learning_rate
+                    );
+                }
+            }
+            VideoLoraEventKind::VideoLoraEventPreviewGif => {
+                let (_, ref mut asm) = preview_asm
+                    .get_or_insert_with(|| (ev.step, ChunkedBlobAssembler::new(64 * 1024 * 1024)));
+                asm.push(
+                    ev.chunk_offset,
+                    ev.chunk_total_size,
+                    &ev.chunk_data,
+                    ev.chunk_eof,
+                )
+                .map_err(anyhow::Error::msg)?;
+                if ev.chunk_eof {
+                    if let Some((p_step, finished)) = preview_asm.take() {
+                        let bytes = finished.finish().map_err(anyhow::Error::msg)?;
+                        let pdir = cfg.preview_dir.clone().unwrap_or_else(|| {
+                            cfg.output_path
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .unwrap_or_else(|| Path::new("."))
+                                .join("previews")
+                        });
+                        std::fs::create_dir_all(&pdir)?;
+                        let ppath = pdir.join(format!("video_preview_step_{p_step:05}.gif"));
+                        std::fs::write(&ppath, bytes)?;
+                        println!(
+                            "[REMOTE VIDEO LORA] Preview GIF step {p_step}: {}",
+                            ppath.display()
+                        );
+                    }
+                }
+            }
+            VideoLoraEventKind::VideoLoraEventArtifactChunk => {
+                let asm = artifact_asm
+                    .get_or_insert_with(|| ChunkedBlobAssembler::new(2 * 1024 * 1024 * 1024));
+                asm.push(
+                    ev.chunk_offset,
+                    ev.chunk_total_size,
+                    &ev.chunk_data,
+                    ev.chunk_eof,
+                )
+                .map_err(anyhow::Error::msg)?;
+                if ev.chunk_eof {
+                    if let Some(finished) = artifact_asm.take() {
+                        let bytes = finished.finish().map_err(anyhow::Error::msg)?;
+                        if let Some(parent) = cfg.output_path.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                        }
+                        std::fs::write(&cfg.output_path, bytes)?;
+                        println!(
+                            "[REMOTE VIDEO LORA] Saved streamed artifact to {}",
+                            cfg.output_path.display()
+                        );
+                    }
+                }
+            }
+            VideoLoraEventKind::VideoLoraEventCompleted => {
+                cancel_done.store(true, Ordering::Relaxed);
+                let stopped_early =
+                    cancel_flag.load(Ordering::SeqCst) || (ev.step as usize) < cfg.steps;
+                telemetry_sink.finish(
+                    if stopped_early { "Paused" } else { "Completed" },
+                    if stopped_early { "paused" } else { "completed" },
+                    ev.step as usize,
+                );
+                println!(
+                    "[REMOTE VIDEO LORA] Completed {} step(s) (final loss: {:.4}, tensors={}, device={}) -> {}",
+                    ev.step,
+                    ev.loss,
+                    ev.trainable_tensors,
+                    ev.device_label,
+                    cfg.output_path.display()
+                );
+                return Ok(true);
+            }
+            VideoLoraEventKind::VideoLoraEventError => {
+                cancel_done.store(true, Ordering::Relaxed);
+                telemetry_sink.finish("Failed", "failed", last_step);
+                anyhow::bail!("Remote video LoRA training failed: {}", ev.status);
+            }
+        }
+    }
+
+    cancel_done.store(true, Ordering::Relaxed);
+    telemetry_sink.finish("Completed", "completed", last_step);
+    println!(
+        "[REMOTE VIDEO LORA] Stream ended at step {} (last loss: {:.4})",
+        last_step, final_loss
+    );
+    Ok(true)
+}

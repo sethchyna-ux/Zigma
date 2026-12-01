@@ -20,12 +20,43 @@ pub fn draw(
     if let Some(path) = file_dialog::take("lora_output_path") {
         state.image_studio.lora_trainer.output_path = path.display().to_string();
     }
+    if let Some(path) = file_dialog::take("lora_motion_module_path") {
+        state.image_studio.lora_trainer.motion_module_path = path.display().to_string();
+    }
 
     let discovered = super::inspector::scan_local_safetensors();
     let is_training = state.image_studio.lora_trainer.is_training;
+    let is_video_mode = state.image_studio.lora_trainer.mode == "video";
 
     ui.horizontal_wrapped(|ui| {
-        ui.heading("Diffusion LoRA Trainer");
+        ui.heading(if is_video_mode {
+            "Video / Motion LoRA Trainer"
+        } else {
+            "Diffusion LoRA Trainer"
+        });
+        ui.separator();
+
+        if ui
+            .selectable_label(!is_video_mode, "🖼 Image LoRA")
+            .clicked()
+            && !is_training
+        {
+            state.image_studio.lora_trainer.mode = "image".into();
+        }
+        if ui
+            .selectable_label(is_video_mode, "🎬 Video / Motion LoRA")
+            .clicked()
+            && !is_training
+        {
+            state.image_studio.lora_trainer.mode = "video".into();
+            if state.image_studio.lora_trainer.resolution == "512" {
+                state.image_studio.lora_trainer.resolution = "256".into();
+            }
+            if state.image_studio.lora_trainer.output_path.ends_with("trained_image_lora.safetensors") {
+                state.image_studio.lora_trainer.output_path =
+                    "models/trained_video_lora.safetensors".into();
+            }
+        }
         ui.separator();
 
         ui.label("Target:");
@@ -176,7 +207,11 @@ pub fn draw(
                             });
                             ui.end_row();
 
-                            ui.label("Dataset Folder");
+                            ui.label(if is_video_mode {
+                                "Video Clip Folder"
+                            } else {
+                                "Dataset Folder"
+                            });
                             ui.add(
                                 TextEdit::singleline(
                                     &mut state.image_studio.lora_trainer.image_dir,
@@ -187,10 +222,71 @@ pub fn draw(
                                 file_dialog::pick_folder(
                                     ui.ctx(),
                                     "lora_image_dir",
-                                    Some("Select Image + Caption Dataset Folder"),
+                                    Some(if is_video_mode {
+                                        "Select Video Clips + Captions Folder"
+                                    } else {
+                                        "Select Image + Caption Dataset Folder"
+                                    }),
                                 );
                             }
                             ui.end_row();
+
+                            if is_video_mode {
+                                ui.label("Motion Module");
+                                ui.add(
+                                    TextEdit::singleline(
+                                        &mut state.image_studio.lora_trainer.motion_module_path,
+                                    )
+                                    .desired_width(240.0)
+                                    .hint_text("optional mm_sd_v15_v2.safetensors"),
+                                );
+                                if ui.button("📂").clicked() {
+                                    file_dialog::pick_file(
+                                        ui.ctx(),
+                                        "lora_motion_module_path",
+                                        Some("Select AnimateDiff Motion Module (.safetensors)"),
+                                        &[("Safetensors", &["safetensors"])],
+                                    );
+                                }
+                                ui.end_row();
+
+                                ui.label("Train Target");
+                                egui::ComboBox::from_id_salt("video_train_target_combo")
+                                    .selected_text(
+                                        &state.image_studio.lora_trainer.video_train_target,
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        for target in
+                                            ["motion-lora", "joint-lora", "temporal-adapter"]
+                                        {
+                                            ui.selectable_value(
+                                                &mut state
+                                                    .image_studio
+                                                    .lora_trainer
+                                                    .video_train_target,
+                                                target.into(),
+                                                target,
+                                            );
+                                        }
+                                    });
+                                ui.horizontal(|ui| {
+                                    ui.label("F:");
+                                    ui.add(
+                                        TextEdit::singleline(
+                                            &mut state.image_studio.lora_trainer.num_frames,
+                                        )
+                                        .desired_width(36.0),
+                                    );
+                                    ui.label("Stride:");
+                                    ui.add(
+                                        TextEdit::singleline(
+                                            &mut state.image_studio.lora_trainer.frame_stride,
+                                        )
+                                        .desired_width(32.0),
+                                    );
+                                });
+                                ui.end_row();
+                            }
 
                             ui.label("Output LoRA");
                             ui.add(
@@ -469,8 +565,24 @@ fn start_lora_training(state: &mut UiState, bridge: &Bridge) {
         "Starting local Diffusion LoRA training…".into()
     };
 
+    let is_video = lt.mode == "video";
+    let motion_module_path = (!lt.motion_module_path.trim().is_empty())
+        .then(|| PathBuf::from(lt.motion_module_path.trim()));
+    let num_frames = lt
+        .num_frames
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(8)
+        .clamp(2, 64);
+    let frame_stride = lt.frame_stride.trim().parse::<usize>().unwrap_or(2).max(1);
+
     bridge.send(BridgeCommand::StartImageLoraTraining(Box::new(
         ImageLoraLaunch {
+            is_video,
+            motion_module_path,
+            video_train_target: lt.video_train_target.clone(),
+            num_frames,
+            frame_stride,
             model_path,
             image_dir,
             output_path,

@@ -157,6 +157,46 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                 });
                 ui.end_row();
 
+                ui.label("Motion Module");
+                ui.add(
+                    TextEdit::singleline(&mut state.image_studio.motion_module_path)
+                        .desired_width(185.0)
+                        .hint_text("mm_sd_v15_v2.safetensors (or empty = zero-init)"),
+                );
+                ui.horizontal(|ui| {
+                    if ui.small_button("Browse…").clicked() {
+                        crate::file_dialog::pick_file(
+                            ui.ctx(),
+                            "image_studio.motion_module_path",
+                            Some("Choose AnimateDiff Motion Module (.safetensors)"),
+                            &[("Safetensors", &["safetensors"])],
+                        );
+                    }
+                    if let Some(p) = crate::file_dialog::take("image_studio.motion_module_path") {
+                        state.image_studio.motion_module_path = p.display().to_string();
+                    }
+                });
+                ui.label("Video Frames");
+                ui.horizontal(|ui| {
+                    drag_num(
+                        ui,
+                        &mut state.image_studio.num_frames,
+                        2..=64,
+                        1.0,
+                        None,
+                        Some("F:"),
+                    );
+                    drag_num(
+                        ui,
+                        &mut state.image_studio.fps,
+                        1..=30,
+                        1.0,
+                        None,
+                        Some("FPS:"),
+                    );
+                });
+                ui.end_row();
+
                 ui.label("Dimensions");
                 ui.horizontal(|ui| {
                     drag_num(

@@ -173,7 +173,164 @@ pub(super) fn run_image_workflow(
 
     let total_steps = launch.steps.max(1);
     let t_sampler = Instant::now();
-    let (base_rgba, sampler_ms, device_label) = if compiled.i2v_anchor_mode {
+    let mut neural_video_frames_png: Option<Vec<Vec<u8>>> = None;
+    let mut neural_video_rgba_frames: Option<
+        Vec<zigma_core::inference::sd_pipeline::SdImageBuffer>,
+    > = None;
+    let (base_rgba, sampler_ms, device_label) = if compiled.motion_module_node_id.is_some() {
+        let mut model_file = PathBuf::from(launch.model_path.trim());
+        if zigma_core::inference::model_loader::is_llm_safetensors(&model_file) {
+            let fallback = PathBuf::from("models/CyberRealistic_FINAL_FP16.safetensors");
+            if fallback.is_file() {
+                model_file = fallback;
+            }
+        }
+        if !model_file.is_file() {
+            let _ = tx.send(UiEvent::Error(format!(
+                "Model checkpoint not found: {}. Use Browse… to pick a .safetensors SD checkpoint.",
+                model_file.display()
+            )));
+            return false;
+        }
+        let motion_module_path = launch
+            .motion_module_path
+            .as_ref()
+            .filter(|p| p.is_file())
+            .cloned();
+        let vid_params = zigma_core::inference::video_pipeline::VideoGenerationParams {
+            model_path: model_file,
+            motion_module_path,
+            lora_path: compiled
+                .lora_node_id
+                .and(launch.lora_path.as_ref())
+                .map(PathBuf::from),
+            lora_scale: launch.lora_scale,
+            i2v_source_image: compiled
+                .i2v_anchor_mode
+                .then(|| launch.i2v_source_image_path.clone())
+                .flatten(),
+            i2v_noise_aug: launch.i2v_noise_aug,
+            prompt: final_prompt.clone(),
+            negative_prompt: launch.negative_prompt.clone(),
+            width: launch.width as usize,
+            height: launch.height as usize,
+            num_frames: (launch.num_frames as usize).clamp(2, 64),
+            fps: launch.fps.clamp(1, 30),
+            motion_scale: launch.motion_scale,
+            temporal_noise_alpha: 0.1,
+            steps: total_steps,
+            cfg_scale: f64::from(launch.cfg_scale),
+            sampler: launch.sampler.clone(),
+            scheduler: launch.scheduler.clone(),
+            seed: launch.seed,
+            cancel_flag: Some(Arc::clone(&cancel_flag)),
+        };
+        let mut step_times = Vec::new();
+        let vid_out =
+            match zigma_core::inference::video_pipeline::run_safetensors_video_pipeline_with_events(
+                &vid_params,
+                |event| {
+                    use zigma_core::inference::sd_pipeline::SdPipelineEvent;
+                    match event {
+                        SdPipelineEvent::StageStarted { status, .. } => {
+                            let _ = tx.send(UiEvent::ImageNodeProgress {
+                                node_id: compiled.motion_module_node_id,
+                                step: 0,
+                                total_steps,
+                                ms_per_step: 0.0,
+                                status,
+                                expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
+                                preview_png: None,
+                            });
+                        }
+                        SdPipelineEvent::StageCompleted { elapsed_ms, .. } => {
+                            if let Some(nid) = compiled.motion_module_node_id {
+                                record_node_timing(nid, elapsed_ms);
+                            }
+                        }
+                        SdPipelineEvent::DenoiseStep {
+                            step,
+                            total_steps: tot,
+                            step_ms,
+                            preview,
+                        } => {
+                            step_times.push(step_ms);
+                            let preview_png = preview.and_then(|buf| {
+                                let img =
+                                    image::RgbaImage::from_raw(buf.width, buf.height, buf.rgba)?;
+                                let mut bytes = Vec::new();
+                                let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+                                image::ImageEncoder::write_image(
+                                    encoder,
+                                    img.as_raw(),
+                                    img.width(),
+                                    img.height(),
+                                    image::ExtendedColorType::Rgba8,
+                                )
+                                .ok()?;
+                                Some(bytes)
+                            });
+                            let _ = tx.send(UiEvent::ImageNodeProgress {
+                                node_id: Some(compiled.sampler_node_id),
+                                step,
+                                total_steps: tot,
+                                ms_per_step: step_ms,
+                                status: format!(
+                                    "Neural Video Diffusion ({}f) — step {}/{} ({:.1} ms/step)",
+                                    vid_params.num_frames, step, tot, step_ms
+                                ),
+                                expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
+                                preview_png,
+                            });
+                        }
+                        SdPipelineEvent::RemoteFallback { reason, .. } => {
+                            let _ = tx.send(UiEvent::ImageNodeProgress {
+                                node_id: Some(compiled.sampler_node_id),
+                                step: step_times.len(),
+                                total_steps,
+                                ms_per_step: 0.0,
+                                status: reason,
+                                expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
+                                preview_png: None,
+                            });
+                        }
+                    }
+                },
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    let _ = tx.send(UiEvent::Error(format!(
+                        "Neural Video Diffusion pipeline error: {err}"
+                    )));
+                    return false;
+                }
+            };
+        let first = match vid_out.frames.first() {
+            Some(f) => match image::RgbaImage::from_raw(f.width, f.height, f.rgba.clone()) {
+                Some(img) => img,
+                None => {
+                    let _ = tx.send(UiEvent::Error(
+                        "Failed to construct RGBA buffer from neural video frame 0".into(),
+                    ));
+                    return false;
+                }
+            },
+            None => {
+                let _ = tx.send(UiEvent::Error(
+                    "Neural video pipeline produced zero frames".into(),
+                ));
+                return false;
+            }
+        };
+        let ms = if step_times.is_empty() {
+            t_sampler.elapsed().as_secs_f64() * 1000.0
+        } else {
+            step_times.iter().sum::<f64>()
+        };
+        neural_video_frames_png = Some(vid_out.frames_png);
+        neural_video_rgba_frames = Some(vid_out.frames);
+        (first, ms, vid_out.device_label)
+    } else if compiled.i2v_anchor_mode {
         let Some(ref anchor_path) = launch.i2v_source_image_path else {
             let _ = tx.send(UiEvent::Error(
                 "LoadI2vImage node is active but no anchor image path was supplied".into(),
@@ -419,7 +576,7 @@ pub(super) fn run_image_workflow(
         return false;
     }
 
-    let is_video = compiled.export_2d_camera_motion;
+    let is_video = compiled.export_2d_camera_motion || compiled.motion_module_node_id.is_some();
     let out_dir = PathBuf::from(".zigma/outputs");
     if compiled.save_to_disk {
         if let Err(err) = std::fs::create_dir_all(&out_dir) {
@@ -436,7 +593,29 @@ pub(super) fn run_image_workflow(
         zigma_core::db::now_ms(),
         launch.seed % 10000
     );
-    let (out_path_display, video_frames_png) = if is_video {
+    let (out_path_display, video_frames_png) = if let (Some(frames_png), Some(rgba_frames)) =
+        (neural_video_frames_png, neural_video_rgba_frames)
+    {
+        let gif_path = out_dir.join(format!("{job_id}.gif"));
+        let mp4_path = out_dir.join(format!("{job_id}.mp4"));
+        if compiled.save_to_disk {
+            let _ = zigma_core::inference::video_pipeline::export_video_frames_to_disk(
+                &rgba_frames,
+                launch.fps.clamp(1, 30),
+                &gif_path,
+                Some(&mp4_path),
+            );
+        }
+        if let Some(first_frame) = frames_png.first() {
+            final_png = first_frame.clone();
+        }
+        let path_str = if compiled.save_to_disk {
+            gif_path.display().to_string()
+        } else {
+            "(preview only — save node bypassed)".into()
+        };
+        (path_str, frames_png)
+    } else if is_video {
         let gif_path = out_dir.join(format!("{job_id}.gif"));
         let frames = build_temporal_video_frames_and_gif(
             &base_rgba,

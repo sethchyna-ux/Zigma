@@ -6,6 +6,7 @@ use burn::tensor::{activation, Device, Int, Tensor, TensorData};
 use std::collections::HashMap;
 
 pub type Weights = HashMap<String, Vec<f32>>;
+pub type HeadBackwardOutput = (Tensor<1>, Option<Tensor<2>>, HashMap<String, Tensor<2>>);
 pub const IGNORE_INDEX: i64 = -100;
 /// Maximum FP32 logits elements (`chunk_tokens * vocab_size`) materialized at once
 /// (~32 MiB in FP32) before switching to token-chunked LM-head + cross-entropy.
@@ -264,7 +265,7 @@ impl DifferentiableModel {
         masked_targets: &[i64],
         compute_param_grads: bool,
         chunk_tokens_override: Option<usize>,
-    ) -> Result<(Tensor<1>, Option<Tensor<2>>, HashMap<String, Tensor<2>>), String> {
+    ) -> Result<HeadBackwardOutput, String> {
         let [seq_len, d_model] = hidden.dims();
         let vocab_size = self.config.vocab_size;
         if seq_len != masked_targets.len() {
@@ -530,8 +531,7 @@ impl DifferentiableModel {
         )?;
         let normed = run_norm(hidden, param("final_norm.gamma")?, self.config.rms_norm_eps);
         let lm_head = param("lm_head")?;
-        let chunk_tokens =
-            (CHUNKED_LOGITS_MAX_ELEMENTS / self.config.vocab_size.max(1)).max(1);
+        let chunk_tokens = (CHUNKED_LOGITS_MAX_ELEMENTS / self.config.vocab_size.max(1)).max(1);
         let loss = if seq_len <= chunk_tokens {
             let logits = normed.matmul(lm_head);
             let ids =
@@ -541,9 +541,8 @@ impl DifferentiableModel {
             if valid_tokens == seq_len {
                 nll.sum() / valid_tokens as f32
             } else {
-                let mask_t =
-                    Tensor::<1>::from_data(TensorData::new(mask, [seq_len]), &eval_device)
-                        .unsqueeze_dim::<2>(1);
+                let mask_t = Tensor::<1>::from_data(TensorData::new(mask, [seq_len]), &eval_device)
+                    .unsqueeze_dim::<2>(1);
                 (nll * mask_t).sum() / valid_tokens as f32
             }
         } else {
@@ -1392,10 +1391,21 @@ mod tests {
             .map(|i| ((i as f32) * 0.037).sin() * 0.25)
             .collect();
         // Includes a fully-masked chunk [3..6] and a partial final chunk [6..8].
-        let targets: Vec<i64> = vec![3, 7, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, 19, 2];
+        let targets: Vec<i64> = vec![
+            3,
+            7,
+            IGNORE_INDEX,
+            IGNORE_INDEX,
+            IGNORE_INDEX,
+            IGNORE_INDEX,
+            19,
+            2,
+        ];
 
         let run_with_chunk = |chunk: usize| {
-            let input = stage.tensor(&activations, seq_len, config.d_model).require_grad();
+            let input = stage
+                .tensor(&activations, seq_len, config.d_model)
+                .require_grad();
             let hidden = stage.layers(input.clone(), 1, 2);
             let (loss_t, grad_in_t, grads) = stage
                 .head_loss_masked_backward_chunked(hidden, &input, &targets, true, Some(chunk))

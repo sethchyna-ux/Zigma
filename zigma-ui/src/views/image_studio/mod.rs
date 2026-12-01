@@ -20,13 +20,17 @@ use crate::state::{
 use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
 
-pub(super) fn add_node_palette_items() -> [(&'static str, StudioNodeKind); 11] {
+pub(super) fn add_node_palette_items() -> [(&'static str, StudioNodeKind); 12] {
     [
         (
             "📦 Load Safetensors Checkpoint",
             StudioNodeKind::CheckpointLoader,
         ),
         ("🧩 LoRA Adapter Patcher", StudioNodeKind::LoraPatcher),
+        (
+            "🎞 Motion Module (AnimateDiff / Video)",
+            StudioNodeKind::MotionModuleLoader,
+        ),
         (
             "✨ Zigma LLM Prompt Expander",
             StudioNodeKind::ZigmaLlmExpander,
@@ -504,7 +508,19 @@ pub(super) fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
     state.image_studio.total_steps = steps;
     state.image_studio.video_frames_png.clear();
     state.image_studio.active_video_frame_idx = 0;
-    state.image_studio.status_line = if !compiled.export_2d_camera_motion {
+    state.image_studio.status_line = if compiled.motion_module_node_id.is_some() {
+        format!(
+            "Dispatching {}x Neural {} Video Diffusion ({} frames @ {} FPS)...",
+            batch_count,
+            if compiled.i2v_anchor_mode {
+                "I2V"
+            } else {
+                "T2V"
+            },
+            state.image_studio.num_frames,
+            state.image_studio.fps
+        )
+    } else if !compiled.export_2d_camera_motion {
         if batch_count > 1 {
             format!("Dispatching {batch_count}x compiled node graph to background worker...")
         } else {
@@ -579,6 +595,8 @@ pub(super) fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
             prompt: effective_prompt,
             negative_prompt,
             model_path: state.image_studio.model_path.clone(),
+            motion_module_path: (!state.image_studio.motion_module_path.trim().is_empty())
+                .then(|| PathBuf::from(state.image_studio.motion_module_path.trim())),
             i2v_source_image_path: (!state.image_studio.i2v_source_image_path.trim().is_empty())
                 .then(|| PathBuf::from(state.image_studio.i2v_source_image_path.trim())),
             lora_path: (lora_node_active && !state.image_studio.lora_path.trim().is_empty())
