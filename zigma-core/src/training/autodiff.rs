@@ -879,6 +879,9 @@ impl DeviceResidentStage {
             self.optimizer_v.insert(name, new_v);
         }
         self.host_synced = false;
+        // Reclaim dead pre-update weight, moment, and gradient buffers from CubeCL's WGPU
+        // memory pool so long runs never fragment or exhaust 8 GiB worker VRAM.
+        self.flush_memory();
         Ok(())
     }
 

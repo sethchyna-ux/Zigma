@@ -377,7 +377,7 @@ pub(super) fn scan_all_external_runs(persistent_db: Option<&ZirconDb>) -> Vec<Di
     }
 
     for run in scan_external_runs() {
-        if !run.is_alive && run.status != "Tripped" {
+        if !run.is_alive && run.status != "Tripped" && run.status != "Aborted" {
             let _ = std::fs::remove_file(&run.manifest_path);
             let _ = std::fs::remove_file(&run.control_sock);
             continue;

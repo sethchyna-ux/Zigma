@@ -94,6 +94,7 @@ fn consume_rpc_step(
             }
             drop(grads);
             resident.accumulate_gradients(step_grads);
+            resident.flush_memory();
             Ok(None)
         }
         Err(DistributedError::NonFinite(msg)) => Ok(Some((

@@ -450,9 +450,15 @@ impl DistributedStageWorker {
             if !effective_freeze {
                 if let Some(resident) = self.resident.as_mut() {
                     resident.accumulate_gradients(step_grads);
+                    // Sync & reclaim this micro-batch's autodiff activation buffers before
+                    // the next micro-batch allocates its forward/backward graph.
+                    resident.flush_memory();
                 }
             } else {
                 drop(step_grads);
+                if let Some(resident) = self.resident.as_ref() {
+                    resident.flush_memory();
+                }
             }
             self.pending_loss += loss_value;
             self.pending_steps += 1;
