@@ -158,6 +158,7 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
                 loss,
                 lr,
                 step_ms,
+                grad_norm,
             } => {
                 last_step = step;
                 let clips_per_sec = if step_ms > 0.0 { 1000.0 / step_ms } else { 0.0 };
@@ -169,14 +170,14 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
                     tok_per_sec: clips_per_sec,
                     step_time_ms: step_ms,
                     learning_rate: lr,
-                    gradient_norm: 0.0,
+                    gradient_norm: grad_norm,
                     boundary_kib: 0.0,
                     rpc_ms: 0.0,
                 });
                 if step == 1 || step.is_multiple_of(10) || step == total_steps {
                     println!(
-                        "[VIDEO STEP {:05}/{}] loss: {:.4} | {:.1} ms | lr {:.3e}",
-                        step, total_steps, loss, step_ms, lr
+                        "[VIDEO STEP {:05}/{}] loss: {:.4} | {:.1} ms | lr {:.3e} | grad {:.4}",
+                        step, total_steps, loss, step_ms, lr, grad_norm
                     );
                 }
             }
@@ -396,7 +397,7 @@ async fn run_remote_video_lora(
                     tok_per_sec: clips_per_sec,
                     step_time_ms: ev.step_ms,
                     learning_rate: ev.learning_rate,
-                    gradient_norm: 0.0,
+                    gradient_norm: ev.grad_norm,
                     boundary_kib: 0.0,
                     rpc_ms: 0.0,
                 });
@@ -405,8 +406,8 @@ async fn run_remote_video_lora(
                     || last_step == ev.total_steps as usize
                 {
                     println!(
-                        "[REMOTE VIDEO STEP {:05}/{}] loss: {:.4} | {:.1} ms | lr {:.3e}",
-                        last_step, ev.total_steps, ev.loss, ev.step_ms, ev.learning_rate
+                        "[REMOTE VIDEO STEP {:05}/{}] loss: {:.4} | {:.1} ms | lr {:.3e} | grad {:.4}",
+                        last_step, ev.total_steps, ev.loss, ev.step_ms, ev.learning_rate, ev.grad_norm
                     );
                 }
             }

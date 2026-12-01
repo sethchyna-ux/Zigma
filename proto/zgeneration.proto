@@ -431,6 +431,7 @@ message TrainVideoLoraEvent {
   string output_path = 15;
   uint32 trainable_tensors = 16;
   string device_label = 17;
+  double grad_norm = 18;
 }
 
 message CancelVideoLoraRequest {

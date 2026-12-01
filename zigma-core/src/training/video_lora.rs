@@ -173,6 +173,7 @@ pub enum VideoLoraEvent {
         loss: f32,
         lr: f64,
         step_ms: f64,
+        grad_norm: f64,
     },
     Preview {
         step: usize,
@@ -2255,7 +2256,7 @@ where
             }
         }
 
-        let _grad_norm =
+        let grad_norm =
             optimizer.step_with_accumulated_grads(&acc_grads, step_lr, config.grad_clip_norm)?;
         final_loss = step_loss_sum as f32;
         steps_completed = step;
@@ -2267,6 +2268,7 @@ where
             loss: final_loss,
             lr: step_lr,
             step_ms,
+            grad_norm,
         });
 
         if config.preview_interval > 0 && step.is_multiple_of(config.preview_interval) {

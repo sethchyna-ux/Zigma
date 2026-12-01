@@ -1490,6 +1490,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     loss,
                     lr,
                     step_ms,
+                    grad_norm,
                 } => {
                     let _ = tx_cb.blocking_send(Ok(TrainVideoLoraEvent {
                         job_id: job_id_cb.clone(),
@@ -1499,6 +1500,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                         loss,
                         learning_rate: lr,
                         step_ms,
+                        grad_norm,
                         ..Default::default()
                     }));
                 }

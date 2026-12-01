@@ -215,6 +215,7 @@ fn run_image_lora_job(
                 loss,
                 lr,
                 step_ms,
+                grad_norm,
             } => {
                 if let Some(ref db) = db {
                     let _ = db.insert_metric(
@@ -227,7 +228,7 @@ fn run_image_lora_job(
                             tok_per_sec: if step_ms > 0.0 { 1000.0 / step_ms } else { 0.0 },
                             step_ms,
                             lr,
-                            grad_norm: 0.0,
+                            grad_norm,
                             boundary_kib: 0.0,
                             rpc_ms: 0.0,
                             vram_gib: None,
@@ -838,7 +839,7 @@ async fn run_remote_video_lora(
                             },
                             step_ms: ev.step_ms,
                             lr: ev.learning_rate,
-                            grad_norm: 0.0,
+                            grad_norm: ev.grad_norm,
                             boundary_kib: 0.0,
                             rpc_ms: 0.0,
                             vram_gib: None,
