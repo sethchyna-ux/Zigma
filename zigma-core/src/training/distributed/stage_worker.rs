@@ -392,28 +392,16 @@ impl DistributedStageWorker {
                     .require_grad();
                 let hidden =
                     graph.layers(input.clone(), self.stage_start_layer, self.stage_end_layer);
-                let logits = graph.head(hidden);
-                let loss = graph
-                    .loss_masked(logits, masked_targets)
+                let (loss_detached, grad_input_tensor, step_grads) = graph
+                    .head_loss_masked_backward_chunked(
+                        hidden,
+                        &input,
+                        masked_targets,
+                        !effective_freeze,
+                        None,
+                    )
                     .map_err(DistributedError::Worker)?;
-
-                // Queue forward + backward continuously before syncing scalar loss to host.
-                let loss_detached = loss.clone().without_autodiff();
-                let mut grads = loss.backward();
-                drop(loss);
-
-                let grad_input_tensor = input.grad_remove(&mut grads);
-                let mut step_grads = HashMap::new();
-                if !effective_freeze {
-                    step_grads.reserve(graph.params.len());
-                    for (name, tensor) in &graph.params {
-                        if let Some(gradient) = tensor.grad_remove(&mut grads) {
-                            step_grads.insert(name.clone(), gradient);
-                        }
-                    }
-                }
                 drop(input);
-                drop(grads);
                 (loss_detached, grad_input_tensor, step_grads)
             };
 

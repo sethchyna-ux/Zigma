@@ -23,6 +23,22 @@ async fn blocking_training_keeps_the_rpc_runtime_responsive() {
     task.await.unwrap().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocking_worker_rpc_pins_all_calls_to_one_os_thread() {
+    let mut ids = Vec::new();
+    for _ in 0..8 {
+        let tid = blocking_worker_rpc(async { Ok(std::thread::current().id()) })
+            .await
+            .expect("worker rpc");
+        ids.push(tid);
+    }
+    let first = ids[0];
+    assert!(
+        ids.iter().all(|&id| id == first),
+        "all GPU worker RPCs must run on one stable OS thread for CubeCL StreamId affinity"
+    );
+}
+
 #[test]
 fn test_heterogeneous_pipeline_layer_partitioning() {
     let mac = NodeHardwareProfile::mac_apple_silicon("node-mac-m2", 32);

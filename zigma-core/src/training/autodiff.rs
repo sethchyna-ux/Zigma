@@ -7,6 +7,9 @@ use std::collections::HashMap;
 
 pub type Weights = HashMap<String, Vec<f32>>;
 pub const IGNORE_INDEX: i64 = -100;
+/// Maximum FP32 logits elements (`chunk_tokens * vocab_size`) materialized at once
+/// (~32 MiB in FP32) before switching to token-chunked LM-head + cross-entropy.
+const CHUNKED_LOGITS_MAX_ELEMENTS: usize = 8_000_000;
 
 pub struct DifferentiableModel {
     pub config: TransformerConfig,
@@ -246,6 +249,189 @@ impl DifferentiableModel {
         let nll = -activation::log_softmax(logits, 1).gather(1, ids);
         Ok((nll * mask_t).sum() / valid_tokens as f32)
     }
+
+    /// Computes final RMSNorm + LM-head + masked cross-entropy loss and runs full backward
+    /// to produce `(detached_loss, grad_input, param_grads)`.
+    ///
+    /// When `seq_len * vocab_size` exceeds [`CHUNKED_LOGITS_MAX_ELEMENTS`], the LM-head matmul
+    /// and `log_softmax` backward are executed in token chunks (≤ ~32 MiB logits per chunk) and
+    /// stitched into the backbone via `d_normed`, cutting peak worker VRAM by >10× with
+    /// mathematically identical gradients.
+    pub fn head_loss_masked_backward_chunked(
+        &self,
+        hidden: Tensor<2>,
+        input: &Tensor<2>,
+        masked_targets: &[i64],
+        compute_param_grads: bool,
+        chunk_tokens_override: Option<usize>,
+    ) -> Result<(Tensor<1>, Option<Tensor<2>>, HashMap<String, Tensor<2>>), String> {
+        let [seq_len, d_model] = hidden.dims();
+        let vocab_size = self.config.vocab_size;
+        if seq_len != masked_targets.len() {
+            return Err(format!(
+                "Hidden sequence length ({seq_len}) does not match target length ({})",
+                masked_targets.len()
+            ));
+        }
+        let chunk_tokens = chunk_tokens_override
+            .unwrap_or_else(|| (CHUNKED_LOGITS_MAX_ELEMENTS / vocab_size.max(1)).max(1))
+            .max(1);
+
+        if seq_len <= chunk_tokens {
+            let logits = self.head(hidden);
+            let loss = self.loss_masked(logits, masked_targets)?;
+            let loss_detached = loss.clone().without_autodiff();
+            let mut grads = loss.backward();
+            drop(loss);
+            let grad_input_tensor = input.grad_remove(&mut grads);
+            let mut step_grads = HashMap::new();
+            if compute_param_grads {
+                step_grads.reserve(self.params.len());
+                for (name, tensor) in &self.params {
+                    if let Some(gradient) = tensor.grad_remove(&mut grads) {
+                        step_grads.insert(name.clone(), gradient);
+                    }
+                }
+            }
+            drop(grads);
+            return Ok((loss_detached, grad_input_tensor, step_grads));
+        }
+
+        let mut valid_tokens = 0usize;
+        for &target in masked_targets {
+            if target != IGNORE_INDEX {
+                if target < 0 || (target as usize) >= vocab_size {
+                    return Err(format!(
+                        "Target token {target} out of vocabulary [0, {vocab_size})"
+                    ));
+                }
+                valid_tokens += 1;
+            }
+        }
+        if valid_tokens == 0 {
+            return Err(
+                "All target tokens are masked (-100); cannot compute cross-entropy loss".into(),
+            );
+        }
+
+        let inv_valid = 1.0_f32 / (valid_tokens as f32);
+        let normed = self.norm(hidden, "final_norm.gamma");
+        let normed_inner = normed.clone().without_autodiff();
+        let lm_head_inner = self.p("lm_head").without_autodiff();
+        let inner_device = self.device.clone().inner();
+        let checkpoint_strategy = self.device.gradient_checkpointing_strategy();
+
+        let mut total_loss: Option<Tensor<1>> = None;
+        let mut d_lm_head: Option<Tensor<2>> = None;
+        let mut d_normed_chunks: Vec<Tensor<2>> =
+            Vec::with_capacity(seq_len.div_ceil(chunk_tokens));
+
+        for chunk_start in (0..seq_len).step_by(chunk_tokens) {
+            let chunk_end = (chunk_start + chunk_tokens).min(seq_len);
+            let chunk_len = chunk_end - chunk_start;
+            let targets_c = &masked_targets[chunk_start..chunk_end];
+
+            let mut chunk_valid = 0usize;
+            let mut safe_ids = Vec::with_capacity(chunk_len);
+            let mut mask = Vec::with_capacity(chunk_len);
+            for &target in targets_c {
+                if target == IGNORE_INDEX {
+                    safe_ids.push(0i64);
+                    mask.push(0.0f32);
+                } else {
+                    chunk_valid += 1;
+                    safe_ids.push(target);
+                    mask.push(1.0f32);
+                }
+            }
+            if chunk_valid == 0 {
+                d_normed_chunks.push(Tensor::<2>::zeros([chunk_len, d_model], &inner_device));
+                continue;
+            }
+
+            let mut normed_c = normed_inner
+                .clone()
+                .slice([chunk_start..chunk_end, 0..d_model])
+                .autodiff();
+            if let Some(strategy) = checkpoint_strategy {
+                normed_c = normed_c.with_gradient_checkpointing_strategy(strategy);
+            }
+            let normed_c = normed_c.require_grad();
+
+            let mut lm_head_c = lm_head_inner.clone().autodiff();
+            if let Some(strategy) = checkpoint_strategy {
+                lm_head_c = lm_head_c.with_gradient_checkpointing_strategy(strategy);
+            }
+            let lm_head_c = if compute_param_grads {
+                lm_head_c.require_grad()
+            } else {
+                lm_head_c
+            };
+
+            let logits_c = normed_c.clone().matmul(lm_head_c.clone());
+            let ids_c =
+                Tensor::<1, Int>::from_data(TensorData::new(safe_ids, [chunk_len]), &self.device)
+                    .unsqueeze_dim::<2>(1);
+            let nll_c = -activation::log_softmax(logits_c, 1).gather(1, ids_c);
+            let loss_c = if chunk_valid == chunk_len {
+                nll_c.sum().mul_scalar(inv_valid)
+            } else {
+                let mask_c =
+                    Tensor::<1>::from_data(TensorData::new(mask, [chunk_len]), &self.device)
+                        .unsqueeze_dim::<2>(1);
+                (nll_c * mask_c).sum().mul_scalar(inv_valid)
+            };
+            let loss_c_detached = loss_c.clone().without_autodiff();
+            total_loss = Some(match total_loss {
+                Some(acc) => acc + loss_c_detached,
+                None => loss_c_detached,
+            });
+
+            let mut grads_c = loss_c.backward();
+            drop(loss_c);
+            let dn_c = normed_c
+                .grad_remove(&mut grads_c)
+                .ok_or_else(|| "Missing chunked normed gradient".to_string())?;
+            d_normed_chunks.push(dn_c);
+            if compute_param_grads {
+                let dl_c = lm_head_c
+                    .grad_remove(&mut grads_c)
+                    .ok_or_else(|| "Missing chunked lm_head gradient".to_string())?;
+                d_lm_head = Some(match d_lm_head {
+                    Some(acc) => acc + dl_c,
+                    None => dl_c,
+                });
+            }
+            drop(grads_c);
+        }
+
+        let d_normed = Tensor::cat(d_normed_chunks, 0);
+        let mut d_normed_ad = d_normed.autodiff();
+        if let Some(strategy) = checkpoint_strategy {
+            d_normed_ad = d_normed_ad.with_gradient_checkpointing_strategy(strategy);
+        }
+        let surrogate = (normed * d_normed_ad).sum();
+        let mut grads = surrogate.backward();
+        drop(surrogate);
+
+        let grad_input_tensor = input.grad_remove(&mut grads);
+        let mut step_grads = HashMap::new();
+        if compute_param_grads {
+            step_grads.reserve(self.params.len());
+            for (name, tensor) in &self.params {
+                if let Some(gradient) = tensor.grad_remove(&mut grads) {
+                    step_grads.insert(name.clone(), gradient);
+                }
+            }
+            if let Some(dl) = d_lm_head {
+                step_grads.insert("lm_head".to_string(), dl);
+            }
+        }
+        drop(grads);
+
+        let loss_detached = total_loss.ok_or_else(|| "Missing chunked scalar loss".to_string())?;
+        Ok((loss_detached, grad_input_tensor, step_grads))
+    }
     /// Runs stage forward evaluation on the non-autodiff inner device without
     /// constructing a temporary `DifferentiableModel` or triggering pool cleanup.
     pub fn forward_stage_loss_no_grad(
@@ -343,16 +529,56 @@ impl DifferentiableModel {
             &param,
         )?;
         let normed = run_norm(hidden, param("final_norm.gamma")?, self.config.rms_norm_eps);
-        let logits = normed.matmul(param("lm_head")?);
-        let ids = Tensor::<1, Int>::from_data(TensorData::new(safe_ids, [seq_len]), &eval_device)
-            .unsqueeze_dim::<2>(1);
-        let nll = -activation::log_softmax(logits, 1).gather(1, ids);
-        let loss = if valid_tokens == seq_len {
-            nll.sum() / valid_tokens as f32
+        let lm_head = param("lm_head")?;
+        let chunk_tokens =
+            (CHUNKED_LOGITS_MAX_ELEMENTS / self.config.vocab_size.max(1)).max(1);
+        let loss = if seq_len <= chunk_tokens {
+            let logits = normed.matmul(lm_head);
+            let ids =
+                Tensor::<1, Int>::from_data(TensorData::new(safe_ids, [seq_len]), &eval_device)
+                    .unsqueeze_dim::<2>(1);
+            let nll = -activation::log_softmax(logits, 1).gather(1, ids);
+            if valid_tokens == seq_len {
+                nll.sum() / valid_tokens as f32
+            } else {
+                let mask_t =
+                    Tensor::<1>::from_data(TensorData::new(mask, [seq_len]), &eval_device)
+                        .unsqueeze_dim::<2>(1);
+                (nll * mask_t).sum() / valid_tokens as f32
+            }
         } else {
-            let mask_t = Tensor::<1>::from_data(TensorData::new(mask, [seq_len]), &eval_device)
+            let d_model = self.config.d_model;
+            let inv_valid = 1.0_f32 / (valid_tokens as f32);
+            let mut acc: Option<Tensor<1>> = None;
+            for chunk_start in (0..seq_len).step_by(chunk_tokens) {
+                let chunk_end = (chunk_start + chunk_tokens).min(seq_len);
+                let chunk_len = chunk_end - chunk_start;
+                let ids_c = Tensor::<1, Int>::from_data(
+                    TensorData::new(safe_ids[chunk_start..chunk_end].to_vec(), [chunk_len]),
+                    &eval_device,
+                )
                 .unsqueeze_dim::<2>(1);
-            (nll * mask_t).sum() / valid_tokens as f32
+                let logits_c = normed
+                    .clone()
+                    .slice([chunk_start..chunk_end, 0..d_model])
+                    .matmul(lm_head.clone());
+                let nll_c = -activation::log_softmax(logits_c, 1).gather(1, ids_c);
+                let chunk_loss = if valid_tokens == seq_len {
+                    nll_c.sum().mul_scalar(inv_valid)
+                } else {
+                    let mask_c = Tensor::<1>::from_data(
+                        TensorData::new(mask[chunk_start..chunk_end].to_vec(), [chunk_len]),
+                        &eval_device,
+                    )
+                    .unsqueeze_dim::<2>(1);
+                    (nll_c * mask_c).sum().mul_scalar(inv_valid)
+                };
+                acc = Some(match acc {
+                    Some(prev) => prev + chunk_loss,
+                    None => chunk_loss,
+                });
+            }
+            acc.ok_or_else(|| "Missing chunked eval loss".to_string())?
         };
         values(loss)?
             .first()
@@ -1135,4 +1361,78 @@ pub fn clip_grad_norm(gradients: &mut Weights, max_norm: f64) -> f64 {
     let scale = compute_grad_clip_scale(norm, max_norm);
     scale_gradients(gradients, scale);
     norm
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::training::model::{TransformerConfig, TransformerLm};
+
+    #[test]
+    fn chunked_head_loss_and_backward_matches_single_shot() {
+        let config = TransformerConfig {
+            vocab_size: 32,
+            d_model: 16,
+            num_heads: 4,
+            num_kv_heads: 4,
+            num_layers: 2,
+            d_ff: 32,
+            max_seq_len: 16,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10000.0,
+        };
+        let model = TransformerLm::new(config.clone());
+        let weights = model.export_weights();
+        let dev = Device::flex();
+        let stage = DifferentiableModel::new_for_stage(&config, &weights, dev, 1..2, false, true)
+            .expect("stage init");
+
+        let seq_len = 8;
+        let activations: Vec<f32> = (0..seq_len * config.d_model)
+            .map(|i| ((i as f32) * 0.037).sin() * 0.25)
+            .collect();
+        // Includes a fully-masked chunk [3..6] and a partial final chunk [6..8].
+        let targets: Vec<i64> = vec![3, 7, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, 19, 2];
+
+        let run_with_chunk = |chunk: usize| {
+            let input = stage.tensor(&activations, seq_len, config.d_model).require_grad();
+            let hidden = stage.layers(input.clone(), 1, 2);
+            let (loss_t, grad_in_t, grads) = stage
+                .head_loss_masked_backward_chunked(hidden, &input, &targets, true, Some(chunk))
+                .expect("forward/backward");
+            let loss = values(loss_t).expect("loss")[0];
+            let grad_in = values(grad_in_t.expect("grad_in")).expect("grad_in values");
+            let mut param_grads = Weights::new();
+            for (k, v) in grads {
+                param_grads.insert(k, values(v).expect("param grad values"));
+            }
+            (loss, grad_in, param_grads)
+        };
+
+        let (loss_ref, gin_ref, g_ref) = run_with_chunk(seq_len);
+        let (loss_chk, gin_chk, g_chk) = run_with_chunk(3);
+
+        assert!(
+            (loss_ref - loss_chk).abs() < 1e-5,
+            "loss mismatch: ref={loss_ref} chk={loss_chk}"
+        );
+        assert_eq!(gin_ref.len(), gin_chk.len());
+        for (i, (&a, &b)) in gin_ref.iter().zip(gin_chk.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "grad_input[{i}] mismatch: ref={a} chk={b}"
+            );
+        }
+        assert_eq!(g_ref.len(), g_chk.len());
+        for (name, ref_vals) in &g_ref {
+            let chk_vals = g_chk.get(name).expect("missing param grad");
+            assert_eq!(ref_vals.len(), chk_vals.len(), "len mismatch for {name}");
+            for (i, (&a, &b)) in ref_vals.iter().zip(chk_vals.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "grad {name}[{i}] mismatch: ref={a} chk={b}"
+                );
+            }
+        }
+    }
 }

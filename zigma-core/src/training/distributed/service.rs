@@ -1425,11 +1425,40 @@ fn resolve_worker_output_safetensors_path(raw: &str, allowed_dirs: &[PathBuf]) -
 }
 
 // Burn readback, model initialization and JSON checkpoint writes are synchronous.
-// Poll them on a blocking worker so HTTP/2 can continue acknowledging keep-alives.
+// Run them on a single dedicated OS thread so:
+// 1. Tokio's async runtime keeps acknowledging HTTP/2 keep-alives without blocking.
+// 2. Every CubeCL/Burn GPU allocation, kernel launch, and memory_cleanup executes on
+//    ONE stable `StreamId::current()` (= OS ThreadId) instead of spawning unbounded
+//    per-thread WGPU memory pools across Tokio's rotating `spawn_blocking` pool.
 pub(super) async fn blocking_worker_rpc<T: Send + 'static>(
     work: impl std::future::Future<Output = Result<T, Status>> + Send + 'static,
 ) -> Result<T, Status> {
-    tokio::task::spawn_blocking(move || tokio::runtime::Handle::current().block_on(work))
+    static WORKER_TX: std::sync::OnceLock<
+        Result<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>, String>,
+    > = std::sync::OnceLock::new();
+    let tx = WORKER_TX
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            std::thread::Builder::new()
+                .name("zigma-gpu-worker".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        job();
+                    }
+                })
+                .map_err(|e| format!("Failed to spawn dedicated zigma-gpu-worker thread: {e}"))?;
+            Ok(tx)
+        })
+        .as_ref()
+        .map_err(|e| Status::internal(e.clone()))?;
+    let handle = tokio::runtime::Handle::current();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    tx.send(Box::new(move || {
+        let res = handle.block_on(work);
+        let _ = reply_tx.send(res);
+    }))
+    .map_err(|_| Status::internal("Dedicated GPU worker thread exited"))?;
+    reply_rx
         .await
-        .map_err(|e| Status::internal(format!("Worker task failed: {e}")))?
+        .map_err(|_| Status::internal("Dedicated GPU worker task dropped"))?
 }
