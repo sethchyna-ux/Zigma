@@ -67,6 +67,9 @@ async fn main() -> anyhow::Result<()> {
     if commands::train_image::run(&args).await? {
         return Ok(());
     }
+    if commands::train_video::run(&args).await? {
+        return Ok(());
+    }
     if commands::train::run(&mut args, &matches, &plan_ctx).await? {
         return Ok(());
     }

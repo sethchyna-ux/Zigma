@@ -462,6 +462,38 @@ pub(crate) struct Args {
     /// Opt in to running SDXL LoRA training on CUDA (defaults to Mac M4 / CPU for sm_61 safety)
     #[arg(long)]
     pub(crate) allow_cuda_sdxl: bool,
+
+    /// Train a Video / Motion LoRA or Temporal Adapter on video clips (uses --base-model, --lora-output, --lora-rank, ...)
+    #[arg(long)]
+    pub(crate) train_video_lora: bool,
+
+    /// Directory of video clips (.mp4/.mov/.webm/.mkv/.gif or frame folders) with sibling .txt captions
+    #[arg(long, value_name = "DIR")]
+    pub(crate) video_dir: Option<PathBuf>,
+
+    /// Optional pretrained AnimateDiff-style motion module (.safetensors); omit for zero-init temporal adapters
+    #[arg(long, value_name = "SAFETENSORS")]
+    pub(crate) motion_module: Option<PathBuf>,
+
+    /// Video training target: motion-lora (default), joint-lora, or temporal-adapter
+    #[arg(long, default_value = "motion-lora", value_parser = ["motion-lora", "joint-lora", "temporal-adapter"])]
+    pub(crate) video_train_target: String,
+
+    /// Frames per training clip for --train-video-lora (2..=64)
+    #[arg(long, default_value_t = 8)]
+    pub(crate) num_frames: usize,
+
+    /// Source-frame stride when sampling clips for --train-video-lora
+    #[arg(long, default_value_t = 2)]
+    pub(crate) frame_stride: usize,
+
+    /// Frames per second for video preview GIF export
+    #[arg(long, default_value_t = 8)]
+    pub(crate) video_fps: u32,
+
+    /// PYoCo shared-noise mixing alpha for correlated temporal noise (0 = independent frames)
+    #[arg(long, default_value_t = 1.0)]
+    pub(crate) noise_offset_alpha: f64,
 }
 
 impl Args {
@@ -487,6 +519,7 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
         (args.train, "--train"),
         (args.train_vision, "--train-vision"),
         (args.train_image_lora, "--train-image-lora"),
+        (args.train_video_lora, "--train-video-lora"),
         (args.generate, "--generate"),
         (args.cubecl_probe, "--cubecl-probe"),
     ]
@@ -566,6 +599,42 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
         anyhow::ensure!(
             args.lora_alpha.is_finite() && args.lora_alpha > 0.0,
             "--lora-alpha must be finite and positive"
+        );
+        anyhow::ensure!(
+            args.min_snr_gamma.is_finite() && args.min_snr_gamma >= 0.0,
+            "--min-snr-gamma must be finite and non-negative"
+        );
+        anyhow::ensure!(
+            args.caption_dropout.is_finite() && (0.0..=1.0).contains(&args.caption_dropout),
+            "--caption-dropout must be between 0.0 and 1.0"
+        );
+    }
+
+    if args.train_video_lora {
+        anyhow::ensure!(
+            args.video_dir.is_some(),
+            "--train-video-lora requires --video-dir DIR"
+        );
+        anyhow::ensure!(args.steps > 0, "--steps must be positive");
+        anyhow::ensure!(
+            args.resolution > 0 && args.resolution.is_multiple_of(8),
+            "--resolution ({}) must be positive and divisible by 8",
+            args.resolution
+        );
+        anyhow::ensure!(
+            (2..=64).contains(&args.num_frames),
+            "--num-frames must be in 2..=64 (got {})",
+            args.num_frames
+        );
+        anyhow::ensure!(args.frame_stride > 0, "--frame-stride must be positive");
+        anyhow::ensure!(args.lora_rank > 0, "--lora-rank must be positive");
+        anyhow::ensure!(
+            args.lora_alpha.is_finite() && args.lora_alpha > 0.0,
+            "--lora-alpha must be finite and positive"
+        );
+        anyhow::ensure!(
+            args.noise_offset_alpha.is_finite() && args.noise_offset_alpha >= 0.0,
+            "--noise-offset-alpha must be finite and non-negative"
         );
         anyhow::ensure!(
             args.min_snr_gamma.is_finite() && args.min_snr_gamma >= 0.0,
