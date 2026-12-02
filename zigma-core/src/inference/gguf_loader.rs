@@ -388,6 +388,9 @@ fn ensure_llama_gguf_defaults(metadata: &mut HashMap<String, gguf_file::Value>, 
 }
 
 /// Runs autoregressive LLM generation directly from a quantized `.gguf` checkpoint.
+///
+/// Uses chunked prefill (`64` tokens per forward pass) to keep Metal/CUDA scratch
+/// memory bounded, and automatically falls back to CPU if Metal reports `Insufficient Memory`.
 pub fn run_gguf_llm_generation(
     params: &SafetensorsLlmParams,
 ) -> Result<SafetensorsLlmOutcome, String> {
@@ -399,6 +402,29 @@ pub fn run_gguf_llm_generation(
     }
 
     let (device, _dtype, device_label) = select_candle_device();
+    match run_gguf_llm_generation_on_device(params, device.clone(), device_label) {
+        Ok(outcome) => Ok(outcome),
+        Err(err) if !device.is_cpu() && is_gpu_oom_error(&err) => {
+            eprintln!("[ZIGMA GGUF] GPU OOM ({err}); retrying cleanly on CPU…");
+            run_gguf_llm_generation_on_device(params, Device::Cpu, "CPU (Metal OOM fallback)")
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn is_gpu_oom_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("insufficient memory")
+        || lower.contains("outofmemory")
+        || lower.contains("out of memory")
+        || lower.contains("kiogpucommandbuffercallbackerroroutofmemory")
+}
+
+fn run_gguf_llm_generation_on_device(
+    params: &SafetensorsLlmParams,
+    device: Device,
+    device_label: &str,
+) -> Result<SafetensorsLlmOutcome, String> {
     let file = File::open(&params.model_path)
         .map_err(|e| format!("Failed opening GGUF {}: {e}", params.model_path.display()))?;
     let mut reader = BufReader::new(file);
@@ -409,6 +435,9 @@ pub fn run_gguf_llm_generation(
         .unwrap_or_else(|| "llama".to_string())
         .to_ascii_lowercase();
     ensure_llama_gguf_defaults(&mut content.metadata, &arch);
+    let max_ctx_len = md_u32(&content.metadata, &format!("{arch}.context_length"))
+        .map(|n| n as usize)
+        .filter(|&n| n >= 16);
     let model_name = md_str(&content.metadata, "general.name").unwrap_or_else(|| {
         params
             .model_path
@@ -454,18 +483,39 @@ pub fn run_gguf_llm_generation(
         }
         _ => params.prompt.clone(),
     };
-    let prompt_ids = tokenizer.encode(&full_prompt)?;
+    let mut prompt_ids = tokenizer.encode(&full_prompt)?;
     if prompt_ids.is_empty() {
         return Err("GGUF prompt encoded to zero tokens".into());
     }
+    if let Some(ctx_limit) = max_ctx_len {
+        let max_prompt = ctx_limit
+            .saturating_sub(params.max_new_tokens.min(ctx_limit / 2))
+            .max(16);
+        if prompt_ids.len() > max_prompt {
+            let start = prompt_ids.len().saturating_sub(max_prompt);
+            prompt_ids = prompt_ids[start..].to_vec();
+        }
+    }
 
+    // Chunked prefill keeps peak Metal/CUDA attention scratch memory small even on long prompts.
+    const PREFILL_CHUNK_SIZE: usize = 64;
     let t_prefill = Instant::now();
-    let input = Tensor::new(prompt_ids.as_slice(), &device)
-        .and_then(|t| t.unsqueeze(0))
-        .map_err(|e| format!("GGUF prompt tensor creation failed: {e}"))?;
-    let prefill_out = model
-        .forward(&input, 0)
-        .map_err(|e| format!("GGUF prefill forward failed: {e}"))?;
+    let mut prefill_out_opt: Option<Tensor> = None;
+    let mut offset = 0usize;
+    while offset < prompt_ids.len() {
+        let end = (offset + PREFILL_CHUNK_SIZE).min(prompt_ids.len());
+        let chunk = &prompt_ids[offset..end];
+        let input = Tensor::new(chunk, &device)
+            .and_then(|t| t.unsqueeze(0))
+            .map_err(|e| format!("GGUF prompt tensor creation failed: {e}"))?;
+        let out = model
+            .forward(&input, offset)
+            .map_err(|e| format!("GGUF prefill forward failed at pos {offset}: {e}"))?;
+        prefill_out_opt = Some(out);
+        offset = end;
+    }
+    let prefill_out =
+        prefill_out_opt.ok_or_else(|| "GGUF prefill produced no output tensor".to_string())?;
     let last_logits_t = match prefill_out.rank() {
         3 => {
             let seq = prefill_out.dim(1).map_err(|e| e.to_string())?;

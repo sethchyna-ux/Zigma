@@ -301,6 +301,11 @@ pub enum BridgeCommand {
         turn_id: u64,
         action: zigma_core::agent::AgentAction,
     },
+    RateAgentEpisode {
+        episode_id: String,
+        positive: bool,
+    },
+    ExportAgentSftDataset,
     InspectCheckpointForExport(PathBuf),
     ExportCheckpointToModel(Box<zigma_core::inference::model_exporter::ModelExportRequest>),
     LoadLatestDbRun {
@@ -356,6 +361,7 @@ pub struct AgentTurnLaunch {
     pub system_prompt: String,
     pub history: Vec<crate::agent_state::AgentMessage>,
     pub tools_enabled: bool,
+    pub auto_learn: bool,
     pub temperature: f32,
     pub max_tokens: usize,
 }
@@ -465,6 +471,11 @@ pub enum UiEvent {
     AgentTurnFinished {
         turn_id: u64,
         final_text: String,
+        episode_id: Option<String>,
+    },
+    AgentLearningUpdated {
+        stats: zigma_core::agent::ContinuousLearningStats,
+        note: Option<String>,
     },
     AgentWatchdogReport {
         request_id: u64,
@@ -886,6 +897,15 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         }
         BridgeCommand::RunApprovedAgentAction { turn_id, action } => {
             agent::handle_run_approved_action(turn_id, action, tx);
+        }
+        BridgeCommand::RateAgentEpisode {
+            episode_id,
+            positive,
+        } => {
+            agent::handle_rate_agent_episode(episode_id, positive, tx);
+        }
+        BridgeCommand::ExportAgentSftDataset => {
+            agent::handle_export_agent_sft(tx);
         }
         BridgeCommand::InspectCheckpointForExport(path) => {
             match zigma_core::inference::model_exporter::inspect_checkpoint_for_export(&path) {

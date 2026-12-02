@@ -207,6 +207,59 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         &mut state.agent.permission_gate.budget.allow_tier2_auto,
                         "Auto-approve Tier-2 bounded checks",
                     );
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.label(RichText::new("🧠 Continuous Learning").strong().small());
+                    ui.checkbox(
+                        &mut state.agent.auto_learn_enabled,
+                        "Auto-learn from everyday tasks",
+                    )
+                    .on_hover_text(
+                        "Automatically recalls relevant past lessons into prompts and records completed task workflows to .zigma/agent_memory.jsonl",
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Episodes: {} | Tools: {} | SFT Ready: {}",
+                            state.agent.learning_stats.total_episodes,
+                            state.agent.learning_stats.tool_workflows_learned,
+                            state.agent.learning_stats.golden_sft_ready
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button("📦 Export SFT")
+                            .on_hover_text(
+                                "Distill high-scoring everyday tasks into .zigma/continuous_learning/agent_sft.txt",
+                            )
+                            .clicked()
+                        {
+                            bridge.send(BridgeCommand::ExportAgentSftDataset);
+                            state.agent.status_line = "Exporting learned tasks to SFT dataset…".into();
+                        }
+                        if ui
+                            .small_button("🚀 Fine-Tune")
+                            .on_hover_text(
+                                "Load .zigma/continuous_learning/agent_sft.txt into Training view",
+                            )
+                            .clicked()
+                        {
+                            state.training.data =
+                                ".zigma/continuous_learning/agent_sft.txt".to_string();
+                            state.view = crate::state::View::Training;
+                        }
+                    });
+                    if !state.agent.last_sft_export_note.is_empty() {
+                        ui.label(
+                            RichText::new(&state.agent.last_sft_export_note)
+                                .small()
+                                .color(Color32::from_rgb(135, 225, 165)),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.separator();
                     ui.horizontal(|ui| {
                         if ui
                             .small_button("🛡 Run Watchdog")
@@ -456,6 +509,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     });
                 }
 
+                let mut feedback_click: Option<(usize, String, bool)> = None;
                 for (idx, msg) in messages.iter().enumerate() {
                     let (header, accent, fill) = match msg.role {
                         AgentRole::User => (
@@ -499,6 +553,34 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                         {
                                             ui.ctx().copy_text(msg.content.clone());
                                         }
+                                        if msg.role == AgentRole::Assistant {
+                                            if let Some(ref ep_id) = msg.episode_id {
+                                                let down_lbl = if msg.feedback == Some(-1) {
+                                                    "👎 Noted"
+                                                } else {
+                                                    "👎"
+                                                };
+                                                if ui
+                                                    .small_button(down_lbl)
+                                                    .on_hover_text("Mark as caution (-1.0) so Agent avoids repeating this")
+                                                    .clicked()
+                                                {
+                                                    feedback_click = Some((idx, ep_id.clone(), false));
+                                                }
+                                                let up_lbl = if msg.feedback == Some(1) {
+                                                    "👍 Learned"
+                                                } else {
+                                                    "👍"
+                                                };
+                                                if ui
+                                                    .small_button(up_lbl)
+                                                    .on_hover_text("Reinforce (+1.0) & include in SFT continuous learning")
+                                                    .clicked()
+                                                {
+                                                    feedback_click = Some((idx, ep_id.clone(), true));
+                                                }
+                                            }
+                                        }
                                     },
                                 );
                             });
@@ -527,6 +609,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             }
                         });
                     ui.add_space(6.0);
+                }
+
+                if let Some((msg_idx, episode_id, positive)) = feedback_click {
+                    if let Some(sess) = state.agent.active_session_mut() {
+                        if let Some(m) = sess.messages.get_mut(msg_idx) {
+                            m.feedback = Some(if positive { 1 } else { -1 });
+                        }
+                    }
+                    state.agent.store.save_default();
+                    bridge.send(BridgeCommand::RateAgentEpisode {
+                        episode_id,
+                        positive,
+                    });
                 }
 
                 if state.agent.is_generating {
@@ -655,6 +750,8 @@ fn submit_user_message(state: &mut UiState, bridge: &Bridge) {
             tool_name: None,
             is_error: false,
             timestamp_ms: now_ms(),
+            episode_id: None,
+            feedback: None,
         });
         sess.updated_at_ms = now_ms();
         (sess.system_prompt.clone(), sess.messages.clone())
@@ -704,6 +801,7 @@ fn submit_user_message(state: &mut UiState, bridge: &Bridge) {
         system_prompt: effective_system_prompt,
         history,
         tools_enabled: state.agent.tools_enabled,
+        auto_learn: state.agent.auto_learn_enabled,
         temperature,
         max_tokens,
     })));

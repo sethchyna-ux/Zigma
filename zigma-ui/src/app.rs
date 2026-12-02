@@ -476,6 +476,8 @@ impl ZigmaApp {
                             tool_name: Some(tool_name),
                             is_error,
                             timestamp_ms: crate::agent_state::now_ms(),
+                            episode_id: None,
+                            feedback: None,
                         });
                         sess.updated_at_ms = crate::agent_state::now_ms();
                     }
@@ -499,6 +501,7 @@ impl ZigmaApp {
                 UiEvent::AgentTurnFinished {
                     turn_id,
                     final_text,
+                    episode_id,
                 } => {
                     if turn_id != self.state.agent.active_turn_id {
                         continue;
@@ -517,6 +520,8 @@ impl ZigmaApp {
                             tool_name: None,
                             is_error: false,
                             timestamp_ms: crate::agent_state::now_ms(),
+                            episode_id,
+                            feedback: None,
                         });
                         sess.updated_at_ms = crate::agent_state::now_ms();
                     }
@@ -527,6 +532,13 @@ impl ZigmaApp {
                         .record_success("agent_turn");
                     self.state.agent.escalation_report = None;
                     self.state.agent.store.save_default();
+                }
+                UiEvent::AgentLearningUpdated { stats, note } => {
+                    self.state.agent.learning_stats = stats;
+                    if let Some(msg) = note {
+                        self.state.agent.last_sft_export_note = msg.clone();
+                        self.state.agent.status_line = msg;
+                    }
                 }
                 UiEvent::AgentWatchdogReport {
                     request_id,
@@ -566,6 +578,8 @@ impl ZigmaApp {
                             tool_name: Some("error".into()),
                             is_error: true,
                             timestamp_ms: crate::agent_state::now_ms(),
+                            episode_id: None,
+                            feedback: None,
                         });
                     }
                     self.state.last_error = Some(message);

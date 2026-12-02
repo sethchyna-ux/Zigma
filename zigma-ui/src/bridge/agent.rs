@@ -154,6 +154,50 @@ pub(super) fn handle_run_approved_action(
         });
 }
 
+pub(super) fn handle_rate_agent_episode(
+    episode_id: String,
+    positive: bool,
+    tx: mpsc::Sender<UiEvent>,
+) {
+    let _ = thread::Builder::new()
+        .name("zigma-agent-feedback".into())
+        .spawn(move || {
+            let engine = zigma_core::agent::ContinuousLearningEngine::open_default();
+            let note = match engine.apply_feedback(&episode_id, positive) {
+                Ok(_) => Some(if positive {
+                    "Reinforced lesson (+1.0) & queued for SFT learning".into()
+                } else {
+                    "Marked episode as caution (-1.0) so Agent avoids repeating it".into()
+                }),
+                Err(e) => Some(format!("Feedback update skipped: {e}")),
+            };
+            let _ = tx.send(UiEvent::AgentLearningUpdated {
+                stats: engine.stats(),
+                note,
+            });
+        });
+}
+
+pub(super) fn handle_export_agent_sft(tx: mpsc::Sender<UiEvent>) {
+    let _ = thread::Builder::new()
+        .name("zigma-agent-sft-export".into())
+        .spawn(move || {
+            let engine = zigma_core::agent::ContinuousLearningEngine::open_default();
+            let note = match engine.export_sft_dataset(0.7) {
+                Ok(sum) => Some(format!(
+                    "Exported {} learned task example(s) -> {}",
+                    sum.examples_exported,
+                    sum.txt_path.display()
+                )),
+                Err(e) => Some(format!("SFT export: {e}")),
+            };
+            let _ = tx.send(UiEvent::AgentLearningUpdated {
+                stats: engine.stats(),
+                note,
+            });
+        });
+}
+
 async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegistry {
     let reg = InMemoryMcpRegistry::new();
 
@@ -488,6 +532,112 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
     )
     .await;
 
+    reg.register_tool(
+        McpToolDefinition {
+            name: "remember_lesson".into(),
+            description: Some(
+                "Persist a reusable lesson, preference, or workflow fix into Zigma's continuous learning memory"
+                    .into(),
+            ),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "topic": { "type": "string" },
+                    "lesson": { "type": "string" }
+                },
+                "required": ["lesson"]
+            }),
+        },
+        |args| async move {
+            let topic = args
+                .get("topic")
+                .and_then(|v| v.as_str())
+                .unwrap_or("everyday workflow")
+                .to_string();
+            let lesson = args
+                .get("lesson")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if lesson.is_empty() {
+                return Err(McpError::new(
+                    McpErrorCode::InvalidParams,
+                    "remember_lesson requires a non-empty 'lesson'",
+                ));
+            }
+            let engine = zigma_core::agent::ContinuousLearningEngine::open_default();
+            let ep = engine
+                .record_episode(zigma_core::agent::RecordEpisodeInput {
+                    task_kind: "manual_lesson".into(),
+                    user_prompt: format!("Remember lesson about {topic}"),
+                    assistant_response: lesson.clone(),
+                    tools_used: vec!["remember_lesson".into()],
+                    tool_errors: 0,
+                    explicit_lesson: Some(lesson),
+                })
+                .map_err(|e| McpError::new(McpErrorCode::InternalError, e))?;
+            Ok(McpToolResult::success(vec![McpContent::text(format!(
+                "Stored lesson '{}' (episode {}) into continuous learning memory.",
+                ep.distilled_lesson, ep.id
+            ))]))
+        },
+    )
+    .await;
+
+    reg.register_tool(
+        McpToolDefinition {
+            name: "recall_lessons".into(),
+            description: Some(
+                "Search Zigma's continuous learning memory for past lessons matching a query"
+                    .into(),
+            ),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "top_k": { "type": "integer" }
+                },
+                "required": ["query"]
+            }),
+        },
+        |args| async move {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let top_k = args
+                .get("top_k")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5)
+                .clamp(1, 12) as usize;
+            let engine = zigma_core::agent::ContinuousLearningEngine::open_default();
+            let hits = engine.recall_relevant(query, top_k);
+            let text = serde_json::to_string_pretty(&hits).unwrap_or_else(|_| format!("{hits:?}"));
+            Ok(McpToolResult::success(vec![McpContent::text(text)]))
+        },
+    )
+    .await;
+
+    reg.register_tool(
+        McpToolDefinition {
+            name: "learning_stats".into(),
+            description: Some(
+                "Inspect Zigma Agent's continuous learning episode count and SFT dataset readiness"
+                    .into(),
+            ),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        },
+        |_| async move {
+            let stats = zigma_core::agent::ContinuousLearningEngine::open_default().stats();
+            let text =
+                serde_json::to_string_pretty(&stats).unwrap_or_else(|_| format!("{stats:?}"));
+            Ok(McpToolResult::success(vec![McpContent::text(text)]))
+        },
+    )
+    .await;
+
     reg
 }
 
@@ -522,13 +672,15 @@ async fn run_agent_turn(
 ) {
     let turn_id = launch.turn_id;
     let guardrail = SecretGuardrail::new();
-    if let Some(last_user) = launch
+    let last_user_prompt = launch
         .history
         .iter()
         .rev()
         .find(|m| m.role == AgentRole::User)
-    {
-        if let Err(violation) = guardrail.validate_prompt_template(&last_user.content) {
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
+    if !last_user_prompt.is_empty() {
+        if let Err(violation) = guardrail.validate_prompt_template(&last_user_prompt) {
             let _ = tx.send(UiEvent::AgentError {
                 turn_id,
                 message: format!("Security Guardrail blocked message: {violation}"),
@@ -541,6 +693,13 @@ async fn run_agent_turn(
     let tools = registry.list_tools().await.unwrap_or_default();
 
     let mut system_full = launch.system_prompt.clone();
+    if launch.auto_learn && !last_user_prompt.is_empty() {
+        let recall_block = zigma_core::agent::ContinuousLearningEngine::open_default()
+            .format_recall_prompt(&last_user_prompt, 4);
+        if !recall_block.is_empty() {
+            system_full.push_str(&recall_block);
+        }
+    }
     if launch.tools_enabled && !tools.is_empty() {
         system_full.push_str("\n\nYou have access to these Zigma MCP tools. To call a tool, emit a single block:\n<tool_call>{\"name\": \"tool_name\", \"arguments\": {...}}</tool_call>\nAvailable tools:\n");
         for t in &tools {
@@ -553,12 +712,15 @@ async fn run_agent_turn(
     }
 
     let mut working_history = launch.history.clone();
+    let mut tools_used: Vec<String> = Vec::new();
+    let mut tool_errors: usize = 0;
 
     for round in 0..MAX_TOOL_ROUNDS {
         if cancel_flag.load(Ordering::SeqCst) {
             let _ = tx.send(UiEvent::AgentTurnFinished {
                 turn_id,
                 final_text: "[Cancelled by user]".into(),
+                episode_id: None,
             });
             return;
         }
@@ -586,6 +748,7 @@ async fn run_agent_turn(
             let _ = tx.send(UiEvent::AgentTurnFinished {
                 turn_id,
                 final_text: "[Cancelled by user]".into(),
+                episode_id: None,
             });
             return;
         }
@@ -614,6 +777,12 @@ async fn run_agent_turn(
                         is_error: true,
                     },
                 };
+                if !tools_used.contains(&call.name) {
+                    tools_used.push(call.name.clone());
+                }
+                if result.is_error {
+                    tool_errors = tool_errors.saturating_add(1);
+                }
                 let result_text = result
                     .content
                     .iter()
@@ -637,6 +806,8 @@ async fn run_agent_turn(
                     tool_name: None,
                     is_error: false,
                     timestamp_ms: crate::agent_state::now_ms(),
+                    episode_id: None,
+                    feedback: None,
                 });
                 working_history.push(crate::agent_state::AgentMessage {
                     role: AgentRole::Tool,
@@ -644,14 +815,45 @@ async fn run_agent_turn(
                     tool_name: Some(call.name),
                     is_error: result.is_error,
                     timestamp_ms: crate::agent_state::now_ms(),
+                    episode_id: None,
+                    feedback: None,
                 });
                 continue;
             }
         }
 
+        let episode_id = if launch.auto_learn && !last_user_prompt.is_empty() && !reply.is_empty() {
+            let engine = zigma_core::agent::ContinuousLearningEngine::open_default();
+            let task_kind = if tools_used.is_empty() {
+                "chat"
+            } else {
+                "tool_workflow"
+            };
+            match engine.record_episode(zigma_core::agent::RecordEpisodeInput {
+                task_kind: task_kind.into(),
+                user_prompt: last_user_prompt.clone(),
+                assistant_response: reply.clone(),
+                tools_used: tools_used.clone(),
+                tool_errors,
+                explicit_lesson: None,
+            }) {
+                Ok(ep) => {
+                    let _ = tx.send(UiEvent::AgentLearningUpdated {
+                        stats: engine.stats(),
+                        note: None,
+                    });
+                    Some(ep.id)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
         let _ = tx.send(UiEvent::AgentTurnFinished {
             turn_id,
             final_text: reply,
+            episode_id,
         });
         return;
     }
@@ -659,6 +861,7 @@ async fn run_agent_turn(
     let _ = tx.send(UiEvent::AgentTurnFinished {
         turn_id,
         final_text: "Reached maximum tool-call iterations (circuit breaker).".into(),
+        episode_id: None,
     });
 }
 

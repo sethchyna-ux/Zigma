@@ -3,6 +3,7 @@
 //! Shared across `zigma-core`, `zigma-cli`, `zigma-node`, and `zigma-ui`.
 
 pub mod context;
+pub mod learning;
 pub mod permissions;
 pub mod watchdog;
 
@@ -11,6 +12,10 @@ pub use context::{
     safe_workspace_path, search_workspace_text, summarize_telemetry, AgentContextPacket,
     FileSnippet, GitSnapshot, KeySpecsSnapshot, SearchHit, TelemetryWindowSummary,
     WorkerCapabilitySnapshot,
+};
+pub use learning::{
+    extract_keywords, ContinuousLearningEngine, ContinuousLearningStats, ExperienceEpisode,
+    RecordEpisodeInput, RetrievedLesson, SftExportSummary,
 };
 pub use permissions::{
     suggest_non_destructive_path, AgentAction, AutomationBudget, PermissionDecision,

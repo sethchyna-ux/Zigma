@@ -21,6 +21,10 @@ pub struct AgentMessage {
     pub is_error: bool,
     #[serde(default)]
     pub timestamp_ms: i64,
+    #[serde(default)]
+    pub episode_id: Option<String>,
+    #[serde(default)]
+    pub feedback: Option<i8>,
 }
 
 /// A persisted multi-turn conversation with the Zigma Agent.
@@ -176,6 +180,9 @@ pub struct AgentChatState {
     pub failure_detector: zigma_core::agent::RepeatedFailureDetector,
     pub permission_gate: zigma_core::agent::PermissionGate,
     pub pending_approval: Option<PendingAgentApproval>,
+    pub auto_learn_enabled: bool,
+    pub learning_stats: zigma_core::agent::ContinuousLearningStats,
+    pub last_sft_export_note: String,
 }
 
 impl Default for AgentChatState {
@@ -217,6 +224,9 @@ impl Default for AgentChatState {
             failure_detector: zigma_core::agent::RepeatedFailureDetector::new(2),
             permission_gate: zigma_core::agent::PermissionGate::default(),
             pending_approval: None,
+            auto_learn_enabled: true,
+            learning_stats: zigma_core::agent::ContinuousLearningEngine::open_default().stats(),
+            last_sft_export_note: String::new(),
         }
     }
 }
