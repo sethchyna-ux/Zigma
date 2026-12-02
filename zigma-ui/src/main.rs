@@ -7,6 +7,7 @@ mod macos_menu;
 mod profiles;
 mod state;
 mod theme;
+mod tokenizer_registry;
 mod views;
 
 fn ensure_writable_workspace_cwd() {

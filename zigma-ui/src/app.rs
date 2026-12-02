@@ -973,6 +973,8 @@ impl eframe::App for ZigmaApp {
                     .on_hover_text("Inspect, verify, compare, and resume atomic ZGS2 checkpoints");
                 ui.selectable_value(&mut self.state.view, View::Datasets, "Datasets & Corpus")
                     .on_hover_text("Scan corpora, pre-tokenize to .bin, split train/val, extract JSONL, and validate");
+                ui.selectable_value(&mut self.state.view, View::Tokenizers, "🏷 Tokenizers")
+                    .on_hover_text("Create, label, pin, test, and arm BPE / HF tokenizers across Training & Inference");
                 ui.selectable_value(&mut self.state.view, View::Inference, "Inference / WGSL")
                     .on_hover_text("Run text generation, A/B model arena, and custom WGSL kernel benchmarks");
                 ui.selectable_value(
@@ -1120,6 +1122,7 @@ impl eframe::App for ZigmaApp {
             View::Training => views::training::draw(ui, &mut self.state, &self.bridge),
             View::Checkpoints => views::checkpoints::draw(ui, &mut self.state, &self.bridge),
             View::Datasets => views::datasets::draw(ui, &mut self.state, &self.bridge),
+            View::Tokenizers => views::tokenizers::draw(ui, &mut self.state, &self.bridge),
             View::Inference => views::inference::draw(
                 ui,
                 &mut self.state,

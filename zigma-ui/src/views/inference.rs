@@ -109,6 +109,12 @@ pub fn draw(
         if let Some(path) = crate::file_dialog::take("inference.tokenizer") {
             state.inference_tokenizer_path = path.display().to_string();
         }
+        crate::views::tokenizers::draw_labeled_tokenizer_picker(
+            ui,
+            state,
+            "inference_labeled_tokenizer_picker",
+            crate::views::tokenizers::TokenizerPickerTarget::Inference,
+        );
 
         ui.separator();
         ui.label(RichText::new("Kernel Backend:").strong());

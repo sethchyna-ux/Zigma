@@ -8,6 +8,7 @@ pub enum View {
     Training,
     Checkpoints,
     Datasets,
+    Tokenizers,
     Inference,
     ImageStudio,
     Planner,
@@ -20,10 +21,48 @@ impl View {
             Self::Training => "Training",
             Self::Checkpoints => "Checkpoints",
             Self::Datasets => "Datasets",
+            Self::Tokenizers => "Tokenizers",
             Self::Inference => "Inference",
             Self::ImageStudio => "Image Studio",
             Self::Planner => "Planner",
             Self::Security => "Security",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TokenizerStudioState {
+    pub registry: crate::tokenizer_registry::TokenizerRegistry,
+    pub creator_label: String,
+    pub creator_domain: String,
+    pub creator_notes: String,
+    pub creator_corpus_path: String,
+    pub creator_vocab_size: String,
+    pub creator_output_path: String,
+    pub pending_created_entry: Option<(String, String, String, String)>,
+    pub filter_domain: String,
+    pub search_query: String,
+    pub selected_path: Option<String>,
+    pub test_prompt: String,
+    pub status_line: String,
+}
+
+impl Default for TokenizerStudioState {
+    fn default() -> Self {
+        Self {
+            registry: crate::tokenizer_registry::TokenizerRegistry::load_default_and_scan(),
+            creator_label: String::new(),
+            creator_domain: "general".into(),
+            creator_notes: String::new(),
+            creator_corpus_path: String::new(),
+            creator_vocab_size: "8192".into(),
+            creator_output_path: String::new(),
+            pending_created_entry: None,
+            filter_domain: "all".into(),
+            search_query: String::new(),
+            selected_path: None,
+            test_prompt: "Hello Zigma! Tokenize this sample sentence.".into(),
+            status_line: String::new(),
         }
     }
 }
@@ -497,6 +536,7 @@ pub struct UiState {
     pub dataset_import_tokenizer_path: String,
     pub dataset_target_vocab_size: String,
     pub dataset_tokenizer_path: String,
+    pub tokenizer_studio: TokenizerStudioState,
     pub dataset_split_ratio: String,
     pub dataset_bin_output_path: String,
     pub dataset_split_train_path: String,
@@ -649,6 +689,7 @@ impl Default for UiState {
             dataset_import_tokenizer_path: String::new(),
             dataset_target_vocab_size: "50257".into(),
             dataset_tokenizer_path: String::new(),
+            tokenizer_studio: TokenizerStudioState::default(),
             dataset_split_ratio: "0.95".into(),
             dataset_bin_output_path: String::new(),
             dataset_split_train_path: String::new(),

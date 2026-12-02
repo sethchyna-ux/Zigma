@@ -664,32 +664,40 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
             ui.end_row();
 
             ui.label("Tokenizer JSON");
-            if path_with_browse(
-                ui,
-                &mut state.training.tokenizer_path,
-                275.0,
-                "optional tokenizer.json",
-                "Choose BPE tokenizer JSON",
-                false,
-            ) {
-                let trimmed = state.training.tokenizer_path.trim();
-                if !trimmed.is_empty() {
-                    let config = TokenizerConfig::new(
-                        TokenizerKind::Auto,
-                        Some(std::path::PathBuf::from(trimmed)),
-                    );
-                    match ModularTokenizer::load(config) {
-                        Ok(tokenizer) => {
-                            state.training.tokenizer = "auto".into();
-                            state.training.vocab_size = tokenizer.vocab_size().to_string();
-                            state.last_error = None;
-                        }
-                        Err(error) => {
-                            state.last_error = Some(format!("Tokenizer: {error}"));
+            ui.horizontal(|ui| {
+                if path_with_browse(
+                    ui,
+                    &mut state.training.tokenizer_path,
+                    210.0,
+                    "optional tokenizer.json",
+                    "Choose BPE tokenizer JSON",
+                    false,
+                ) {
+                    let trimmed = state.training.tokenizer_path.trim();
+                    if !trimmed.is_empty() {
+                        let config = TokenizerConfig::new(
+                            TokenizerKind::Auto,
+                            Some(std::path::PathBuf::from(trimmed)),
+                        );
+                        match ModularTokenizer::load(config) {
+                            Ok(tokenizer) => {
+                                state.training.tokenizer = "auto".into();
+                                state.training.vocab_size = tokenizer.vocab_size().to_string();
+                                state.last_error = None;
+                            }
+                            Err(error) => {
+                                state.last_error = Some(format!("Tokenizer: {error}"));
+                            }
                         }
                     }
                 }
-            }
+                crate::views::tokenizers::draw_labeled_tokenizer_picker(
+                    ui,
+                    state,
+                    "training_labeled_tokenizer_picker",
+                    crate::views::tokenizers::TokenizerPickerTarget::Training,
+                );
+            });
             ui.end_row();
 
             ui.label("");

@@ -5,6 +5,7 @@ pub mod inference;
 pub mod planner;
 pub mod security;
 pub mod terminal;
+pub mod tokenizers;
 pub mod training;
 
 use eframe::egui;
