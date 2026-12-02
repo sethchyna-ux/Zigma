@@ -196,7 +196,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 ));
             }
             let backend_trimmed = req.training_backend.trim();
-            if !backend_trimmed.is_empty() && !matches!(backend_trimmed, "cpu" | "wgpu") {
+            if !backend_trimmed.is_empty() && !matches!(backend_trimmed, "cpu" | "wgpu" | "cuda") {
                 return Err(Status::invalid_argument("unknown training backend"));
             }
             let effective_backend = if backend_trimmed.is_empty() {

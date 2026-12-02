@@ -304,6 +304,18 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 2)]
     pub(crate) pipeline_depth: usize,
 
+    /// Gradient checkpointing mode for coordinator Stage 1: 'auto', 'on', or 'off'
+    #[arg(long, default_value = "auto", value_parser = ["auto", "on", "off"])]
+    pub(crate) gradient_checkpointing: String,
+
+    /// Mixed-precision compute mode for coordinator Stage 1: 'fp32' or 'fp16' (Apple Silicon Metal)
+    #[arg(long, default_value = "fp32", value_parser = ["fp32", "fp16"])]
+    pub(crate) amp: String,
+
+    /// Optional backend override sent to the distributed worker ('auto', 'wgpu', 'cuda', 'cpu')
+    #[arg(long, default_value = "auto", value_parser = ["auto", "wgpu", "cuda", "cpu"])]
+    pub(crate) worker_backend: String,
+
     /// Sample text from a trained model checkpoint
     #[arg(long)]
     pub(crate) generate: bool,

@@ -108,11 +108,15 @@ impl DistributedStageWorker {
     }
 
     pub fn is_device_resident(&self) -> bool {
-        self.training_backend == "wgpu" || self.force_resident
+        matches!(self.training_backend.as_str(), "wgpu" | "cuda") || self.force_resident
     }
 
     fn effective_base_device(&self) -> burn::tensor::Device {
-        if self.training_backend == "wgpu" {
+        #[cfg(feature = "cuda")]
+        if self.training_backend == "cuda" {
+            return burn::tensor::Device::cuda(0);
+        }
+        if matches!(self.training_backend.as_str(), "wgpu" | "cuda") {
             burn::tensor::Device::wgpu(Default::default())
         } else {
             burn::tensor::Device::flex()
@@ -122,8 +126,8 @@ impl DistributedStageWorker {
     fn flush_device_memory(&self) {
         if let Some(ref resident) = self.resident {
             resident.flush_memory();
-        } else if self.training_backend == "wgpu" {
-            let dev = burn::tensor::Device::wgpu(Default::default());
+        } else if matches!(self.training_backend.as_str(), "wgpu" | "cuda") {
+            let dev = self.effective_base_device();
             let _ = dev.sync();
             dev.memory_cleanup();
         }

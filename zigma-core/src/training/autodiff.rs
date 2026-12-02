@@ -2,8 +2,54 @@
 //! operations enter this graph without a corresponding backward implementation.
 use super::model::TransformerConfig;
 use super::trainer::TrainerConfig;
-use burn::tensor::{activation, Device, Int, Tensor, TensorData};
+use burn::tensor::{activation, DType, Device, Int, Tensor, TensorData};
 use std::collections::HashMap;
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct StaticLayerCacheKey {
+    batch_size: usize,
+    seq: usize,
+    prefix_len: usize,
+    vlm_grid: Option<usize>,
+}
+
+struct CachedLayerTables {
+    cos: Tensor<4>,
+    sin: Tensor<4>,
+    mask: Tensor<4>,
+}
+
+/// Estimates whether gradient checkpointing should be enabled for a training stage
+/// based on sequence length, layer count, LM-head inclusion, and available VRAM.
+pub fn should_enable_gradient_checkpointing(
+    config: &TransformerConfig,
+    layer_count: usize,
+    include_head: bool,
+    free_vram_mib: Option<u64>,
+) -> bool {
+    let seq = config.max_seq_len.max(1) as u64;
+    let dm = config.d_model.max(1) as u64;
+    let dff = config.d_ff.max(1) as u64;
+    let heads = config.num_heads.max(1) as u64;
+    let layers = layer_count.max(1) as u64;
+
+    // Conservative FP32 activation estimate per layer: Q/K/V/O + attn scores + MLP gate/up/hidden
+    let per_layer_bytes = (6 * seq * dm + 3 * seq * dff + 2 * heads * seq * seq) * 4;
+    let head_bytes = if include_head {
+        (seq * config.vocab_size as u64).min(CHUNKED_LOGITS_MAX_ELEMENTS as u64) * 4 * 2
+    } else {
+        0
+    };
+    let est_act_mib = (layers.saturating_mul(per_layer_bytes) + head_bytes) / (1024 * 1024);
+
+    match free_vram_mib {
+        Some(free_mib) => est_act_mib.saturating_mul(2) > free_mib,
+        // Without an explicit VRAM cap (e.g. 16 GiB+ Apple Silicon unified memory),
+        // disable checkpointing on backbone-only stages when activations stay under 4 GiB.
+        None => include_head || est_act_mib > 4096,
+    }
+}
 
 pub type Weights = HashMap<String, Vec<f32>>;
 pub type HeadBackwardOutput = (Tensor<1>, Option<Tensor<2>>, HashMap<String, Tensor<2>>);
@@ -16,6 +62,10 @@ pub struct DifferentiableModel {
     pub config: TransformerConfig,
     pub device: Device,
     pub params: HashMap<String, Tensor<2>>,
+    /// Enables FP16 mixed-precision linear matmuls (master weights, norms, softmax,
+    /// and AdamW moments remain FP32). Intended for Apple Silicon Metal (2x FP16 ALU).
+    pub amp_fp16: bool,
+    static_cache: Mutex<HashMap<StaticLayerCacheKey, CachedLayerTables>>,
 }
 
 pub fn values<const D: usize>(t: Tensor<D>) -> Result<Vec<f32>, String> {
@@ -42,10 +92,33 @@ impl DifferentiableModel {
         include_embeddings: bool,
         include_head: bool,
     ) -> Result<Self, String> {
+        Self::new_for_stage_with_checkpointing(
+            config,
+            weights,
+            device,
+            layer_range,
+            include_embeddings,
+            include_head,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_stage_with_checkpointing(
+        config: &TransformerConfig,
+        weights: &Weights,
+        device: Device,
+        layer_range: std::ops::Range<usize>,
+        include_embeddings: bool,
+        include_head: bool,
+        gradient_checkpointing: bool,
+    ) -> Result<Self, String> {
         config.validate()?;
-        // Enable balanced gradient checkpointing so Burn does not pin every
-        // intermediate layer activation and one-hot logit matrix in VRAM.
-        let device = device.autodiff().gradient_checkpointing();
+        let device = if gradient_checkpointing {
+            device.autodiff().gradient_checkpointing()
+        } else {
+            device.autodiff()
+        };
         let mut params = HashMap::new();
         for (name, data) in weights {
             let (rows, cols, keep) = if name == "token_embeddings" {
@@ -90,6 +163,8 @@ impl DifferentiableModel {
             config: config.clone(),
             device,
             params,
+            amp_fp16: false,
+            static_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -140,6 +215,51 @@ impl DifferentiableModel {
         let [seq, _dm] = x.dims();
         self.layers_batched(x, 1, seq, start, end)
     }
+    fn cached_tables(
+        &self,
+        batch_size: usize,
+        seq: usize,
+        prefix_len: usize,
+        vlm_grid: Option<usize>,
+    ) -> (Tensor<4>, Tensor<4>, Tensor<4>) {
+        let key = StaticLayerCacheKey {
+            batch_size,
+            seq,
+            prefix_len,
+            vlm_grid,
+        };
+        if let Ok(guard) = self.static_cache.lock() {
+            if let Some(entry) = guard.get(&key) {
+                return (entry.cos.clone(), entry.sin.clone(), entry.mask.clone());
+            }
+        }
+        let (cos, sin) = if let Some(grid) = vlm_grid {
+            let text_seq = seq.saturating_sub(grid * grid);
+            build_vlm_rope_tables(&self.config, &self.device, batch_size, grid, text_seq)
+        } else {
+            build_rope_tables(&self.config, &self.device, batch_size, seq)
+        };
+        let mask = if prefix_len > 0 {
+            build_prefix_causal_mask(&self.device, seq, prefix_len)
+        } else {
+            build_causal_mask(&self.device, seq)
+        };
+        if let Ok(mut guard) = self.static_cache.lock() {
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(
+                key,
+                CachedLayerTables {
+                    cos: cos.clone(),
+                    sin: sin.clone(),
+                    mask: mask.clone(),
+                },
+            );
+        }
+        (cos, sin, mask)
+    }
+
     pub fn layers_prefix_vlm(
         &self,
         x: Tensor<2>,
@@ -149,16 +269,18 @@ impl DifferentiableModel {
         vlm_grid: Option<usize>,
     ) -> Tensor<2> {
         let [seq, _dm] = x.dims();
-        match forward_layers_prefix_vlm_with::<std::convert::Infallible>(
+        let (cos, sin, mask) = self.cached_tables(1, seq, prefix_len, vlm_grid);
+        match forward_layers_with_tables::<std::convert::Infallible>(
             &self.config,
-            &self.device,
             x,
             1,
             seq,
             start,
             end,
-            prefix_len,
-            vlm_grid,
+            &cos,
+            &sin,
+            &mask,
+            self.amp_fp16,
             &|name| Ok(self.p(name)),
         ) {
             Ok(out) => out,
@@ -173,14 +295,18 @@ impl DifferentiableModel {
         start: usize,
         end: usize,
     ) -> Tensor<2> {
-        match forward_layers_with::<std::convert::Infallible>(
+        let (cos, sin, mask) = self.cached_tables(batch_size, seq, 0, None);
+        match forward_layers_with_tables::<std::convert::Infallible>(
             &self.config,
-            &self.device,
             x,
             batch_size,
             seq,
             start,
             end,
+            &cos,
+            &sin,
+            &mask,
+            self.amp_fp16,
             &|name| Ok(self.p(name)),
         ) {
             Ok(out) => out,
@@ -793,26 +919,10 @@ fn run_apply_rope_cached(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn forward_layers_with<E>(
-    config: &TransformerConfig,
-    device: &Device,
-    x: Tensor<2>,
-    batch_size: usize,
-    seq: usize,
-    start: usize,
-    end: usize,
-    param: &dyn Fn(&str) -> Result<Tensor<2>, E>,
-) -> Result<Tensor<2>, E> {
-    forward_layers_prefix_vlm_with(
-        config, device, x, batch_size, seq, start, end, 0, None, param,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn forward_layers_prefix_vlm_with<E>(
     config: &TransformerConfig,
     device: &Device,
-    mut x: Tensor<2>,
+    x: Tensor<2>,
     batch_size: usize,
     seq: usize,
     start: usize,
@@ -824,9 +934,6 @@ fn forward_layers_prefix_vlm_with<E>(
     if start >= end {
         return Ok(x);
     }
-    let [total_rows, dm] = x.dims();
-    debug_assert_eq!(total_rows, batch_size * seq);
-    let hd = dm / config.num_heads;
     let (cos, sin) = if let Some(grid) = vlm_grid {
         let text_seq = seq.saturating_sub(grid * grid);
         build_vlm_rope_tables(config, device, batch_size, grid, text_seq)
@@ -838,6 +945,42 @@ fn forward_layers_prefix_vlm_with<E>(
     } else {
         build_causal_mask(device, seq)
     };
+    forward_layers_with_tables(
+        config, x, batch_size, seq, start, end, &cos, &sin, &mask, false, param,
+    )
+}
+
+#[inline]
+fn linear_matmul(a: Tensor<2>, b: Tensor<2>, amp_fp16: bool) -> Tensor<2> {
+    if amp_fp16 {
+        a.cast(DType::F16)
+            .matmul(b.cast(DType::F16))
+            .cast(DType::F32)
+    } else {
+        a.matmul(b)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_layers_with_tables<E>(
+    config: &TransformerConfig,
+    mut x: Tensor<2>,
+    batch_size: usize,
+    seq: usize,
+    start: usize,
+    end: usize,
+    cos: &Tensor<4>,
+    sin: &Tensor<4>,
+    mask: &Tensor<4>,
+    amp_fp16: bool,
+    param: &dyn Fn(&str) -> Result<Tensor<2>, E>,
+) -> Result<Tensor<2>, E> {
+    if start >= end {
+        return Ok(x);
+    }
+    let [total_rows, dm] = x.dims();
+    debug_assert_eq!(total_rows, batch_size * seq);
+    let hd = dm / config.num_heads;
     let scale = (hd as f32).sqrt();
     for layer in start..end {
         let prefix = format!("layer_{layer}");
@@ -848,19 +991,19 @@ fn forward_layers_prefix_vlm_with<E>(
         );
         let q = run_apply_rope_cached(
             config,
-            z.clone().matmul(param(&format!("{prefix}.attn.w_q"))?),
+            linear_matmul(z.clone(), param(&format!("{prefix}.attn.w_q"))?, amp_fp16),
             total_rows,
-            &cos,
-            &sin,
+            cos,
+            sin,
         );
         let k = run_apply_rope_cached(
             config,
-            z.clone().matmul(param(&format!("{prefix}.attn.w_k"))?),
+            linear_matmul(z.clone(), param(&format!("{prefix}.attn.w_k"))?, amp_fp16),
             total_rows,
-            &cos,
-            &sin,
+            cos,
+            sin,
         );
-        let v = z.matmul(param(&format!("{prefix}.attn.w_v"))?);
+        let v = linear_matmul(z, param(&format!("{prefix}.attn.w_v"))?, amp_fp16);
         let q = q
             .reshape([batch_size, seq, config.num_heads, hd])
             .swap_dims(1, 2);
@@ -875,16 +1018,16 @@ fn forward_layers_prefix_vlm_with<E>(
             .matmul(v)
             .swap_dims(1, 2)
             .reshape([total_rows, dm]);
-        x = x + attention.matmul(param(&format!("{prefix}.attn.w_out"))?);
+        x = x + linear_matmul(attention, param(&format!("{prefix}.attn.w_out"))?, amp_fp16);
         let z = run_norm(
             x.clone(),
             param(&format!("{prefix}.norm2.gamma"))?,
             config.rms_norm_eps,
         );
-        let gate = z.clone().matmul(param(&format!("{prefix}.mlp.w_gate"))?);
-        let up = z.matmul(param(&format!("{prefix}.mlp.w_up"))?);
+        let gate = linear_matmul(z.clone(), param(&format!("{prefix}.mlp.w_gate"))?, amp_fp16);
+        let up = linear_matmul(z, param(&format!("{prefix}.mlp.w_up"))?, amp_fp16);
         let hidden = gate.clone() * activation::sigmoid(gate) * up;
-        x = x + hidden.matmul(param(&format!("{prefix}.mlp.w_down"))?);
+        x = x + linear_matmul(hidden, param(&format!("{prefix}.mlp.w_down"))?, amp_fp16);
     }
     Ok(x)
 }
@@ -940,14 +1083,40 @@ impl DeviceResidentStage {
         include_embeddings: bool,
         include_head: bool,
     ) -> Result<Self, String> {
+        Self::new_for_stage_with_checkpointing(
+            config,
+            weights,
+            host_optimizer_m,
+            host_optimizer_v,
+            base_device,
+            layer_range,
+            include_embeddings,
+            include_head,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_stage_with_checkpointing(
+        config: &TransformerConfig,
+        weights: &Weights,
+        host_optimizer_m: &Weights,
+        host_optimizer_v: &Weights,
+        base_device: Device,
+        layer_range: std::ops::Range<usize>,
+        include_embeddings: bool,
+        include_head: bool,
+        gradient_checkpointing: bool,
+    ) -> Result<Self, String> {
         let base_device = base_device.inner();
-        let model = DifferentiableModel::new_for_stage(
+        let model = DifferentiableModel::new_for_stage_with_checkpointing(
             config,
             weights,
             base_device.clone(),
             layer_range,
             include_embeddings,
             include_head,
+            gradient_checkpointing,
         )?;
         let mut optimizer_m = HashMap::with_capacity(model.params.len());
         let mut optimizer_v = HashMap::with_capacity(model.params.len());
@@ -1486,5 +1655,75 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gradient_checkpointing_off_and_amp_fp16_match_reference() {
+        let cfg = TransformerConfig {
+            vocab_size: 32,
+            d_model: 16,
+            num_layers: 2,
+            num_heads: 4,
+            num_kv_heads: 4,
+            d_ff: 32,
+            max_seq_len: 16,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+        };
+        let lm = crate::training::TransformerLm::new_seeded(cfg.clone(), 123);
+        let weights = lm.export_weights();
+        let tokens = [1u32, 3, 5, 7, 9, 11];
+        let targets = [3u32, 5, 7, 9, 11, 13];
+
+        assert!(!should_enable_gradient_checkpointing(&cfg, 2, false, None));
+
+        let run = |ckpt: bool, amp: bool| -> (f32, Vec<f32>) {
+            let mut m = DifferentiableModel::new_for_stage_with_checkpointing(
+                &cfg,
+                &weights,
+                Device::flex(),
+                0..2,
+                true,
+                true,
+                ckpt,
+            )
+            .expect("build model");
+            m.amp_fp16 = amp;
+            let h = m.layers(m.embeddings(&tokens), 0, 2);
+            let logits = m.head(h);
+            let loss_t = m.loss(logits, &targets);
+            let loss = values(loss_t.clone()).expect("loss")[0];
+            let mut grads = loss_t.backward();
+            let g_wq = m
+                .params
+                .get("layer_0.attn.w_q")
+                .and_then(|p| p.grad_remove(&mut grads))
+                .expect("w_q grad");
+            (loss, values(g_wq).expect("g_wq values"))
+        };
+
+        let (loss_on, g_on) = run(true, false);
+        let (loss_off, g_off) = run(false, false);
+        assert!(
+            (loss_on - loss_off).abs() < 1e-5,
+            "checkpointing off loss mismatch: {loss_on} vs {loss_off}"
+        );
+        for (i, (&a, &b)) in g_on.iter().zip(g_off.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "checkpointing off grad[{i}] mismatch: {a} vs {b}"
+            );
+        }
+
+        let (loss_amp, g_amp) = run(false, true);
+        assert!(loss_amp.is_finite(), "AMP FP16 loss must be finite");
+        assert!(
+            (loss_amp - loss_off).abs() < 5e-2,
+            "AMP FP16 loss diverged: {loss_amp} vs {loss_off}"
+        );
+        assert!(
+            g_amp.iter().all(|v| v.is_finite()),
+            "AMP FP16 gradients must be finite"
+        );
     }
 }

@@ -53,3 +53,5 @@ id_ed25519
 .mcp.json
 .agents/mcp_config.json
 .agents/hooks.json
+
+checkpoints_archive/

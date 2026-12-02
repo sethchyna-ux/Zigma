@@ -215,6 +215,10 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         "Local checkpoints require weights-only warm start when switching to distributed training"
     );
     let initial_worker_weights = ctx.trainer.model.export_weights();
+    let mut worker_trainer_cfg = ctx.trainer.config.clone();
+    if ctx.args.worker_backend != "auto" {
+        worker_trainer_cfg.backend = ctx.args.worker_backend.clone();
+    }
     let init_resp = client
         .init_session_state_with_options(
             "zigma-training-session",
@@ -225,7 +229,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             ctx.trainer.config.weight_decay,
             Some(&initial_worker_weights),
             ctx.trainer.worker_snapshot.as_ref(),
-            &ctx.trainer.config,
+            &worker_trainer_cfg,
             requested_wire_dtype,
             false,
         )
@@ -272,8 +276,27 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
     } else {
         zigma_core::burn::tensor::Device::flex()
     };
+    let stage1_checkpointing = match ctx.args.gradient_checkpointing.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => zigma_core::training::should_enable_gradient_checkpointing(
+            &ctx.trainer.model.config,
+            dist_spec.stage_split_layer,
+            false,
+            None,
+        ),
+    };
+    println!(
+        "  Stage 1 Checkpointing: {} (mode: {})",
+        if stage1_checkpointing {
+            "enabled"
+        } else {
+            "disabled (fast VRAM path)"
+        },
+        ctx.args.gradient_checkpointing
+    );
     let initial_weights = ctx.trainer.model.export_weights();
-    let mut resident = zigma_core::training::DeviceResidentStage::new_for_stage(
+    let mut resident = zigma_core::training::DeviceResidentStage::new_for_stage_with_checkpointing(
         &ctx.trainer.model.config,
         &initial_weights,
         &ctx.trainer.optimizer_m,
@@ -282,8 +305,13 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         0..dist_spec.stage_split_layer,
         true,
         false,
+        stage1_checkpointing,
     )
     .map_err(anyhow::Error::msg)?;
+    resident.model.amp_fp16 = ctx.args.amp == "fp16";
+    if resident.model.amp_fp16 {
+        println!("  Stage 1 Compute AMP:  fp16 mixed precision (FP32 master weights & norms)");
+    }
 
     while ctx.trainer.step < ctx.trainer.config.max_steps {
         let step_started = std::time::Instant::now();

@@ -15,7 +15,10 @@ pub mod video_dataset;
 pub mod video_lora;
 pub mod vision;
 
-pub use autodiff::{DeviceResidentStage, DifferentiableModel, Weights, IGNORE_INDEX};
+pub use autodiff::{
+    should_enable_gradient_checkpointing, DeviceResidentStage, DifferentiableModel, Weights,
+    IGNORE_INDEX,
+};
 pub use checkpoint::{
     BorrowedCheckpoint, CheckpointIntegrityReport, CheckpointManager, CheckpointMetadata,
     TrainingCheckpoint,

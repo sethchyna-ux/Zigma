@@ -886,6 +886,10 @@ pub(crate) async fn execute_vlm_training_distributed(
 
     let session_id = "zigma-vision-session";
     let init_weights = trainer.model.export_weights();
+    let mut worker_trainer_cfg = trainer.config.clone();
+    if args.worker_backend != "auto" {
+        worker_trainer_cfg.backend = args.worker_backend.clone();
+    }
     let init_resp = client
         .init_session_state_with_options(
             session_id,
@@ -896,7 +900,7 @@ pub(crate) async fn execute_vlm_training_distributed(
             trainer.config.weight_decay,
             Some(&init_weights),
             trainer.worker_snapshot.as_ref(),
-            &trainer.config,
+            &worker_trainer_cfg,
             requested_wire,
             args.freeze_llm,
         )
@@ -918,7 +922,17 @@ pub(crate) async fn execute_vlm_training_distributed(
         DeviceResidentVisionEncoder::new(&v_cfg, &v_weights, &vm, &vv, device.clone())
             .map_err(anyhow::Error::msg)?;
     let l_weights = trainer.model.export_weights();
-    let mut llm_stage1 = DeviceResidentStage::new_for_stage(
+    let stage1_checkpointing = match args.gradient_checkpointing.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => zigma_core::training::should_enable_gradient_checkpointing(
+            &trainer.model.config,
+            split_layer,
+            false,
+            None,
+        ),
+    };
+    let mut llm_stage1 = DeviceResidentStage::new_for_stage_with_checkpointing(
         &trainer.model.config,
         &l_weights,
         &trainer.optimizer_m,
@@ -927,8 +941,10 @@ pub(crate) async fn execute_vlm_training_distributed(
         0..split_layer,
         true,
         false,
+        stage1_checkpointing,
     )
     .map_err(anyhow::Error::msg)?;
+    llm_stage1.model.amp_fp16 = args.amp == "fp16";
     drop(v_weights);
     drop(vm);
     drop(vv);
