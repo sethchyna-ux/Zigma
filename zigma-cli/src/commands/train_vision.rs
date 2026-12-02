@@ -282,6 +282,14 @@ fn prepare_vlm_run(args: &Args, matches: &ArgMatches) -> anyhow::Result<Prepared
         cli_provided(matches, "tokenizer"),
     )
     .map_err(anyhow::Error::msg)?;
+    let tokenizer_sha256 = args
+        .effective_tokenizer_path()
+        .map(|path| {
+            std::fs::read(path)
+                .map(|bytes| format!("sha256:{:x}", Sha256::digest(bytes)))
+                .map_err(|e| anyhow::anyhow!("Failed to read tokenizer {}: {e}", path.display()))
+        })
+        .transpose()?;
 
     let is_resume = loaded_resume.is_some();
     let mut trainer = if let Some(snapshot) = loaded_resume {
@@ -301,6 +309,7 @@ fn prepare_vlm_run(args: &Args, matches: &ArgMatches) -> anyhow::Result<Prepared
             gradient_accumulation_steps: args.micro_batches.max(1),
             grad_clip_norm: args.grad_clip,
             keep_checkpoints: args.keep_checkpoints,
+            tokenizer_sha256,
             tokenizer_id: Some(tokenizer.identity()),
             ..TrainerConfig::default()
         };
@@ -342,6 +351,7 @@ fn prepare_vlm_run(args: &Args, matches: &ArgMatches) -> anyhow::Result<Prepared
             gradient_accumulation_steps: args.micro_batches.max(1),
             grad_clip_norm: args.grad_clip,
             keep_checkpoints: args.keep_checkpoints,
+            tokenizer_sha256,
             tokenizer_id: Some(tokenizer.identity()),
             ..TrainerConfig::default()
         };
@@ -371,6 +381,7 @@ fn prepare_vlm_run(args: &Args, matches: &ArgMatches) -> anyhow::Result<Prepared
             gradient_accumulation_steps: args.micro_batches.max(1),
             grad_clip_norm: args.grad_clip,
             keep_checkpoints: args.keep_checkpoints,
+            tokenizer_sha256,
             tokenizer_id: Some(tokenizer.identity()),
             ..TrainerConfig::default()
         };

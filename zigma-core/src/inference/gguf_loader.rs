@@ -350,6 +350,43 @@ fn sample_from_logits(
     (id, p, entropy, top5)
 }
 
+fn ensure_llama_gguf_defaults(metadata: &mut HashMap<String, gguf_file::Value>, arch: &str) {
+    let is_llama_family = !matches!(
+        arch,
+        "qwen2" | "qwen2.5" | "qwen3" | "phi3" | "gemma" | "gemma2" | "gemma3"
+    );
+    if !is_llama_family {
+        return;
+    }
+    if !metadata.contains_key("llama.rope.dimension_count") {
+        if let (Some(emb), Some(heads)) = (
+            md_u32(metadata, "llama.embedding_length"),
+            md_u32(metadata, "llama.attention.head_count"),
+        ) {
+            if heads > 0 && emb >= heads {
+                metadata.insert(
+                    "llama.rope.dimension_count".to_string(),
+                    gguf_file::Value::U32(emb / heads),
+                );
+            }
+        }
+    }
+    if !metadata.contains_key("llama.attention.head_count_kv") {
+        if let Some(heads) = md_u32(metadata, "llama.attention.head_count") {
+            metadata.insert(
+                "llama.attention.head_count_kv".to_string(),
+                gguf_file::Value::U32(heads),
+            );
+        }
+    }
+    if !metadata.contains_key("llama.attention.layer_norm_rms_epsilon") {
+        metadata.insert(
+            "llama.attention.layer_norm_rms_epsilon".to_string(),
+            gguf_file::Value::F32(1e-5),
+        );
+    }
+}
+
 /// Runs autoregressive LLM generation directly from a quantized `.gguf` checkpoint.
 pub fn run_gguf_llm_generation(
     params: &SafetensorsLlmParams,
@@ -365,12 +402,13 @@ pub fn run_gguf_llm_generation(
     let file = File::open(&params.model_path)
         .map_err(|e| format!("Failed opening GGUF {}: {e}", params.model_path.display()))?;
     let mut reader = BufReader::new(file);
-    let content = gguf_file::Content::read(&mut reader)
+    let mut content = gguf_file::Content::read(&mut reader)
         .map_err(|e| format!("Failed reading GGUF header: {e}"))?;
 
     let arch = md_str(&content.metadata, "general.architecture")
         .unwrap_or_else(|| "llama".to_string())
         .to_ascii_lowercase();
+    ensure_llama_gguf_defaults(&mut content.metadata, &arch);
     let model_name = md_str(&content.metadata, "general.name").unwrap_or_else(|| {
         params
             .model_path
@@ -558,11 +596,13 @@ pub fn export_f32_tensors_to_gguf(
         let tensor = Tensor::from_slice(data, dims.as_slice(), &Device::Cpu)
             .map_err(|e| format!("Failed building CPU tensor {name}: {e}"))?;
         let last_dim = dims.last().copied().unwrap_or(0);
-        let dtype = if quantize_q8_0 && last_dim.is_multiple_of(32) && last_dim > 0 {
-            GgmlDType::Q8_0
-        } else {
-            GgmlDType::F32
-        };
+        // Keep 1D norm tensors in F32 for RMSNorm precision & llama.cpp compatibility.
+        let dtype =
+            if quantize_q8_0 && dims.len() >= 2 && last_dim.is_multiple_of(32) && last_dim > 0 {
+                GgmlDType::Q8_0
+            } else {
+                GgmlDType::F32
+            };
         let qt = QTensor::quantize(&tensor, dtype)
             .map_err(|e| format!("Failed quantizing {name} as {dtype:?}: {e}"))?;
         owned_qtensors.push((name.clone(), qt));

@@ -339,12 +339,17 @@ pub fn export_checkpoint_to_model(req: &ModelExportRequest) -> Result<ModelExpor
         ExportFormat::GgufQ8_0 | ExportFormat::GgufF32 => {
             let quantize = req.format == ExportFormat::GgufQ8_0;
             let tensors = build_llama_named_tensors(cfg, &ckpt.weights, true)?;
+            let head_dim = cfg.d_model / cfg.num_heads;
             let mut metadata: Vec<(&str, gguf_file::Value)> = vec![
                 (
                     "general.architecture",
                     gguf_file::Value::String("llama".into()),
                 ),
                 ("general.name", gguf_file::Value::String(model_name)),
+                (
+                    "general.file_type",
+                    gguf_file::Value::U32(if quantize { 7 } else { 0 }),
+                ),
                 (
                     "llama.context_length",
                     gguf_file::Value::U32(cfg.max_seq_len as u32),
@@ -368,6 +373,10 @@ pub fn export_checkpoint_to_model(req: &ModelExportRequest) -> Result<ModelExpor
                 (
                     "llama.attention.head_count_kv",
                     gguf_file::Value::U32(cfg.num_kv_heads as u32),
+                ),
+                (
+                    "llama.rope.dimension_count",
+                    gguf_file::Value::U32(head_dim as u32),
                 ),
                 (
                     "llama.rope.freq_base",
@@ -614,6 +623,32 @@ mod tests {
         let meta = crate::inference::gguf_loader::inspect_gguf_metadata(&gguf_out).unwrap();
         assert_eq!(meta.architecture, "llama");
         assert_eq!(meta.block_count, Some(2));
+
+        // Verify exported GGUF actually loads into Candle's quantized_llama and runs a forward pass
+        let gguf_file = std::fs::File::open(&gguf_out).unwrap();
+        let mut reader = std::io::BufReader::new(gguf_file);
+        let content = gguf_file::Content::read(&mut reader).unwrap();
+        assert_eq!(
+            content
+                .metadata
+                .get("llama.rope.dimension_count")
+                .and_then(|v| v.to_u32().ok()),
+            Some((preview.d_model / preview.num_heads) as u32)
+        );
+        let mut llama = candle_transformers::models::quantized_llama::ModelWeights::from_gguf(
+            content,
+            &mut reader,
+            &Device::Cpu,
+        )
+        .expect("exported GGUF must load via quantized_llama::ModelWeights::from_gguf");
+        let input = Tensor::new(&[1u32, 2u32], &Device::Cpu)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+        let logits = llama
+            .forward(&input, 0)
+            .expect("exported GGUF forward pass must succeed");
+        assert_eq!(logits.dim(logits.rank() - 1).unwrap(), preview.vocab_size);
 
         // 2. Export to HuggingFace Safetensors FP16 bundle
         let st_dir = dir.join("micro_hf");
