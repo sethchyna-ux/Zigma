@@ -1,12 +1,15 @@
 use super::{DistributedCoordinatorClient, DistributedError};
 use crate::training::autodiff::{
     adamw, checked_grad_norm_sq, compute_grad_clip_scale, scale_gradients, values,
-    DifferentiableModel, Weights,
+    DeviceResidentStage, DifferentiableModel, Weights,
 };
 use crate::training::trainer::TrainerConfig;
-use crate::training::vision::{build_vlm_masked_targets, VisionEncoderModel, VlmMicroBatch};
+use crate::training::vision::{
+    build_vlm_masked_targets, DeviceResidentVisionEncoder, VisionEncoderModel, VlmMicroBatch,
+};
 use crate::zgeneration::TensorWireDtype;
 use burn::tensor::Tensor;
+use std::collections::HashMap;
 
 /// Configuration for one distributed Vision-Language pipeline optimizer step.
 pub struct DistributedVlmStepConfig<'a> {
@@ -360,6 +363,322 @@ pub async fn distributed_vision_train_step_accumulated(
     if !cfg.freeze_llm && !acc_l_grads.is_empty() {
         adamw(llm_weights, &acc_l_grads, llm_m, llm_v, &llm_cfg, cfg.step)?;
         llm_stage1.update_weights(llm_weights)?;
+    }
+
+    Ok(DistributedVlmStepOutcome {
+        loss: (loss_sum / batches.len() as f64) as f32,
+        global_grad_norm: global_norm,
+        sent_wire_bytes,
+        recv_wire_bytes,
+        rpc_ms,
+    })
+}
+
+/// GPU-resident distributed Vision-Language training step.
+///
+/// Keeps `VisionEncoderModel` and LLM Stage-1 weights, AdamW moments, and accumulated
+/// gradients completely on-device (eliminating ~125 per-step GPU→CPU gradient readbacks,
+/// CPU AdamW passes, and CPU→GPU weight re-uploads), and overlaps worker `prepare_pipeline_commit`
+/// with local GPU gradient-norm reduction.
+#[allow(clippy::too_many_arguments)]
+pub async fn distributed_vision_train_step_resident(
+    client: &mut DistributedCoordinatorClient,
+    vision_stage: &mut DeviceResidentVisionEncoder,
+    llm_stage1: &mut DeviceResidentStage,
+    batches: &[VlmMicroBatch<'_>],
+    cfg: &DistributedVlmStepConfig<'_>,
+) -> Result<DistributedVlmStepOutcome, String> {
+    if batches.is_empty() {
+        return Err("Distributed VLM step requires at least one micro-batch".into());
+    }
+    if cfg.split_layer == 0 || cfg.split_layer >= llm_stage1.model.config.num_layers {
+        return Err(format!(
+            "Invalid VLM split_layer {} for {}-layer LLM",
+            cfg.split_layer, llm_stage1.model.config.num_layers
+        ));
+    }
+
+    let vision_cfg = build_lr_cfg(cfg.trainer_cfg, cfg.vision_lr)?;
+    let llm_cfg = build_lr_cfg(cfg.trainer_cfg, cfg.llm_lr)?;
+    let n_patches = vision_stage.model.config.num_patches();
+    let d_model = llm_stage1.model.config.d_model;
+    let grid_size = vision_stage.model.config.grid_size();
+
+    vision_stage.clear_pending_gradients();
+    llm_stage1.clear_pending_gradients();
+
+    let mut loss_sum = 0.0f64;
+    let mut sent_wire_bytes = 0usize;
+    let mut recv_wire_bytes = 0usize;
+    let mut rpc_ms = 0.0f64;
+    let rpc_step = cfg.step as u64;
+
+    for batch in batches {
+        if batch.caption_tokens.len() < 2 {
+            vision_stage.clear_pending_gradients();
+            llm_stage1.clear_pending_gradients();
+            let _ = client
+                .discard_pipeline_gradients(cfg.session_id, rpc_step)
+                .await;
+            return Err("Caption must tokenize to at least 2 tokens".into());
+        }
+        let max_text = llm_stage1
+            .model
+            .config
+            .max_seq_len
+            .saturating_sub(n_patches);
+        if max_text < 2 {
+            vision_stage.clear_pending_gradients();
+            llm_stage1.clear_pending_gradients();
+            let _ = client
+                .discard_pipeline_gradients(cfg.session_id, rpc_step)
+                .await;
+            return Err(format!(
+                "max_seq_len ({}) is too small for {n_patches} visual patches",
+                llm_stage1.model.config.max_seq_len
+            ));
+        }
+        let usable = batch.caption_tokens.len().min(max_text + 1);
+        let input_tokens = &batch.caption_tokens[..usable - 1];
+        let target_tokens = &batch.caption_tokens[1..usable];
+        let total_seq = n_patches + input_tokens.len();
+
+        let visual_embeds = match vision_stage.model.encode_patches(batch.patches) {
+            Ok(v) => v,
+            Err(err) => {
+                vision_stage.clear_pending_gradients();
+                llm_stage1.clear_pending_gradients();
+                let _ = client
+                    .discard_pipeline_gradients(cfg.session_id, rpc_step)
+                    .await;
+                return Err(err);
+            }
+        };
+        let text_embeds = llm_stage1.model.embeddings(input_tokens);
+        let combined = Tensor::cat(vec![visual_embeds, text_embeds], 0);
+        let hidden = llm_stage1.model.layers_prefix_vlm(
+            combined,
+            0,
+            cfg.split_layer,
+            n_patches,
+            Some(grid_size),
+        );
+        let boundary = match values(hidden.clone()) {
+            Ok(b) => b,
+            Err(err) => {
+                vision_stage.clear_pending_gradients();
+                llm_stage1.clear_pending_gradients();
+                let _ = client
+                    .discard_pipeline_gradients(cfg.session_id, rpc_step)
+                    .await;
+                return Err(err);
+            }
+        };
+
+        let masked_targets =
+            build_vlm_masked_targets(n_patches, target_tokens, batch.prompt_mask_len);
+
+        let rpc_started = std::time::Instant::now();
+        let rpc_res = client
+            .step_pipeline_masked(
+                cfg.session_id,
+                rpc_step,
+                total_seq,
+                d_model,
+                boundary,
+                masked_targets,
+                false,
+                cfg.freeze_llm,
+                cfg.wire_dtype,
+            )
+            .await;
+        rpc_ms += rpc_started.elapsed().as_secs_f64() * 1000.0;
+
+        let (loss_val, grad_boundary, sent_b, recv_b) = match rpc_res {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                vision_stage.clear_pending_gradients();
+                llm_stage1.clear_pending_gradients();
+                let _ = client
+                    .discard_pipeline_gradients(cfg.session_id, rpc_step)
+                    .await;
+                return Err(err.to_string());
+            }
+        };
+        sent_wire_bytes = sent_wire_bytes.saturating_add(sent_b);
+        recv_wire_bytes = recv_wire_bytes.saturating_add(recv_b);
+
+        if !loss_val.is_finite()
+            || grad_boundary.len() != total_seq * d_model
+            || !crate::compute::zig_kernels::check_finite_f32(&grad_boundary)
+        {
+            vision_stage.clear_pending_gradients();
+            llm_stage1.clear_pending_gradients();
+            let _ = client
+                .discard_pipeline_gradients(cfg.session_id, rpc_step)
+                .await;
+            return Err("Worker returned non-finite VLM loss or boundary gradient".into());
+        }
+        loss_sum += f64::from(loss_val);
+
+        let upstream = llm_stage1.model.tensor(&grad_boundary, total_seq, d_model);
+        let mut grads = (hidden * upstream).sum().backward();
+
+        let mut v_step_grads = HashMap::with_capacity(vision_stage.model.params.len());
+        for (name, tensor) in &vision_stage.model.params {
+            if let Some(g) = tensor.grad_remove(&mut grads) {
+                v_step_grads.insert(name.clone(), g);
+            }
+        }
+        let mut l_step_grads = HashMap::new();
+        if !cfg.freeze_llm {
+            l_step_grads.reserve(llm_stage1.model.params.len());
+            for (name, tensor) in &llm_stage1.model.params {
+                if let Some(g) = tensor.grad_remove(&mut grads) {
+                    l_step_grads.insert(name.clone(), g);
+                }
+            }
+        }
+        drop(grads);
+
+        vision_stage.accumulate_gradients(v_step_grads);
+        if !cfg.freeze_llm && !l_step_grads.is_empty() {
+            llm_stage1.accumulate_gradients(l_step_grads);
+        }
+    }
+
+    let divisor = batches.len() as f32;
+    vision_stage.average_pending_gradients(divisor);
+    if !cfg.freeze_llm {
+        llm_stage1.average_pending_gradients(divisor);
+    }
+
+    // Overlap worker prepare_pipeline_commit RPC with local Metal GPU grad-norm reduction.
+    let (prep_res, (v_norm_res, l1_norm_res)) = tokio::join!(
+        client.prepare_pipeline_commit(cfg.session_id, rpc_step),
+        async {
+            let v_res = vision_stage.pending_grad_norm_sq_checked();
+            let l1_res = if !cfg.freeze_llm && !llm_stage1.pending_gradients.is_empty() {
+                llm_stage1.pending_grad_norm_sq_checked()
+            } else {
+                Ok((true, 0.0))
+            };
+            (v_res, l1_res)
+        }
+    );
+
+    let (v_finite, v_norm_sq) = match v_norm_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            vision_stage.clear_pending_gradients();
+            llm_stage1.clear_pending_gradients();
+            let _ = client
+                .discard_pipeline_gradients(cfg.session_id, rpc_step)
+                .await;
+            return Err(err);
+        }
+    };
+    if !v_finite || !v_norm_sq.is_finite() {
+        vision_stage.clear_pending_gradients();
+        llm_stage1.clear_pending_gradients();
+        let _ = client
+            .discard_pipeline_gradients(cfg.session_id, rpc_step)
+            .await;
+        return Err(
+            "Non-finite VLM vision gradient detected; step aborted without mutating weights".into(),
+        );
+    }
+
+    let (l1_finite, l1_norm_sq) = match l1_norm_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            vision_stage.clear_pending_gradients();
+            llm_stage1.clear_pending_gradients();
+            let _ = client
+                .discard_pipeline_gradients(cfg.session_id, rpc_step)
+                .await;
+            return Err(err);
+        }
+    };
+    if !l1_finite || !l1_norm_sq.is_finite() {
+        vision_stage.clear_pending_gradients();
+        llm_stage1.clear_pending_gradients();
+        let _ = client
+            .discard_pipeline_gradients(cfg.session_id, rpc_step)
+            .await;
+        return Err("Non-finite VLM LLM stage-1 gradient detected; step aborted".into());
+    }
+
+    let prep = match prep_res {
+        Ok(p) => p,
+        Err(err) => {
+            vision_stage.clear_pending_gradients();
+            llm_stage1.clear_pending_gradients();
+            let _ = client
+                .discard_pipeline_gradients(cfg.session_id, rpc_step)
+                .await;
+            return Err(err.to_string());
+        }
+    };
+    if prep.pending_steps as usize != batches.len() {
+        vision_stage.clear_pending_gradients();
+        llm_stage1.clear_pending_gradients();
+        let _ = client
+            .discard_pipeline_gradients(cfg.session_id, rpc_step)
+            .await;
+        return Err(format!(
+            "worker pending VLM micro-batch count {} != expected {}",
+            prep.pending_steps,
+            batches.len()
+        ));
+    }
+    if !prep.gradients_finite || !prep.grad_norm_sq.is_finite() || !prep.mean_loss.is_finite() {
+        vision_stage.clear_pending_gradients();
+        llm_stage1.clear_pending_gradients();
+        let _ = client
+            .discard_pipeline_gradients(cfg.session_id, rpc_step)
+            .await;
+        return Err("Worker reported non-finite VLM Stage 2 gradients before commit".into());
+    }
+
+    let l2_norm_sq = if cfg.freeze_llm {
+        0.0
+    } else {
+        prep.grad_norm_sq
+    };
+    let global_norm = (v_norm_sq + l1_norm_sq + l2_norm_sq).sqrt();
+    if !global_norm.is_finite() {
+        vision_stage.clear_pending_gradients();
+        llm_stage1.clear_pending_gradients();
+        let _ = client
+            .discard_pipeline_gradients(cfg.session_id, rpc_step)
+            .await;
+        return Err("Non-finite global distributed VLM gradient norm".into());
+    }
+
+    let clip_scale = compute_grad_clip_scale(global_norm, cfg.trainer_cfg.grad_clip_norm);
+    let commit_lr = if cfg.freeze_llm {
+        cfg.trainer_cfg.learning_rate
+    } else {
+        llm_cfg.learning_rate
+    };
+    if let Err(err) = client
+        .commit_pipeline_gradients_with_scale(cfg.session_id, rpc_step, commit_lr, clip_scale)
+        .await
+    {
+        vision_stage.clear_pending_gradients();
+        llm_stage1.clear_pending_gradients();
+        return Err(match err {
+            DistributedError::NonFinite(msg) => format!("NON_FINITE worker commit: {msg}"),
+            other => other.to_string(),
+        });
+    }
+
+    vision_stage.adamw_step(&vision_cfg, cfg.step, clip_scale)?;
+    if !cfg.freeze_llm && !llm_stage1.pending_gradients.is_empty() {
+        llm_stage1.adamw_step(&llm_cfg, cfg.step, clip_scale)?;
+    } else {
+        vision_stage.flush_memory();
     }
 
     Ok(DistributedVlmStepOutcome {

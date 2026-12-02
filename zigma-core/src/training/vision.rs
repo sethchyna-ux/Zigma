@@ -5,7 +5,7 @@
 //! end-to-end (or with frozen LLM weights) against image-caption pairs.
 
 use super::autodiff::{
-    adamw, checked_grad_norm_sq, compute_grad_clip_scale, scale_gradients, values,
+    adamw, cat_1d_bounded, checked_grad_norm_sq, compute_grad_clip_scale, scale_gradients, values,
     DifferentiableModel, Weights, IGNORE_INDEX,
 };
 use super::distributed::{pack_weights_bin, unpack_weights_bin};
@@ -580,6 +580,255 @@ impl VisionEncoderModel {
         let h = normed.matmul(self.p("vision.mm_proj_1")?);
         let act = h.clone() * activation::sigmoid(h);
         Ok(act.matmul(self.p("vision.mm_proj_2")?))
+    }
+}
+
+/// Device-resident Vision Transformer + multimodal projector keeping weights,
+/// AdamW moments (`m`, `v`), and accumulated gradients on GPU across steps.
+pub struct DeviceResidentVisionEncoder {
+    pub base_device: Device,
+    pub model: VisionEncoderModel,
+    pub pending_gradients: HashMap<String, Tensor<2>>,
+    pub optimizer_m: HashMap<String, Tensor<2>>,
+    pub optimizer_v: HashMap<String, Tensor<2>>,
+    pub host_synced: bool,
+}
+
+impl DeviceResidentVisionEncoder {
+    pub fn new(
+        config: &VisionConfig,
+        weights: &Weights,
+        host_optimizer_m: &Weights,
+        host_optimizer_v: &Weights,
+        base_device: Device,
+    ) -> Result<Self, String> {
+        let base_device = base_device.inner();
+        let model = VisionEncoderModel::new(config, weights, base_device.clone(), true)?;
+        let mut optimizer_m = HashMap::with_capacity(model.params.len());
+        let mut optimizer_v = HashMap::with_capacity(model.params.len());
+        for (name, param) in &model.params {
+            let [rows, cols] = param.dims();
+            let expected_len = rows
+                .checked_mul(cols)
+                .ok_or_else(|| format!("Dimension overflow for vision param {name}"))?;
+            if let Some(m_vec) = host_optimizer_m.get(name) {
+                if m_vec.len() != expected_len
+                    || !crate::compute::zig_kernels::check_finite_f32(m_vec)
+                {
+                    return Err(format!("Invalid vision optimizer_m buffer for {name}"));
+                }
+                optimizer_m.insert(
+                    name.clone(),
+                    Tensor::from_data(TensorData::new(m_vec.clone(), [rows, cols]), &base_device),
+                );
+            }
+            if let Some(v_vec) = host_optimizer_v.get(name) {
+                if v_vec.len() != expected_len
+                    || !crate::compute::zig_kernels::check_finite_f32(v_vec)
+                {
+                    return Err(format!("Invalid vision optimizer_v buffer for {name}"));
+                }
+                optimizer_v.insert(
+                    name.clone(),
+                    Tensor::from_data(TensorData::new(v_vec.clone(), [rows, cols]), &base_device),
+                );
+            }
+        }
+        let param_count = model.params.len();
+        Ok(Self {
+            base_device,
+            model,
+            pending_gradients: HashMap::with_capacity(param_count),
+            optimizer_m,
+            optimizer_v,
+            host_synced: true,
+        })
+    }
+
+    pub fn accumulate_gradients(&mut self, step_grads: HashMap<String, Tensor<2>>) {
+        for (name, grad) in step_grads {
+            let grad = grad.without_autodiff();
+            if let Some(existing) = self.pending_gradients.remove(&name) {
+                self.pending_gradients.insert(name, existing + grad);
+            } else {
+                self.pending_gradients.insert(name, grad);
+            }
+        }
+    }
+
+    pub fn average_pending_gradients(&mut self, divisor: f32) {
+        if (divisor - 1.0).abs() <= f32::EPSILON {
+            return;
+        }
+        let drained = std::mem::take(&mut self.pending_gradients);
+        for (name, grad) in drained {
+            self.pending_gradients
+                .insert(name, grad.div_scalar(divisor));
+        }
+    }
+
+    pub fn pending_grad_norm_sq_checked(&self) -> Result<(bool, f64), String> {
+        if self.pending_gradients.is_empty() {
+            return Ok((false, f64::NAN));
+        }
+        let mut names: Vec<&String> = self.pending_gradients.keys().collect();
+        names.sort_unstable();
+        let mut sq_sums = Vec::with_capacity(names.len());
+        for name in names {
+            let Some(g) = self.pending_gradients.get(name) else {
+                continue;
+            };
+            sq_sums.push((g.clone() * g.clone()).sum());
+        }
+        let combined = cat_1d_bounded(sq_sums)?;
+        let per_param_sq = values(combined)?;
+        for value in &per_param_sq {
+            if !value.is_finite() {
+                return Ok((false, f64::NAN));
+            }
+        }
+        let total: f64 = per_param_sq.iter().map(|&v| f64::from(v)).sum();
+        if total.is_finite() {
+            Ok((true, total))
+        } else {
+            Ok((false, f64::NAN))
+        }
+    }
+
+    pub fn clear_pending_gradients(&mut self) {
+        self.pending_gradients.clear();
+    }
+
+    pub fn flush_memory(&self) {
+        let _ = self.base_device.sync();
+        self.base_device.memory_cleanup();
+    }
+
+    pub fn adamw_step(
+        &mut self,
+        config: &TrainerConfig,
+        step: usize,
+        scale: f32,
+    ) -> Result<(), String> {
+        if self.pending_gradients.is_empty()
+            || !scale.is_finite()
+            || scale <= 0.0
+            || !config.learning_rate.is_finite()
+            || config.learning_rate <= 0.0
+            || !(0.0..1.0).contains(&config.beta1)
+            || !(0.0..1.0).contains(&config.beta2)
+            || !config.eps.is_finite()
+            || config.eps <= 0.0
+            || !config.weight_decay.is_finite()
+            || config.weight_decay < 0.0
+        {
+            return Err("Invalid vision optimizer configuration or empty gradients".into());
+        }
+        for (name, grad) in &self.pending_gradients {
+            let Some(param) = self.model.params.get(name) else {
+                return Err(format!("Unknown vision parameter {name}"));
+            };
+            if grad.dims() != param.dims() {
+                return Err(format!("Vision gradient dimension mismatch for {name}"));
+            }
+            if let Some(m_t) = self.optimizer_m.get(name) {
+                if m_t.dims() != param.dims() {
+                    return Err(format!("Vision optimizer_m dimension mismatch for {name}"));
+                }
+            }
+            if let Some(v_t) = self.optimizer_v.get(name) {
+                if v_t.dims() != param.dims() {
+                    return Err(format!("Vision optimizer_v dimension mismatch for {name}"));
+                }
+            }
+        }
+
+        let b1 = config.beta1 as f32;
+        let b2 = config.beta2 as f32;
+        let one_minus_b1 = 1.0 - b1;
+        let one_minus_b2 = 1.0 - b2;
+        let inv_c1 = 1.0 / (1.0 - b1.powf((step + 1) as f32));
+        let inv_c2 = 1.0 / (1.0 - b2.powf((step + 1) as f32));
+        let lr = config.learning_rate as f32;
+        let wd = config.weight_decay as f32;
+        let eps = config.eps as f32;
+        let apply_scale = (scale - 1.0).abs() > f32::EPSILON;
+        let checkpoint_strategy = self.model.device.gradient_checkpointing_strategy();
+
+        let pending = std::mem::take(&mut self.pending_gradients);
+        for (name, raw_grad) in pending {
+            let param = self
+                .model
+                .params
+                .remove(&name)
+                .ok_or_else(|| format!("Unknown vision parameter {name}"))?;
+            let w_inner = param.without_autodiff();
+            let g = if apply_scale {
+                raw_grad.mul_scalar(scale)
+            } else {
+                raw_grad
+            };
+            let g_scaled = g.clone().mul_scalar(one_minus_b1);
+            let new_m = match self.optimizer_m.remove(&name) {
+                Some(prev_m) => prev_m.mul_scalar(b1) + g_scaled,
+                None => g_scaled,
+            };
+            let g_sq_scaled = (g.clone() * g).mul_scalar(one_minus_b2);
+            let new_v = match self.optimizer_v.remove(&name) {
+                Some(prev_v) => prev_v.mul_scalar(b2) + g_sq_scaled,
+                None => g_sq_scaled,
+            };
+            let denom = new_v.clone().mul_scalar(inv_c2).sqrt().add_scalar(eps);
+            let adam_term = new_m.clone().mul_scalar(inv_c1) / denom;
+            let update = if wd != 0.0 {
+                adam_term + w_inner.clone().mul_scalar(wd)
+            } else {
+                adam_term
+            };
+            let new_w = w_inner - update.mul_scalar(lr);
+            let mut next_param = new_w.autodiff();
+            if let Some(strategy) = checkpoint_strategy {
+                next_param = next_param.with_gradient_checkpointing_strategy(strategy);
+            }
+            self.model
+                .params
+                .insert(name.clone(), next_param.require_grad());
+            self.optimizer_m.insert(name.clone(), new_m);
+            self.optimizer_v.insert(name, new_v);
+        }
+        self.host_synced = false;
+        Ok(())
+    }
+
+    pub fn export_weights(&self) -> Result<Weights, String> {
+        let mut weights = Weights::with_capacity(self.model.params.len());
+        for (name, tensor) in &self.model.params {
+            weights.insert(name.clone(), values(tensor.clone().without_autodiff())?);
+        }
+        Ok(weights)
+    }
+
+    pub fn export_optimizer_state(&self) -> Result<(Weights, Weights), String> {
+        let mut m = Weights::with_capacity(self.optimizer_m.len());
+        for (name, tensor) in &self.optimizer_m {
+            m.insert(name.clone(), values(tensor.clone())?);
+        }
+        let mut v = Weights::with_capacity(self.optimizer_v.len());
+        for (name, tensor) in &self.optimizer_v {
+            v.insert(name.clone(), values(tensor.clone())?);
+        }
+        Ok((m, v))
+    }
+}
+
+impl Drop for DeviceResidentVisionEncoder {
+    fn drop(&mut self) {
+        self.pending_gradients.clear();
+        self.optimizer_m.clear();
+        self.optimizer_v.clear();
+        self.model.params.clear();
+        let _ = self.base_device.sync();
+        self.base_device.memory_cleanup();
     }
 }
 

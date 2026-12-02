@@ -11,14 +11,15 @@ use std::sync::{
 use std::time::Instant;
 use zigma_core::training::distributed::decode_snapshot;
 use zigma_core::training::{
-    boundary_dtype_label, distributed_vision_eval_loss, distributed_vision_train_step_accumulated,
+    boundary_dtype_label, distributed_vision_eval_loss, distributed_vision_train_step_resident,
     init_vision_weights, load_and_patchify_image, load_vision_checkpoint_state,
     parse_boundary_dtype, resolve_training_tokenizer, save_vision_checkpoint_state,
     select_vision_device, vision_eval_loss, vision_train_step_accumulated, CheckpointManager,
-    ChunkedBlobAssembler, DifferentiableModel, DistributedCoordinatorClient,
-    DistributedVlmStepConfig, ResumeOverridePolicy, Tokenizer, Trainer, TrainerConfig,
-    TransformerConfig, TransformerLm, VisionCaptionDataset, VisionCheckpointState, VisionConfig,
-    VisionEncoderModel, VlmAccumulatedStepConfig, VlmMicroBatch, VlmTrainState, Weights,
+    ChunkedBlobAssembler, DeviceResidentStage, DeviceResidentVisionEncoder, DifferentiableModel,
+    DistributedCoordinatorClient, DistributedVlmStepConfig, ResumeOverridePolicy, Tokenizer,
+    Trainer, TrainerConfig, TransformerConfig, TransformerLm, VisionCaptionDataset,
+    VisionCheckpointState, VisionConfig, VisionEncoderModel, VlmAccumulatedStepConfig,
+    VlmMicroBatch, VlmTrainState, Weights,
 };
 use zigma_core::zgeneration::TensorWireDtype;
 
@@ -854,9 +855,9 @@ pub(crate) async fn execute_vlm_training_distributed(
         tokenizer,
         mut trainer,
         v_cfg,
-        mut v_weights,
-        mut vm,
-        mut vv,
+        v_weights,
+        vm,
+        vv,
         start_step,
         total_steps,
     } = prepare_vlm_run(args, matches)?;
@@ -913,20 +914,25 @@ pub(crate) async fn execute_vlm_training_distributed(
     );
 
     let device = select_vision_device(&args.training_backend).map_err(anyhow::Error::msg)?;
-    let mut vision_model = VisionEncoderModel::new(&v_cfg, &v_weights, device.clone(), true)
-        .map_err(anyhow::Error::msg)?;
-    let mut l_weights = trainer.model.export_weights();
-    let mut llm_stage1 = DifferentiableModel::new_for_stage(
+    let mut vision_stage =
+        DeviceResidentVisionEncoder::new(&v_cfg, &v_weights, &vm, &vv, device.clone())
+            .map_err(anyhow::Error::msg)?;
+    let l_weights = trainer.model.export_weights();
+    let mut llm_stage1 = DeviceResidentStage::new_for_stage(
         &trainer.model.config,
         &l_weights,
+        &trainer.optimizer_m,
+        &trainer.optimizer_v,
         device,
         0..split_layer,
         true,
         false,
     )
     .map_err(anyhow::Error::msg)?;
-    let mut lm = std::mem::take(&mut trainer.optimizer_m);
-    let mut lv = std::mem::take(&mut trainer.optimizer_v);
+    drop(v_weights);
+    drop(vm);
+    drop(vv);
+    drop(l_weights);
 
     let data_label = vision_data_path.display().to_string();
     let val_label = args
@@ -996,16 +1002,10 @@ pub(crate) async fn execute_vlm_training_distributed(
             })
             .collect();
 
-        let outcome = match distributed_vision_train_step_accumulated(
+        let outcome = match distributed_vision_train_step_resident(
             &mut client,
-            &mut vision_model,
+            &mut vision_stage,
             &mut llm_stage1,
-            &mut v_weights,
-            &mut vm,
-            &mut vv,
-            &mut l_weights,
-            &mut lm,
-            &mut lv,
             &batch_views,
             &DistributedVlmStepConfig {
                 session_id,
@@ -1084,8 +1084,8 @@ pub(crate) async fn execute_vlm_training_distributed(
                         session_id,
                         completed_step as u64,
                         split_layer,
-                        &vision_model,
-                        &llm_stage1,
+                        &vision_stage.model,
+                        &llm_stage1.model,
                         &patches,
                         &tokens,
                         0,
@@ -1095,6 +1095,7 @@ pub(crate) async fn execute_vlm_training_distributed(
                     .map_err(anyhow::Error::msg)?;
                     sum += f64::from(l);
                 }
+                llm_stage1.flush_memory();
                 let mean = (sum / count as f64) as f32;
                 latest_val_loss = Some(mean);
                 Some(mean)
@@ -1139,13 +1140,21 @@ pub(crate) async fn execute_vlm_training_distributed(
                 .stream_checkpoint_snapshot(session_id, completed_step as u64)
                 .await?;
             let snapshot = decode_snapshot(&snap_bytes).map_err(anyhow::Error::msg)?;
-            trainer.model.load_weights(&l_weights);
+            let stage1_weights = llm_stage1.export_weights().map_err(anyhow::Error::msg)?;
+            let (stage1_m, stage1_v) = llm_stage1
+                .export_optimizer_state()
+                .map_err(anyhow::Error::msg)?;
+            trainer.model.load_weights(&stage1_weights);
             trainer.model.load_weights(&snapshot.weights);
             trainer.worker_snapshot = Some(snapshot);
             trainer.worker_snapshot_hash =
                 Some(format!("sha256:{:x}", Sha256::digest(&snap_bytes)));
-            trainer.optimizer_m = lm.clone();
-            trainer.optimizer_v = lv.clone();
+            for (k, v) in stage1_m {
+                trainer.optimizer_m.insert(k, v);
+            }
+            for (k, v) in stage1_v {
+                trainer.optimizer_v.insert(k, v);
+            }
             trainer.step = completed_step;
             trainer.last_loss = final_loss;
             trainer.validation_loss = latest_val_loss;
@@ -1154,13 +1163,17 @@ pub(crate) async fn execute_vlm_training_distributed(
                 final_loss,
                 args.keep_checkpoints,
             )?;
+            let v_weights_now = vision_stage.export_weights().map_err(anyhow::Error::msg)?;
+            let (vm_now, vv_now) = vision_stage
+                .export_optimizer_state()
+                .map_err(anyhow::Error::msg)?;
             save_vision_checkpoint_state(
                 &vision_output_dir,
                 &VisionCheckpointState {
                     config: v_cfg.clone(),
-                    weights: v_weights.clone(),
-                    optimizer_m: vm.clone(),
-                    optimizer_v: vv.clone(),
+                    weights: v_weights_now,
+                    optimizer_m: vm_now,
+                    optimizer_v: vv_now,
                     step: completed_step,
                     dataset_cursor: last_dataset_cursor,
                     dataset_identity: Some(dataset_identity.clone()),

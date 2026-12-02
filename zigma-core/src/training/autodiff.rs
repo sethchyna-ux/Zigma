@@ -889,7 +889,7 @@ fn forward_layers_prefix_vlm_with<E>(
     Ok(x)
 }
 
-fn cat_1d_bounded(mut tensors: Vec<Tensor<1>>) -> Result<Tensor<1>, String> {
+pub(crate) fn cat_1d_bounded(mut tensors: Vec<Tensor<1>>) -> Result<Tensor<1>, String> {
     if tensors.is_empty() {
         return Err("Cannot concatenate empty tensor list".into());
     }

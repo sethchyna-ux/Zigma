@@ -23,7 +23,7 @@ pub use service::DistributedTrainingWorkerService;
 pub use stage_worker::{DistributedStageWorker, PreparedPipelineGradients};
 pub use vlm::{
     distributed_vision_eval_loss, distributed_vision_train_step_accumulated,
-    DistributedVlmStepConfig, DistributedVlmStepOutcome,
+    distributed_vision_train_step_resident, DistributedVlmStepConfig, DistributedVlmStepOutcome,
 };
 
 use serde::{Deserialize, Serialize};

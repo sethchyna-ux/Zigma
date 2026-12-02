@@ -29,15 +29,15 @@ pub use dataset::{
 };
 pub use distributed::{
     boundary_dtype_label, configured_grpc_max_message_bytes, detect_local_worker_capability,
-    distributed_vision_eval_loss, distributed_vision_train_step_accumulated, negotiate_wire_dtype,
-    pack_f32_le_bytes, pack_f32_to_bf16_bytes, pack_f32_to_fp16_bytes, parse_boundary_dtype,
-    unpack_bf16_bytes_to_f32, unpack_f32_le_bytes, unpack_fp16_bytes_to_f32,
-    validate_remote_sdxl_policy, ChunkedBlobAssembler, DistributedCoordinatorClient,
-    DistributedError, DistributedStageWorker, DistributedTrainingServiceServer,
-    DistributedTrainingSpec, DistributedTrainingWorkerService, DistributedVlmStepConfig,
-    DistributedVlmStepOutcome, NodeHardwareProfile, TrainingNodeRole, WorkerHardwareCapability,
-    DEFAULT_GRPC_MAX_MESSAGE_BYTES, FP16_MAX_FINITE, IMAGE_LORA_STREAM_CHUNK_BYTES,
-    MAX_GRPC_MESSAGE_BYTES,
+    distributed_vision_eval_loss, distributed_vision_train_step_accumulated,
+    distributed_vision_train_step_resident, negotiate_wire_dtype, pack_f32_le_bytes,
+    pack_f32_to_bf16_bytes, pack_f32_to_fp16_bytes, parse_boundary_dtype, unpack_bf16_bytes_to_f32,
+    unpack_f32_le_bytes, unpack_fp16_bytes_to_f32, validate_remote_sdxl_policy,
+    ChunkedBlobAssembler, DistributedCoordinatorClient, DistributedError, DistributedStageWorker,
+    DistributedTrainingServiceServer, DistributedTrainingSpec, DistributedTrainingWorkerService,
+    DistributedVlmStepConfig, DistributedVlmStepOutcome, NodeHardwareProfile, TrainingNodeRole,
+    WorkerHardwareCapability, DEFAULT_GRPC_MAX_MESSAGE_BYTES, FP16_MAX_FINITE,
+    IMAGE_LORA_STREAM_CHUNK_BYTES, MAX_GRPC_MESSAGE_BYTES,
 };
 pub use generator::{GenerationConfig, TextGenerator};
 pub use image_lora::{
@@ -78,9 +78,9 @@ pub use vision::{
     load_and_patchify_image, load_vision_checkpoint, load_vision_checkpoint_state,
     patchify_rgb_bytes, save_vision_checkpoint, save_vision_checkpoint_state, select_vision_device,
     vision_eval_loss, vision_eval_loss_masked, vision_train_step, vision_train_step_accumulated,
-    VisionCaptionDataset, VisionCaptionRequest, VisionCheckpointState, VisionConfig,
-    VisionEncoderModel, VisionSample, VlmAccumulatedStepConfig, VlmMicroBatch, VlmTrainState,
-    VlmTrainStepInput,
+    DeviceResidentVisionEncoder, VisionCaptionDataset, VisionCaptionRequest, VisionCheckpointState,
+    VisionConfig, VisionEncoderModel, VisionSample, VlmAccumulatedStepConfig, VlmMicroBatch,
+    VlmTrainState, VlmTrainStepInput,
 };
 
 /// Stages a temporary file inside `target`'s parent directory, flushes + `sync_all`s it,
