@@ -7,6 +7,7 @@ pub mod zgeneration {
     tonic::include_proto!("zgeneration");
 }
 
+pub mod agent;
 pub mod compute;
 pub use zigma_db as db;
 pub use zigma_governance::{evaluation, governance, mcp, security};

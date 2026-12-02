@@ -10,9 +10,10 @@ use crate::inference::motion_module::{
     sample_correlated_video_noise, VanillaTemporalModule, DEFAULT_TEMPORAL_SLICE_SIZE,
 };
 use crate::inference::sd_pipeline::{
-    apply_lora_to_maps, encode_clip_prompt, insert_sdxl_clip2_tensor, latent_to_quick_preview, load_clip_tokenizer, remap_sdxl_unet_key, remap_unet_key,
-    remap_vae_key, sd15_unet_config, sdxl_unet_config, select_candle_device, tensor_to_rgba,
-    SdImageBuffer, SdPipelineEvent, SdPipelineStage, SdStageTimings,
+    apply_lora_to_maps, encode_clip_prompt, insert_sdxl_clip2_tensor, latent_to_quick_preview,
+    load_clip_tokenizer, remap_sdxl_unet_key, remap_unet_key, remap_vae_key, sd15_unet_config,
+    sdxl_unet_config, select_candle_device, tensor_to_rgba, SdImageBuffer, SdPipelineEvent,
+    SdPipelineStage, SdStageTimings,
 };
 use candle::{DType, Device, Module, Result as CandleResult, Tensor, D};
 use candle_nn as nn;

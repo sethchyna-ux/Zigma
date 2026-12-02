@@ -522,6 +522,26 @@ pub(crate) struct Args {
     /// PYoCo shared-noise mixing alpha for correlated temporal noise (0 = independent frames)
     #[arg(long, default_value_t = 1.0)]
     pub(crate) noise_offset_alpha: f64,
+
+    /// Run Zigma Agent live telemetry watchdog & context snapshot on active/recent ZirconDb runs
+    #[arg(long)]
+    pub(crate) agent_watchdog: bool,
+
+    /// Run Zigma Agent pre-flight config, dataset, Pascal sm_61 / FP16, and worker auth check
+    #[arg(long)]
+    pub(crate) agent_preflight: bool,
+
+    /// Start an interactive terminal Zigma Agent session connected to ZirconDb and worker endpoints
+    #[arg(long)]
+    pub(crate) agent_chat: bool,
+
+    /// Specific ZirconDb run_id to target for --agent-watchdog / --agent-chat
+    #[arg(long, value_name = "RUN_ID")]
+    pub(crate) agent_run_id: Option<String>,
+
+    /// Output structured JSON for --agent-watchdog or --agent-preflight
+    #[arg(long)]
+    pub(crate) agent_json: bool,
 }
 
 impl Args {
@@ -550,6 +570,9 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
         (args.train_video_lora, "--train-video-lora"),
         (args.generate_video, "--generate-video"),
         (args.generate_ltx, "--generate-ltx"),
+        (args.agent_watchdog, "--agent-watchdog"),
+        (args.agent_preflight, "--agent-preflight"),
+        (args.agent_chat, "--agent-chat"),
         (args.inspect_gguf.is_some(), "--inspect-gguf"),
         (args.generate, "--generate"),
         (args.cubecl_probe, "--cubecl-probe"),

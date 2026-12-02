@@ -1,3 +1,4 @@
+mod agent_state;
 mod app;
 mod bridge;
 mod file_dialog;

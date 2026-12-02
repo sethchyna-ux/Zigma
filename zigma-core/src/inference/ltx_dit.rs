@@ -304,8 +304,18 @@ pub struct AdaLayerNormSingle {
 
 impl AdaLayerNormSingle {
     pub fn load(hidden_size: usize, vb: VarBuilder) -> Result<Self> {
-        let linear_1 = LtxLinear::dense(256, hidden_size, true, vb.pp("emb.timestep_embedder.linear_1"))?;
-        let linear_2 = LtxLinear::dense(hidden_size, hidden_size, true, vb.pp("emb.timestep_embedder.linear_2"))?;
+        let linear_1 = LtxLinear::dense(
+            256,
+            hidden_size,
+            true,
+            vb.pp("emb.timestep_embedder.linear_1"),
+        )?;
+        let linear_2 = LtxLinear::dense(
+            hidden_size,
+            hidden_size,
+            true,
+            vb.pp("emb.timestep_embedder.linear_2"),
+        )?;
         let out_proj = LtxLinear::dense(hidden_size, 6 * hidden_size, true, vb.pp("linear"))?;
         Ok(Self {
             linear_1,
@@ -315,7 +325,13 @@ impl AdaLayerNormSingle {
         })
     }
 
-    pub fn forward(&self, timestep: f64, batch: usize, dtype: DType, device: &Device) -> Result<(Tensor, Tensor)> {
+    pub fn forward(
+        &self,
+        timestep: f64,
+        batch: usize,
+        dtype: DType,
+        device: &Device,
+    ) -> Result<(Tensor, Tensor)> {
         let t_emb = sinusoidal_timestep_embedding(timestep, batch, 256, dtype, device)?;
         let h = candle_nn::ops::silu(&self.linear_1.forward(&t_emb)?)?;
         let emb = self.linear_2.forward(&h)?;
@@ -578,7 +594,13 @@ impl LtxVideoTransformer3DModel {
                 .to_string();
             let t = mmap
                 .load(&name, device)
-                .and_then(|x| if x.dtype() != dtype { x.to_dtype(dtype) } else { Ok(x) })
+                .and_then(|x| {
+                    if x.dtype() != dtype {
+                        x.to_dtype(dtype)
+                    } else {
+                        Ok(x)
+                    }
+                })
                 .map_err(|e| format!("Failed loading tensor {name}: {e}"))?;
             map.insert(clean, t);
         }
@@ -612,7 +634,13 @@ impl LtxVideoTransformer3DModel {
                 .map_err(|e| format!("Failed reading GGUF tensor {name}: {e}"))?;
             let dense = qtensor
                 .dequantize(device)
-                .and_then(|t| if t.dtype() != dtype { t.to_dtype(dtype) } else { Ok(t) })
+                .and_then(|t| {
+                    if t.dtype() != dtype {
+                        t.to_dtype(dtype)
+                    } else {
+                        Ok(t)
+                    }
+                })
                 .map_err(|e| format!("Failed dequantizing GGUF tensor {name}: {e}"))?;
             map.insert(clean, dense);
         }

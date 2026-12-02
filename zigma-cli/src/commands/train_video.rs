@@ -212,8 +212,16 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
         } else {
             args.prompt.clone()
         };
-        let width = if args.resolution == 512 { 512 } else { args.resolution };
-        let height = if args.resolution == 512 { 320 } else { args.resolution };
+        let width = if args.resolution == 512 {
+            512
+        } else {
+            args.resolution
+        };
+        let height = if args.resolution == 512 {
+            320
+        } else {
+            args.resolution
+        };
         let steps = if args.steps == 100 { 20 } else { args.steps };
         let params = zigma_core::inference::ltx_pipeline::LtxGenerationParams {
             model_path,

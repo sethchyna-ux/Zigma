@@ -9,6 +9,7 @@ use zigma_core::{
     },
 };
 
+pub(crate) mod agent;
 pub(crate) mod dataset;
 pub(crate) mod generate;
 pub(crate) mod plan;

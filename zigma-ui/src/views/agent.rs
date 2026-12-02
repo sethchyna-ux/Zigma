@@ -1,0 +1,710 @@
+use crate::agent_state::{
+    default_system_prompt, now_ms, scan_local_agent_models, AgentChatSession, AgentMessage,
+    AgentRole,
+};
+use crate::bridge::{AgentTurnLaunch, Bridge, BridgeCommand};
+use crate::file_dialog;
+use crate::state::UiState;
+use eframe::egui::{self, Color32, RichText, TextEdit};
+use std::path::PathBuf;
+
+pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+    if let Some(path) = file_dialog::take("agent_local_model") {
+        state.agent.local_model_path = path.display().to_string();
+    }
+    if let Some(path) = file_dialog::take("agent_local_tokenizer") {
+        state.agent.local_tokenizer_path = path.display().to_string();
+    }
+
+    // Resizable Left Sidebar: Chat Sessions, Model/API Backend, Persona & MCP Tools
+    egui::Panel::left("agent_chat_sidebar")
+        .resizable(true)
+        .default_size(280.0)
+        .size_range(210.0..=440.0)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading("🤖 Zigma Agent");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button("➕ New")
+                                .on_hover_text("Start a new conversation")
+                                .clicked()
+                                && !state.agent.is_generating
+                            {
+                                let idx = state.agent.store.sessions.len() + 1;
+                                let sys = default_system_prompt(&state.agent.persona);
+                                state.agent.store.sessions.insert(
+                                    0,
+                                    AgentChatSession::new(format!("Chat {idx}"), sys),
+                                );
+                                state.agent.active_session_idx = 0;
+                                state.agent.store.save_default();
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    // Saved Chat Sessions
+                    ui.label(RichText::new("Conversations").strong().small());
+                    let mut delete_idx: Option<usize> = None;
+                    let session_count = state.agent.store.sessions.len();
+                    for idx in 0..session_count {
+                        let is_active = state.agent.active_session_idx == idx;
+                        let title = state.agent.store.sessions[idx].title.clone();
+                        let msg_count = state.agent.store.sessions[idx].messages.len();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(
+                                    is_active,
+                                    format!("{title} ({msg_count})"),
+                                )
+                                .clicked()
+                                && !state.agent.is_generating
+                            {
+                                state.agent.active_session_idx = idx;
+                            }
+                            if session_count > 1 && !state.agent.is_generating {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("🗑").clicked() {
+                                            delete_idx = Some(idx);
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                    }
+                    if let Some(d_idx) = delete_idx {
+                        state.agent.store.sessions.remove(d_idx);
+                        if state.agent.active_session_idx >= state.agent.store.sessions.len() {
+                            state.agent.active_session_idx =
+                                state.agent.store.sessions.len().saturating_sub(1);
+                        }
+                        state.agent.store.save_default();
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+
+                    // Backend Selection
+                    ui.label(RichText::new("Model Backend").strong().small());
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(
+                            &mut state.agent.backend_mode,
+                            "local".into(),
+                            "⚡ Local GGUF/LLM",
+                        );
+                        ui.selectable_value(
+                            &mut state.agent.backend_mode,
+                            "openai_compat".into(),
+                            "🌐 Ollama / API",
+                        );
+                    });
+
+                    ui.add_space(4.0);
+                    if state.agent.backend_mode == "local" {
+                        ui.horizontal(|ui| {
+                            ui.label("Model:");
+                            if ui.small_button("Browse…").clicked() {
+                                file_dialog::pick_file(
+                                    ui.ctx(),
+                                    "agent_local_model",
+                                    Some("Select Local LLM (.gguf, .safetensors, .zigma)"),
+                                    &[("Models", &["gguf", "safetensors", "zigma"])],
+                                );
+                            }
+                            if ui.small_button("↻").on_hover_text("Rescan models/ & checkpoints/").clicked() {
+                                state.agent.discovered_models = scan_local_agent_models();
+                            }
+                        });
+                        ui.add(
+                            TextEdit::singleline(&mut state.agent.local_model_path)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("models/qwen2.5-3b-instruct-q4_k_m.gguf"),
+                        );
+                        if !state.agent.discovered_models.is_empty() {
+                            egui::ComboBox::from_id_salt("agent_discovered_models")
+                                .width(ui.available_width())
+                                .selected_text("Pick discovered model…")
+                                .show_ui(ui, |ui| {
+                                    for m in &state.agent.discovered_models {
+                                        if ui
+                                            .selectable_label(state.agent.local_model_path == *m, m)
+                                            .clicked()
+                                        {
+                                            state.agent.local_model_path = m.clone();
+                                        }
+                                    }
+                                });
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Tokenizer (opt):");
+                            if ui.small_button("Browse…").clicked() {
+                                file_dialog::pick_file(
+                                    ui.ctx(),
+                                    "agent_local_tokenizer",
+                                    Some("Select Tokenizer JSON"),
+                                    &[("JSON", &["json"])],
+                                );
+                            }
+                        });
+                        ui.add(
+                            TextEdit::singleline(&mut state.agent.local_tokenizer_path)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("auto-detected from GGUF or sibling"),
+                        );
+                    } else {
+                        ui.label("API Base URL:");
+                        ui.add(
+                            TextEdit::singleline(&mut state.agent.api_base_url)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("http://127.0.0.1:11434/v1"),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Ollama").clicked() {
+                                state.agent.api_base_url = "http://127.0.0.1:11434/v1".into();
+                            }
+                            if ui.small_button("LM Studio").clicked() {
+                                state.agent.api_base_url = "http://127.0.0.1:1234/v1".into();
+                            }
+                            if ui.small_button("OpenAI").clicked() {
+                                state.agent.api_base_url = "https://api.openai.com/v1".into();
+                            }
+                        });
+                        ui.label("Model Name:");
+                        ui.add(
+                            TextEdit::singleline(&mut state.agent.api_model)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("qwen2.5:7b / llama3.2 / gpt-4o-mini"),
+                        );
+                        ui.label("API Key (optional / env OPENAI_API_KEY):");
+                        ui.add(
+                            TextEdit::singleline(&mut state.agent.api_key)
+                                .password(true)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("sk-… (blank for local Ollama)"),
+                        );
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+
+                    // Persona & MCP Tools
+                    ui.label(RichText::new("Persona & Zigma MCP Tools").strong().small());
+                    ui.checkbox(
+                        &mut state.agent.tools_enabled,
+                        "Enable Zigma Tools (models, GGUF, DB, Studio)",
+                    );
+                    ui.checkbox(
+                        &mut state.agent.attach_active_context,
+                        "Auto-attach Context Packet (ZirconDb + Git)",
+                    );
+                    ui.checkbox(
+                        &mut state.agent.permission_gate.budget.allow_tier2_auto,
+                        "Auto-approve Tier-2 bounded checks",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button("🛡 Run Watchdog")
+                            .on_hover_text("Assemble Context Packet from ZirconDb + Git and scan for anomalies off the render thread")
+                            .clicked()
+                        {
+                            let request_id = state.agent.next_watchdog_req_id();
+                            let run_id = state.attached_process.as_ref().map(|p| p.run_id.clone());
+                            let worker = (!state.worker_endpoint.trim().is_empty())
+                                .then(|| state.worker_endpoint.trim().to_string());
+                            bridge.send(BridgeCommand::RunAgentWatchdog {
+                                request_id,
+                                active_run_id: run_id,
+                                worker_endpoint: worker,
+                            });
+                            state.agent.status_line = "Running Watchdog & Context Snapshot…".into();
+                        }
+                        if ui
+                            .small_button("🧪 Cargo Check")
+                            .on_hover_text("Queue Tier-2 bounded `cargo check` verification")
+                            .clicked()
+                        {
+                            let action = zigma_core::agent::AgentAction::RunCargoVerify {
+                                subcommand: "check".into(),
+                            };
+                            match state.agent.permission_gate.evaluate(&action, false) {
+                                zigma_core::agent::PermissionDecision::Allowed => {
+                                    let turn_id = state.agent.active_turn_id;
+                                    bridge.send(BridgeCommand::RunApprovedAgentAction {
+                                        turn_id,
+                                        action,
+                                    });
+                                }
+                                zigma_core::agent::PermissionDecision::NeedsApproval { .. } => {
+                                    let run_id =
+                                        state.attached_process.as_ref().map(|p| p.run_id.clone());
+                                    state.agent.pending_approval =
+                                        Some(crate::agent_state::PendingAgentApproval {
+                                            action,
+                                            target_run_id: run_id,
+                                        });
+                                }
+                                zigma_core::agent::PermissionDecision::Denied { reason } => {
+                                    state.agent.status_line = format!("Denied: {reason}");
+                                }
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Temp:");
+                        ui.add(
+                            TextEdit::singleline(&mut state.agent.temperature).desired_width(48.0),
+                        );
+                        ui.label("Max Tok:");
+                        ui.add(
+                            TextEdit::singleline(&mut state.agent.max_tokens).desired_width(56.0),
+                        );
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        for (id, label) in [
+                            ("engineer", "🛠 Engineer"),
+                            ("director", "🎨 Director"),
+                            ("trainer", "📈 Trainer"),
+                        ] {
+                            let active = state.agent.persona == id;
+                            if ui.selectable_label(active, label).clicked() {
+                                state.agent.persona = id.into();
+                                if let Some(sess) = state.agent.active_session_mut() {
+                                    sess.system_prompt = default_system_prompt(id);
+                                }
+                                state.agent.store.save_default();
+                            }
+                        }
+                    });
+
+                    if let Some(sess) = state.agent.active_session_mut() {
+                        ui.label(RichText::new("System Prompt:").small().weak());
+                        if ui
+                            .add(
+                                TextEdit::multiline(&mut sess.system_prompt)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(3),
+                            )
+                            .changed()
+                        {
+                            state.agent.store.save_default();
+                        }
+                    }
+                });
+        });
+
+    // Main Chat Area
+    egui::CentralPanel::default().show(ui, |ui| {
+        // Header Bar
+        ui.horizontal(|ui| {
+            let title = state
+                .agent
+                .active_session()
+                .map(|s| s.title.clone())
+                .unwrap_or_else(|| "Zigma Agent".into());
+            ui.heading(title);
+            ui.separator();
+            ui.label(
+                RichText::new(&state.agent.status_line)
+                    .small()
+                    .color(Color32::from_rgb(135, 210, 245)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("🧹 Clear Chat")
+                    .clicked()
+                    && !state.agent.is_generating
+                {
+                    if let Some(sess) = state.agent.active_session_mut() {
+                        sess.messages.clear();
+                        sess.updated_at_ms = now_ms();
+                    }
+                    state.agent.store.save_default();
+                }
+            });
+        });
+        ui.separator();
+
+        // Early-Warning Watchdog Alerts & Repeated-Failure Escalation & Tier-2/3 Approval Banners
+        if let Some(pending_summary) = state
+            .agent
+            .pending_approval
+            .as_ref()
+            .map(|p| (p.action.tier(), p.action.summary()))
+        {
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(45, 36, 18))
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "🔐 Approval Required ({:?}): {}",
+                                pending_summary.0, pending_summary.1
+                            ))
+                            .strong()
+                            .color(Color32::from_rgb(250, 210, 110)),
+                        );
+                        if ui.small_button("✅ Approve").clicked() {
+                            if let Some(claimed) = state.agent.take_pending_approval() {
+                                let turn_id = state.agent.active_turn_id;
+                                bridge.send(BridgeCommand::RunApprovedAgentAction {
+                                    turn_id,
+                                    action: claimed.action,
+                                });
+                            }
+                        }
+                        if ui.small_button("❌ Reject").clicked() {
+                            let _ = state.agent.take_pending_approval();
+                            state.agent.status_line = "Action rejected by user.".into();
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        }
+
+        if let Some(ref esc) = state.agent.escalation_report.clone() {
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(52, 22, 24))
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "🚨 Repeated-Failure Escalation ({}x): {}",
+                                esc.consecutive_count, esc.diagnosis
+                            ))
+                            .strong()
+                            .color(Color32::from_rgb(255, 130, 130)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Dismiss").clicked() {
+                                state.agent.escalation_report = None;
+                            }
+                        });
+                    });
+                    for opt in &esc.fix_options {
+                        ui.label(RichText::new(format!("  • {opt}")).small());
+                    }
+                });
+            ui.add_space(4.0);
+        }
+
+        if !state.agent.watchdog_alerts.is_empty() {
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(38, 30, 20))
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "🛡 Watchdog Alerts ({}):",
+                            state.agent.watchdog_alerts.len()
+                        ))
+                        .strong()
+                        .small()
+                        .color(Color32::from_rgb(245, 195, 100)),
+                    );
+                    for a in &state.agent.watchdog_alerts {
+                        ui.label(
+                            RichText::new(format!("• [{:?}] {} — {}", a.severity, a.title, a.detail))
+                                .small(),
+                        );
+                    }
+                });
+            ui.add_space(4.0);
+        }
+
+        // Bottom Composer Panel (fixed height at bottom, chat log fills above)
+        let composer_h = 115.0;
+        let chat_h = (ui.available_height() - composer_h - 12.0).max(160.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("agent_chat_messages_scroll")
+            .max_height(chat_h)
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                let messages = state
+                    .agent
+                    .active_session()
+                    .map(|s| s.messages.clone())
+                    .unwrap_or_default();
+
+                if messages.is_empty() && !state.agent.is_generating {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("Welcome to Zigma Agent")
+                                .size(18.0)
+                                .strong()
+                                .color(Color32::from_rgb(140, 215, 255)),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Chat with a local GGUF / Safetensors LLM or Ollama / OpenAI-compatible API.\n\
+                                 Zigma Agent can inspect your models, tokenizers, datasets, ZirconDb runs, and send prompts straight to Image Studio.",
+                            )
+                            .weak(),
+                        );
+                    });
+                }
+
+                for (idx, msg) in messages.iter().enumerate() {
+                    let (header, accent, fill) = match msg.role {
+                        AgentRole::User => (
+                            "👤 You".to_string(),
+                            Color32::from_rgb(130, 215, 255),
+                            Color32::from_rgb(24, 34, 48),
+                        ),
+                        AgentRole::Assistant => (
+                            "🤖 Zigma Agent".to_string(),
+                            Color32::from_rgb(135, 235, 175),
+                            Color32::from_rgb(22, 27, 34),
+                        ),
+                        AgentRole::Tool => (
+                            format!(
+                                "🔧 Tool: {}",
+                                msg.tool_name.as_deref().unwrap_or("mcp")
+                            ),
+                            if msg.is_error {
+                                Color32::from_rgb(245, 120, 120)
+                            } else {
+                                Color32::from_rgb(240, 200, 120)
+                            },
+                            Color32::from_rgb(28, 25, 22),
+                        ),
+                    };
+
+                    egui::Frame::group(ui.style())
+                        .fill(fill)
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(header).strong().color(accent));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button("📋 Copy")
+                                            .on_hover_text("Copy message text")
+                                            .clicked()
+                                        {
+                                            ui.ctx().copy_text(msg.content.clone());
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(3.0);
+                            if msg.role == AgentRole::Tool {
+                                egui::CollapsingHeader::new(
+                                    RichText::new("View tool output").small().weak(),
+                                )
+                                .id_salt(format!("tool_out_{idx}"))
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&msg.content).monospace().small(),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+                            } else {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&msg.content))
+                                        .wrap()
+                                        .selectable(true),
+                                );
+                            }
+                        });
+                    ui.add_space(6.0);
+                }
+
+                if state.agent.is_generating {
+                    egui::Frame::group(ui.style())
+                        .fill(Color32::from_rgb(20, 30, 28))
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("🤖 Zigma Agent (streaming…)")
+                                        .strong()
+                                        .color(Color32::from_rgb(135, 235, 175)),
+                                );
+                            });
+                            if !state.agent.streaming_buffer.is_empty() {
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(RichText::new(&state.agent.streaming_buffer))
+                                        .wrap()
+                                        .selectable(true),
+                                );
+                            }
+                        });
+                }
+            });
+
+        ui.separator();
+
+        // Quick Action Prompt Chips
+        ui.horizontal_wrapped(|ui| {
+            for (label, prompt) in [
+                ("📂 List Models", "List all local models and checkpoints in my Zigma workspace."),
+                ("🏷 List Tokenizers", "List my registered labeled tokenizers."),
+                ("📊 Recent Runs", "Show my recent Image Studio generations and runs from ZirconDb."),
+                ("🎨 Craft Image Prompt", "Craft a cinematic cyberpunk photography prompt and push it into Image Studio for me."),
+            ] {
+                if ui.small_button(label).clicked() && !state.agent.is_generating {
+                    state.agent.composer_input = prompt.into();
+                    submit_user_message(state, bridge);
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+
+        // Composer Box
+        let mut send_triggered = false;
+        ui.horizontal(|ui| {
+            let input_resp = ui.add(
+                TextEdit::multiline(&mut state.agent.composer_input)
+                    .desired_width((ui.available_width() - 105.0).max(120.0))
+                    .desired_rows(3)
+                    .hint_text("Message Zigma Agent… (Cmd+Enter to send)"),
+            );
+            if input_resp.has_focus()
+                && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter))
+            {
+                send_triggered = true;
+            }
+            ui.vertical(|ui| {
+                if !state.agent.is_generating {
+                    if ui
+                        .add_sized(
+                            [92.0, 34.0],
+                            egui::Button::new(RichText::new("▶ Send").strong()),
+                        )
+                        .clicked()
+                    {
+                        send_triggered = true;
+                    }
+                } else if ui
+                    .add_sized(
+                        [92.0, 34.0],
+                        egui::Button::new(
+                            RichText::new("⏹ Stop").color(Color32::from_rgb(245, 120, 120)),
+                        ),
+                    )
+                    .clicked()
+                {
+                    let _ = state.agent.next_turn_id();
+                    state.agent.is_generating = false;
+                    state.agent.streaming_buffer.clear();
+                    bridge.send(BridgeCommand::CancelAgentTurn);
+                    state.agent.status_line = "Cancelled by user.".into();
+                }
+            });
+        });
+
+        if send_triggered && !state.agent.is_generating {
+            submit_user_message(state, bridge);
+        }
+    });
+}
+
+fn submit_user_message(state: &mut UiState, bridge: &Bridge) {
+    let text = state.agent.composer_input.trim().to_string();
+    if text.is_empty() {
+        return;
+    }
+    state.agent.composer_input.clear();
+
+    if state.agent.store.sessions.is_empty() {
+        state.agent.store.sessions.push(AgentChatSession::new(
+            "Zigma Assistant",
+            default_system_prompt(&state.agent.persona),
+        ));
+        state.agent.active_session_idx = 0;
+    }
+
+    let (system_prompt, history) = if let Some(sess) = state.agent.active_session_mut() {
+        if sess.messages.is_empty() && sess.title.starts_with("Chat ")
+            || sess.title == "Zigma Assistant"
+        {
+            let preview: String = text.chars().take(28).collect();
+            sess.title = if text.len() > 28 {
+                format!("{preview}…")
+            } else {
+                preview
+            };
+        }
+        sess.messages.push(AgentMessage {
+            role: AgentRole::User,
+            content: text,
+            tool_name: None,
+            is_error: false,
+            timestamp_ms: now_ms(),
+        });
+        sess.updated_at_ms = now_ms();
+        (sess.system_prompt.clone(), sess.messages.clone())
+    } else {
+        return;
+    };
+
+    state.agent.store.save_default();
+    state.agent.is_generating = true;
+    state.agent.streaming_buffer.clear();
+    state.agent.status_line = "Dispatching to Zigma Agent…".into();
+
+    let temperature = state
+        .agent
+        .temperature
+        .parse::<f32>()
+        .unwrap_or(0.7)
+        .clamp(0.0, 2.0);
+    let max_tokens = state
+        .agent
+        .max_tokens
+        .parse::<usize>()
+        .unwrap_or(512)
+        .clamp(32, 4096);
+
+    let effective_system_prompt = if state.agent.attach_active_context
+        && !state.agent.attached_context_markdown.trim().is_empty()
+    {
+        format!(
+            "{system_prompt}\n\n{}",
+            state.agent.attached_context_markdown
+        )
+    } else {
+        system_prompt
+    };
+
+    let turn_id = state.agent.next_turn_id();
+    bridge.send(BridgeCommand::SendAgentMessage(Box::new(AgentTurnLaunch {
+        turn_id,
+        backend_mode: state.agent.backend_mode.clone(),
+        local_model_path: state.agent.local_model_path.clone(),
+        local_tokenizer_path: (!state.agent.local_tokenizer_path.trim().is_empty())
+            .then(|| PathBuf::from(state.agent.local_tokenizer_path.trim())),
+        api_base_url: state.agent.api_base_url.clone(),
+        api_model: state.agent.api_model.clone(),
+        api_key: state.agent.api_key.clone(),
+        system_prompt: effective_system_prompt,
+        history,
+        tools_enabled: state.agent.tools_enabled,
+        temperature,
+        max_tokens,
+    })));
+}

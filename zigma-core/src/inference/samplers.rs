@@ -439,8 +439,8 @@ impl Scheduler for KDiffusionScheduler {
                 if idx + 1 >= self.timesteps.len() {
                     x0
                 } else {
-                    let next_t = self.timesteps[idx + 1]
-                        .min(self.alphas_cumprod.len().saturating_sub(1));
+                    let next_t =
+                        self.timesteps[idx + 1].min(self.alphas_cumprod.len().saturating_sub(1));
                     let next_alpha = self.alphas_cumprod[next_t];
                     let noise = seeded_randn(&mut self.rng, x.dims(), DType::F32, x.device())?;
                     ((&x0 * next_alpha.sqrt())? + (noise * (1.0 - next_alpha).sqrt())?)?
@@ -588,11 +588,15 @@ mod tests {
     fn dpmpp_2m_karras_converges_on_known_x0() {
         let dev = Device::Cpu;
         let x0 = Tensor::from_vec(vec![0.5f32, -1.25, 0.75, 0.25], (1, 4, 1, 1), &dev).unwrap();
-        let eps_true = Tensor::from_vec(vec![1.0f32, -0.5, 0.25, -1.0], (1, 4, 1, 1), &dev).unwrap();
+        let eps_true =
+            Tensor::from_vec(vec![1.0f32, -0.5, 0.25, -1.0], (1, 4, 1, 1), &dev).unwrap();
 
-        let mut sched = KDiffusionScheduler::new(KSamplerKind::Dpmpp2m, KSigmaSchedule::Karras, 12, 42);
+        let mut sched =
+            KDiffusionScheduler::new(KSamplerKind::Dpmpp2m, KSigmaSchedule::Karras, 12, 42);
         let timesteps = sched.timesteps().to_vec();
-        let mut x = sched.add_noise(&x0, eps_true.clone(), timesteps[0]).unwrap();
+        let mut x = sched
+            .add_noise(&x0, eps_true.clone(), timesteps[0])
+            .unwrap();
         for &t in &timesteps {
             x = sched.step(&eps_true, t, &x).unwrap();
         }

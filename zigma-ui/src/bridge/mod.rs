@@ -1,3 +1,4 @@
+mod agent;
 mod checkpoints;
 mod datasets;
 mod image_lora;
@@ -289,6 +290,17 @@ pub enum BridgeCommand {
     LoadImageHistory,
     StartImageLoraTraining(Box<ImageLoraLaunch>),
     CancelImageLoraTraining,
+    SendAgentMessage(Box<AgentTurnLaunch>),
+    CancelAgentTurn,
+    RunAgentWatchdog {
+        request_id: u64,
+        active_run_id: Option<String>,
+        worker_endpoint: Option<String>,
+    },
+    RunApprovedAgentAction {
+        turn_id: u64,
+        action: zigma_core::agent::AgentAction,
+    },
     LoadLatestDbRun {
         preset: String,
     },
@@ -328,6 +340,22 @@ pub struct ImageWorkflowLaunch {
     pub workflow_json: String,
     pub batch_count: usize,
     pub compiled: crate::image_graph::CompiledImageGraph,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentTurnLaunch {
+    pub turn_id: u64,
+    pub backend_mode: String,
+    pub local_model_path: String,
+    pub local_tokenizer_path: Option<PathBuf>,
+    pub api_base_url: String,
+    pub api_model: String,
+    pub api_key: String,
+    pub system_prompt: String,
+    pub history: Vec<crate::agent_state::AgentMessage>,
+    pub tools_enabled: bool,
+    pub temperature: f32,
+    pub max_tokens: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -413,6 +441,38 @@ pub enum UiEvent {
     },
     ImageLoraError(String),
     ImageLoraHistoryLoaded(Vec<[f64; 2]>),
+    AgentToken {
+        turn_id: u64,
+        piece: String,
+    },
+    AgentStatus {
+        turn_id: u64,
+        status: String,
+    },
+    AgentToolEvent {
+        turn_id: u64,
+        tool_name: String,
+        result: String,
+        is_error: bool,
+    },
+    AgentPushToImageStudio {
+        prompt: String,
+        negative_prompt: Option<String>,
+        mode: String,
+    },
+    AgentTurnFinished {
+        turn_id: u64,
+        final_text: String,
+    },
+    AgentWatchdogReport {
+        request_id: u64,
+        context_markdown: String,
+        alerts: Vec<zigma_core::agent::WatchdogAlert>,
+    },
+    AgentError {
+        turn_id: u64,
+        message: String,
+    },
     Error(String),
 }
 
@@ -429,6 +489,7 @@ struct BridgeContext {
     checkpoint_watch: Arc<Mutex<(PathBuf, bool, u64)>>,
     image_cancel: Arc<AtomicBool>,
     lora_cancel: Arc<AtomicBool>,
+    agent_cancel: Arc<AtomicBool>,
 }
 
 pub struct Bridge {
@@ -436,6 +497,7 @@ pub struct Bridge {
     events: mpsc::Receiver<UiEvent>,
     image_cancel: Arc<AtomicBool>,
     lora_cancel: Arc<AtomicBool>,
+    agent_cancel: Arc<AtomicBool>,
 }
 
 impl Bridge {
@@ -448,6 +510,7 @@ impl Bridge {
         let checkpoint_watch = Arc::new(Mutex::new((PathBuf::from("./checkpoints"), true, 0u64)));
         let image_cancel = Arc::new(AtomicBool::new(false));
         let lora_cancel = Arc::new(AtomicBool::new(false));
+        let agent_cancel = Arc::new(AtomicBool::new(false));
 
         let watcher_tx = event_tx.clone();
         let watcher_attached = Arc::clone(&attached);
@@ -466,6 +529,7 @@ impl Bridge {
         let watch_clone = Arc::clone(&checkpoint_watch);
         let cancel_clone = Arc::clone(&image_cancel);
         let lora_cancel_clone = Arc::clone(&lora_cancel);
+        let agent_cancel_clone = Arc::clone(&agent_cancel);
         if let Err(err) = thread::Builder::new()
             .name("zircon-bridge".into())
             .spawn(move || {
@@ -478,6 +542,7 @@ impl Bridge {
                         checkpoint_watch: Arc::clone(&watch_clone),
                         image_cancel: Arc::clone(&cancel_clone),
                         lora_cancel: Arc::clone(&lora_cancel_clone),
+                        agent_cancel: Arc::clone(&agent_cancel_clone),
                     };
                     thread::spawn(move || handle_command(command, ctx));
                 }
@@ -491,6 +556,7 @@ impl Bridge {
             events,
             image_cancel,
             lora_cancel,
+            agent_cancel,
         }
     }
 
@@ -501,6 +567,10 @@ impl Bridge {
         }
         if matches!(command, BridgeCommand::CancelImageLoraTraining) {
             self.lora_cancel.store(true, Ordering::SeqCst);
+            return;
+        }
+        if matches!(command, BridgeCommand::CancelAgentTurn) {
+            self.agent_cancel.store(true, Ordering::SeqCst);
             return;
         }
         let _ = self.commands.send(command);
@@ -795,6 +865,22 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         }
         BridgeCommand::CancelImageLoraTraining => {
             ctx.lora_cancel.store(true, Ordering::SeqCst);
+        }
+        BridgeCommand::SendAgentMessage(launch) => {
+            agent::handle_send_agent_message(launch, tx, ctx.agent_cancel);
+        }
+        BridgeCommand::CancelAgentTurn => {
+            ctx.agent_cancel.store(true, Ordering::SeqCst);
+        }
+        BridgeCommand::RunAgentWatchdog {
+            request_id,
+            active_run_id,
+            worker_endpoint,
+        } => {
+            agent::handle_run_agent_watchdog(request_id, active_run_id, worker_endpoint, tx);
+        }
+        BridgeCommand::RunApprovedAgentAction { turn_id, action } => {
+            agent::handle_run_approved_action(turn_id, action, tx);
         }
         BridgeCommand::LoadLatestDbRun { preset } => {
             training::handle_load_latest_db_run(preset, &tx);

@@ -5,6 +5,7 @@ use zigma_core::compute::MultiGpuExecutionPlan;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
+    Agent,
     Training,
     Checkpoints,
     Datasets,
@@ -18,6 +19,7 @@ pub enum View {
 impl View {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Agent => "Agent Chat",
             Self::Training => "Training",
             Self::Checkpoints => "Checkpoints",
             Self::Datasets => "Datasets",
@@ -537,6 +539,7 @@ pub struct UiState {
     pub dataset_target_vocab_size: String,
     pub dataset_tokenizer_path: String,
     pub tokenizer_studio: TokenizerStudioState,
+    pub agent: crate::agent_state::AgentChatState,
     pub dataset_split_ratio: String,
     pub dataset_bin_output_path: String,
     pub dataset_split_train_path: String,
@@ -690,6 +693,7 @@ impl Default for UiState {
             dataset_target_vocab_size: "50257".into(),
             dataset_tokenizer_path: String::new(),
             tokenizer_studio: TokenizerStudioState::default(),
+            agent: crate::agent_state::AgentChatState::default(),
             dataset_split_ratio: "0.95".into(),
             dataset_bin_output_path: String::new(),
             dataset_split_train_path: String::new(),
@@ -1807,20 +1811,20 @@ pub struct ImageStudioState {
     pub latest_output_path: Option<String>,
     pub history: Vec<zigma_core::db::ImageGenerationRow>,
     // --- Video Generation (T2V / I2V) State ---
-    pub workflow_mode: String,          // "t2i", "upscale", "t2v", "i2v", or "ltx"
-    pub init_image_path: String,        // Source PNG/JPG for Img2Img / High-Res Upscale
-    pub upscale_factor: String,         // "2.0" default
-    pub ltx_t5_path: String,            // Optional T5-XXL GGUF encoder for LTX-Video 2B
-    pub ltx_vae_path: String,           // Optional separate LTX 3D Causal VAE .safetensors
-    pub ltx_stg_scale: String,          // Spatiotemporal Guidance scale ("1.0" default)
-    pub viewport_zoom: f32,             // 0.0 = Fit, 1.0 = 100%, 2.0 = 200%
+    pub workflow_mode: String,   // "t2i", "upscale", "t2v", "i2v", or "ltx"
+    pub init_image_path: String, // Source PNG/JPG for Img2Img / High-Res Upscale
+    pub upscale_factor: String,  // "2.0" default
+    pub ltx_t5_path: String,     // Optional T5-XXL GGUF encoder for LTX-Video 2B
+    pub ltx_vae_path: String,    // Optional separate LTX 3D Causal VAE .safetensors
+    pub ltx_stg_scale: String,   // Spatiotemporal Guidance scale ("1.0" default)
+    pub viewport_zoom: f32,      // 0.0 = Fit, 1.0 = 100%, 2.0 = 200%
     pub graph_undo_stack: Vec<(Vec<StudioNode>, Vec<GraphEdge>)>,
     pub graph_redo_stack: Vec<(Vec<StudioNode>, Vec<GraphEdge>)>,
-    pub motion_module_path: String,     // e.g. "models/mm_sd_v15_v2.safetensors"
-    pub i2v_source_image_path: String,  // Source PNG for Image-to-Video
-    pub num_frames: String,             // "16" default
-    pub fps: String,                    // "12" default
-    pub motion_scale: String,           // "1.05" default
+    pub motion_module_path: String, // e.g. "models/mm_sd_v15_v2.safetensors"
+    pub i2v_source_image_path: String, // Source PNG for Image-to-Video
+    pub num_frames: String,         // "16" default
+    pub fps: String,                // "12" default
+    pub motion_scale: String,       // "1.05" default
     pub camera_motion: String, // "none", "zoom_in", "pan_left", "pan_right", "orbit", "subtle_breathe"
     pub i2v_noise_aug: String, // "0.18" default
     pub video_frames_png: Vec<Vec<u8>>, // Decoded PNG frames for live looping playback

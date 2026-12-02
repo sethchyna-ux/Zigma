@@ -449,7 +449,129 @@ impl ZigmaApp {
                         lt.loss_points.len()
                     );
                 }
+                UiEvent::AgentToken { turn_id, piece } => {
+                    if turn_id == self.state.agent.active_turn_id {
+                        self.state.agent.streaming_buffer.push_str(&piece);
+                    }
+                }
+                UiEvent::AgentStatus { turn_id, status } => {
+                    if turn_id == self.state.agent.active_turn_id {
+                        self.state.agent.status_line = status;
+                    }
+                }
+                UiEvent::AgentToolEvent {
+                    turn_id,
+                    tool_name,
+                    result,
+                    is_error,
+                } => {
+                    if turn_id != self.state.agent.active_turn_id {
+                        continue;
+                    }
+                    self.state.agent.streaming_buffer.clear();
+                    if let Some(sess) = self.state.agent.active_session_mut() {
+                        sess.messages.push(crate::agent_state::AgentMessage {
+                            role: crate::agent_state::AgentRole::Tool,
+                            content: result,
+                            tool_name: Some(tool_name),
+                            is_error,
+                            timestamp_ms: crate::agent_state::now_ms(),
+                        });
+                        sess.updated_at_ms = crate::agent_state::now_ms();
+                    }
+                    self.state.agent.store.save_default();
+                }
+                UiEvent::AgentPushToImageStudio {
+                    prompt,
+                    negative_prompt,
+                    mode,
+                } => {
+                    self.state.image_studio.prompt = prompt;
+                    if let Some(neg) = negative_prompt {
+                        self.state.image_studio.negative_prompt = neg;
+                    }
+                    if matches!(mode.as_str(), "t2i" | "upscale" | "ltx" | "t2v" | "i2v") {
+                        self.state.image_studio.workflow_mode = mode;
+                    }
+                    self.state.agent.status_line =
+                        "Pushed prompt to Image Studio — switch to Image Studio to run!".into();
+                }
+                UiEvent::AgentTurnFinished {
+                    turn_id,
+                    final_text,
+                } => {
+                    if turn_id != self.state.agent.active_turn_id {
+                        continue;
+                    }
+                    self.state.agent.is_generating = false;
+                    let text = if final_text.trim().is_empty() {
+                        std::mem::take(&mut self.state.agent.streaming_buffer)
+                    } else {
+                        self.state.agent.streaming_buffer.clear();
+                        final_text
+                    };
+                    if let Some(sess) = self.state.agent.active_session_mut() {
+                        sess.messages.push(crate::agent_state::AgentMessage {
+                            role: crate::agent_state::AgentRole::Assistant,
+                            content: text,
+                            tool_name: None,
+                            is_error: false,
+                            timestamp_ms: crate::agent_state::now_ms(),
+                        });
+                        sess.updated_at_ms = crate::agent_state::now_ms();
+                    }
+                    self.state.agent.status_line = "Ready".into();
+                    self.state
+                        .agent
+                        .failure_detector
+                        .record_success("agent_turn");
+                    self.state.agent.escalation_report = None;
+                    self.state.agent.store.save_default();
+                }
+                UiEvent::AgentWatchdogReport {
+                    request_id,
+                    context_markdown,
+                    alerts,
+                } => {
+                    if request_id != self.state.agent.active_watchdog_req_id {
+                        continue;
+                    }
+                    self.state.agent.attached_context_markdown = context_markdown;
+                    let alert_count = alerts.len();
+                    self.state.agent.watchdog_alerts = alerts;
+                    self.state.agent.status_line = if alert_count == 0 {
+                        "Watchdog: telemetry & context healthy".into()
+                    } else {
+                        format!("Watchdog: {alert_count} alert(s) detected")
+                    };
+                }
+                UiEvent::AgentError { turn_id, message } => {
+                    if turn_id != self.state.agent.active_turn_id {
+                        continue;
+                    }
+                    self.state.agent.is_generating = false;
+                    self.state.agent.streaming_buffer.clear();
+                    self.state.agent.status_line = format!("Agent error: {message}");
+                    if let Some(report) = self.state.agent.failure_detector.record_failure(
+                        "agent_turn",
+                        &message,
+                        None,
+                    ) {
+                        self.state.agent.escalation_report = Some(report);
+                    }
+                    if let Some(sess) = self.state.agent.active_session_mut() {
+                        sess.messages.push(crate::agent_state::AgentMessage {
+                            role: crate::agent_state::AgentRole::Tool,
+                            content: message.clone(),
+                            tool_name: Some("error".into()),
+                            is_error: true,
+                            timestamp_ms: crate::agent_state::now_ms(),
+                        });
+                    }
+                    self.state.last_error = Some(message);
+                }
                 UiEvent::Error(value) => {
+                    self.state.agent.invalidate_pending_approval(None);
                     if self.state.image_studio.is_generating {
                         self.state.image_studio.is_generating = false;
                         self.state.image_studio.active_execution_node = None;
@@ -683,6 +805,7 @@ impl eframe::App for ZigmaApp {
             || self.state.inference_running
             || self.state.image_studio.is_generating
             || self.state.image_studio.lora_trainer.is_training
+            || self.state.agent.is_generating
             || self.state.probe_in_flight
             || self.state.terminal_is_running;
         let repaint_ms = if is_active { 100 } else { 1000 };
@@ -968,6 +1091,8 @@ impl eframe::App for ZigmaApp {
                     ui.separator();
                 }
                 ui.heading("Surfaces");
+                ui.selectable_value(&mut self.state.view, View::Agent, "🤖 Agent Chat")
+                    .on_hover_text("Chat with Zigma Agent (local GGUF/LLM or Ollama/API) with built-in Zigma MCP tools");
                 ui.selectable_value(&mut self.state.view, View::Training, "Training studio")
                     .on_hover_text("Configure and run local or distributed Transformer training");
                 ui.selectable_value(&mut self.state.view, View::Checkpoints, "Checkpoints")
@@ -1120,6 +1245,7 @@ impl eframe::App for ZigmaApp {
         });
 
         egui::CentralPanel::default().show(root_ui, |ui| match self.state.view {
+            View::Agent => views::agent::draw(ui, &mut self.state, &self.bridge),
             View::Training => views::training::draw(ui, &mut self.state, &self.bridge),
             View::Checkpoints => views::checkpoints::draw(ui, &mut self.state, &self.bridge),
             View::Datasets => views::datasets::draw(ui, &mut self.state, &self.bridge),

@@ -118,13 +118,15 @@ impl CausalConv3d {
                 // Input frame at ti + k, convolved with weight[:, :, k, :, :]
                 let x_slice = padded.narrow(2, ti + k, 1)?.squeeze(2)?; // [B, C, H, W]
                 let w_slice = self.weight.narrow(2, k, 1)?.squeeze(2)?; // [OC, IC, KH, KW]
-                let y_k = x_slice.conv2d(&w_slice, cfg.padding, cfg.stride, cfg.dilation, cfg.groups)?;
+                let y_k =
+                    x_slice.conv2d(&w_slice, cfg.padding, cfg.stride, cfg.dilation, cfg.groups)?;
                 acc = Some(match acc {
                     Some(prev) => prev.add(&y_k)?,
                     None => y_k,
                 });
             }
-            let mut frame = acc.ok_or_else(|| candle::Error::Msg("CausalConv3d empty kernel".into()))?;
+            let mut frame =
+                acc.ok_or_else(|| candle::Error::Msg("CausalConv3d empty kernel".into()))?;
             if let Some(ref bias) = self.bias {
                 let oc = bias.dim(0)?;
                 let b_view = bias.reshape((1, oc, 1, 1))?;
@@ -229,7 +231,13 @@ impl LtxCausalVideoVae {
                 .to_string();
             let t = mmap
                 .load(&name, device)
-                .and_then(|x| if x.dtype() != dtype { x.to_dtype(dtype) } else { Ok(x) })
+                .and_then(|x| {
+                    if x.dtype() != dtype {
+                        x.to_dtype(dtype)
+                    } else {
+                        Ok(x)
+                    }
+                })
                 .map_err(|e| format!("Failed loading VAE tensor {name}: {e}"))?;
             map.insert(clean, t);
         }
@@ -523,7 +531,10 @@ mod tests {
 
         let y_b3 = y_b.narrow(2, 3, 1).unwrap();
         let sum_f3: f32 = y_b3.abs().unwrap().sum_all().unwrap().to_scalar().unwrap();
-        assert!(sum_f3 > 0.0, "Future frames should propagate non-zero activations");
+        assert!(
+            sum_f3 > 0.0,
+            "Future frames should propagate non-zero activations"
+        );
     }
 
     #[test]

@@ -5,8 +5,8 @@ use super::profiles::{
 use super::queue_active_graph;
 use crate::bridge::{Bridge, BridgeCommand};
 use crate::state::{
-    default_neural_video_graph_edges, default_neural_video_graph_nodes, default_upscale_graph_edges,
-    default_upscale_graph_nodes, UiState, View,
+    default_neural_video_graph_edges, default_neural_video_graph_nodes,
+    default_upscale_graph_edges, default_upscale_graph_nodes, UiState, View,
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
 

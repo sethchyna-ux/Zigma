@@ -1285,6 +1285,26 @@ where
         ));
     }
 
+    if crate::inference::gguf_loader::is_gguf_file(&params.model_path) {
+        let meta_desc =
+            match crate::inference::gguf_loader::inspect_gguf_metadata(&params.model_path) {
+                Ok(meta) => format!(
+                    "GGUF architecture='{}', name='{}', {} tensors",
+                    meta.architecture,
+                    meta.name.as_deref().unwrap_or("unnamed"),
+                    meta.tensor_count
+                ),
+                Err(e) => format!("GGUF file (header inspection note: {e})"),
+            };
+        return Err(format!(
+            "Cannot load {} with the SD1.5/SDXL Safetensors pipeline ({meta_desc}). \
+             SD1.5/SDXL Image Studio T2I requires a bundled .safetensors checkpoint (UNet + CLIP + VAE). \
+             For LTX-Video .gguf models, switch Mode to '🚀 LTX-Video 2B'; for LLM .gguf models (Qwen/Llama/Gemma/Phi), use '🤖 Agent Chat' or 'Inference / WGSL'. \
+             (Standalone DiT GGUFs like Qwen-Image/Flux require a separate text encoder + VAE pipeline.)",
+            params.model_path.display()
+        ));
+    }
+
     // Collect primary + chained extra LoRAs in application order
     let mut active_loras: Vec<(PathBuf, f32)> = Vec::new();
     if let Some(ref lora) = params.lora_path {
@@ -1295,13 +1315,20 @@ where
     }
     for (extra_path, extra_scale) in &params.extra_loras {
         if !extra_path.is_file() {
-            return Err(format!("Extra LoRA file not found: {}", extra_path.display()));
+            return Err(format!(
+                "Extra LoRA file not found: {}",
+                extra_path.display()
+            ));
         }
         active_loras.push((extra_path.clone(), *extra_scale));
     }
 
-    let mut scheduler =
-        build_sd_scheduler_seeded(&params.sampler, &params.scheduler, params.steps, params.seed)?;
+    let mut scheduler = build_sd_scheduler_seeded(
+        &params.sampler,
+        &params.scheduler,
+        params.steps,
+        params.seed,
+    )?;
     let mut stage_timings = SdStageTimings::default();
     let mut fallback_events = Vec::new();
 
@@ -1552,7 +1579,8 @@ where
         status: "Encoding positive conditioning (CLIP)...".into(),
     });
     let t_pos = std::time::Instant::now();
-    let mut pos_emb = encode_clip_prompt(&cached.tokenizer, &cached.clip1, &params.prompt, &device)?;
+    let mut pos_emb =
+        encode_clip_prompt(&cached.tokenizer, &cached.clip1, &params.prompt, &device)?;
     stage_timings.clip_pos_ms = t_pos.elapsed().as_secs_f64() * 1000.0;
 
     on_event(SdPipelineEvent::StageStarted {

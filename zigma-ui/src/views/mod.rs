@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod checkpoints;
 pub mod datasets;
 pub mod image_studio;

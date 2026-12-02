@@ -54,6 +54,9 @@ async fn main() -> anyhow::Result<()> {
     if commands::dataset::run(&args, &matches)? {
         return Ok(());
     }
+    if commands::agent::run(&args).await? {
+        return Ok(());
+    }
     let plan_ctx = commands::plan::load_plan_context(&mut args)?;
     if commands::generate::run(&args, &matches, &plan_ctx).await? {
         return Ok(());

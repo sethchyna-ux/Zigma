@@ -22,8 +22,7 @@ pub(super) fn scan_local_safetensors() -> Vec<String> {
                     .extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("safetensors")
-                            || ext.eq_ignore_ascii_case("gguf")
+                        ext.eq_ignore_ascii_case("safetensors") || ext.eq_ignore_ascii_case("gguf")
                     })
                 {
                     found.push(path.display().to_string());

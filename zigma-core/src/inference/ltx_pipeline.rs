@@ -155,14 +155,24 @@ fn encode_with_quantized_t5_gguf(
     )
     .map_err(|e| format!("T5-XXL config parse error: {e}"))?;
 
-    let vb = QVarBuilder::from_gguf(t5_gguf, device)
-        .map_err(|e| format!("Failed loading quantized T5 GGUF {}: {e}", t5_gguf.display()))?;
+    let vb = QVarBuilder::from_gguf(t5_gguf, device).map_err(|e| {
+        format!(
+            "Failed loading quantized T5 GGUF {}: {e}",
+            t5_gguf.display()
+        )
+    })?;
     let mut encoder = T5EncoderModel::load(vb, &t5_xxl_cfg)
         .map_err(|e| format!("Failed building quantized T5EncoderModel: {e}"))?;
     let input_ids = Tensor::from_vec(ids, (1, max_len), device).map_err(|e| e.to_string())?;
     let emb = encoder
         .forward(&input_ids)
-        .and_then(|t| if t.dtype() != dtype { t.to_dtype(dtype) } else { Ok(t) })
+        .and_then(|t| {
+            if t.dtype() != dtype {
+                t.to_dtype(dtype)
+            } else {
+                Ok(t)
+            }
+        })
         .map_err(|e| format!("T5-XXL forward error: {e}"))?;
     drop(encoder);
     Ok(emb)
@@ -343,12 +353,30 @@ where
         let sigma = sigmas.get(idx).copied().unwrap_or(0.0);
 
         let v_cond = dit
-            .forward(&latents, &pos_emb, t as f64, f_lat, h_lat, w_lat, fps_f32, &[])
+            .forward(
+                &latents,
+                &pos_emb,
+                t as f64,
+                f_lat,
+                h_lat,
+                w_lat,
+                fps_f32,
+                &[],
+            )
             .map_err(|e| format!("LTX DiT cond forward error at step {idx}: {e}"))?;
 
         let mut v_guided = if (params.cfg_scale - 1.0).abs() > 1e-3 {
             let v_uncond = dit
-                .forward(&latents, &neg_emb, t as f64, f_lat, h_lat, w_lat, fps_f32, &[])
+                .forward(
+                    &latents,
+                    &neg_emb,
+                    t as f64,
+                    f_lat,
+                    h_lat,
+                    w_lat,
+                    fps_f32,
+                    &[],
+                )
                 .map_err(|e| format!("LTX DiT uncond forward error at step {idx}: {e}"))?;
             let diff = (&v_cond - &v_uncond).map_err(|e| e.to_string())?;
             (&v_uncond + (diff * params.cfg_scale).map_err(|e| e.to_string())?)
@@ -360,7 +388,16 @@ where
         // Spatiotemporal Guidance (STG): perturb self-attention on middle block (layer 14)
         if params.stg_scale > 1e-3 && dit.config.num_layers > 14 {
             let v_stg = dit
-                .forward(&latents, &pos_emb, t as f64, f_lat, h_lat, w_lat, fps_f32, &[14])
+                .forward(
+                    &latents,
+                    &pos_emb,
+                    t as f64,
+                    f_lat,
+                    h_lat,
+                    w_lat,
+                    fps_f32,
+                    &[14],
+                )
                 .map_err(|e| format!("LTX DiT STG forward error at step {idx}: {e}"))?;
             let stg_diff = (&v_cond - &v_stg).map_err(|e| e.to_string())?;
             v_guided = (&v_guided + (stg_diff * params.stg_scale).map_err(|e| e.to_string())?)
@@ -427,8 +464,13 @@ where
     let vae = if let Some(vae_file) = params.vae_path.as_ref().filter(|p| p.is_file()) {
         LtxCausalVideoVae::load_from_safetensors(vae_file, vae_cfg, dtype, &device)?
     } else if !is_gguf {
-        LtxCausalVideoVae::load_from_safetensors(&params.model_path, vae_cfg.clone(), dtype, &device)
-            .unwrap_or_else(|_| LtxCausalVideoVae::fallback(vae_cfg))
+        LtxCausalVideoVae::load_from_safetensors(
+            &params.model_path,
+            vae_cfg.clone(),
+            dtype,
+            &device,
+        )
+        .unwrap_or_else(|_| LtxCausalVideoVae::fallback(vae_cfg))
     } else {
         LtxCausalVideoVae::fallback(vae_cfg)
     };
@@ -454,7 +496,11 @@ where
         }
     }
 
-    let t5_tag = if used_real_t5 { "T5-XXL GGUF" } else { "Fallback Emb" };
+    let t5_tag = if used_real_t5 {
+        "T5-XXL GGUF"
+    } else {
+        "Fallback Emb"
+    };
     Ok(VideoGenerationOutput {
         frames,
         frames_png,

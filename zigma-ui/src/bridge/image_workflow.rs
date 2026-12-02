@@ -205,62 +205,63 @@ pub(super) fn run_image_workflow(
             cancel_flag: Some(Arc::clone(&cancel_flag)),
         };
         let mut step_times = Vec::new();
-        let ltx_out =
-            match zigma_core::inference::ltx_pipeline::run_ltx_video_pipeline_with_events(
-                &ltx_params,
-                |event| {
-                    use zigma_core::inference::sd_pipeline::SdPipelineEvent;
-                    match event {
-                        SdPipelineEvent::StageStarted { status, .. } => {
-                            let _ = tx.send(UiEvent::ImageNodeProgress {
-                                node_id: Some(compiled.sampler_node_id),
-                                step: 0,
-                                total_steps,
-                                ms_per_step: 0.0,
-                                status,
-                                expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
-                                preview_png: None,
-                            });
-                        }
-                        SdPipelineEvent::DenoiseStep {
+        let ltx_out = match zigma_core::inference::ltx_pipeline::run_ltx_video_pipeline_with_events(
+            &ltx_params,
+            |event| {
+                use zigma_core::inference::sd_pipeline::SdPipelineEvent;
+                match event {
+                    SdPipelineEvent::StageStarted { status, .. } => {
+                        let _ = tx.send(UiEvent::ImageNodeProgress {
+                            node_id: Some(compiled.sampler_node_id),
+                            step: 0,
+                            total_steps,
+                            ms_per_step: 0.0,
+                            status,
+                            expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
+                            preview_png: None,
+                        });
+                    }
+                    SdPipelineEvent::DenoiseStep {
+                        step,
+                        total_steps: tot,
+                        step_ms,
+                        ..
+                    } => {
+                        step_times.push(step_ms);
+                        let _ = tx.send(UiEvent::ImageNodeProgress {
+                            node_id: Some(compiled.sampler_node_id),
                             step,
                             total_steps: tot,
-                            step_ms,
-                            ..
-                        } => {
-                            step_times.push(step_ms);
-                            let _ = tx.send(UiEvent::ImageNodeProgress {
-                                node_id: Some(compiled.sampler_node_id),
-                                step,
-                                total_steps: tot,
-                                ms_per_step: step_ms,
-                                status: format!(
-                                    "LTX-Video 2B FlowMatch step {step}/{tot} ({step_ms:.1} ms/step)"
-                                ),
-                                expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
-                                preview_png: None,
-                            });
-                        }
-                        _ => {}
+                            ms_per_step: step_ms,
+                            status: format!(
+                                "LTX-Video 2B FlowMatch step {step}/{tot} ({step_ms:.1} ms/step)"
+                            ),
+                            expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
+                            preview_png: None,
+                        });
                     }
-                },
-            ) {
-                Ok(out) => out,
-                Err(err) => {
-                    let _ = tx.send(UiEvent::Error(err));
-                    return false;
-                }
-            };
-        let first_frame = match ltx_out.frames.first() {
-            Some(buf) => match image::RgbaImage::from_raw(buf.width, buf.height, buf.rgba.clone()) {
-                Some(img) => img,
-                None => {
-                    let _ = tx.send(UiEvent::Error(
-                        "Failed to assemble LTX-Video first frame RGBA".into(),
-                    ));
-                    return false;
+                    _ => {}
                 }
             },
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = tx.send(UiEvent::Error(err));
+                return false;
+            }
+        };
+        let first_frame = match ltx_out.frames.first() {
+            Some(buf) => {
+                match image::RgbaImage::from_raw(buf.width, buf.height, buf.rgba.clone()) {
+                    Some(img) => img,
+                    None => {
+                        let _ = tx.send(UiEvent::Error(
+                            "Failed to assemble LTX-Video first frame RGBA".into(),
+                        ));
+                        return false;
+                    }
+                }
+            }
             None => {
                 let _ = tx.send(UiEvent::Error("LTX-Video produced zero frames".into()));
                 return false;
