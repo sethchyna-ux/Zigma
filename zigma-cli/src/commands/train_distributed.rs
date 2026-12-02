@@ -93,7 +93,6 @@ fn consume_rpc_step(
             }
             drop(grads);
             resident.accumulate_gradients(step_grads);
-            resident.flush_memory();
             Ok(None)
         }
         Err(DistributedError::NonFinite(msg)) => Ok(Some((
@@ -515,22 +514,23 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             }
         }
 
+        let mut prepared_clip: Option<(f64, f32)> = None;
         if tripped_guard.is_none() {
+            // Overlap worker Stage-2 gradient norm reduction (prepare_pipeline_commit RPC)
+            // with coordinator Stage-1 gradient averaging & single-pass norm reduction.
+            let mut prep_client = client.clone();
+            let prep_step = ctx.trainer.step as u64;
+            let prep_handle = tokio::spawn(async move {
+                prep_client
+                    .prepare_pipeline_commit("zigma-training-session", prep_step)
+                    .await
+            });
+
             if micro_batches > 1 {
                 resident.average_pending_gradients(micro_batches as f32);
             }
-            match resident.pending_grad_norm_sq_checked() {
-                Ok((true, norm_sq)) => {
-                    if !norm_sq.is_finite() {
-                        tripped_guard = Some((
-                            FailureKind::NonFiniteGradient,
-                            format!(
-                                "Runtime guard tripped at step {}: non-finite coordinator gradient before commit",
-                                ctx.trainer.step + 1
-                            ),
-                        ));
-                    }
-                }
+            let stage1_norm_sq = match resident.pending_grad_norm_sq_checked() {
+                Ok((true, norm_sq)) if norm_sq.is_finite() => Some(norm_sq),
                 _ => {
                     tripped_guard = Some((
                         FailureKind::NonFiniteGradient,
@@ -539,18 +539,13 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                             ctx.trainer.step + 1
                         ),
                     ));
+                    None
                 }
-            }
-        }
+            };
 
-        let mut prepared_clip: Option<(f64, f32)> = None;
-        if tripped_guard.is_none() {
-            let prep = match client
-                .prepare_pipeline_commit("zigma-training-session", ctx.trainer.step as u64)
-                .await
-            {
-                Ok(prep) => prep,
-                Err(err) => {
+            let prep = match prep_handle.await {
+                Ok(Ok(prep)) => Some(prep),
+                Ok(Err(err)) => {
                     resident.clear_pending_gradients();
                     resident.flush_memory();
                     let _ = client
@@ -564,54 +559,70 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                     let _ = client.terminate_session("zigma-training-session").await;
                     return Err(anyhow::Error::from(err));
                 }
+                Err(err) => {
+                    resident.clear_pending_gradients();
+                    resident.flush_memory();
+                    let _ = client
+                        .discard_pipeline_gradients(
+                            "zigma-training-session",
+                            ctx.trainer.step as u64,
+                        )
+                        .await;
+                    ctx.telemetry_sink
+                        .finish("Aborted", "failed", ctx.trainer.step);
+                    let _ = client.terminate_session("zigma-training-session").await;
+                    return Err(anyhow::anyhow!("worker prepare commit task failed: {err}"));
+                }
             };
-            if prep.pending_steps as usize != micro_batches {
-                resident.clear_pending_gradients();
-                resident.flush_memory();
-                let _ = client
-                    .discard_pipeline_gradients("zigma-training-session", ctx.trainer.step as u64)
-                    .await;
-                ctx.telemetry_sink
-                    .finish("Aborted", "failed", ctx.trainer.step);
-                let _ = client.terminate_session("zigma-training-session").await;
-                anyhow::bail!(
-                    "worker pending micro-batch count {} != expected {}",
-                    prep.pending_steps,
-                    micro_batches
-                );
-            }
-            if !prep.gradients_finite
-                || !prep.grad_norm_sq.is_finite()
-                || !prep.mean_loss.is_finite()
-            {
-                tripped_guard = Some((
-                    FailureKind::NonFiniteGradient,
-                    format!(
-                        "Runtime guard tripped at step {}: non-finite worker gradients before commit",
-                        ctx.trainer.step + 1
-                    ),
-                ));
-            } else {
-                let stage1_norm_sq = match resident.pending_grad_norm_sq_checked() {
-                    Ok((true, n)) => n,
-                    _ => f64::NAN,
-                };
-                let global_norm_sq = stage1_norm_sq + prep.grad_norm_sq;
-                let global_norm = global_norm_sq.sqrt();
-                let clip_scale = autodiff::compute_grad_clip_scale(
-                    global_norm,
-                    ctx.trainer.config.grad_clip_norm,
-                );
-                if !global_norm.is_finite() || !clip_scale.is_finite() || clip_scale <= 0.0 {
+
+            if let (Some(stage1_norm_sq), Some(prep)) = (stage1_norm_sq, prep) {
+                if prep.pending_steps as usize != micro_batches {
+                    resident.clear_pending_gradients();
+                    resident.flush_memory();
+                    let _ = client
+                        .discard_pipeline_gradients(
+                            "zigma-training-session",
+                            ctx.trainer.step as u64,
+                        )
+                        .await;
+                    ctx.telemetry_sink
+                        .finish("Aborted", "failed", ctx.trainer.step);
+                    let _ = client.terminate_session("zigma-training-session").await;
+                    anyhow::bail!(
+                        "worker pending micro-batch count {} != expected {}",
+                        prep.pending_steps,
+                        micro_batches
+                    );
+                }
+                if !prep.gradients_finite
+                    || !prep.grad_norm_sq.is_finite()
+                    || !prep.mean_loss.is_finite()
+                {
                     tripped_guard = Some((
                         FailureKind::NonFiniteGradient,
                         format!(
-                            "Runtime guard tripped at step {}: non-finite global gradient norm ({global_norm})",
+                            "Runtime guard tripped at step {}: non-finite worker gradients before commit",
                             ctx.trainer.step + 1
                         ),
                     ));
                 } else {
-                    prepared_clip = Some((global_norm, clip_scale));
+                    let global_norm_sq = stage1_norm_sq + prep.grad_norm_sq;
+                    let global_norm = global_norm_sq.sqrt();
+                    let clip_scale = autodiff::compute_grad_clip_scale(
+                        global_norm,
+                        ctx.trainer.config.grad_clip_norm,
+                    );
+                    if !global_norm.is_finite() || !clip_scale.is_finite() || clip_scale <= 0.0 {
+                        tripped_guard = Some((
+                            FailureKind::NonFiniteGradient,
+                            format!(
+                                "Runtime guard tripped at step {}: non-finite global gradient norm ({global_norm})",
+                                ctx.trainer.step + 1
+                            ),
+                        ));
+                    } else {
+                        prepared_clip = Some((global_norm, clip_scale));
+                    }
                 }
             }
         }
@@ -697,6 +708,10 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             .adamw_step(&ctx.trainer.config, ctx.trainer.step, clip_scale)
             .map_err(anyhow::Error::msg)?;
         resident.clear_pending_gradients();
+        // Periodically reclaim temporary Metal/WGPU buffers without forcing a hard sync every micro-batch
+        if (ctx.trainer.step + 1).is_multiple_of(4) {
+            resident.flush_memory();
+        }
 
         let commit = commit_handle
             .await
