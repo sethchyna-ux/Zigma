@@ -8,6 +8,7 @@ pub enum View {
     Agent,
     Training,
     Checkpoints,
+    ModelExport,
     Datasets,
     Tokenizers,
     Inference,
@@ -22,12 +23,47 @@ impl View {
             Self::Agent => "Agent Chat",
             Self::Training => "Training",
             Self::Checkpoints => "Checkpoints",
+            Self::ModelExport => "Model Export",
             Self::Datasets => "Datasets",
             Self::Tokenizers => "Tokenizers",
             Self::Inference => "Inference",
             Self::ImageStudio => "Image Studio",
             Self::Planner => "Planner",
             Self::Security => "Security",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelExportState {
+    pub checkpoint_path: String,
+    pub model_name: String,
+    pub format: zigma_core::inference::model_exporter::ExportFormat,
+    pub output_path: String,
+    pub tokenizer_path: String,
+    pub overwrite: bool,
+    pub is_exporting: bool,
+    pub is_inspecting: bool,
+    pub status_line: String,
+    pub preview: Option<zigma_core::inference::model_exporter::CheckpointExportPreview>,
+    pub history: Vec<zigma_core::inference::model_exporter::ModelExportSummary>,
+}
+
+impl Default for ModelExportState {
+    fn default() -> Self {
+        Self {
+            checkpoint_path: String::new(),
+            model_name: "zigma-custom".into(),
+            format: zigma_core::inference::model_exporter::ExportFormat::GgufQ8_0,
+            output_path: "models/zigma-custom.gguf".into(),
+            tokenizer_path: String::new(),
+            overwrite: false,
+            is_exporting: false,
+            is_inspecting: false,
+            status_line:
+                "Select a .zigma checkpoint to inspect and convert into a standalone model.".into(),
+            preview: None,
+            history: Vec::new(),
         }
     }
 }
@@ -539,6 +575,7 @@ pub struct UiState {
     pub dataset_target_vocab_size: String,
     pub dataset_tokenizer_path: String,
     pub tokenizer_studio: TokenizerStudioState,
+    pub model_export: ModelExportState,
     pub agent: crate::agent_state::AgentChatState,
     pub dataset_split_ratio: String,
     pub dataset_bin_output_path: String,
@@ -693,6 +730,7 @@ impl Default for UiState {
             dataset_target_vocab_size: "50257".into(),
             dataset_tokenizer_path: String::new(),
             tokenizer_studio: TokenizerStudioState::default(),
+            model_export: ModelExportState::default(),
             agent: crate::agent_state::AgentChatState::default(),
             dataset_split_ratio: "0.95".into(),
             dataset_bin_output_path: String::new(),

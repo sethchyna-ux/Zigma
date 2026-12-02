@@ -2,6 +2,7 @@ pub mod gguf_loader;
 pub mod ltx_dit;
 pub mod ltx_pipeline;
 pub mod ltx_vae;
+pub mod model_exporter;
 pub mod model_loader;
 pub mod motion_module;
 pub mod samplers;

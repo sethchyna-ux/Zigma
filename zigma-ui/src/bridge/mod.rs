@@ -301,6 +301,8 @@ pub enum BridgeCommand {
         turn_id: u64,
         action: zigma_core::agent::AgentAction,
     },
+    InspectCheckpointForExport(PathBuf),
+    ExportCheckpointToModel(Box<zigma_core::inference::model_exporter::ModelExportRequest>),
     LoadLatestDbRun {
         preset: String,
     },
@@ -473,6 +475,9 @@ pub enum UiEvent {
         turn_id: u64,
         message: String,
     },
+    ModelExportPreview(Box<zigma_core::inference::model_exporter::CheckpointExportPreview>),
+    ModelExportFinished(Box<zigma_core::inference::model_exporter::ModelExportSummary>),
+    ModelExportError(String),
     Error(String),
 }
 
@@ -881,6 +886,26 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         }
         BridgeCommand::RunApprovedAgentAction { turn_id, action } => {
             agent::handle_run_approved_action(turn_id, action, tx);
+        }
+        BridgeCommand::InspectCheckpointForExport(path) => {
+            match zigma_core::inference::model_exporter::inspect_checkpoint_for_export(&path) {
+                Ok(preview) => {
+                    let _ = tx.send(UiEvent::ModelExportPreview(Box::new(preview)));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiEvent::ModelExportError(err));
+                }
+            }
+        }
+        BridgeCommand::ExportCheckpointToModel(req) => {
+            match zigma_core::inference::model_exporter::export_checkpoint_to_model(&req) {
+                Ok(summary) => {
+                    let _ = tx.send(UiEvent::ModelExportFinished(Box::new(summary)));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiEvent::ModelExportError(err));
+                }
+            }
         }
         BridgeCommand::LoadLatestDbRun { preset } => {
             training::handle_load_latest_db_run(preset, &tx);

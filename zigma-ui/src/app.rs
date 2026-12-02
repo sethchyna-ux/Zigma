@@ -570,6 +570,33 @@ impl ZigmaApp {
                     }
                     self.state.last_error = Some(message);
                 }
+                UiEvent::ModelExportPreview(preview) => {
+                    self.state.model_export.is_inspecting = false;
+                    self.state.model_export.status_line = format!(
+                        "Ready to export step {} ({:.2}M params)",
+                        preview.step,
+                        preview.param_count as f64 / 1_000_000.0
+                    );
+                    self.state.model_export.preview = Some(*preview);
+                }
+                UiEvent::ModelExportFinished(summary) => {
+                    self.state.model_export.is_exporting = false;
+                    self.state.model_export.status_line = format!(
+                        "Exported {} ({:.2} MiB) in {:.0} ms!",
+                        summary.model_file_path.display(),
+                        summary.output_bytes as f64 / (1024.0 * 1024.0),
+                        summary.elapsed_ms
+                    );
+                    self.state.model_export.history.push(*summary);
+                    self.state.agent.discovered_models =
+                        crate::agent_state::scan_local_agent_models();
+                }
+                UiEvent::ModelExportError(err) => {
+                    self.state.model_export.is_inspecting = false;
+                    self.state.model_export.is_exporting = false;
+                    self.state.model_export.status_line = format!("Export error: {err}");
+                    self.state.last_error = Some(err);
+                }
                 UiEvent::Error(value) => {
                     self.state.agent.invalidate_pending_approval(None);
                     if self.state.image_studio.is_generating {
@@ -806,6 +833,8 @@ impl eframe::App for ZigmaApp {
             || self.state.image_studio.is_generating
             || self.state.image_studio.lora_trainer.is_training
             || self.state.agent.is_generating
+            || self.state.model_export.is_exporting
+            || self.state.model_export.is_inspecting
             || self.state.probe_in_flight
             || self.state.terminal_is_running;
         let repaint_ms = if is_active { 100 } else { 1000 };
@@ -1097,6 +1126,8 @@ impl eframe::App for ZigmaApp {
                     .on_hover_text("Configure and run local or distributed Transformer training");
                 ui.selectable_value(&mut self.state.view, View::Checkpoints, "Checkpoints")
                     .on_hover_text("Inspect, verify, compare, and resume atomic ZGS2 checkpoints");
+                ui.selectable_value(&mut self.state.view, View::ModelExport, "📦 Model Export")
+                    .on_hover_text("Convert .zigma training checkpoints into deployable GGUF, HuggingFace Safetensors, or clean inference models");
                 ui.selectable_value(&mut self.state.view, View::Datasets, "Datasets & Corpus")
                     .on_hover_text("Scan corpora, pre-tokenize to .bin, split train/val, extract JSONL, and validate");
                 ui.selectable_value(&mut self.state.view, View::Tokenizers, "🏷 Tokenizers")
@@ -1248,6 +1279,7 @@ impl eframe::App for ZigmaApp {
             View::Agent => views::agent::draw(ui, &mut self.state, &self.bridge),
             View::Training => views::training::draw(ui, &mut self.state, &self.bridge),
             View::Checkpoints => views::checkpoints::draw(ui, &mut self.state, &self.bridge),
+            View::ModelExport => views::model_export::draw(ui, &mut self.state, &self.bridge),
             View::Datasets => views::datasets::draw(ui, &mut self.state, &self.bridge),
             View::Tokenizers => views::tokenizers::draw(ui, &mut self.state, &self.bridge),
             View::Inference => views::inference::draw(
