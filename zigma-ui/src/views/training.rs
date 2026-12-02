@@ -12,15 +12,29 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     ui.heading("Training & distributed pipeline studio");
     ui.add_space(4.0);
 
-    egui::ScrollArea::vertical()
-        .id_salt("training_studio_main_scroll")
-        .auto_shrink([false, false])
+    let avail_h = ui.available_height();
+    let max_top = (avail_h - 140.0).max(180.0);
+    let mut total_steps = 100usize;
+
+    egui::Panel::top("training_controls_pane")
+        .resizable(true)
+        .default_size((avail_h * 0.56).clamp(180.0, max_top))
+        .size_range(80.0..=max_top)
         .show(ui, |ui| {
-            draw_training_studio_body(ui, state, bridge);
+            egui::ScrollArea::vertical()
+                .id_salt("training_studio_main_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    total_steps = draw_training_controls_body(ui, state, bridge);
+                });
         });
+
+    egui::CentralPanel::default().show(ui, |ui| {
+        draw_training_loss_plot(ui, state, total_steps);
+    });
 }
 
-fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) -> usize {
     if let Some(ref attached) = state.attached_process {
         ui.horizontal_wrapped(|ui| {
             let kind = if attached.is_external {
@@ -1010,7 +1024,7 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
         format!("Training log ({} lines)", state.training_log.len()),
         |ui| {
             egui::ScrollArea::vertical()
-                .max_height(105.0)
+                .max_height(220.0)
                 .show(ui, |ui| {
                     for line in state.training_log.iter().rev().take(80) {
                         ui.monospace(line);
@@ -1019,6 +1033,10 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
         },
     );
 
+    total_steps
+}
+
+fn draw_training_loss_plot(ui: &mut egui::Ui, state: &mut UiState, total_steps: usize) {
     // --- SECTION 4: Plot Controls & Always-On Loss Plot Canvas ---
     ui.horizontal_wrapped(|ui| {
         ui.label("EMA smoothing (alpha)");
@@ -1087,7 +1105,7 @@ fn draw_training_studio_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &Br
         (max_observed_step * 1.15).max(min_observed_step + 100.0)
     };
 
-    let plot_height = (ui.available_height() - 28.0).max(200.0);
+    let plot_height = (ui.available_height() - 12.0).max(120.0);
     Plot::new("training_loss_plot")
         .height(plot_height)
         .legend(Legend::default().position(Corner::RightTop))
