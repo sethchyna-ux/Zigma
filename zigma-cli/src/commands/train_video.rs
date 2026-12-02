@@ -196,6 +196,97 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
         return Ok(true);
     }
 
+    if args.generate_ltx {
+        let model_path = args
+            .base_model
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("models/ltx-video-2b-v0.9.5.safetensors"));
+        let gif_out = args
+            .video_out
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(".zigma/outputs/ltx_video_demo.gif"));
+        let mp4_out = gif_out.with_extension("mp4");
+        let prompt = if args.prompt.trim().is_empty() || args.prompt == "Hello" {
+            "cinematic tracking shot of a sunlit alpine river winding through pine forests, crisp 35mm film grain, natural motion"
+                .to_string()
+        } else {
+            args.prompt.clone()
+        };
+        let width = if args.resolution == 512 { 512 } else { args.resolution };
+        let height = if args.resolution == 512 { 320 } else { args.resolution };
+        let steps = if args.steps == 100 { 20 } else { args.steps };
+        let params = zigma_core::inference::ltx_pipeline::LtxGenerationParams {
+            model_path,
+            vae_path: args.ltx_vae.clone(),
+            t5_path: args.ltx_t5.clone(),
+            t5_tokenizer_path: args.tokenizer_path.clone(),
+            i2v_source_image: args.image.clone(),
+            prompt,
+            negative_prompt: "low quality, worst quality, deformed, jittery, watermark".into(),
+            width,
+            height,
+            num_frames: args.num_frames.max(9),
+            fps: args.video_fps.clamp(1, 60),
+            steps: steps.max(1),
+            cfg_scale: 3.0,
+            stg_scale: args.ltx_stg.max(0.0),
+            seed: args.seed,
+            cancel_flag: None,
+        };
+        println!(
+            "[LTX-VIDEO 2B] Generating {}x{} x {}f ({} FlowMatch steps, STG={:.2}) from {}...",
+            params.width,
+            params.height,
+            params.num_frames,
+            params.steps,
+            params.stg_scale,
+            params.model_path.display()
+        );
+        let out = zigma_core::inference::ltx_pipeline::run_ltx_video_pipeline_with_events(
+            &params,
+            |ev| {
+                use zigma_core::inference::sd_pipeline::SdPipelineEvent;
+                match ev {
+                    SdPipelineEvent::StageStarted { status, .. } => {
+                        println!("[LTX-VIDEO 2B] {status}");
+                    }
+                    SdPipelineEvent::DenoiseStep {
+                        step,
+                        total_steps,
+                        step_ms,
+                        ..
+                    } => {
+                        println!(
+                            "[LTX-VIDEO 2B] FlowMatch step {step}/{total_steps} ({step_ms:.1} ms)"
+                        );
+                    }
+                    _ => {}
+                }
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+        if let Some(parent) = gif_out.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        zigma_core::inference::video_pipeline::export_video_frames_to_disk(
+            &out.frames,
+            params.fps,
+            &gif_out,
+            Some(&mp4_out),
+        )
+        .map_err(anyhow::Error::msg)?;
+        println!(
+            "[LTX-VIDEO 2B] Exported {} frames ({}) -> {} (+ {})",
+            out.frames.len(),
+            out.architecture,
+            gif_out.display(),
+            mp4_out.display()
+        );
+        return Ok(true);
+    }
+
     if !args.train_video_lora {
         return Ok(false);
     }

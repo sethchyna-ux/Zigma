@@ -7,6 +7,8 @@ use std::collections::HashSet;
 pub struct CompiledImageGraph {
     pub checkpoint_node_id: Option<usize>,
     pub lora_node_id: Option<usize>,
+    #[serde(default)]
+    pub lora_node_ids: Vec<usize>,
     pub motion_module_node_id: Option<usize>,
     pub llm_expander_node_id: Option<usize>,
     pub clip_pos_node_id: Option<usize>,
@@ -120,12 +122,12 @@ pub fn compile_image_graph(
     }
     let i2v_anchor_mode = latent_node.kind == StudioNodeKind::LoadI2vImage;
 
-    // Helper: trace MODEL or CLIP upstream through optional LoraPatcher / MotionModuleLoader back to CheckpointLoader.
+    // Helper: trace MODEL or CLIP upstream through optional chained LoraPatcher(s) / MotionModuleLoader back to CheckpointLoader.
     let trace_ckpt_and_lora = |start_node_id: usize,
                                port: PortType|
-     -> Result<(usize, Option<usize>, Option<usize>), String> {
+     -> Result<(usize, Vec<usize>, Option<usize>), String> {
         let mut cursor = start_node_id;
-        let mut active_lora = None;
+        let mut active_loras: Vec<usize> = Vec::new();
         let mut active_motion_module = None;
         let mut visited = HashSet::new();
         loop {
@@ -141,11 +143,12 @@ pub fn compile_image_graph(
                             node.title
                         ));
                     }
-                    return Ok((node.id, active_lora, active_motion_module));
+                    active_loras.reverse();
+                    return Ok((node.id, active_loras, active_motion_module));
                 }
                 StudioNodeKind::LoraPatcher => {
                     if !is_bypassed(node.id) {
-                        active_lora = Some(node.id);
+                        active_loras.push(node.id);
                     }
                     let in_slot = if port == PortType::Clip { 1 } else { 0 };
                     let prev = incoming_edge(node.id, in_slot, port).ok_or_else(|| {
@@ -177,23 +180,21 @@ pub fn compile_image_graph(
 
     if i2v_anchor_mode {
         // Optional neural I2V path when CheckpointLoader + active MotionModuleLoader are wired into KSampler(0: model).
-        let (ckpt_id, lora_id, motion_id) =
+        let (ckpt_id, lora_ids, motion_id) =
             if let Some(model_edge) = incoming_edge(sampler_node.id, 0, PortType::Model) {
                 if let Ok((c, l, m)) = trace_ckpt_and_lora(model_edge.from_node, PortType::Model) {
                     (Some(c), l, m)
                 } else {
-                    (None, None, None)
+                    (None, Vec::new(), None)
                 }
             } else {
-                (None, None, None)
+                (None, Vec::new(), None)
             };
         let mut execution_order = Vec::new();
         if let Some(c) = ckpt_id {
             execution_order.push(c);
         }
-        if let Some(l) = lora_id {
-            execution_order.push(l);
-        }
+        execution_order.extend(&lora_ids);
         if let Some(m) = motion_id {
             execution_order.push(m);
         }
@@ -201,7 +202,8 @@ pub fn compile_image_graph(
         execution_order.dedup();
         return Ok(CompiledImageGraph {
             checkpoint_node_id: ckpt_id,
-            lora_node_id: lora_id,
+            lora_node_id: lora_ids.first().copied(),
+            lora_node_ids: lora_ids,
             motion_module_node_id: motion_id,
             llm_expander_node_id: None,
             clip_pos_node_id: None,
@@ -225,10 +227,10 @@ pub fn compile_image_graph(
         return Err("VAE Decode VAE input must connect to an active CheckpointLoader".into());
     }
 
-    // KSampler(0: model) <- (optional MotionModuleLoader / LoraPatcher) <- CheckpointLoader
+    // KSampler(0: model) <- (optional MotionModuleLoader / chained LoraPatcher) <- CheckpointLoader
     let model_edge = incoming_edge(sampler_node.id, 0, PortType::Model)
         .ok_or_else(|| "KSampler has no connected MODEL input".to_string())?;
-    let (model_ckpt_id, model_lora_id, model_motion_id) =
+    let (model_ckpt_id, model_lora_ids, model_motion_id) =
         trace_ckpt_and_lora(model_edge.from_node, PortType::Model)?;
     if model_ckpt_id != vae_ckpt.id {
         return Err(
@@ -295,9 +297,7 @@ pub fn compile_image_graph(
     };
 
     let mut execution_order = vec![model_ckpt_id];
-    if let Some(lora_id) = model_lora_id {
-        execution_order.push(lora_id);
-    }
+    execution_order.extend(&model_lora_ids);
     if let Some(motion_id) = model_motion_id {
         execution_order.push(motion_id);
     }
@@ -315,7 +315,8 @@ pub fn compile_image_graph(
 
     Ok(CompiledImageGraph {
         checkpoint_node_id: Some(model_ckpt_id),
-        lora_node_id: model_lora_id,
+        lora_node_id: model_lora_ids.first().copied(),
+        lora_node_ids: model_lora_ids,
         motion_module_node_id: model_motion_id,
         llm_expander_node_id,
         clip_pos_node_id: Some(pos_node.id),

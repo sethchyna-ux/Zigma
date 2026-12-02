@@ -1807,7 +1807,15 @@ pub struct ImageStudioState {
     pub latest_output_path: Option<String>,
     pub history: Vec<zigma_core::db::ImageGenerationRow>,
     // --- Video Generation (T2V / I2V) State ---
-    pub workflow_mode: String,          // "t2i", "t2v", or "i2v"
+    pub workflow_mode: String,          // "t2i", "upscale", "t2v", "i2v", or "ltx"
+    pub init_image_path: String,        // Source PNG/JPG for Img2Img / High-Res Upscale
+    pub upscale_factor: String,         // "2.0" default
+    pub ltx_t5_path: String,            // Optional T5-XXL GGUF encoder for LTX-Video 2B
+    pub ltx_vae_path: String,           // Optional separate LTX 3D Causal VAE .safetensors
+    pub ltx_stg_scale: String,          // Spatiotemporal Guidance scale ("1.0" default)
+    pub viewport_zoom: f32,             // 0.0 = Fit, 1.0 = 100%, 2.0 = 200%
+    pub graph_undo_stack: Vec<(Vec<StudioNode>, Vec<GraphEdge>)>,
+    pub graph_redo_stack: Vec<(Vec<StudioNode>, Vec<GraphEdge>)>,
     pub motion_module_path: String,     // e.g. "models/mm_sd_v15_v2.safetensors"
     pub i2v_source_image_path: String,  // Source PNG for Image-to-Video
     pub num_frames: String,             // "16" default
@@ -1868,8 +1876,8 @@ impl Default for ImageStudioState {
             height: "512".into(),
             steps: "20".into(),
             cfg_scale: "7.0".into(),
-            sampler: "euler_ancestral".into(),
-            scheduler: "normal".into(),
+            sampler: "dpmpp_2m".into(),
+            scheduler: "karras".into(),
             denoise: "1.00".into(),
             seed: "42".into(),
             execution_target: "split-auto-fit".into(),
@@ -1883,6 +1891,14 @@ impl Default for ImageStudioState {
             latest_output_path: None,
             history: Vec::new(),
             workflow_mode: "t2i".into(),
+            init_image_path: String::new(),
+            upscale_factor: "2.0".into(),
+            ltx_t5_path: String::new(),
+            ltx_vae_path: String::new(),
+            ltx_stg_scale: "1.0".into(),
+            viewport_zoom: 0.0,
+            graph_undo_stack: Vec::new(),
+            graph_redo_stack: Vec::new(),
             motion_module_path: String::new(),
             i2v_source_image_path: String::new(),
             num_frames: "16".into(),
@@ -2205,6 +2221,129 @@ pub fn default_comfy_video_graph_nodes(is_i2v: bool) -> Vec<StudioNode> {
 }
 
 pub fn default_comfy_video_graph_edges() -> Vec<GraphEdge> {
+    default_comfy_graph_edges()
+}
+
+/// Neural Video (T2V or I2V) graph with `MotionModuleLoader` wired between `LoraPatcher` and `KSampler`.
+pub fn default_neural_video_graph_nodes(is_i2v: bool) -> Vec<StudioNode> {
+    let mut nodes = default_comfy_graph_nodes();
+    if is_i2v {
+        if let Some(latent_node) = nodes.iter_mut().find(|n| n.id == 5) {
+            latent_node.title = "Load Source Image (Neural I2V)".into();
+            latent_node.kind = StudioNodeKind::LoadI2vImage;
+            latent_node.placement_badge = "Latent Frame-0 Anchor".into();
+        }
+    } else if let Some(latent_node) = nodes.iter_mut().find(|n| n.id == 5) {
+        latent_node.title = "Empty Video Latent (5D)".into();
+        latent_node.placement_badge = "Correlated Temporal Noise".into();
+    }
+    if let Some(save_node) = nodes.iter_mut().find(|n| n.id == 8) {
+        save_node.title = "Neural Video Save (GIF / MP4)".into();
+        save_node.kind = StudioNodeKind::VideoCombineSave;
+        save_node.placement_badge = "3D UNet Spatiotemporal".into();
+    }
+    nodes.push(StudioNode {
+        id: 9,
+        title: "AnimateDiff Motion Module".into(),
+        kind: StudioNodeKind::MotionModuleLoader,
+        pos: [520.0, 20.0],
+        size: [210.0, 96.0],
+        placement_badge: "1D Temporal Attention".into(),
+        inputs: vec![GraphPort {
+            name: "MODEL".into(),
+            port_type: PortType::Model,
+        }],
+        outputs: vec![GraphPort {
+            name: "MODEL".into(),
+            port_type: PortType::Model,
+        }],
+        last_ms: None,
+    });
+    nodes
+}
+
+pub fn default_neural_video_graph_edges() -> Vec<GraphEdge> {
+    let mut edges = default_comfy_graph_edges();
+    // Rewire LoraPatcher(1) -> MotionModuleLoader(9) -> KSampler(6)
+    for e in &mut edges {
+        if e.from_node == 1 && e.to_node == 6 && e.port_type == PortType::Model {
+            e.to_node = 9;
+            e.to_input = 0;
+        }
+    }
+    edges.push(GraphEdge {
+        from_node: 9,
+        from_output: 0,
+        to_node: 6,
+        to_input: 0,
+        port_type: PortType::Model,
+    });
+    edges
+}
+
+/// High-Resolution Image Upscaling & Img2Img Refinement graph.
+pub fn default_upscale_graph_nodes() -> Vec<StudioNode> {
+    let mut nodes = default_comfy_graph_nodes();
+    if let Some(latent_node) = nodes.iter_mut().find(|n| n.id == 5) {
+        latent_node.title = "Upscale Source + VAE Encode".into();
+        latent_node.placement_badge = "Lanczos3 -> Latent Refine".into();
+    }
+    if let Some(sampler_node) = nodes.iter_mut().find(|n| n.id == 6) {
+        sampler_node.title = "Hi-Res KSampler (Img2Img)".into();
+        sampler_node.placement_badge = "Denoise 0.35 Detail Pass".into();
+    }
+    if let Some(save_node) = nodes.iter_mut().find(|n| n.id == 8) {
+        save_node.title = "Save Upscaled PNG".into();
+        save_node.placement_badge = "2x / 4x Hi-Res Output".into();
+    }
+    nodes
+}
+
+pub fn default_upscale_graph_edges() -> Vec<GraphEdge> {
+    default_comfy_graph_edges()
+}
+
+/// Native LTX-Video 2B (3D-RoPE Rectified-Flow DiT + T5-XXL GGUF + 3D Causal VAE) graph.
+pub fn default_ltx_video_graph_nodes(is_i2v: bool) -> Vec<StudioNode> {
+    let mut nodes = default_comfy_graph_nodes();
+    if let Some(ckpt) = nodes.iter_mut().find(|n| n.id == 0) {
+        ckpt.title = "LTX-Video 2B DiT Loader".into();
+        ckpt.placement_badge = ".safetensors / .gguf".into();
+    }
+    if let Some(pos) = nodes.iter_mut().find(|n| n.id == 3) {
+        pos.title = "T5-XXL GGUF Encode (+)".into();
+        pos.placement_badge = "Drop after encode".into();
+    }
+    if let Some(neg) = nodes.iter_mut().find(|n| n.id == 4) {
+        neg.title = "T5-XXL GGUF Encode (-)".into();
+        neg.placement_badge = "CFG + STG".into();
+    }
+    if let Some(latent) = nodes.iter_mut().find(|n| n.id == 5) {
+        if is_i2v {
+            latent.title = "LTX I2V Frame-0 Anchor".into();
+            latent.placement_badge = "128ch 32x32x8 Latent".into();
+        } else {
+            latent.title = "LTX 5D Video Latent".into();
+            latent.placement_badge = "128ch 32x32x8 Latent".into();
+        }
+    }
+    if let Some(sampler) = nodes.iter_mut().find(|n| n.id == 6) {
+        sampler.title = "LTX Flow-Match Sampler".into();
+        sampler.placement_badge = "3D-RoPE + STG".into();
+    }
+    if let Some(vae) = nodes.iter_mut().find(|n| n.id == 7) {
+        vae.title = "LTX 3D Causal VAE Decode".into();
+        vae.placement_badge = "8x Temporal / 32x Spatial".into();
+    }
+    if let Some(save) = nodes.iter_mut().find(|n| n.id == 8) {
+        save.title = "LTX Video Save (GIF / MP4)".into();
+        save.kind = StudioNodeKind::VideoCombineSave;
+        save.placement_badge = "24 FPS Native Video".into();
+    }
+    nodes
+}
+
+pub fn default_ltx_video_graph_edges() -> Vec<GraphEdge> {
     default_comfy_graph_edges()
 }
 

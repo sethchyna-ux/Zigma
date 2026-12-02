@@ -177,7 +177,108 @@ pub(super) fn run_image_workflow(
     let mut neural_video_rgba_frames: Option<
         Vec<zigma_core::inference::sd_pipeline::SdImageBuffer>,
     > = None;
-    let (base_rgba, sampler_ms, device_label) = if compiled.motion_module_node_id.is_some() {
+    let (base_rgba, sampler_ms, device_label) = if launch.workflow_mode == "ltx" {
+        let model_file = PathBuf::from(launch.model_path.trim());
+        if !model_file.is_file() {
+            let _ = tx.send(UiEvent::Error(format!(
+                "LTX-Video 2B checkpoint not found: {}. Use Browse… to pick an LTX .safetensors or .gguf file.",
+                model_file.display()
+            )));
+            return false;
+        }
+        let ltx_params = zigma_core::inference::ltx_pipeline::LtxGenerationParams {
+            model_path: model_file,
+            vae_path: launch.ltx_vae_path.clone(),
+            t5_path: launch.ltx_t5_path.clone(),
+            t5_tokenizer_path: None,
+            i2v_source_image: launch.i2v_source_image_path.clone(),
+            prompt: final_prompt.clone(),
+            negative_prompt: launch.negative_prompt.clone(),
+            width: launch.width as usize,
+            height: launch.height as usize,
+            num_frames: (launch.num_frames as usize).clamp(9, 65),
+            fps: launch.fps.clamp(1, 60),
+            steps: total_steps,
+            cfg_scale: f64::from(launch.cfg_scale),
+            stg_scale: launch.ltx_stg_scale.max(0.0),
+            seed: launch.seed,
+            cancel_flag: Some(Arc::clone(&cancel_flag)),
+        };
+        let mut step_times = Vec::new();
+        let ltx_out =
+            match zigma_core::inference::ltx_pipeline::run_ltx_video_pipeline_with_events(
+                &ltx_params,
+                |event| {
+                    use zigma_core::inference::sd_pipeline::SdPipelineEvent;
+                    match event {
+                        SdPipelineEvent::StageStarted { status, .. } => {
+                            let _ = tx.send(UiEvent::ImageNodeProgress {
+                                node_id: Some(compiled.sampler_node_id),
+                                step: 0,
+                                total_steps,
+                                ms_per_step: 0.0,
+                                status,
+                                expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
+                                preview_png: None,
+                            });
+                        }
+                        SdPipelineEvent::DenoiseStep {
+                            step,
+                            total_steps: tot,
+                            step_ms,
+                            ..
+                        } => {
+                            step_times.push(step_ms);
+                            let _ = tx.send(UiEvent::ImageNodeProgress {
+                                node_id: Some(compiled.sampler_node_id),
+                                step,
+                                total_steps: tot,
+                                ms_per_step: step_ms,
+                                status: format!(
+                                    "LTX-Video 2B FlowMatch step {step}/{tot} ({step_ms:.1} ms/step)"
+                                ),
+                                expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
+                                preview_png: None,
+                            });
+                        }
+                        _ => {}
+                    }
+                },
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    let _ = tx.send(UiEvent::Error(err));
+                    return false;
+                }
+            };
+        let first_frame = match ltx_out.frames.first() {
+            Some(buf) => match image::RgbaImage::from_raw(buf.width, buf.height, buf.rgba.clone()) {
+                Some(img) => img,
+                None => {
+                    let _ = tx.send(UiEvent::Error(
+                        "Failed to assemble LTX-Video first frame RGBA".into(),
+                    ));
+                    return false;
+                }
+            },
+            None => {
+                let _ = tx.send(UiEvent::Error("LTX-Video produced zero frames".into()));
+                return false;
+            }
+        };
+        neural_video_frames_png = Some(ltx_out.frames_png);
+        neural_video_rgba_frames = Some(ltx_out.frames);
+        let denoise_ms = if step_times.is_empty() {
+            t_sampler.elapsed().as_secs_f64() * 1000.0
+        } else {
+            step_times.iter().sum()
+        };
+        (
+            first_frame,
+            denoise_ms,
+            format!("{} — {}", ltx_out.architecture, ltx_out.device_label),
+        )
+    } else if compiled.motion_module_node_id.is_some() {
         let mut model_file = PathBuf::from(launch.model_path.trim());
         if zigma_core::inference::model_loader::is_llm_safetensors(&model_file) {
             let fallback = PathBuf::from("models/CyberRealistic_FINAL_FP16.safetensors");
@@ -416,6 +517,9 @@ pub(super) fn run_image_workflow(
                 .and(launch.lora_path.as_ref())
                 .map(PathBuf::from),
             lora_scale: launch.lora_scale,
+            extra_loras: Vec::new(),
+            init_image: launch.init_image_path.clone(),
+            denoise: launch.denoise,
             prompt: final_prompt.clone(),
             negative_prompt: launch.negative_prompt.clone(),
             width: launch.width as usize,

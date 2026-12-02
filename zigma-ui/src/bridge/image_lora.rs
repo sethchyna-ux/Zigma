@@ -786,6 +786,7 @@ async fn run_remote_video_lora(
     let mut final_loss = 0.0f32;
     let mut trainable_tensors = 0usize;
     let mut device_label = "remote-worker".to_string();
+    let mut preview_gif_asm: Option<(u32, ChunkedBlobAssembler)> = None;
     let mut artifact_asm: Option<ChunkedBlobAssembler> = None;
 
     while let Some(ev) = stream
@@ -860,16 +861,34 @@ async fn run_remote_video_lora(
                 });
             }
             VideoLoraEventKind::VideoLoraEventPreviewGif => {
+                let (_, ref mut asm) = preview_gif_asm
+                    .get_or_insert_with(|| (ev.step, ChunkedBlobAssembler::new(64 * 1024 * 1024)));
+                asm.push(
+                    ev.chunk_offset,
+                    ev.chunk_total_size,
+                    &ev.chunk_data,
+                    ev.chunk_eof,
+                )?;
                 if ev.chunk_eof {
-                    let _ = tx.send(UiEvent::ImageLoraProgress {
-                        step: ev.step as usize,
-                        total_steps: launch.steps,
-                        loss: None,
-                        lr: None,
-                        status: format!("Received remote video preview GIF at step {}", ev.step),
-                        preview_png: None,
-                        preview_step: Some(ev.step as usize),
-                    });
+                    if let Some((p_step, finished)) = preview_gif_asm.take() {
+                        let gif_bytes = finished.finish()?;
+                        let mut first_frame_png = None;
+                        if let Ok(img) = image::load_from_memory(&gif_bytes) {
+                            let mut cursor = std::io::Cursor::new(Vec::new());
+                            if img.write_to(&mut cursor, image::ImageFormat::Png).is_ok() {
+                                first_frame_png = Some(cursor.into_inner());
+                            }
+                        }
+                        let _ = tx.send(UiEvent::ImageLoraProgress {
+                            step: p_step as usize,
+                            total_steps: launch.steps,
+                            loss: None,
+                            lr: None,
+                            status: format!("Received remote video preview GIF at step {p_step}"),
+                            preview_png: first_frame_png,
+                            preview_step: Some(p_step as usize),
+                        });
+                    }
                 }
             }
             VideoLoraEventKind::VideoLoraEventArtifactChunk => {

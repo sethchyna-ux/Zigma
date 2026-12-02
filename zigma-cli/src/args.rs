@@ -471,6 +471,22 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) generate_video: bool,
 
+    /// Generate an LTX-Video 2B (3D-RoPE Flow-Matching DiT) video clip (.gif + .mp4) from --base-model (.safetensors or .gguf)
+    #[arg(long)]
+    pub(crate) generate_ltx: bool,
+
+    /// Optional T5-XXL GGUF text encoder path for --generate-ltx
+    #[arg(long, value_name = "T5_GGUF")]
+    pub(crate) ltx_t5: Option<PathBuf>,
+
+    /// Optional separate LTX 3D Causal Video VAE .safetensors path for --generate-ltx
+    #[arg(long, value_name = "VAE")]
+    pub(crate) ltx_vae: Option<PathBuf>,
+
+    /// Spatiotemporal Guidance (STG) scale for --generate-ltx (0.0 disables STG; 1.0 default)
+    #[arg(long, default_value_t = 1.0)]
+    pub(crate) ltx_stg: f64,
+
     /// Output .gif path for --generate-video (a sibling .mp4 is also exported via ffmpeg)
     #[arg(long, value_name = "GIF")]
     pub(crate) video_out: Option<PathBuf>,
@@ -533,6 +549,7 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
         (args.train_image_lora, "--train-image-lora"),
         (args.train_video_lora, "--train-video-lora"),
         (args.generate_video, "--generate-video"),
+        (args.generate_ltx, "--generate-ltx"),
         (args.inspect_gguf.is_some(), "--inspect-gguf"),
         (args.generate, "--generate"),
         (args.cubecl_probe, "--cubecl-probe"),

@@ -285,6 +285,7 @@ pub enum BridgeCommand {
     InterruptTerminalProcess,
     QueueImageWorkflow(Box<ImageWorkflowLaunch>),
     CancelImageWorkflow,
+    ClearDiffusionCache,
     LoadImageHistory,
     StartImageLoraTraining(Box<ImageLoraLaunch>),
     CancelImageLoraTraining,
@@ -295,13 +296,19 @@ pub enum BridgeCommand {
 
 #[derive(Debug, Clone)]
 pub struct ImageWorkflowLaunch {
+    pub workflow_mode: String,
     pub prompt: String,
     pub negative_prompt: String,
     pub model_path: String,
+    pub ltx_t5_path: Option<PathBuf>,
+    pub ltx_vae_path: Option<PathBuf>,
+    pub ltx_stg_scale: f64,
     pub motion_module_path: Option<PathBuf>,
     pub i2v_source_image_path: Option<PathBuf>,
     pub lora_path: Option<String>,
     pub lora_scale: f32,
+    pub init_image_path: Option<PathBuf>,
+    pub denoise: f32,
     pub use_llm_expander: bool,
     pub llm_checkpoint: Option<PathBuf>,
     pub width: u32,
@@ -765,6 +772,23 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         }
         BridgeCommand::CancelImageWorkflow => {
             ctx.image_cancel.store(true, Ordering::SeqCst);
+        }
+        BridgeCommand::ClearDiffusionCache => {
+            let freed = zigma_core::inference::sd_pipeline::clear_sd_model_cache();
+            let msg = if freed {
+                "Freed GPU-resident SD diffusion model cache.".to_string()
+            } else {
+                "Diffusion model cache was already empty.".to_string()
+            };
+            let _ = tx.send(UiEvent::ImageNodeProgress {
+                node_id: None,
+                step: 0,
+                total_steps: 1,
+                ms_per_step: 0.0,
+                status: msg,
+                expanded_prompt: None,
+                preview_png: None,
+            });
         }
         BridgeCommand::StartImageLoraTraining(launch) => {
             image_lora::handle_start_image_lora(launch, tx, ctx.lora_cancel);

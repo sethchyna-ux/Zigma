@@ -10,8 +10,7 @@ use crate::inference::motion_module::{
     sample_correlated_video_noise, VanillaTemporalModule, DEFAULT_TEMPORAL_SLICE_SIZE,
 };
 use crate::inference::sd_pipeline::{
-    apply_lora_to_maps, build_sd_scheduler, encode_clip_prompt, insert_sdxl_clip2_tensor,
-    latent_to_quick_preview, load_clip_tokenizer, remap_sdxl_unet_key, remap_unet_key,
+    apply_lora_to_maps, encode_clip_prompt, insert_sdxl_clip2_tensor, latent_to_quick_preview, load_clip_tokenizer, remap_sdxl_unet_key, remap_unet_key,
     remap_vae_key, sd15_unet_config, sdxl_unet_config, select_candle_device, tensor_to_rgba,
     SdImageBuffer, SdPipelineEvent, SdPipelineStage, SdStageTimings,
 };
@@ -926,7 +925,15 @@ where
     let lh = height / 8;
     let lw = width / 8;
 
-    let mut scheduler = build_sd_scheduler(&params.sampler, &params.scheduler, params.steps)?;
+    // Free any cached SD image pipeline before allocating spatiotemporal 3D UNet weights
+    let _ = crate::inference::sd_pipeline::clear_sd_model_cache();
+
+    let mut scheduler = crate::inference::sd_pipeline::build_sd_scheduler_seeded(
+        &params.sampler,
+        &params.scheduler,
+        params.steps,
+        params.seed,
+    )?;
     let (device, dtype, device_label) = select_candle_device();
     let mut stage_timings = SdStageTimings::default();
 
@@ -1325,7 +1332,7 @@ where
         }
 
         let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
-        let preview = if idx % 2 == 0 || idx + 1 == total_steps {
+        let preview = if idx % 4 == 0 || idx + 1 == total_steps {
             latent_to_quick_preview(&latents).ok()
         } else {
             None

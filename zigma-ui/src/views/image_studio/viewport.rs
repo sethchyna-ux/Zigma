@@ -5,7 +5,8 @@ use super::profiles::{
 use super::queue_active_graph;
 use crate::bridge::{Bridge, BridgeCommand};
 use crate::state::{
-    default_comfy_video_graph_edges, default_comfy_video_graph_nodes, UiState, View,
+    default_neural_video_graph_edges, default_neural_video_graph_nodes, default_upscale_graph_edges,
+    default_upscale_graph_nodes, UiState, View,
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
 
@@ -31,17 +32,37 @@ pub(super) fn draw_live_viewport_and_gallery(
                 {
                     state.image_studio.video_playing = !state.image_studio.video_playing;
                 }
+                let frame_count = state.image_studio.video_frames_png.len();
+                let mut f_display = state.image_studio.active_video_frame_idx + 1;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut f_display, 1..=frame_count.max(1))
+                            .show_value(false)
+                            .trailing_fill(true),
+                    )
+                    .changed()
+                {
+                    state.image_studio.video_playing = false;
+                    state.image_studio.active_video_frame_idx = f_display.saturating_sub(1);
+                }
                 ui.label(
                     RichText::new(format!(
                         "Frame {}/{} ({} FPS)",
                         state.image_studio.active_video_frame_idx + 1,
-                        state.image_studio.video_frames_png.len(),
+                        frame_count,
                         state.image_studio.fps
                     ))
                     .monospace()
                     .small()
                     .color(Color32::from_rgb(120, 230, 175)),
                 );
+            }
+            ui.separator();
+            for (z_label, z_val) in [("Fit", 0.0f32), ("100%", 1.0f32), ("200%", 2.0f32)] {
+                let active = (state.image_studio.viewport_zoom - z_val).abs() < 0.01;
+                if ui.selectable_label(active, z_label).clicked() {
+                    state.image_studio.viewport_zoom = z_val;
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(out_path) = state.image_studio.latest_output_path.clone() {
@@ -60,12 +81,37 @@ pub(super) fn draw_live_viewport_and_gallery(
                     }
                     if out_path.ends_with(".png")
                         && !state.image_studio.is_generating
-                        && ui.small_button("🎬 Animate to Video (I2V)").clicked()
+                        && ui
+                            .small_button("🔍 Upscale 2×")
+                            .on_hover_text("Upscale 2× via Lanczos3 + Hi-Res Diffusion Detail Refine (denoise 0.35)")
+                            .clicked()
+                    {
+                        let (src_w, src_h) =
+                            image::image_dimensions(&out_path).unwrap_or((512, 512));
+                        let tw = (((src_w * 2) / 8) * 8).clamp(256, 2048);
+                        let th = (((src_h * 2) / 8) * 8).clamp(256, 2048);
+                        state.image_studio.workflow_mode = "upscale".into();
+                        state.image_studio.init_image_path = out_path.clone();
+                        state.image_studio.upscale_factor = "2.0".into();
+                        state.image_studio.width = tw.to_string();
+                        state.image_studio.height = th.to_string();
+                        state.image_studio.denoise = "0.35".into();
+                        state.image_studio.nodes = default_upscale_graph_nodes();
+                        state.image_studio.edges = default_upscale_graph_edges();
+                        state.image_studio.needs_auto_fit = true;
+                        queue_active_graph(state, bridge);
+                    }
+                    if out_path.ends_with(".png")
+                        && !state.image_studio.is_generating
+                        && ui
+                            .small_button("🎬 Animate to Video (I2V)")
+                            .on_hover_text("Launch Neural Image-to-Video (3D UNet + MotionModuleLoader) anchored on this image")
+                            .clicked()
                     {
                         state.image_studio.workflow_mode = "i2v".into();
                         state.image_studio.i2v_source_image_path = out_path;
-                        state.image_studio.nodes = default_comfy_video_graph_nodes(true);
-                        state.image_studio.edges = default_comfy_video_graph_edges();
+                        state.image_studio.nodes = default_neural_video_graph_nodes(true);
+                        state.image_studio.edges = default_neural_video_graph_edges();
                         state.image_studio.needs_auto_fit = true;
                         queue_active_graph(state, bridge);
                     }
@@ -79,11 +125,26 @@ pub(super) fn draw_live_viewport_and_gallery(
             .fill(Color32::from_rgb(14, 16, 20))
             .show(ui, |ui| {
                 ui.set_min_size(Vec2::new(ui.available_width(), vp_height));
-                ui.centered_and_justified(|ui| {
-                    if let Some(tex) = preview_texture {
-                        let max_sz = Vec2::new(ui.available_width() - 12.0, vp_height - 12.0);
-                        ui.add(egui::Image::new(tex).max_size(max_sz).corner_radius(6.0));
+                if let Some(tex) = preview_texture {
+                    if state.image_studio.viewport_zoom > 0.01 {
+                        let scaled = tex.size_vec2() * state.image_studio.viewport_zoom;
+                        egui::ScrollArea::both()
+                            .max_height(vp_height)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Image::new(tex)
+                                        .fit_to_exact_size(scaled)
+                                        .corner_radius(6.0),
+                                );
+                            });
                     } else {
+                        ui.centered_and_justified(|ui| {
+                            let max_sz = Vec2::new(ui.available_width() - 12.0, vp_height - 12.0);
+                            ui.add(egui::Image::new(tex).max_size(max_sz).corner_radius(6.0));
+                        });
+                    }
+                } else {
+                    ui.centered_and_justified(|ui| {
                         ui.label(
                             RichText::new(
                                 "Click '▶ Queue Prompt (Execute Graph)' to stream progressive latent previews\n\
@@ -91,8 +152,8 @@ pub(super) fn draw_live_viewport_and_gallery(
                             )
                             .weak(),
                         );
-                    }
-                });
+                    });
+                }
             });
 
         // --- CONTINUOUS PREFERENCE & PROMPT LEARNING BAR ---

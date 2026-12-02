@@ -15,7 +15,8 @@ pub use profiles::{
 use crate::bridge::{Bridge, BridgeCommand, ImageWorkflowLaunch};
 use crate::state::{
     default_comfy_graph_edges, default_comfy_graph_nodes, default_comfy_video_graph_edges,
-    default_comfy_video_graph_nodes, StudioNodeKind, UiState,
+    default_comfy_video_graph_nodes, default_ltx_video_graph_edges, default_ltx_video_graph_nodes,
+    default_upscale_graph_edges, default_upscale_graph_nodes, StudioNodeKind, UiState,
 };
 use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
@@ -212,12 +213,19 @@ pub fn draw(
 
         if ui
             .button("↺ Reset Graph")
-            .on_hover_text("Restore the default Comfy-style node layout for the active T2I/T2V/I2V mode")
+            .on_hover_text("Restore the default Comfy-style node layout for the active mode")
             .clicked()
         {
+            push_graph_undo(state);
             if state.image_studio.workflow_mode == "t2i" {
                 state.image_studio.nodes = default_comfy_graph_nodes();
                 state.image_studio.edges = default_comfy_graph_edges();
+            } else if state.image_studio.workflow_mode == "upscale" {
+                state.image_studio.nodes = default_upscale_graph_nodes();
+                state.image_studio.edges = default_upscale_graph_edges();
+            } else if state.image_studio.workflow_mode == "ltx" {
+                state.image_studio.nodes = default_ltx_video_graph_nodes(false);
+                state.image_studio.edges = default_ltx_video_graph_edges();
             } else {
                 state.image_studio.nodes =
                     default_comfy_video_graph_nodes(state.image_studio.workflow_mode == "i2v");
@@ -227,19 +235,71 @@ pub fn draw(
             state.image_studio.needs_auto_fit = true;
         }
 
+        if ui
+            .add_enabled(
+                !state.image_studio.graph_undo_stack.is_empty(),
+                egui::Button::new("↩"),
+            )
+            .on_hover_text("Undo last graph change")
+            .clicked()
+        {
+            if let Some((prev_nodes, prev_edges)) = state.image_studio.graph_undo_stack.pop() {
+                state.image_studio.graph_redo_stack.push((
+                    state.image_studio.nodes.clone(),
+                    state.image_studio.edges.clone(),
+                ));
+                state.image_studio.nodes = prev_nodes;
+                state.image_studio.edges = prev_edges;
+            }
+        }
+        if ui
+            .add_enabled(
+                !state.image_studio.graph_redo_stack.is_empty(),
+                egui::Button::new("↪"),
+            )
+            .on_hover_text("Redo graph change")
+            .clicked()
+        {
+            if let Some((next_nodes, next_edges)) = state.image_studio.graph_redo_stack.pop() {
+                state.image_studio.graph_undo_stack.push((
+                    state.image_studio.nodes.clone(),
+                    state.image_studio.edges.clone(),
+                ));
+                state.image_studio.nodes = next_nodes;
+                state.image_studio.edges = next_edges;
+            }
+        }
+        if ui
+            .button("🧹 Free VRAM")
+            .on_hover_text("Drop cached GPU diffusion weights to reclaim unified RAM / VRAM")
+            .clicked()
+        {
+            bridge.send(BridgeCommand::ClearDiffusionCache);
+        }
+
         ui.separator();
         ui.label("Mode:");
         for (mode_id, mode_label, hover) in [
             ("t2i", "🖼 T2I (Image)", "Stable Diffusion single-image graph"),
             (
+                "upscale",
+                "🔍 Upscale / Img2Img",
+                "Upscale 1.5x-4x via Lanczos3 + Hi-Res Diffusion Detail Refine (Img2Img denoise)",
+            ),
+            (
+                "ltx",
+                "🚀 LTX-Video 2B",
+                "Native LTX-Video 2B 3D-RoPE Rectified-Flow DiT + T5-XXL GGUF + 3D Causal Video VAE (T2V & I2V)",
+            ),
+            (
                 "t2v",
-                "🎬 T2I + 2D Motion (GIF/MP4)",
-                "Stable Diffusion keyframe followed by 2D bilinear camera pan/zoom export (no neural motion module)",
+                "🎬 T2I + 2D Motion",
+                "Stable Diffusion keyframe followed by 2D bilinear camera pan/zoom export (or add MotionModuleLoader for neural T2V)",
             ),
             (
                 "i2v",
-                "🎞 Image -> 2D Motion (GIF/MP4)",
-                "Apply 2D bilinear camera pan/zoom to an existing image file",
+                "🎞 Image -> Video",
+                "Animate an existing image file (2D camera motion or neural I2V with MotionModuleLoader)",
             ),
         ] {
             let selected = state.image_studio.workflow_mode == mode_id;
@@ -249,10 +309,36 @@ pub fn draw(
                 .clicked()
                 && !selected
             {
+                push_graph_undo(state);
                 state.image_studio.workflow_mode = mode_id.into();
                 if mode_id == "t2i" {
                     state.image_studio.nodes = default_comfy_graph_nodes();
                     state.image_studio.edges = default_comfy_graph_edges();
+                    state.image_studio.denoise = "1.00".into();
+                } else if mode_id == "upscale" {
+                    state.image_studio.nodes = default_upscale_graph_nodes();
+                    state.image_studio.edges = default_upscale_graph_edges();
+                    if state.image_studio.denoise.parse::<f32>().unwrap_or(1.0) >= 0.99 {
+                        state.image_studio.denoise = "0.35".into();
+                    }
+                    if state.image_studio.init_image_path.trim().is_empty() {
+                        if let Some(ref latest) = state.image_studio.latest_output_path {
+                            if latest.ends_with(".png") {
+                                state.image_studio.init_image_path = latest.clone();
+                            }
+                        }
+                    }
+                } else if mode_id == "ltx" {
+                    state.image_studio.nodes = default_ltx_video_graph_nodes(false);
+                    state.image_studio.edges = default_ltx_video_graph_edges();
+                    state.image_studio.sampler = "flow_match_euler".into();
+                    state.image_studio.scheduler = "shifted".into();
+                    state.image_studio.width = "512".into();
+                    state.image_studio.height = "320".into();
+                    state.image_studio.num_frames = "17".into();
+                    state.image_studio.fps = "24".into();
+                    state.image_studio.cfg_scale = "3.0".into();
+                    state.image_studio.steps = "20".into();
                 } else {
                     state.image_studio.nodes = default_comfy_video_graph_nodes(mode_id == "i2v");
                     state.image_studio.edges = default_comfy_video_graph_edges();
@@ -589,11 +675,38 @@ pub(super) fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
         .parse::<f32>()
         .unwrap_or(0.18);
 
+    let denoise = state
+        .image_studio
+        .denoise
+        .parse::<f32>()
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+    let init_image_path = if state.image_studio.workflow_mode == "upscale"
+        && !state.image_studio.init_image_path.trim().is_empty()
+    {
+        Some(PathBuf::from(state.image_studio.init_image_path.trim()))
+    } else {
+        None
+    };
+
+    let ltx_stg_scale = state
+        .image_studio
+        .ltx_stg_scale
+        .parse::<f64>()
+        .unwrap_or(1.0)
+        .clamp(0.0, 4.0);
+
     bridge.send(BridgeCommand::QueueImageWorkflow(Box::new(
         ImageWorkflowLaunch {
+            workflow_mode: state.image_studio.workflow_mode.clone(),
             prompt: effective_prompt,
             negative_prompt,
             model_path: state.image_studio.model_path.clone(),
+            ltx_t5_path: (!state.image_studio.ltx_t5_path.trim().is_empty())
+                .then(|| PathBuf::from(state.image_studio.ltx_t5_path.trim())),
+            ltx_vae_path: (!state.image_studio.ltx_vae_path.trim().is_empty())
+                .then(|| PathBuf::from(state.image_studio.ltx_vae_path.trim())),
+            ltx_stg_scale,
             motion_module_path: (!state.image_studio.motion_module_path.trim().is_empty())
                 .then(|| PathBuf::from(state.image_studio.motion_module_path.trim())),
             i2v_source_image_path: (!state.image_studio.i2v_source_image_path.trim().is_empty())
@@ -601,6 +714,8 @@ pub(super) fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
             lora_path: (lora_node_active && !state.image_studio.lora_path.trim().is_empty())
                 .then(|| state.image_studio.lora_path.trim().to_string()),
             lora_scale,
+            init_image_path,
+            denoise,
             use_llm_expander: llm_node_active,
             llm_checkpoint: llm_ckpt,
             width,
@@ -622,4 +737,15 @@ pub(super) fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
             compiled,
         },
     )));
+}
+
+pub(super) fn push_graph_undo(state: &mut UiState) {
+    state.image_studio.graph_undo_stack.push((
+        state.image_studio.nodes.clone(),
+        state.image_studio.edges.clone(),
+    ));
+    if state.image_studio.graph_undo_stack.len() > 24 {
+        state.image_studio.graph_undo_stack.remove(0);
+    }
+    state.image_studio.graph_redo_stack.clear();
 }

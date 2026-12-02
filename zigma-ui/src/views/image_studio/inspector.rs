@@ -21,7 +21,10 @@ pub(super) fn scan_local_safetensors() -> Vec<String> {
                 if path
                     .extension()
                     .and_then(|e| e.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("safetensors")
+                            || ext.eq_ignore_ascii_case("gguf")
+                    })
                 {
                     found.push(path.display().to_string());
                 }
@@ -72,7 +75,7 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
             .num_columns(6)
             .spacing([10.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Model (.safetensors)");
+                ui.label("Model (.safetensors / .gguf)");
                 ui.add(
                     TextEdit::singleline(&mut state.image_studio.model_path).desired_width(185.0),
                 );
@@ -81,8 +84,8 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                         crate::file_dialog::pick_file(
                             ui.ctx(),
                             "image_studio.model_path",
-                            Some("Choose Diffusion Model (.safetensors)"),
-                            &[("Safetensors", &["safetensors"])],
+                            Some("Choose Diffusion / LTX Model (.safetensors, .gguf)"),
+                            &[("Models", &["safetensors", "gguf"])],
                         );
                     }
                     if let Some(p) = crate::file_dialog::take("image_studio.model_path") {
@@ -257,30 +260,61 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                 ui.horizontal(|ui| {
                     let prev_sampler = state.image_studio.sampler.clone();
                     egui::ComboBox::from_id_salt("comfy-sampler")
-                        .width(110.0)
+                        .width(126.0)
                         .selected_text(&state.image_studio.sampler)
                         .show_ui(ui, |ui| {
-                            for s in ["euler_ancestral", "ddim", "unipc"] {
+                            for s in [
+                                "dpmpp_2m",
+                                "dpmpp_2m_sde",
+                                "dpmpp_sde",
+                                "euler",
+                                "euler_ancestral",
+                                "heun",
+                                "lcm",
+                                "unipc",
+                                "ddim",
+                                "flow_match_euler",
+                            ] {
                                 ui.selectable_value(&mut state.image_studio.sampler, s.into(), s);
                             }
                         });
+                    let schedulers_for = |sampler: &str| -> &'static [&'static str] {
+                        match sampler {
+                            "dpmpp_2m" | "dpmpp_2m_sde" | "dpmpp_sde" | "euler" | "heun" => &[
+                                "karras",
+                                "exponential",
+                                "beta",
+                                "sgm_uniform",
+                                "normal",
+                                "trailing",
+                                "linspace",
+                            ],
+                            "euler_ancestral" => &[
+                                "karras",
+                                "exponential",
+                                "beta",
+                                "sgm_uniform",
+                                "normal",
+                                "trailing",
+                                "linspace",
+                                "cosine",
+                                "linear",
+                            ],
+                            "lcm" => &["sgm_uniform", "karras", "normal", "trailing", "linspace"],
+                            "unipc" => &["karras", "exponential", "normal", "linspace"],
+                            "flow_match_euler" => &["shifted", "normal", "sgm_uniform", "linear"],
+                            _ => &["normal", "trailing", "linspace", "cosine", "linear"],
+                        }
+                    };
                     if state.image_studio.sampler != prev_sampler {
-                        let valid_for_sampler: &[&str] = if state.image_studio.sampler == "unipc" {
-                            &["karras", "exponential", "normal", "linspace"]
-                        } else {
-                            &["normal", "trailing", "linspace", "cosine", "linear"]
-                        };
+                        let valid_for_sampler = schedulers_for(&state.image_studio.sampler);
                         if !valid_for_sampler.contains(&state.image_studio.scheduler.as_str()) {
                             state.image_studio.scheduler = valid_for_sampler[0].into();
                         }
                     }
-                    let schedulers: &[&str] = if state.image_studio.sampler == "unipc" {
-                        &["karras", "exponential", "normal", "linspace"]
-                    } else {
-                        &["normal", "trailing", "linspace", "cosine", "linear"]
-                    };
+                    let schedulers = schedulers_for(&state.image_studio.sampler);
                     egui::ComboBox::from_id_salt("comfy-scheduler")
-                        .width(88.0)
+                        .width(96.0)
                         .selected_text(&state.image_studio.scheduler)
                         .show_ui(ui, |ui| {
                             for sched in schedulers {
@@ -330,7 +364,151 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
             });
 
         ui.add_space(4.0);
-        if state.image_studio.workflow_mode != "t2i" {
+        if state.image_studio.workflow_mode == "upscale" {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("🔍 Image Upscaling & Img2Img Refine:")
+                        .strong()
+                        .color(Color32::from_rgb(130, 235, 195)),
+                );
+                ui.label("Source:");
+                ui.add(
+                    TextEdit::singleline(&mut state.image_studio.init_image_path)
+                        .desired_width(200.0)
+                        .hint_text(".zigma/outputs/img_...png"),
+                );
+                if ui.small_button("Browse…").clicked() {
+                    crate::file_dialog::pick_file(
+                        ui.ctx(),
+                        "image_studio.init_image_path",
+                        Some("Choose Image to Upscale / Refine"),
+                        &[("Image", &["png", "jpg", "jpeg", "webp"])],
+                    );
+                }
+                if let Some(p) = crate::file_dialog::take("image_studio.init_image_path") {
+                    state.image_studio.init_image_path = p.display().to_string();
+                }
+                if let Some(latest) = state.image_studio.latest_output_path.clone() {
+                    if latest.ends_with(".png") && ui.small_button("📌 Use Latest").clicked() {
+                        state.image_studio.init_image_path = latest;
+                    }
+                }
+                ui.separator();
+                ui.label("Scale:");
+                for (label, mult) in [("1.5×", 1.5f32), ("2×", 2.0f32), ("3×", 3.0f32), ("4×", 4.0f32)]
+                {
+                    if ui.small_button(label).clicked() {
+                        state.image_studio.upscale_factor = format!("{mult:.1}");
+                        let (src_w, src_h) = image::image_dimensions(
+                            state.image_studio.init_image_path.trim(),
+                        )
+                        .unwrap_or((
+                            state.image_studio.width.parse::<u32>().unwrap_or(512),
+                            state.image_studio.height.parse::<u32>().unwrap_or(512),
+                        ));
+                        let tw = (((src_w as f32 * mult).round() as u32 / 8) * 8).clamp(256, 2048);
+                        let th = (((src_h as f32 * mult).round() as u32 / 8) * 8).clamp(256, 2048);
+                        state.image_studio.width = tw.to_string();
+                        state.image_studio.height = th.to_string();
+                    }
+                }
+                ui.separator();
+                ui.label("Refine:");
+                for (label, dval, tip) in [
+                    ("Fast (0.00)", "0.00", "Pure Lanczos3 upscale (instant, no diffusion)"),
+                    ("Subtle (0.25)", "0.25", "Crisp detail sharpening while preserving structure"),
+                    ("Hi-Res (0.40)", "0.40", "Balanced diffusion detail synthesis"),
+                    ("Creative (0.65)", "0.65", "Strong re-detailing & texture synthesis"),
+                ] {
+                    if ui
+                        .small_button(label)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        state.image_studio.denoise = dval.into();
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        } else if state.image_studio.workflow_mode == "ltx" {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("🚀 LTX-Video 2B (3D-RoPE Flow-Matching):")
+                        .strong()
+                        .color(Color32::from_rgb(165, 195, 255)),
+                );
+                ui.label("T5-XXL GGUF:");
+                ui.add(
+                    TextEdit::singleline(&mut state.image_studio.ltx_t5_path)
+                        .desired_width(175.0)
+                        .hint_text("models/t5xxl-Q4_K_M.gguf"),
+                );
+                if ui.small_button("Browse…").clicked() {
+                    crate::file_dialog::pick_file(
+                        ui.ctx(),
+                        "image_studio.ltx_t5_path",
+                        Some("Select T5-XXL GGUF Encoder"),
+                        &[("GGUF", &["gguf"])],
+                    );
+                }
+                if let Some(p) = crate::file_dialog::take("image_studio.ltx_t5_path") {
+                    state.image_studio.ltx_t5_path = p.display().to_string();
+                }
+
+                ui.label("LTX VAE:");
+                ui.add(
+                    TextEdit::singleline(&mut state.image_studio.ltx_vae_path)
+                        .desired_width(155.0)
+                        .hint_text("optional ltx_vae.safetensors"),
+                );
+                if ui.small_button("Browse…").clicked() {
+                    crate::file_dialog::pick_file(
+                        ui.ctx(),
+                        "image_studio.ltx_vae_path",
+                        Some("Select LTX Causal Video VAE"),
+                        &[("Safetensors", &["safetensors"])],
+                    );
+                }
+                if let Some(p) = crate::file_dialog::take("image_studio.ltx_vae_path") {
+                    state.image_studio.ltx_vae_path = p.display().to_string();
+                }
+
+                ui.label("Frames");
+                drag_num(
+                    ui,
+                    &mut state.image_studio.num_frames,
+                    9..=65,
+                    8.0,
+                    None,
+                    Some("F:"),
+                );
+                ui.label("FPS");
+                drag_num(ui, &mut state.image_studio.fps, 8..=60, 1.0, None, None);
+                ui.label("STG");
+                drag_num(
+                    ui,
+                    &mut state.image_studio.ltx_stg_scale,
+                    0.0..=3.0,
+                    0.1,
+                    Some(2),
+                    None,
+                );
+                ui.label("I2V Anchor (opt):");
+                ui.add(
+                    TextEdit::singleline(&mut state.image_studio.i2v_source_image_path)
+                        .desired_width(150.0)
+                        .hint_text("optional frame-0 PNG"),
+                );
+                if let Some(latest) = state.image_studio.latest_output_path.clone() {
+                    if latest.ends_with(".png") && ui.small_button("📌 Latest").clicked() {
+                        state.image_studio.i2v_source_image_path = latest;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        } else if state.image_studio.workflow_mode != "t2i" {
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -411,21 +589,52 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
         }
 
         ui.columns(2, |cols| {
-            cols[0].label(
-                RichText::new("Positive Conditioning Prompt")
-                    .strong()
-                    .color(Color32::from_rgb(130, 230, 155)),
-            );
+            let pos_tokens = estimate_clip_tokens(&state.image_studio.prompt);
+            let pos_tok_color = if pos_tokens > 75 {
+                Color32::from_rgb(245, 110, 110)
+            } else if pos_tokens > 65 {
+                Color32::from_rgb(245, 200, 100)
+            } else {
+                Color32::from_rgb(130, 220, 165)
+            };
+            cols[0].horizontal(|ui| {
+                ui.label(
+                    RichText::new("Positive Conditioning Prompt")
+                        .strong()
+                        .color(Color32::from_rgb(130, 230, 155)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("~{pos_tokens} / 75 CLIP tok"))
+                            .monospace()
+                            .small()
+                            .color(pos_tok_color),
+                    );
+                });
+            });
             cols[0].add(
                 TextEdit::multiline(&mut state.image_studio.prompt)
                     .desired_width(f32::INFINITY)
                     .desired_rows(2),
             );
-            cols[1].label(
-                RichText::new("Negative Conditioning Prompt")
-                    .strong()
-                    .color(Color32::from_rgb(245, 130, 120)),
-            );
+            cols[1].horizontal(|ui| {
+                ui.label(
+                    RichText::new("Negative Conditioning Prompt")
+                        .strong()
+                        .color(Color32::from_rgb(245, 130, 120)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Clear").clicked() {
+                        state.image_studio.negative_prompt.clear();
+                    }
+                    if ui.small_button("Photoreal").clicked() {
+                        state.image_studio.negative_prompt = "blurry, low quality, deformed, watermark, plastic skin, cgi, 3d render, oversaturated, artifacts, extra fingers, bad anatomy".into();
+                    }
+                    if ui.small_button("Clean").clicked() {
+                        state.image_studio.negative_prompt = "blurry, low quality, deformed, watermark, artifacts".into();
+                    }
+                });
+            });
             cols[1].add(
                 TextEdit::multiline(&mut state.image_studio.negative_prompt)
                     .desired_width(f32::INFINITY)
@@ -443,4 +652,12 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
             );
         }
     });
+}
+
+fn estimate_clip_tokens(prompt: &str) -> usize {
+    prompt
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '(' | ')' | '|'))
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| (tok.len() / 6).max(1))
+        .sum()
 }
