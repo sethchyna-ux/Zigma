@@ -7,7 +7,8 @@ publish = false
 
 [features]
 default = []
-cuda = ["candle/cuda", "candle-nn/cuda", "candle-transformers/cuda", "burn/cuda"]
+cuda = ["candle/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+burn-cuda = ["burn/cuda"]
 
 [dependencies]
 byteorder = "1.5"

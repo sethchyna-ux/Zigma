@@ -112,7 +112,7 @@ impl DistributedStageWorker {
     }
 
     fn effective_base_device(&self) -> burn::tensor::Device {
-        #[cfg(feature = "cuda")]
+        #[cfg(feature = "burn-cuda")]
         if self.training_backend == "cuda" {
             return burn::tensor::Device::cuda(0);
         }
