@@ -190,17 +190,18 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     }
     ui.separator();
 
-    let avail = ui.available_size();
-    let left_w = (avail.x * 0.42).clamp(320.0, 480.0);
-
-    ui.horizontal(|ui| {
-        // LEFT COLUMN: Tokenizer Creator
-        ui.vertical(|ui| {
-            ui.set_width(left_w);
-            egui::Frame::group(ui.style())
-                .inner_margin(10.0)
+    egui::Panel::left("tokenizer_creator_pane")
+        .resizable(true)
+        .default_size(440.0)
+        .size_range(310.0..=760.0)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.label(RichText::new("1. Create & Label New BPE Tokenizer").strong());
+                    egui::Frame::group(ui.style())
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("1. Create & Label New BPE Tokenizer").strong());
                     ui.label(
                         RichText::new(
                             "Trains a verified byte-level BPE tokenizer.json, saves it to an organized path, and registers it with your label & domain tag.",
@@ -417,132 +418,131 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
             ui.add_space(8.0);
             draw_live_tester(ui, state);
+                });
         });
 
-        ui.add_space(8.0);
-
-        // RIGHT COLUMN: Labeled Tokenizer Library
-        ui.vertical(|ui| {
-            egui::Frame::group(ui.style())
-                .inner_margin(10.0)
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "2. Labeled Tokenizer Library ({})",
-                                state.tokenizer_studio.registry.entries.len()
-                            ))
-                            .strong(),
-                        );
-                        ui.separator();
-                        if ui.button("🔄 Rescan Workspace").clicked() {
-                            state.tokenizer_studio.registry.scan_workspace(&[
-                                PathBuf::from(".zigma/tokenizers"),
-                                PathBuf::from("models"),
-                                PathBuf::from("data"),
-                                PathBuf::from("checkpoints"),
-                            ]);
-                            let _ = state.tokenizer_studio.registry.save_default();
-                            state.tokenizer_studio.status_line = format!(
-                                "Scanned workspace: {} labeled tokenizer(s)",
-                                state.tokenizer_studio.registry.entries.len()
-                            );
-                        }
-                        if ui.button("➕ Register Existing JSON…").clicked() {
-                            file_dialog::pick_file(
-                                ui.ctx(),
-                                "tokenizer_studio.register_existing",
-                                Some("Register Existing tokenizer.json / vocab.json"),
-                                &[("Tokenizer JSON", &["json"])],
-                            );
-                        }
-                    });
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Filter:");
-                        for dom in ["all", "general", "vision", "video", "code", "custom"] {
-                            if ui
-                                .selectable_label(
-                                    state.tokenizer_studio.filter_domain == dom,
-                                    dom,
-                                )
-                                .clicked()
-                            {
-                                state.tokenizer_studio.filter_domain = dom.to_string();
-                            }
-                        }
-                        ui.add(
-                            TextEdit::singleline(&mut state.tokenizer_studio.search_query)
-                                .desired_width(150.0)
-                                .hint_text("search label or path…"),
-                        );
-                    });
+    // RIGHT PANE: Labeled Tokenizer Library (fills all remaining width & height)
+    egui::CentralPanel::default().show(ui, |ui| {
+        egui::Frame::group(ui.style())
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "2. Labeled Tokenizer Library ({})",
+                            state.tokenizer_studio.registry.entries.len()
+                        ))
+                        .strong(),
+                    );
                     ui.separator();
+                    if ui.button("🔄 Rescan Workspace").clicked() {
+                        state.tokenizer_studio.registry.scan_workspace(&[
+                            PathBuf::from(".zigma/tokenizers"),
+                            PathBuf::from("models"),
+                            PathBuf::from("data"),
+                            PathBuf::from("checkpoints"),
+                        ]);
+                        let _ = state.tokenizer_studio.registry.save_default();
+                        state.tokenizer_studio.status_line = format!(
+                            "Scanned workspace: {} labeled tokenizer(s)",
+                            state.tokenizer_studio.registry.entries.len()
+                        );
+                    }
+                    if ui.button("➕ Register Existing JSON…").clicked() {
+                        file_dialog::pick_file(
+                            ui.ctx(),
+                            "tokenizer_studio.register_existing",
+                            Some("Register Existing tokenizer.json / vocab.json"),
+                            &[("Tokenizer JSON", &["json"])],
+                        );
+                    }
+                });
 
-                    let filter_dom = state.tokenizer_studio.filter_domain.clone();
-                    let query = state.tokenizer_studio.search_query.trim().to_ascii_lowercase();
-                    let mut dirty = false;
-                    let mut remove_path: Option<String> = None;
-                    let mut apply_train: Option<TokenizerEntry> = None;
-                    let mut apply_infer: Option<TokenizerEntry> = None;
-                    let mut apply_all: Option<TokenizerEntry> = None;
-                    let mut select_test: Option<String> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Filter:");
+                    for dom in ["all", "general", "vision", "video", "code", "custom"] {
+                        if ui
+                            .selectable_label(state.tokenizer_studio.filter_domain == dom, dom)
+                            .clicked()
+                        {
+                            state.tokenizer_studio.filter_domain = dom.to_string();
+                        }
+                    }
+                    ui.add(
+                        TextEdit::singleline(&mut state.tokenizer_studio.search_query)
+                            .desired_width(150.0)
+                            .hint_text("search label or path…"),
+                    );
+                });
+                ui.separator();
 
-                    egui::ScrollArea::vertical()
-                        .max_height((avail.y - 165.0).max(240.0))
-                        .show(ui, |ui| {
-                            for entry in &mut state.tokenizer_studio.registry.entries {
-                                if filter_dom != "all" && entry.domain != filter_dom {
-                                    continue;
-                                }
-                                if !query.is_empty()
-                                    && !entry.label.to_ascii_lowercase().contains(&query)
-                                    && !entry.path.to_ascii_lowercase().contains(&query)
-                                    && !entry.notes.to_ascii_lowercase().contains(&query)
-                                {
-                                    continue;
-                                }
-                                let is_selected = state
-                                    .tokenizer_studio
-                                    .selected_path
-                                    .as_deref()
-                                    == Some(entry.path.as_str());
-                                let exists = entry.exists_on_disk();
+                let filter_dom = state.tokenizer_studio.filter_domain.clone();
+                let query = state
+                    .tokenizer_studio
+                    .search_query
+                    .trim()
+                    .to_ascii_lowercase();
+                let mut dirty = false;
+                let mut remove_path: Option<String> = None;
+                let mut apply_train: Option<TokenizerEntry> = None;
+                let mut apply_infer: Option<TokenizerEntry> = None;
+                let mut apply_all: Option<TokenizerEntry> = None;
+                let mut select_test: Option<String> = None;
 
-                                egui::Frame::group(ui.style())
-                                    .fill(if is_selected {
-                                        Color32::from_rgb(38, 46, 62)
-                                    } else {
-                                        Color32::from_rgb(26, 29, 36)
-                                    })
-                                    .inner_margin(8.0)
-                                    .show(ui, |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            let star = if entry.pinned { "★" } else { "☆" };
-                                            if ui
-                                                .small_button(star)
-                                                .on_hover_text("Pin to top of dropdowns")
-                                                .clicked()
-                                            {
-                                                entry.pinned = !entry.pinned;
-                                                dirty = true;
-                                            }
-                                            if ui
-                                                .add(
-                                                    TextEdit::singleline(&mut entry.label)
-                                                        .desired_width(175.0),
-                                                )
-                                                .changed()
-                                            {
-                                                dirty = true;
-                                            }
-                                            egui::ComboBox::from_id_salt(format!(
-                                                "tok_dom_{}",
-                                                entry.path
-                                            ))
-                                            .selected_text(&entry.domain)
-                                            .width(78.0)
-                                            .show_ui(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for entry in &mut state.tokenizer_studio.registry.entries {
+                            if filter_dom != "all" && entry.domain != filter_dom {
+                                continue;
+                            }
+                            if !query.is_empty()
+                                && !entry.label.to_ascii_lowercase().contains(&query)
+                                && !entry.path.to_ascii_lowercase().contains(&query)
+                                && !entry.notes.to_ascii_lowercase().contains(&query)
+                            {
+                                continue;
+                            }
+                            let is_selected = state.tokenizer_studio.selected_path.as_deref()
+                                == Some(entry.path.as_str());
+                            let exists = entry.exists_on_disk();
+
+                            egui::Frame::group(ui.style())
+                                .fill(if is_selected {
+                                    Color32::from_rgb(38, 46, 62)
+                                } else {
+                                    Color32::from_rgb(26, 29, 36)
+                                })
+                                .inner_margin(8.0)
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let star = if entry.pinned { "★" } else { "☆" };
+                                        if ui
+                                            .small_button(star)
+                                            .on_hover_text("Pin to top of dropdowns")
+                                            .clicked()
+                                        {
+                                            entry.pinned = !entry.pinned;
+                                            dirty = true;
+                                        }
+                                        if ui
+                                            .add(
+                                                TextEdit::singleline(&mut entry.label)
+                                                    .desired_width(175.0),
+                                            )
+                                            .changed()
+                                        {
+                                            dirty = true;
+                                        }
+                                        egui::ComboBox::from_id_salt(format!(
+                                            "tok_dom_{}",
+                                            entry.path
+                                        ))
+                                        .selected_text(&entry.domain)
+                                        .width(78.0)
+                                        .show_ui(
+                                            ui,
+                                            |ui| {
                                                 for dom in TOKENIZER_DOMAINS {
                                                     if ui
                                                         .selectable_value(
@@ -555,114 +555,114 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                                         dirty = true;
                                                     }
                                                 }
-                                            });
-                                            let vocab_badge = entry
-                                                .vocab_size
-                                                .map(|v| format!("vocab {v}"))
-                                                .unwrap_or_else(|| "vocab ?".into());
+                                            },
+                                        );
+                                        let vocab_badge = entry
+                                            .vocab_size
+                                            .map(|v| format!("vocab {v}"))
+                                            .unwrap_or_else(|| "vocab ?".into());
+                                        ui.label(
+                                            RichText::new(vocab_badge)
+                                                .small()
+                                                .color(Color32::from_rgb(130, 220, 175)),
+                                        );
+                                        if let Some(ref sha) = entry.sha256_short {
                                             ui.label(
-                                                RichText::new(vocab_badge)
-                                                    .small()
-                                                    .color(Color32::from_rgb(130, 220, 175)),
-                                            );
-                                            if let Some(ref sha) = entry.sha256_short {
-                                                ui.label(
-                                                    RichText::new(format!("#{sha}"))
-                                                        .small()
-                                                        .monospace()
-                                                        .color(Color32::GRAY),
-                                                );
-                                            }
-                                            if !exists {
-                                                ui.label(
-                                                    RichText::new("MISSING")
-                                                        .small()
-                                                        .color(Color32::from_rgb(245, 115, 115)),
-                                                );
-                                            }
-                                        });
-
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(
-                                                RichText::new(&entry.path)
+                                                RichText::new(format!("#{sha}"))
                                                     .small()
                                                     .monospace()
-                                                    .color(Color32::from_rgb(175, 185, 200)),
+                                                    .color(Color32::GRAY),
                                             );
-                                        });
-
-                                        ui.horizontal_wrapped(|ui| {
-                                            if ui
-                                                .add(
-                                                    TextEdit::singleline(&mut entry.notes)
-                                                        .desired_width(210.0)
-                                                        .hint_text("add notes…"),
-                                                )
-                                                .changed()
-                                            {
-                                                dirty = true;
-                                            }
-                                            if ui.small_button("→ Training").clicked() {
-                                                apply_train = Some(entry.clone());
-                                            }
-                                            if ui.small_button("→ Inference").clicked() {
-                                                apply_infer = Some(entry.clone());
-                                            }
-                                            if ui.small_button("→ All").clicked() {
-                                                apply_all = Some(entry.clone());
-                                            }
-                                            if ui.small_button("🧪 Test").clicked() {
-                                                select_test = Some(entry.path.clone());
-                                            }
-                                            if ui
-                                                .small_button("🗑")
-                                                .on_hover_text(
-                                                    "Remove from registry (keeps file on disk)",
-                                                )
-                                                .clicked()
-                                            {
-                                                remove_path = Some(entry.path.clone());
-                                            }
-                                        });
+                                        }
+                                        if !exists {
+                                            ui.label(
+                                                RichText::new("MISSING")
+                                                    .small()
+                                                    .color(Color32::from_rgb(245, 115, 115)),
+                                            );
+                                        }
                                     });
-                                ui.add_space(4.0);
-                            }
-                        });
 
-                    if let Some(path) = remove_path {
-                        state.tokenizer_studio.registry.remove_by_path(&path);
-                        dirty = true;
-                        state.tokenizer_studio.status_line =
-                            format!("Removed {path} from registry (file kept on disk)");
-                    }
-                    if dirty {
-                        state.tokenizer_studio.registry.sort_entries();
-                        let _ = state.tokenizer_studio.registry.save_default();
-                    }
-                    if let Some(entry) = apply_train {
-                        apply_entry_to_training(state, &entry);
-                        state.tokenizer_studio.status_line = format!(
-                            "Armed '{}' for Training (vocab={})",
-                            entry.label, state.training.vocab_size
-                        );
-                    }
-                    if let Some(entry) = apply_infer {
-                        apply_entry_to_inference(state, &entry);
-                        state.tokenizer_studio.status_line =
-                            format!("Armed '{}' for Inference", entry.label);
-                    }
-                    if let Some(entry) = apply_all {
-                        apply_entry_to_all(state, &entry);
-                        state.tokenizer_studio.status_line = format!(
-                            "Armed '{}' across Training, Inference & Datasets (vocab={})",
-                            entry.label, state.training.vocab_size
-                        );
-                    }
-                    if let Some(path) = select_test {
-                        state.tokenizer_studio.selected_path = Some(path);
-                    }
-                });
-        });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(&entry.path)
+                                                .small()
+                                                .monospace()
+                                                .color(Color32::from_rgb(175, 185, 200)),
+                                        );
+                                    });
+
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .add(
+                                                TextEdit::singleline(&mut entry.notes)
+                                                    .desired_width(210.0)
+                                                    .hint_text("add notes…"),
+                                            )
+                                            .changed()
+                                        {
+                                            dirty = true;
+                                        }
+                                        if ui.small_button("→ Training").clicked() {
+                                            apply_train = Some(entry.clone());
+                                        }
+                                        if ui.small_button("→ Inference").clicked() {
+                                            apply_infer = Some(entry.clone());
+                                        }
+                                        if ui.small_button("→ All").clicked() {
+                                            apply_all = Some(entry.clone());
+                                        }
+                                        if ui.small_button("🧪 Test").clicked() {
+                                            select_test = Some(entry.path.clone());
+                                        }
+                                        if ui
+                                            .small_button("🗑")
+                                            .on_hover_text(
+                                                "Remove from registry (keeps file on disk)",
+                                            )
+                                            .clicked()
+                                        {
+                                            remove_path = Some(entry.path.clone());
+                                        }
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
+                    });
+
+                if let Some(path) = remove_path {
+                    state.tokenizer_studio.registry.remove_by_path(&path);
+                    dirty = true;
+                    state.tokenizer_studio.status_line =
+                        format!("Removed {path} from registry (file kept on disk)");
+                }
+                if dirty {
+                    state.tokenizer_studio.registry.sort_entries();
+                    let _ = state.tokenizer_studio.registry.save_default();
+                }
+                if let Some(entry) = apply_train {
+                    apply_entry_to_training(state, &entry);
+                    state.tokenizer_studio.status_line = format!(
+                        "Armed '{}' for Training (vocab={})",
+                        entry.label, state.training.vocab_size
+                    );
+                }
+                if let Some(entry) = apply_infer {
+                    apply_entry_to_inference(state, &entry);
+                    state.tokenizer_studio.status_line =
+                        format!("Armed '{}' for Inference", entry.label);
+                }
+                if let Some(entry) = apply_all {
+                    apply_entry_to_all(state, &entry);
+                    state.tokenizer_studio.status_line = format!(
+                        "Armed '{}' across Training, Inference & Datasets (vocab={})",
+                        entry.label, state.training.vocab_size
+                    );
+                }
+                if let Some(path) = select_test {
+                    state.tokenizer_studio.selected_path = Some(path);
+                }
+            });
     });
 }
 

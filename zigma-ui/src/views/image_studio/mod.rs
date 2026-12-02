@@ -383,26 +383,25 @@ pub fn draw(
     ui.add_space(4.0);
 
     let avail = ui.available_size();
-    let left_w = (avail.x * 0.61).max(480.0);
-    let canvas_height = (avail.y * 0.52).clamp(260.0, 480.0);
+    let canvas_height = (avail.y * 0.52).clamp(260.0, 560.0);
 
-    ui.horizontal(|ui| {
-        // LEFT PANE: Interactive Zoomable Node Graph Canvas + Inspector
-        ui.vertical(|ui| {
-            ui.set_width(left_w);
-            canvas::draw_comfy_node_canvas(ui, state, canvas_height);
-
-            ui.add_space(6.0);
-            inspector::draw_node_inspector_and_prompt_dock(ui, state);
+    egui::Panel::left("image_studio_canvas_pane")
+        .resizable(true)
+        .default_size((avail.x * 0.61).max(480.0))
+        .size_range(380.0..=(avail.x - 280.0).max(420.0))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    canvas::draw_comfy_node_canvas(ui, state, canvas_height);
+                    ui.add_space(6.0);
+                    inspector::draw_node_inspector_and_prompt_dock(ui, state);
+                });
         });
 
-        ui.separator();
-
-        // RIGHT PANE: Live Viewport & SQLite History Strip
-        ui.vertical(|ui| {
-            ui.set_width(ui.available_width());
-            viewport::draw_live_viewport_and_gallery(ui, state, bridge, preview_texture, avail.y);
-        });
+    egui::CentralPanel::default().show(ui, |ui| {
+        let vp_h = ui.available_height();
+        viewport::draw_live_viewport_and_gallery(ui, state, bridge, preview_texture, vp_h);
     });
 }
 

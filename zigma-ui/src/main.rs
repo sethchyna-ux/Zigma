@@ -100,7 +100,10 @@ fn main() -> Result<(), eframe::Error> {
             }
         });
 
-    let mut viewport = eframe::egui::ViewportBuilder::default().with_inner_size([1440.0, 920.0]);
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([1440.0, 920.0])
+        .with_min_inner_size([960.0, 620.0])
+        .with_resizable(true);
     if let Some(icon) = icon_data {
         viewport = viewport.with_icon(icon);
     }

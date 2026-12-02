@@ -957,8 +957,9 @@ impl eframe::App for ZigmaApp {
         });
 
         egui::Panel::left("navigation")
-            .resizable(false)
-            .exact_size(206.0)
+            .resizable(true)
+            .default_size(206.0)
+            .size_range(150.0..=360.0)
             .show(root_ui, |ui| {
                 if let Some(ref logo) = self.logo_texture {
                     ui.add_space(4.0);

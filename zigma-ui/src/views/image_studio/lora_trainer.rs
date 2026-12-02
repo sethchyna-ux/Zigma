@@ -157,302 +157,328 @@ pub fn draw(
     ui.separator();
 
     let avail = ui.available_size();
-    let left_w = (avail.x * 0.48).clamp(320.0, 560.0);
 
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width(left_w);
-            egui::Frame::group(ui.style())
-                .inner_margin(10.0)
+    egui::Panel::left("lora_trainer_config_pane")
+        .resizable(true)
+        .default_size((avail.x * 0.48).clamp(360.0, 560.0))
+        .size_range(320.0..=(avail.x - 280.0).max(360.0))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Dataset & Checkpoint Paths").strong());
-                    egui::Grid::new("lora_paths_grid")
-                        .num_columns(3)
-                        .spacing([8.0, 6.0])
+                    egui::Frame::group(ui.style())
+                        .inner_margin(10.0)
                         .show(ui, |ui| {
-                            ui.label("Base Checkpoint");
-                            ui.add(
-                                TextEdit::singleline(
-                                    &mut state.image_studio.lora_trainer.model_path,
-                                )
-                                .desired_width(240.0),
-                            );
-                            ui.horizontal(|ui| {
-                                if ui.button("📂").clicked() {
-                                    file_dialog::pick_file(
-                                        ui.ctx(),
-                                        "lora_model_path",
-                                        Some("Select Base Diffusion Checkpoint"),
-                                        &[("Safetensors", &["safetensors"])],
+                            ui.label(RichText::new("Dataset & Checkpoint Paths").strong());
+                            egui::Grid::new("lora_paths_grid")
+                                .num_columns(3)
+                                .spacing([8.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label("Base Checkpoint");
+                                    ui.add(
+                                        TextEdit::singleline(
+                                            &mut state.image_studio.lora_trainer.model_path,
+                                        )
+                                        .desired_width(240.0),
                                     );
-                                }
-                                if !discovered.is_empty() {
-                                    egui::ComboBox::from_id_salt("lora_ckpt_pick")
-                                        .selected_text("Pick")
-                                        .width(55.0)
-                                        .show_ui(ui, |ui| {
-                                            for ckpt in &discovered {
-                                                let short = std::path::Path::new(ckpt)
-                                                    .file_name()
-                                                    .and_then(|n| n.to_str())
-                                                    .unwrap_or(ckpt);
-                                                ui.selectable_value(
-                                                    &mut state.image_studio.lora_trainer.model_path,
-                                                    ckpt.clone(),
-                                                    short,
-                                                );
-                                            }
-                                        });
-                                }
-                            });
-                            ui.end_row();
+                                    ui.horizontal(|ui| {
+                                        if ui.button("📂").clicked() {
+                                            file_dialog::pick_file(
+                                                ui.ctx(),
+                                                "lora_model_path",
+                                                Some("Select Base Diffusion Checkpoint"),
+                                                &[("Safetensors", &["safetensors"])],
+                                            );
+                                        }
+                                        if !discovered.is_empty() {
+                                            egui::ComboBox::from_id_salt("lora_ckpt_pick")
+                                                .selected_text("Pick")
+                                                .width(55.0)
+                                                .show_ui(ui, |ui| {
+                                                    for ckpt in &discovered {
+                                                        let short = std::path::Path::new(ckpt)
+                                                            .file_name()
+                                                            .and_then(|n| n.to_str())
+                                                            .unwrap_or(ckpt);
+                                                        ui.selectable_value(
+                                                            &mut state
+                                                                .image_studio
+                                                                .lora_trainer
+                                                                .model_path,
+                                                            ckpt.clone(),
+                                                            short,
+                                                        );
+                                                    }
+                                                });
+                                        }
+                                    });
+                                    ui.end_row();
 
-                            ui.label(if is_video_mode {
-                                "Video Clip Folder"
-                            } else {
-                                "Dataset Folder"
-                            });
-                            ui.add(
-                                TextEdit::singleline(
-                                    &mut state.image_studio.lora_trainer.image_dir,
-                                )
-                                .desired_width(240.0),
-                            );
-                            if ui.button("📂 Folder…").clicked() {
-                                file_dialog::pick_folder(
-                                    ui.ctx(),
-                                    "lora_image_dir",
-                                    Some(if is_video_mode {
-                                        "Select Video Clips + Captions Folder"
+                                    ui.label(if is_video_mode {
+                                        "Video Clip Folder"
                                     } else {
-                                        "Select Image + Caption Dataset Folder"
-                                    }),
-                                );
-                            }
-                            ui.end_row();
+                                        "Dataset Folder"
+                                    });
+                                    ui.add(
+                                        TextEdit::singleline(
+                                            &mut state.image_studio.lora_trainer.image_dir,
+                                        )
+                                        .desired_width(240.0),
+                                    );
+                                    if ui.button("📂 Folder…").clicked() {
+                                        file_dialog::pick_folder(
+                                            ui.ctx(),
+                                            "lora_image_dir",
+                                            Some(if is_video_mode {
+                                                "Select Video Clips + Captions Folder"
+                                            } else {
+                                                "Select Image + Caption Dataset Folder"
+                                            }),
+                                        );
+                                    }
+                                    ui.end_row();
 
-                            if is_video_mode {
-                                ui.label("Motion Module");
-                                ui.add(
-                                    TextEdit::singleline(
-                                        &mut state.image_studio.lora_trainer.motion_module_path,
-                                    )
-                                    .desired_width(240.0)
-                                    .hint_text("optional mm_sd_v15_v2.safetensors"),
-                                );
-                                if ui.button("📂").clicked() {
-                                    file_dialog::pick_file(
+                                    if is_video_mode {
+                                        ui.label("Motion Module");
+                                        ui.add(
+                                            TextEdit::singleline(
+                                                &mut state
+                                                    .image_studio
+                                                    .lora_trainer
+                                                    .motion_module_path,
+                                            )
+                                            .desired_width(240.0)
+                                            .hint_text("optional mm_sd_v15_v2.safetensors"),
+                                        );
+                                        if ui.button("📂").clicked() {
+                                            file_dialog::pick_file(
                                         ui.ctx(),
                                         "lora_motion_module_path",
                                         Some("Select AnimateDiff Motion Module (.safetensors)"),
                                         &[("Safetensors", &["safetensors"])],
                                     );
-                                }
-                                ui.end_row();
-
-                                ui.label("Train Target");
-                                egui::ComboBox::from_id_salt("video_train_target_combo")
-                                    .selected_text(
-                                        &state.image_studio.lora_trainer.video_train_target,
-                                    )
-                                    .show_ui(ui, |ui| {
-                                        for target in
-                                            ["motion-lora", "joint-lora", "temporal-adapter"]
-                                        {
-                                            ui.selectable_value(
-                                                &mut state
-                                                    .image_studio
-                                                    .lora_trainer
-                                                    .video_train_target,
-                                                target.into(),
-                                                target,
-                                            );
                                         }
-                                    });
-                                ui.horizontal(|ui| {
-                                    ui.label("F:");
-                                    ui.add(
-                                        TextEdit::singleline(
-                                            &mut state.image_studio.lora_trainer.num_frames,
-                                        )
-                                        .desired_width(36.0),
-                                    );
-                                    ui.label("Stride:");
-                                    ui.add(
-                                        TextEdit::singleline(
-                                            &mut state.image_studio.lora_trainer.frame_stride,
-                                        )
-                                        .desired_width(32.0),
-                                    );
-                                });
-                                ui.end_row();
-                            }
+                                        ui.end_row();
 
-                            ui.label("Output LoRA");
-                            ui.add(
-                                TextEdit::singleline(
-                                    &mut state.image_studio.lora_trainer.output_path,
-                                )
-                                .desired_width(240.0),
+                                        ui.label("Train Target");
+                                        egui::ComboBox::from_id_salt("video_train_target_combo")
+                                            .selected_text(
+                                                &state.image_studio.lora_trainer.video_train_target,
+                                            )
+                                            .show_ui(ui, |ui| {
+                                                for target in [
+                                                    "motion-lora",
+                                                    "joint-lora",
+                                                    "temporal-adapter",
+                                                ] {
+                                                    ui.selectable_value(
+                                                        &mut state
+                                                            .image_studio
+                                                            .lora_trainer
+                                                            .video_train_target,
+                                                        target.into(),
+                                                        target,
+                                                    );
+                                                }
+                                            });
+                                        ui.horizontal(|ui| {
+                                            ui.label("F:");
+                                            ui.add(
+                                                TextEdit::singleline(
+                                                    &mut state.image_studio.lora_trainer.num_frames,
+                                                )
+                                                .desired_width(36.0),
+                                            );
+                                            ui.label("Stride:");
+                                            ui.add(
+                                                TextEdit::singleline(
+                                                    &mut state
+                                                        .image_studio
+                                                        .lora_trainer
+                                                        .frame_stride,
+                                                )
+                                                .desired_width(32.0),
+                                            );
+                                        });
+                                        ui.end_row();
+                                    }
+
+                                    ui.label("Output LoRA");
+                                    ui.add(
+                                        TextEdit::singleline(
+                                            &mut state.image_studio.lora_trainer.output_path,
+                                        )
+                                        .desired_width(240.0),
+                                    );
+                                    if ui.button("📂").clicked() {
+                                        file_dialog::pick_file(
+                                            ui.ctx(),
+                                            "lora_output_path",
+                                            Some("Choose Output .safetensors Path"),
+                                            &[("Safetensors", &["safetensors"])],
+                                        );
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("Default Caption");
+                                    ui.add(
+                                        TextEdit::singleline(
+                                            &mut state.image_studio.lora_trainer.default_caption,
+                                        )
+                                        .desired_width(240.0),
+                                    );
+                                    ui.label("fallback .txt");
+                                    ui.end_row();
+                                });
+                        });
+
+                    ui.add_space(6.0);
+
+                    egui::Frame::group(ui.style())
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("LoRA Hyperparameters & Pascal Guardrails").strong(),
                             );
-                            if ui.button("📂").clicked() {
-                                file_dialog::pick_file(
-                                    ui.ctx(),
-                                    "lora_output_path",
-                                    Some("Choose Output .safetensors Path"),
-                                    &[("Safetensors", &["safetensors"])],
+                            egui::Grid::new("lora_hparams_grid")
+                                .num_columns(4)
+                                .spacing([10.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label("Rank (r)");
+                                    ui.add(
+                                        TextEdit::singleline(
+                                            &mut state.image_studio.lora_trainer.rank,
+                                        )
+                                        .desired_width(70.0),
+                                    );
+                                    ui.label("Alpha");
+                                    ui.add(
+                                        TextEdit::singleline(
+                                            &mut state.image_studio.lora_trainer.alpha,
+                                        )
+                                        .desired_width(70.0),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label("Steps");
+                                    ui.add(
+                                        TextEdit::singleline(
+                                            &mut state.image_studio.lora_trainer.steps,
+                                        )
+                                        .desired_width(70.0),
+                                    );
+                                    ui.label("Micro-batches");
+                                    ui.add(
+                                        TextEdit::singleline(
+                                            &mut state.image_studio.lora_trainer.micro_batches,
+                                        )
+                                        .desired_width(70.0),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label("Learning Rate");
+                                    ui.add(
+                                        TextEdit::singleline(
+                                            &mut state.image_studio.lora_trainer.learning_rate,
+                                        )
+                                        .desired_width(70.0),
+                                    );
+                                    ui.label("Min-SNR gamma");
+                                    ui.add(
+                                        TextEdit::singleline(
+                                            &mut state.image_studio.lora_trainer.min_snr_gamma,
+                                        )
+                                        .desired_width(70.0)
+                                        .hint_text("5.0"),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label("Resolution");
+                                    ui.add(
+                                        TextEdit::singleline(
+                                            &mut state.image_studio.lora_trainer.resolution,
+                                        )
+                                        .desired_width(70.0),
+                                    );
+                                    ui.label("Preview Every");
+                                    ui.add(
+                                        TextEdit::singleline(
+                                            &mut state.image_studio.lora_trainer.preview_interval,
+                                        )
+                                        .desired_width(70.0),
+                                    );
+                                    ui.end_row();
+                                });
+
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Preview Prompt");
+                                ui.add(
+                                    TextEdit::singleline(
+                                        &mut state.image_studio.lora_trainer.preview_prompt,
+                                    )
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(
+                                        "optional validation prompt (defaults to dataset caption)",
+                                    ),
+                                );
+                            });
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(
+                                    &mut state.image_studio.lora_trainer.base_storage_f16,
+                                    "Store frozen base in FP16 (F32 compute on Pascal)",
+                                );
+                                ui.checkbox(
+                                    &mut state.image_studio.lora_trainer.allow_cuda_sdxl,
+                                    "Allow SDXL on <12GB Pascal",
+                                );
+                            });
+                        });
+
+                    ui.add_space(6.0);
+
+                    egui::Frame::group(ui.style())
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            let lt = &state.image_studio.lora_trainer;
+                            let prog = if lt.total_steps > 0 {
+                                (lt.current_step as f32 / lt.total_steps as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            ui.add(
+                                egui::ProgressBar::new(prog)
+                                    .text(format!(
+                                        "Step {}/{} · LR {:.2e}",
+                                        lt.current_step, lt.total_steps, lt.current_lr
+                                    ))
+                                    .animate(lt.is_training),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(&lt.status_line)
+                                    .small()
+                                    .color(Color32::from_gray(205)),
+                            );
+                            if let Some(ref saved) = lt.finished_lora_path {
+                                ui.label(
+                                    RichText::new(format!("Exported Kohya .safetensors: {saved}"))
+                                        .small()
+                                        .color(Color32::from_rgb(130, 225, 160)),
                                 );
                             }
-                            ui.end_row();
-
-                            ui.label("Default Caption");
-                            ui.add(
-                                TextEdit::singleline(
-                                    &mut state.image_studio.lora_trainer.default_caption,
-                                )
-                                .desired_width(240.0),
-                            );
-                            ui.label("fallback .txt");
-                            ui.end_row();
                         });
-                });
-
-            ui.add_space(6.0);
-
-            egui::Frame::group(ui.style())
-                .inner_margin(10.0)
-                .show(ui, |ui| {
-                    ui.label(RichText::new("LoRA Hyperparameters & Pascal Guardrails").strong());
-                    egui::Grid::new("lora_hparams_grid")
-                        .num_columns(4)
-                        .spacing([10.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label("Rank (r)");
-                            ui.add(
-                                TextEdit::singleline(&mut state.image_studio.lora_trainer.rank)
-                                    .desired_width(70.0),
-                            );
-                            ui.label("Alpha");
-                            ui.add(
-                                TextEdit::singleline(&mut state.image_studio.lora_trainer.alpha)
-                                    .desired_width(70.0),
-                            );
-                            ui.end_row();
-
-                            ui.label("Steps");
-                            ui.add(
-                                TextEdit::singleline(&mut state.image_studio.lora_trainer.steps)
-                                    .desired_width(70.0),
-                            );
-                            ui.label("Micro-batches");
-                            ui.add(
-                                TextEdit::singleline(
-                                    &mut state.image_studio.lora_trainer.micro_batches,
-                                )
-                                .desired_width(70.0),
-                            );
-                            ui.end_row();
-
-                            ui.label("Learning Rate");
-                            ui.add(
-                                TextEdit::singleline(
-                                    &mut state.image_studio.lora_trainer.learning_rate,
-                                )
-                                .desired_width(70.0),
-                            );
-                            ui.label("Min-SNR gamma");
-                            ui.add(
-                                TextEdit::singleline(
-                                    &mut state.image_studio.lora_trainer.min_snr_gamma,
-                                )
-                                .desired_width(70.0)
-                                .hint_text("5.0"),
-                            );
-                            ui.end_row();
-
-                            ui.label("Resolution");
-                            ui.add(
-                                TextEdit::singleline(
-                                    &mut state.image_studio.lora_trainer.resolution,
-                                )
-                                .desired_width(70.0),
-                            );
-                            ui.label("Preview Every");
-                            ui.add(
-                                TextEdit::singleline(
-                                    &mut state.image_studio.lora_trainer.preview_interval,
-                                )
-                                .desired_width(70.0),
-                            );
-                            ui.end_row();
-                        });
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Preview Prompt");
-                        ui.add(
-                            TextEdit::singleline(
-                                &mut state.image_studio.lora_trainer.preview_prompt,
-                            )
-                            .desired_width(f32::INFINITY)
-                            .hint_text("optional validation prompt (defaults to dataset caption)"),
-                        );
-                    });
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(
-                            &mut state.image_studio.lora_trainer.base_storage_f16,
-                            "Store frozen base in FP16 (F32 compute on Pascal)",
-                        );
-                        ui.checkbox(
-                            &mut state.image_studio.lora_trainer.allow_cuda_sdxl,
-                            "Allow SDXL on <12GB Pascal",
-                        );
-                    });
-                });
-
-            ui.add_space(6.0);
-
-            egui::Frame::group(ui.style())
-                .inner_margin(10.0)
-                .show(ui, |ui| {
-                    let lt = &state.image_studio.lora_trainer;
-                    let prog = if lt.total_steps > 0 {
-                        (lt.current_step as f32 / lt.total_steps as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    ui.add(
-                        egui::ProgressBar::new(prog)
-                            .text(format!(
-                                "Step {}/{} · LR {:.2e}",
-                                lt.current_step, lt.total_steps, lt.current_lr
-                            ))
-                            .animate(lt.is_training),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(&lt.status_line)
-                            .small()
-                            .color(Color32::from_gray(205)),
-                    );
-                    if let Some(ref saved) = lt.finished_lora_path {
-                        ui.label(
-                            RichText::new(format!("Exported Kohya .safetensors: {saved}"))
-                                .small()
-                                .color(Color32::from_rgb(130, 225, 160)),
-                        );
-                    }
                 });
         });
 
-        ui.separator();
-
-        ui.vertical(|ui| {
-            ui.set_width(ui.available_width());
-            egui::Frame::group(ui.style())
-                .inner_margin(10.0)
-                .show(ui, |ui| {
+    egui::CentralPanel::default().show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::group(ui.style())
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
                     ui.label(RichText::new("LoRA Loss Telemetry (ZirconDb: image_lora)").strong());
                     let points: PlotPoints = state
                         .image_studio
@@ -505,8 +531,8 @@ pub fn draw(
                         );
                     }
                 });
+            });
         });
-    });
 }
 
 fn start_lora_training(state: &mut UiState, bridge: &Bridge) {
