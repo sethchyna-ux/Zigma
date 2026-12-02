@@ -613,7 +613,7 @@ impl DistributedStageWorker {
             return Err(DistributedError::Worker("invalid evaluation batch".into()));
         }
         if let Some(ref resident) = self.resident {
-            return resident
+            let res = resident
                 .evaluate_stage_loss_masked(
                     activations,
                     masked_targets,
@@ -622,6 +622,8 @@ impl DistributedStageWorker {
                     self.stage_end_layer,
                 )
                 .map_err(DistributedError::Worker);
+            resident.flush_memory();
+            return res;
         }
         let mut hidden = activations.to_vec();
         for layer in &self.layers {

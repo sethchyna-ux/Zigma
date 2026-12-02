@@ -862,13 +862,10 @@ async fn evaluate_distributed(
                 .map_err(|e| anyhow::anyhow!("distributed validation stream error: {e}"))?;
             zigma_core::training::autodiff::validate_batch(spec.model_config, &inputs, &targets)
                 .map_err(anyhow::Error::msg)?;
-            let hidden = spec.resident.model.layers(
-                spec.resident.model.embeddings(&inputs),
-                0,
-                spec.stage_split_layer,
-            );
-            let boundary =
-                zigma_core::training::autodiff::values(hidden).map_err(anyhow::Error::msg)?;
+            let boundary = spec
+                .resident
+                .evaluate_stage1_boundary(&inputs, spec.stage_split_layer)
+                .map_err(anyhow::Error::msg)?;
             let loss = client
                 .evaluate_pipeline_with_wire_dtype(
                     "zigma-training-session",

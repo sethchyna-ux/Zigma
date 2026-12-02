@@ -468,6 +468,42 @@ impl DifferentiableModel {
     }
 
     /// Runs masked stage forward evaluation with prefix-LM masking and optional 2D spatial RoPE.
+    /// Runs Stage-1 embeddings + layers `[0..end)` on the inner non-autodiff backend so
+    /// distributed validation never retains autodiff tapes or leaks Metal/WGPU activation memory.
+    pub fn forward_stage1_no_grad(&self, tokens: &[u32], end: usize) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() || tokens.len() > self.config.max_seq_len {
+            return Err("Invalid evaluation token batch".into());
+        }
+        let eval_device = self.device.clone().inner();
+        let param = |name: &str| -> Result<Tensor<2>, String> {
+            self.params
+                .get(name)
+                .ok_or_else(|| format!("Missing parameter {name}"))
+                .map(|t| t.clone().without_autodiff())
+        };
+        let ids = Tensor::<1, Int>::from_data(
+            TensorData::new(
+                tokens.iter().map(|&t| t as i64).collect::<Vec<_>>(),
+                [tokens.len()],
+            ),
+            &eval_device,
+        );
+        let x = param("token_embeddings")?.select(0, ids);
+        let hidden = forward_layers_prefix_vlm_with(
+            &self.config,
+            &eval_device,
+            x,
+            1,
+            tokens.len(),
+            0,
+            end,
+            0,
+            None,
+            &param,
+        )?;
+        values(hidden)
+    }
+
     pub fn forward_stage_loss_masked_prefix_vlm_no_grad(
         &self,
         activations: &[f32],
@@ -1140,6 +1176,12 @@ impl DeviceResidentStage {
     ) -> Result<f32, String> {
         self.model
             .forward_stage_loss_no_grad(activations, target_tokens, seq_len, start, end)
+    }
+
+    pub fn evaluate_stage1_boundary(&self, tokens: &[u32], end: usize) -> Result<Vec<f32>, String> {
+        let out = self.model.forward_stage1_no_grad(tokens, end);
+        self.flush_memory();
+        out
     }
 
     pub fn evaluate_stage_loss_masked(
