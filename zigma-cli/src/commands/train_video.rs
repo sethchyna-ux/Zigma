@@ -1,7 +1,7 @@
 use crate::args::Args;
 use crate::telemetry::{CliTelemetrySink, StepTelemetryInput, TelemetryRunMeta};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -68,6 +68,134 @@ pub(crate) fn build_video_lora_config(args: &Args) -> anyhow::Result<VideoLoraCo
 }
 
 pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
+    if let Some(ref gguf_path) = args.inspect_gguf {
+        let meta = zigma_core::inference::gguf_loader::inspect_gguf_metadata(gguf_path)
+            .map_err(anyhow::Error::msg)?;
+        println!("GGUF File:       {}", gguf_path.display());
+        println!("Architecture:    {}", meta.architecture);
+        if let Some(ref name) = meta.name {
+            println!("Model Name:      {name}");
+        }
+        println!("Tensors:         {}", meta.tensor_count);
+        println!("Metadata KVs:    {}", meta.metadata_kv_count);
+        if let Some(ctx) = meta.context_length {
+            println!("Context Length:  {ctx}");
+        }
+        if let Some(emb) = meta.embedding_length {
+            println!("Embedding Dim:   {emb}");
+        }
+        if let Some(layers) = meta.block_count {
+            println!("Layers:          {layers}");
+        }
+        if let Some(heads) = meta.head_count {
+            println!("Attention Heads: {heads}");
+        }
+        if let Some(vocab) = meta.vocab_size {
+            println!("Vocab Size:      {vocab}");
+        }
+        println!("Quantization:    {}", meta.quantization_types.join(", "));
+        println!("Embedded Vocab:  {}", meta.has_embedded_tokenizer);
+        return Ok(true);
+    }
+
+    if args.generate_video {
+        let model_path = args
+            .base_model
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("models/CyberRealistic_FINAL_FP16.safetensors"));
+        let gif_out = args
+            .video_out
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(".zigma/outputs/neural_video_demo.gif"));
+        let mp4_out = gif_out.with_extension("mp4");
+        let prompt = if args.prompt.trim().is_empty() || args.prompt == "Hello" {
+            "cinematic slow camera pan over glowing cyberpunk city street at night, neon reflections, smooth motion"
+                .to_string()
+        } else {
+            args.prompt.clone()
+        };
+        let resolution = if args.resolution == 512 {
+            256
+        } else {
+            args.resolution
+        };
+        let steps = if args.steps == 100 { 12 } else { args.steps };
+        let params = zigma_core::inference::video_pipeline::VideoGenerationParams {
+            model_path,
+            motion_module_path: args.motion_module.clone(),
+            lora_path: args.lora.as_deref().map(PathBuf::from),
+            lora_scale: 0.85,
+            i2v_source_image: args.image.clone(),
+            i2v_noise_aug: 0.18,
+            prompt: prompt.clone(),
+            negative_prompt: "blurry, static, distorted, low quality".into(),
+            width: resolution,
+            height: resolution,
+            num_frames: args.num_frames.clamp(2, 64),
+            fps: args.video_fps.clamp(1, 30),
+            motion_scale: 1.0,
+            temporal_noise_alpha: args.noise_offset_alpha,
+            steps: steps.max(1),
+            cfg_scale: 6.5,
+            sampler: "euler_ancestral".into(),
+            scheduler: "normal".into(),
+            seed: args.seed,
+            cancel_flag: None,
+        };
+        println!(
+            "[NEURAL VIDEO] Generating {}x{} x {} frames ({} steps) on {}...",
+            params.width,
+            params.height,
+            params.num_frames,
+            params.steps,
+            params.model_path.display()
+        );
+        let out =
+            zigma_core::inference::video_pipeline::run_safetensors_video_pipeline_with_events(
+                &params,
+                |ev| {
+                    use zigma_core::inference::sd_pipeline::SdPipelineEvent;
+                    match ev {
+                        SdPipelineEvent::StageStarted { status, .. } => {
+                            println!("[NEURAL VIDEO] {status}");
+                        }
+                        SdPipelineEvent::DenoiseStep {
+                            step,
+                            total_steps,
+                            step_ms,
+                            ..
+                        } => {
+                            println!(
+                            "[NEURAL VIDEO] Denoise step {step}/{total_steps} ({step_ms:.1} ms)"
+                        );
+                        }
+                        _ => {}
+                    }
+                },
+            )
+            .map_err(anyhow::Error::msg)?;
+        if let Some(parent) = gif_out.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        zigma_core::inference::video_pipeline::export_video_frames_to_disk(
+            &out.frames,
+            params.fps,
+            &gif_out,
+            Some(&mp4_out),
+        )
+        .map_err(anyhow::Error::msg)?;
+        println!(
+            "[NEURAL VIDEO] Exported {} frames ({}) -> {} (+ {})",
+            out.frames.len(),
+            out.device_label,
+            gif_out.display(),
+            mp4_out.display()
+        );
+        return Ok(true);
+    }
+
     if !args.train_video_lora {
         return Ok(false);
     }

@@ -494,6 +494,13 @@ pub fn run_safetensors_llm_generation<F>(
 where
     F: FnMut(&str),
 {
+    if crate::inference::gguf_loader::is_gguf_file(&params.model_path) {
+        let outcome = crate::inference::gguf_loader::run_gguf_llm_generation(params)?;
+        for sample in &outcome.samples {
+            on_chunk(&sample.text);
+        }
+        return Ok(outcome);
+    }
     match classify_safetensors(&params.model_path) {
         SafetensorsModelKind::Qwen2Llm => run_qwen2_generation(params, &mut on_chunk),
         SafetensorsModelKind::CoraNanoLlm => run_cora_nano_generation(params, &mut on_chunk),

@@ -80,6 +80,7 @@ pub(crate) fn load_plan_context(args: &mut Args) -> anyhow::Result<LoadedPlanCon
         || args.plan_input.is_some()
         || args.plan_output.is_some();
     if !planning
+        && !args.generate_video
         && args.from_plan.is_none()
         && (args.auto_fit
             || args.lora.is_some()

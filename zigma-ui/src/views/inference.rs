@@ -31,13 +31,13 @@ pub fn draw(
         );
         if ui
             .button("Choose…")
-            .on_hover_text("Pick a ZGS2 checkpoint.json, tensors.zbin, or Cora .safetensors model for inference")
+            .on_hover_text("Pick a ZGS2 checkpoint.json, tensors.zbin, .safetensors, or .gguf LLM model for inference")
             .clicked()
         {
             crate::file_dialog::pick_file(
                 ui.ctx(),
                 "inference.checkpoint",
-                Some("Choose inference checkpoint or .safetensors LLM"),
+                Some("Choose inference checkpoint, .safetensors, or .gguf LLM"),
                 &[],
             );
         }

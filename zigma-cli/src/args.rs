@@ -467,6 +467,18 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) train_video_lora: bool,
 
+    /// Generate a neural T2V or latent-anchored I2V video clip (.gif + .mp4) from --base-model + optional --motion-module / --lora-path
+    #[arg(long)]
+    pub(crate) generate_video: bool,
+
+    /// Output .gif path for --generate-video (a sibling .mp4 is also exported via ffmpeg)
+    #[arg(long, value_name = "GIF")]
+    pub(crate) video_out: Option<PathBuf>,
+
+    /// Inspect metadata, architecture, and quantization types of a .gguf model file
+    #[arg(long, value_name = "GGUF")]
+    pub(crate) inspect_gguf: Option<PathBuf>,
+
     /// Directory of video clips (.mp4/.mov/.webm/.mkv/.gif or frame folders) with sibling .txt captions
     #[arg(long, value_name = "DIR")]
     pub(crate) video_dir: Option<PathBuf>,
@@ -520,6 +532,8 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
         (args.train_vision, "--train-vision"),
         (args.train_image_lora, "--train-image-lora"),
         (args.train_video_lora, "--train-video-lora"),
+        (args.generate_video, "--generate-video"),
+        (args.inspect_gguf.is_some(), "--inspect-gguf"),
         (args.generate, "--generate"),
         (args.cubecl_probe, "--cubecl-probe"),
     ]

@@ -484,15 +484,23 @@ pub(super) fn run_generation(launch: GenerationLaunch, tx: mpsc::Sender<UiEvent>
         return;
     }
 
-    let is_safetensors = launch
+    let is_candle_llm = launch
         .checkpoint
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"));
-    if is_safetensors {
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("safetensors") || ext.eq_ignore_ascii_case("gguf")
+        });
+    if is_candle_llm {
+        let is_gguf = zigma_core::inference::gguf_loader::is_gguf_file(&launch.checkpoint);
+        let engine_label = if is_gguf {
+            "Candle GGUF Quantized LLM Engine"
+        } else {
+            "Candle Safetensors LLM Engine"
+        };
         let result = (|| -> Result<(), String> {
             let _ = tx.send(UiEvent::Generation(format!(
-                "=== Generation (Candle Safetensors LLM Engine: {}, seed {}) ===\nUser: {}\n\nCora: ",
+                "=== Generation ({engine_label}: {}, seed {}) ===\nUser: {}\n\nAssistant: ",
                 launch.checkpoint.display(),
                 launch.seed,
                 launch.prompt
