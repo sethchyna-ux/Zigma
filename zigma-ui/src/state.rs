@@ -1279,6 +1279,16 @@ impl UiState {
                     self.training.backend = value;
                     applied_flags += 1;
                 }
+                "--worker-backend" => {
+                    let value = take_val(&mut index)?.trim().to_ascii_lowercase();
+                    if matches!(
+                        value.as_str(),
+                        "auto" | "native-cuda" | "metal" | "cuda" | "wgpu" | "cpu"
+                    ) {
+                        self.training.worker_backend = value;
+                    }
+                    applied_flags += 1;
+                }
                 "--learning-rate" | "--lr" => {
                     let value = take_val(&mut index)?;
                     self.training.learning_rate = value;

@@ -7,10 +7,158 @@ use std::path::PathBuf;
 use zigma_core::compute::{MultiGpuExecutionPlan, SplitMode};
 use zigma_core::training::{
     autodiff, boundary_dtype_label, parse_boundary_dtype, DistributedCoordinatorClient,
-    DistributedError, DistributedTrainingSpec, FailureKind, NodeHardwareProfile, TokenStream,
-    Trainer, TransformerConfig,
+    DistributedError, DistributedTrainingSpec, FailureKind, NativeResidentStage,
+    NativeStage1Ticket, NodeHardwareProfile, TokenStream, Trainer, TrainerConfig,
+    TransformerConfig, Weights,
 };
 use zigma_core::zgeneration::TensorWireDtype;
+
+enum PendingStage1Handle {
+    Burn(Box<zigma_core::burn::tensor::Tensor<2>>),
+    Native(NativeStage1Ticket),
+}
+
+enum CoordinatorStage {
+    Burn(Box<zigma_core::training::DeviceResidentStage>),
+    Native(NativeResidentStage),
+}
+
+impl CoordinatorStage {
+    fn forward_stage1(
+        &mut self,
+        tokens: &[u32],
+        split_layer: usize,
+    ) -> Result<(Vec<f32>, PendingStage1Handle), String> {
+        match self {
+            Self::Burn(resident) => {
+                let hidden =
+                    resident
+                        .model
+                        .layers(resident.model.embeddings(tokens), 0, split_layer);
+                let boundary = autodiff::values(hidden.clone())?;
+                Ok((boundary, PendingStage1Handle::Burn(Box::new(hidden))))
+            }
+            Self::Native(native) => {
+                let (boundary, ticket) = native.forward_stage1_tokens(tokens, 0, None)?;
+                Ok((boundary, PendingStage1Handle::Native(ticket)))
+            }
+        }
+    }
+
+    fn backward_stage1(
+        &mut self,
+        handle: PendingStage1Handle,
+        grad_activations: &[f32],
+        input_len: usize,
+        hidden_dim: usize,
+    ) -> Result<(), String> {
+        match (self, handle) {
+            (Self::Burn(resident), PendingStage1Handle::Burn(hidden)) => {
+                let upstream = resident
+                    .model
+                    .tensor(grad_activations, input_len, hidden_dim);
+                let loss_tensor = (*hidden * upstream).sum();
+                let mut grads = loss_tensor.backward();
+                let mut step_grads =
+                    std::collections::HashMap::with_capacity(resident.model.params.len());
+                for (name, tensor) in &resident.model.params {
+                    if let Some(gradient) = tensor.grad_remove(&mut grads) {
+                        step_grads.insert(name.clone(), gradient);
+                    }
+                }
+                drop(grads);
+                resident.accumulate_gradients(step_grads);
+                Ok(())
+            }
+            (Self::Native(native), PendingStage1Handle::Native(ticket)) => {
+                let _ =
+                    native.backward_stage1_from_boundary(ticket, grad_activations, true, false)?;
+                Ok(())
+            }
+            _ => Err("Mismatched Stage-1 coordinator backend handle".into()),
+        }
+    }
+
+    fn release_handle(&mut self, handle: PendingStage1Handle) {
+        if let (Self::Native(native), PendingStage1Handle::Native(ticket)) = (self, handle) {
+            native.release_stage1_ticket(ticket);
+        }
+    }
+
+    fn average_pending_gradients(&mut self, divisor: f32) -> Result<(), String> {
+        match self {
+            Self::Burn(resident) => {
+                resident.average_pending_gradients(divisor);
+                Ok(())
+            }
+            Self::Native(native) => native.average_pending_gradients(divisor),
+        }
+    }
+
+    fn pending_grad_norm_sq_checked(&self) -> Result<(bool, f64), String> {
+        match self {
+            Self::Burn(resident) => resident.pending_grad_norm_sq_checked(),
+            Self::Native(native) => native.pending_grad_norm_sq_checked(),
+        }
+    }
+
+    fn clear_pending_gradients(&mut self) {
+        match self {
+            Self::Burn(resident) => resident.clear_pending_gradients(),
+            Self::Native(native) => native.clear_pending_gradients(),
+        }
+    }
+
+    fn flush_memory(&self) {
+        if let Self::Burn(resident) = self {
+            resident.flush_memory();
+        }
+    }
+
+    fn adamw_step(
+        &mut self,
+        config: &TrainerConfig,
+        step: usize,
+        scale: f32,
+    ) -> Result<(), String> {
+        match self {
+            Self::Burn(resident) => resident.adamw_step(config, step, scale),
+            Self::Native(native) => native.adamw_step(config, step, scale),
+        }
+    }
+
+    fn set_host_synced(&mut self, synced: bool) {
+        match self {
+            Self::Burn(resident) => resident.host_synced = synced,
+            Self::Native(native) => native.host_synced = synced,
+        }
+    }
+
+    fn export_weights(&self) -> Result<Weights, String> {
+        match self {
+            Self::Burn(resident) => resident.export_weights(),
+            Self::Native(native) => native.export_weights(),
+        }
+    }
+
+    fn export_optimizer_state(&self) -> Result<(Weights, Weights), String> {
+        match self {
+            Self::Burn(resident) => resident.export_optimizer_state(),
+            Self::Native(native) => native.export_optimizer_state(),
+        }
+    }
+
+    fn evaluate_stage1_boundary(
+        &self,
+        tokens: &[u32],
+        split_layer: usize,
+    ) -> Result<Vec<f32>, String> {
+        match self {
+            Self::Burn(resident) => resident.evaluate_stage1_boundary(tokens, split_layer),
+            Self::Native(native) => native.evaluate_stage1_boundary(tokens),
+        }
+    }
+}
 
 pub(crate) struct DistributedTrainContext<'a> {
     pub(crate) args: &'a Args,
@@ -22,7 +170,7 @@ pub(crate) struct DistributedTrainContext<'a> {
 }
 
 fn sync_coordinator_resident_to_trainer(
-    resident: &zigma_core::training::DeviceResidentStage,
+    resident: &CoordinatorStage,
     trainer: &mut Trainer,
 ) -> anyhow::Result<()> {
     let stage_weights = resident.export_weights().map_err(anyhow::Error::msg)?;
@@ -41,10 +189,10 @@ fn sync_coordinator_resident_to_trainer(
 
 #[allow(clippy::too_many_arguments)]
 fn consume_rpc_step(
-    resident: &mut zigma_core::training::DeviceResidentStage,
+    resident: &mut CoordinatorStage,
     current_step_idx: usize,
     hidden_dim: usize,
-    hidden: zigma_core::burn::tensor::Tensor<2>,
+    hidden: PendingStage1Handle,
     input_len: usize,
     rpc_res: Result<(f32, Vec<f32>, usize, usize, f64), DistributedError>,
     accumulated_loss: &mut f32,
@@ -58,9 +206,11 @@ fn consume_rpc_step(
             *send_boundary_bytes = send_boundary_bytes.saturating_add(sent_wire_bytes);
             *recv_boundary_bytes = recv_boundary_bytes.saturating_add(recv_wire_bytes);
             if grad_activations.len() != input_len * hidden_dim {
+                resident.release_handle(hidden);
                 anyhow::bail!("Invalid worker response; restore the last complete checkpoint");
             }
             if !loss.is_finite() {
+                resident.release_handle(hidden);
                 return Ok(Some((
                     FailureKind::NonFiniteLoss,
                     format!(
@@ -70,6 +220,7 @@ fn consume_rpc_step(
                 )));
             }
             if !zigma_core::compute::zig_kernels::check_finite_f32(&grad_activations) {
+                resident.release_handle(hidden);
                 return Ok(Some((
                     FailureKind::NonFiniteGradient,
                     format!(
@@ -79,30 +230,23 @@ fn consume_rpc_step(
                 )));
             }
             *accumulated_loss += loss;
-            let upstream = resident
-                .model
-                .tensor(&grad_activations, input_len, hidden_dim);
-            let loss_tensor = (hidden * upstream).sum();
-            let mut grads = loss_tensor.backward();
-            let mut step_grads =
-                std::collections::HashMap::with_capacity(resident.model.params.len());
-            for (name, tensor) in &resident.model.params {
-                if let Some(gradient) = tensor.grad_remove(&mut grads) {
-                    step_grads.insert(name.clone(), gradient);
-                }
-            }
-            drop(grads);
-            resident.accumulate_gradients(step_grads);
+            resident
+                .backward_stage1(hidden, &grad_activations, input_len, hidden_dim)
+                .map_err(anyhow::Error::msg)?;
             Ok(None)
         }
-        Err(DistributedError::NonFinite(msg)) => Ok(Some((
-            FailureKind::NonFiniteGradient,
-            format!(
-                "Runtime guard tripped at step {}: {msg}",
-                current_step_idx + 1
-            ),
-        ))),
+        Err(DistributedError::NonFinite(msg)) => {
+            resident.release_handle(hidden);
+            Ok(Some((
+                FailureKind::NonFiniteGradient,
+                format!(
+                    "Runtime guard tripped at step {}: {msg}",
+                    current_step_idx + 1
+                ),
+            )))
+        }
         Err(DistributedError::Status(status)) if status.message().starts_with("NON_FINITE:") => {
+            resident.release_handle(hidden);
             let detail = status.message().trim_start_matches("NON_FINITE:").trim();
             Ok(Some((
                 FailureKind::NonFiniteGradient,
@@ -112,7 +256,10 @@ fn consume_rpc_step(
                 ),
             )))
         }
-        Err(err) => Err(anyhow::Error::from(err)),
+        Err(err) => {
+            resident.release_handle(hidden);
+            Err(anyhow::Error::from(err))
+        }
     }
 }
 
@@ -218,6 +365,9 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
     let mut worker_trainer_cfg = ctx.trainer.config.clone();
     if ctx.args.worker_backend != "auto" {
         worker_trainer_cfg.backend = ctx.args.worker_backend.clone();
+    } else if matches!(ctx.trainer.config.backend.as_str(), "metal" | "native-cuda") {
+        // Let the remote worker pick its own optimal compiled GPU backend (e.g. native-cuda on Arch).
+        worker_trainer_cfg.backend = "auto".into();
     }
     let init_resp = client
         .init_session_state_with_options(
@@ -271,47 +421,79 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         ctx.dataset.seek(ctx.trainer.initial_dataset_cursor)?;
     }
 
-    let device = if ctx.trainer.config.backend == "wgpu" {
-        zigma_core::burn::tensor::Device::wgpu(Default::default())
-    } else {
-        zigma_core::burn::tensor::Device::flex()
-    };
-    let stage1_checkpointing = match ctx.args.gradient_checkpointing.as_str() {
-        "on" => true,
-        "off" => false,
-        _ => zigma_core::training::should_enable_gradient_checkpointing(
-            &ctx.trainer.model.config,
-            dist_spec.stage_split_layer,
-            false,
-            None,
-        ),
-    };
-    println!(
-        "  Stage 1 Checkpointing: {} (mode: {})",
-        if stage1_checkpointing {
-            "enabled"
-        } else {
-            "disabled (fast VRAM path)"
-        },
-        ctx.args.gradient_checkpointing
-    );
     let initial_weights = ctx.trainer.model.export_weights();
-    let mut resident = zigma_core::training::DeviceResidentStage::new_for_stage_with_checkpointing(
-        &ctx.trainer.model.config,
-        &initial_weights,
-        &ctx.trainer.optimizer_m,
-        &ctx.trainer.optimizer_v,
-        device,
-        0..dist_spec.stage_split_layer,
-        true,
-        false,
-        stage1_checkpointing,
-    )
-    .map_err(anyhow::Error::msg)?;
-    resident.model.amp_fp16 = ctx.args.amp == "fp16";
-    if resident.model.amp_fp16 {
-        println!("  Stage 1 Compute AMP:  fp16 mixed precision (FP32 master weights & norms)");
-    }
+    let mut resident = if matches!(ctx.trainer.config.backend.as_str(), "metal" | "native-cuda") {
+        let compiled = zigma_core::training::compiled_native_backend_name();
+        anyhow::ensure!(
+            zigma_core::training::is_native_gpu_compiled()
+                && ctx.trainer.config.backend == compiled,
+            "Requested coordinator backend '{}' is not compiled in this binary (available native backend: '{}')",
+            ctx.trainer.config.backend,
+            compiled
+        );
+        let native = NativeResidentStage::new_for_stage(
+            &ctx.trainer.model.config,
+            &initial_weights,
+            &ctx.trainer.optimizer_m,
+            &ctx.trainer.optimizer_v,
+            0..dist_spec.stage_split_layer,
+            true,
+            false,
+            ctx.args.amp == "fp16",
+            ctx.args.pipeline_depth.max(1),
+        )
+        .map_err(anyhow::Error::msg)?;
+        println!(
+            "  Stage 1 Native GPU:   {} ({:.1} MiB static arena, {} pipeline slots)",
+            native.device_info(),
+            native.allocated_bytes() as f64 / (1024.0 * 1024.0),
+            ctx.args.pipeline_depth.max(1)
+        );
+        CoordinatorStage::Native(native)
+    } else {
+        let device = if ctx.trainer.config.backend == "wgpu" {
+            zigma_core::burn::tensor::Device::wgpu(Default::default())
+        } else {
+            zigma_core::burn::tensor::Device::flex()
+        };
+        let stage1_checkpointing = match ctx.args.gradient_checkpointing.as_str() {
+            "on" => true,
+            "off" => false,
+            _ => zigma_core::training::should_enable_gradient_checkpointing(
+                &ctx.trainer.model.config,
+                dist_spec.stage_split_layer,
+                false,
+                None,
+            ),
+        };
+        println!(
+            "  Stage 1 Checkpointing: {} (mode: {})",
+            if stage1_checkpointing {
+                "enabled"
+            } else {
+                "disabled (fast VRAM path)"
+            },
+            ctx.args.gradient_checkpointing
+        );
+        let mut burn_resident =
+            zigma_core::training::DeviceResidentStage::new_for_stage_with_checkpointing(
+                &ctx.trainer.model.config,
+                &initial_weights,
+                &ctx.trainer.optimizer_m,
+                &ctx.trainer.optimizer_v,
+                device,
+                0..dist_spec.stage_split_layer,
+                true,
+                false,
+                stage1_checkpointing,
+            )
+            .map_err(anyhow::Error::msg)?;
+        burn_resident.model.amp_fp16 = ctx.args.amp == "fp16";
+        if burn_resident.model.amp_fp16 {
+            println!("  Stage 1 Compute AMP:  fp16 mixed precision (FP32 master weights & norms)");
+        }
+        CoordinatorStage::Burn(Box::new(burn_resident))
+    };
 
     while ctx.trainer.step < ctx.trainer.config.max_steps {
         let step_started = std::time::Instant::now();
@@ -380,18 +562,14 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                 loop_error = Some(anyhow::Error::msg(err));
                 break;
             }
-            let hidden = resident.model.layers(
-                resident.model.embeddings(&inputs),
-                0,
-                dist_spec.stage_split_layer,
-            );
-            let boundary = match autodiff::values(hidden.clone()) {
-                Ok(b) => b,
-                Err(err) => {
-                    loop_error = Some(anyhow::Error::msg(err));
-                    break;
-                }
-            };
+            let (boundary, hidden) =
+                match resident.forward_stage1(&inputs, dist_spec.stage_split_layer) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        loop_error = Some(anyhow::Error::msg(err));
+                        break;
+                    }
+                };
             // Send forward boundary activations without committing the
             // worker update. Cloned tonic channels let the next
             // coordinator forward pass overlap this RPC's transport
@@ -486,9 +664,12 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                             Ok(None) => {}
                             Err(err) => loop_error = Some(err),
                         }
+                    } else {
+                        resident.release_handle(hidden);
                     }
                 }
                 Err(err) => {
+                    resident.release_handle(hidden);
                     if tripped_guard.is_none() && loop_error.is_none() {
                         loop_error = Some(anyhow::anyhow!("worker RPC task failed: {err}"));
                     }
@@ -555,7 +736,15 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             });
 
             if micro_batches > 1 {
-                resident.average_pending_gradients(micro_batches as f32);
+                if let Err(err) = resident.average_pending_gradients(micro_batches as f32) {
+                    tripped_guard = Some((
+                        FailureKind::NonFiniteGradient,
+                        format!(
+                            "Runtime guard tripped at step {}: failed averaging coordinator gradients: {err}",
+                            ctx.trainer.step + 1
+                        ),
+                    ));
+                }
             }
             let stage1_norm_sq = match resident.pending_grad_norm_sq_checked() {
                 Ok((true, norm_sq)) if norm_sq.is_finite() => Some(norm_sq),
@@ -745,7 +934,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                     .finish("Aborted", "failed", ctx.trainer.step)
             })?;
         anyhow::ensure!(commit.success, "worker refused accumulated gradient commit");
-        resident.host_synced = false;
+        resident.set_host_synced(false);
         last_loss = candidate_loss;
         ctx.trainer.last_loss = last_loss;
         ctx.trainer.step += 1;
@@ -764,7 +953,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         let mut step_val_loss = None;
         if ctx.args.eval_interval > 0 && ctx.trainer.step.is_multiple_of(ctx.args.eval_interval) {
             sync_coordinator_resident_to_trainer(&resident, ctx.trainer)?;
-            resident.host_synced = true;
+            resident.set_host_synced(true);
             if let Some(validation_stream) = ctx.validation.as_deref_mut() {
                 println!(
                     "[EVAL] Running distributed evaluation at step {} ({} steps)...",
@@ -838,7 +1027,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             .is_multiple_of(ctx.trainer.config.checkpoint_interval_steps)
         {
             sync_coordinator_resident_to_trainer(&resident, ctx.trainer)?;
-            resident.host_synced = true;
+            resident.set_host_synced(true);
             let path = save_distributed(
                 ctx.trainer,
                 &mut client,
@@ -877,7 +1066,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
 }
 
 struct DistributedEvalSpec<'a> {
-    resident: &'a zigma_core::training::DeviceResidentStage,
+    resident: &'a CoordinatorStage,
     model_config: &'a TransformerConfig,
     seq_len: usize,
     stage_split_layer: usize,

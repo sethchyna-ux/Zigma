@@ -134,13 +134,28 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
             .on_hover_text("Select an architecture preset (micro, 15m, 50m) or choose custom to edit dimensions manually");
         ui.label("Backend");
         egui::ComboBox::from_id_salt("training-backend")
-            .selected_text(&state.training.backend)
+            .selected_text(match state.training.backend.as_str() {
+                "metal" => "Native Metal (MPS + FA2)",
+                "native-cuda" => "Native CUDA (cuBLAS + FA2)",
+                "wgpu" => "WGPU autodiff",
+                _ => "CPU / Burn Flex",
+            })
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut state.training.backend, "cpu".into(), "CPU / Burn Flex");
+                ui.selectable_value(
+                    &mut state.training.backend,
+                    "metal".into(),
+                    "Native Metal (MPS + FA2)",
+                );
+                ui.selectable_value(
+                    &mut state.training.backend,
+                    "native-cuda".into(),
+                    "Native CUDA (cuBLAS + FA2)",
+                );
                 ui.selectable_value(&mut state.training.backend, "wgpu".into(), "WGPU autodiff");
+                ui.selectable_value(&mut state.training.backend, "cpu".into(), "CPU / Burn Flex");
             })
             .response
-            .on_hover_text("Choose Burn Flex (CPU) or Burn WGPU autodiff (Metal on Mac / Vulkan on Linux)");
+            .on_hover_text("Choose Native Metal (MPS + FlashAttention-2 on Apple Silicon), Native CUDA (cuBLAS + FA2), Burn WGPU, or Burn Flex CPU");
         ui.label("Tokenizer");
         egui::ComboBox::from_id_salt("tokenizer")
             .selected_text(&state.training.tokenizer)
@@ -261,6 +276,8 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
             ui.label("Worker");
             egui::ComboBox::from_id_salt("training-worker-backend")
                 .selected_text(match state.training.worker_backend.as_str() {
+                    "native-cuda" => "Native CUDA (cuBLAS+FA2)",
+                    "metal" => "Native Metal (MPS+FA2)",
                     "cuda" => "CUDA",
                     "wgpu" => "WGPU",
                     "cpu" => "CPU",
@@ -268,6 +285,16 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                 })
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut state.training.worker_backend, "auto".into(), "Auto");
+                    ui.selectable_value(
+                        &mut state.training.worker_backend,
+                        "native-cuda".into(),
+                        "Native CUDA (cuBLAS+FA2)",
+                    );
+                    ui.selectable_value(
+                        &mut state.training.worker_backend,
+                        "metal".into(),
+                        "Native Metal (MPS+FA2)",
+                    );
                     ui.selectable_value(&mut state.training.worker_backend, "wgpu".into(), "WGPU");
                     ui.selectable_value(&mut state.training.worker_backend, "cuda".into(), "CUDA");
                     ui.selectable_value(&mut state.training.worker_backend, "cpu".into(), "CPU");

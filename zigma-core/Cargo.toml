@@ -9,6 +9,7 @@ publish = false
 default = []
 cuda = ["candle/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 burn-cuda = ["burn/cuda"]
+native-cuda = []
 
 [dependencies]
 byteorder = "1.5"

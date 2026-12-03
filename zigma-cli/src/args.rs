@@ -24,8 +24,8 @@ pub(crate) struct Args {
     /// Include the validated generated WGSL source in `--cubecl-probe` output.
     #[arg(long)]
     pub(crate) dump_wgsl: bool,
-    /// Burn training backend (custom inference kernels do not enter autodiff).
-    #[arg(long, default_value="cpu", value_parser=["cpu","wgpu"])]
+    /// Training backend: Burn Flex CPU, Burn WGPU, or native Metal/CUDA with fused FlashAttention-2.
+    #[arg(long, default_value="cpu", value_parser=["cpu","wgpu","metal","native-cuda"])]
     pub(crate) training_backend: String,
     /// Reproducible initialization seed.
     #[arg(long, default_value_t = 42)]
@@ -312,8 +312,8 @@ pub(crate) struct Args {
     #[arg(long, default_value = "fp32", value_parser = ["fp32", "fp16"])]
     pub(crate) amp: String,
 
-    /// Optional backend override sent to the distributed worker ('auto', 'wgpu', 'cuda', 'cpu')
-    #[arg(long, default_value = "auto", value_parser = ["auto", "wgpu", "cuda", "cpu"])]
+    /// Optional backend override sent to the distributed worker ('auto', 'wgpu', 'cuda', 'native-cuda', 'metal', 'cpu')
+    #[arg(long, default_value = "auto", value_parser = ["auto", "wgpu", "cuda", "native-cuda", "metal", "cpu"])]
     pub(crate) worker_backend: String,
 
     /// Sample text from a trained model checkpoint

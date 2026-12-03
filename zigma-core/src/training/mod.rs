@@ -8,6 +8,7 @@ pub mod image_lora;
 pub mod kv_cache;
 pub mod lora_unet;
 pub mod model;
+pub mod native_stage;
 pub mod run_registry;
 pub mod tokenizer;
 pub mod trainer;
@@ -53,6 +54,9 @@ pub use kv_cache::{LayerKvCache, ModelKvCache};
 pub use lora_unet::{LoraHandle, LoraLinear, LoraUNet2DConditionModel};
 pub use model::{
     CausalAttention, PagedTransformerExecutor, RmsNorm, SwiGluMlp, TransformerConfig, TransformerLm,
+};
+pub use native_stage::{
+    compiled_native_backend_name, is_native_gpu_compiled, NativeResidentStage, NativeStage1Ticket,
 };
 pub use run_registry::{
     discover_runs, is_pid_alive, unix_timestamp_ms, ActiveRunManifest, RunRegistryWriter,

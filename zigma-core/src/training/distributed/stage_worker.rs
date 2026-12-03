@@ -31,6 +31,7 @@ pub struct DistributedStageWorker {
     pub boundary_wire_dtype: TensorWireDtype,
     pub freeze_llm: bool,
     pub(super) resident: Option<crate::training::autodiff::DeviceResidentStage>,
+    pub(super) native_resident: Option<crate::training::native_stage::NativeResidentStage>,
     force_resident: bool,
     pending_frozen: bool,
     pending_gradients_finite: Option<bool>,
@@ -92,6 +93,7 @@ impl DistributedStageWorker {
             boundary_wire_dtype: TensorWireDtype::TensorWireF32Le,
             freeze_llm: false,
             resident: None,
+            native_resident: None,
             force_resident: false,
             pending_frozen: false,
             pending_gradients_finite: None,
@@ -103,12 +105,30 @@ impl DistributedStageWorker {
         self.force_resident = enabled;
         if !enabled {
             self.resident = None;
+            self.native_resident = None;
         }
         self
     }
 
+    pub fn use_native_backend(&self) -> bool {
+        if !crate::training::native_stage::is_native_gpu_compiled() {
+            return false;
+        }
+        match self.training_backend.as_str() {
+            "metal" => cfg!(has_native_metal),
+            "native-cuda" => cfg!(has_native_cuda),
+            "cuda" => cfg!(has_native_cuda),
+            _ => false,
+        }
+    }
+
     pub fn is_device_resident(&self) -> bool {
-        matches!(self.training_backend.as_str(), "wgpu" | "cuda") || self.force_resident
+        self.use_native_backend()
+            || matches!(
+                self.training_backend.as_str(),
+                "wgpu" | "cuda" | "native-cuda" | "metal"
+            )
+            || self.force_resident
     }
 
     fn effective_base_device(&self) -> burn::tensor::Device {
@@ -124,6 +144,9 @@ impl DistributedStageWorker {
     }
 
     fn flush_device_memory(&self) {
+        if self.native_resident.is_some() {
+            return;
+        }
         if let Some(ref resident) = self.resident {
             resident.flush_memory();
         } else if matches!(self.training_backend.as_str(), "wgpu" | "cuda") {
@@ -134,6 +157,37 @@ impl DistributedStageWorker {
         if let Some(ref wgpu_engine) = self.gpu {
             wgpu_engine.flush_and_reclaim();
         }
+    }
+
+    fn ensure_native_resident(
+        &mut self,
+    ) -> Result<&mut crate::training::native_stage::NativeResidentStage, DistributedError> {
+        if self.native_resident.is_none() {
+            let host_weights = self.export_host_weights();
+            let native = crate::training::native_stage::NativeResidentStage::new_for_stage(
+                &self.config,
+                &host_weights,
+                &self.optimizer_m,
+                &self.optimizer_v,
+                self.stage_start_layer..self.stage_end_layer,
+                false,
+                true,
+                self.optimizer_config.amp_fp16,
+                1,
+            )
+            .map_err(DistributedError::Worker)?;
+            tracing::info!(
+                session_id = %self.session_id,
+                device = %native.device_info(),
+                allocated_mib = native.allocated_bytes() / (1024 * 1024),
+                stage_layers = self.stage_end_layer.saturating_sub(self.stage_start_layer),
+                "Initialized native GPU Stage 2 worker"
+            );
+            self.native_resident = Some(native);
+        }
+        self.native_resident
+            .as_mut()
+            .ok_or_else(|| DistributedError::Worker("Missing native resident stage state".into()))
     }
 
     fn ensure_resident(
@@ -278,6 +332,13 @@ impl DistributedStageWorker {
 
     /// Exports worker's stage layer weights and final parameters as a flat map.
     pub fn export_weights(&self) -> HashMap<String, Vec<f32>> {
+        if let Some(ref native) = self.native_resident {
+            if !native.host_synced {
+                if let Ok(weights) = native.export_weights() {
+                    return weights;
+                }
+            }
+        }
         if let Some(ref resident) = self.resident {
             if !resident.host_synced {
                 if let Ok(weights) = resident.export_weights() {
@@ -292,9 +353,34 @@ impl DistributedStageWorker {
     pub fn load_weights(&mut self, map: &HashMap<String, Vec<f32>>) {
         self.apply_host_weights(map);
         self.resident = None;
+        self.native_resident = None;
     }
 
     pub fn sync_host_from_device(&mut self) -> Result<(), DistributedError> {
+        if self
+            .native_resident
+            .as_ref()
+            .is_some_and(|native| !native.host_synced)
+        {
+            let (weights, (m, v)) = {
+                let native = self.native_resident.as_ref().ok_or_else(|| {
+                    DistributedError::Worker("Missing native resident stage state".into())
+                })?;
+                (
+                    native.export_weights().map_err(DistributedError::Worker)?,
+                    native
+                        .export_optimizer_state()
+                        .map_err(DistributedError::Worker)?,
+                )
+            };
+            self.apply_host_weights(&weights);
+            self.optimizer_m = m;
+            self.optimizer_v = v;
+            if let Some(ref mut native) = self.native_resident {
+                native.host_synced = true;
+            }
+            return Ok(());
+        }
         let should_sync = self
             .resident
             .as_ref()
@@ -409,6 +495,43 @@ impl DistributedStageWorker {
         }
 
         let effective_freeze = self.freeze_llm || freeze_weights;
+
+        if self.use_native_backend() {
+            let (loss_value, grad_activations) = {
+                let native = self.ensure_native_resident()?;
+                native
+                    .forward_backward_stage2(
+                        activations,
+                        masked_targets,
+                        seq_len,
+                        0,
+                        None,
+                        !effective_freeze,
+                    )
+                    .map_err(DistributedError::Worker)?
+            };
+            if !loss_value.is_finite() {
+                self.discard_pending_gradients();
+                return Err(DistributedError::NonFinite(format!(
+                    "worker computed non-finite loss ({loss_value})"
+                )));
+            }
+            if !crate::compute::zig_kernels::check_finite_f32(&grad_activations) {
+                self.discard_pending_gradients();
+                return Err(DistributedError::NonFinite(
+                    "worker computed non-finite boundary gradient".into(),
+                ));
+            }
+            self.pending_loss += loss_value;
+            self.pending_steps += 1;
+            self.pending_frozen = effective_freeze;
+            self.pending_gradients_finite = None;
+            self.pending_grad_norm_sq = None;
+            if commit_update {
+                self.commit_pending_gradients()?;
+            }
+            return Ok((loss_value, grad_activations));
+        }
 
         if self.is_device_resident() {
             self.ensure_resident()?;
@@ -664,6 +787,17 @@ impl DistributedStageWorker {
         {
             return Err(DistributedError::Worker("invalid evaluation batch".into()));
         }
+        if let Some(ref native) = self.native_resident {
+            return native
+                .evaluate_stage_loss_masked_prefix_vlm(
+                    activations,
+                    masked_targets,
+                    seq_len,
+                    0,
+                    None,
+                )
+                .map_err(DistributedError::Worker);
+        }
         if let Some(ref resident) = self.resident {
             let res = resident
                 .evaluate_stage_loss_masked(
@@ -730,6 +864,37 @@ impl DistributedStageWorker {
                 gradients_finite: true,
                 pending_steps: self.pending_steps,
                 mean_loss: self.pending_loss / divisor,
+            });
+        }
+        if let Some(ref mut native) = self.native_resident {
+            if !self.pending_averaged {
+                if self.pending_steps > 1 {
+                    native
+                        .average_pending_gradients(divisor)
+                        .map_err(DistributedError::Worker)?;
+                }
+                self.pending_averaged = true;
+                self.pending_gradients_finite = None;
+                self.pending_grad_norm_sq = None;
+            }
+            let (gradients_finite, grad_norm_sq) =
+                match (self.pending_gradients_finite, self.pending_grad_norm_sq) {
+                    (Some(finite), Some(norm_sq)) => (finite, norm_sq),
+                    _ => {
+                        let (finite, norm_sq) = native
+                            .pending_grad_norm_sq_checked()
+                            .map_err(DistributedError::Worker)?;
+                        self.pending_gradients_finite = Some(finite);
+                        self.pending_grad_norm_sq = Some(norm_sq);
+                        (finite, norm_sq)
+                    }
+                };
+            let mean_loss = self.pending_loss / divisor;
+            return Ok(PreparedPipelineGradients {
+                grad_norm_sq,
+                gradients_finite,
+                pending_steps: self.pending_steps,
+                mean_loss,
             });
         }
         if let Some(ref mut resident) = self.resident {
@@ -808,6 +973,9 @@ impl DistributedStageWorker {
     /// optimizer moments, and step counter untouched.
     pub fn discard_pending_gradients(&mut self) {
         self.pending_gradients.clear();
+        if let Some(ref mut native) = self.native_resident {
+            native.clear_pending_gradients();
+        }
         if let Some(ref mut resident) = self.resident {
             resident.clear_pending_gradients();
         }
@@ -838,6 +1006,67 @@ impl DistributedStageWorker {
         }
         let divisor = self.pending_steps as f32;
         if self.freeze_llm || self.pending_frozen {
+            self.step += 1;
+            let loss = self.pending_loss / divisor;
+            self.discard_pending_gradients();
+            return Ok(loss);
+        }
+        if self.native_resident.is_some() {
+            if !self.pending_averaged {
+                if self.pending_steps > 1 {
+                    if let Some(ref mut native) = self.native_resident {
+                        native
+                            .average_pending_gradients(divisor)
+                            .map_err(DistributedError::Worker)?;
+                    }
+                }
+                self.pending_averaged = true;
+                self.pending_gradients_finite = None;
+                self.pending_grad_norm_sq = None;
+            }
+            let (gradients_finite, grad_norm_sq) =
+                match (self.pending_gradients_finite, self.pending_grad_norm_sq) {
+                    (Some(finite), Some(norm_sq)) => (finite, norm_sq),
+                    _ => {
+                        let native = self.native_resident.as_ref().ok_or_else(|| {
+                            DistributedError::Worker("Missing native resident stage state".into())
+                        })?;
+                        let (finite, norm_sq) = native
+                            .pending_grad_norm_sq_checked()
+                            .map_err(DistributedError::Worker)?;
+                        self.pending_gradients_finite = Some(finite);
+                        self.pending_grad_norm_sq = Some(norm_sq);
+                        (finite, norm_sq)
+                    }
+                };
+            if !gradients_finite || !grad_norm_sq.is_finite() {
+                self.discard_pending_gradients();
+                return Err(DistributedError::NonFinite(
+                    "worker computed non-finite parameter gradients".into(),
+                ));
+            }
+            let scale = match external_scale {
+                Some(scale) => {
+                    if !scale.is_finite() || scale <= 0.0 {
+                        return Err(DistributedError::Worker(format!(
+                            "invalid global gradient clip scale {scale}"
+                        )));
+                    }
+                    scale
+                }
+                None => crate::training::autodiff::compute_grad_clip_scale(
+                    grad_norm_sq.sqrt(),
+                    self.optimizer_config.grad_clip_norm,
+                ),
+            };
+            {
+                let native = self.native_resident.as_mut().ok_or_else(|| {
+                    DistributedError::Worker("Missing native resident stage state".into())
+                })?;
+                native
+                    .adamw_step(&self.optimizer_config, self.step, scale)
+                    .map_err(DistributedError::Worker)?;
+            }
             self.step += 1;
             let loss = self.pending_loss / divisor;
             self.discard_pending_gradients();
@@ -948,7 +1177,24 @@ impl DistributedStageWorker {
     }
 
     pub fn snapshot(&self) -> crate::training::checkpoint::WorkerSnapshot {
-        let (weights, optimizer_m, optimizer_v) = if let Some(ref resident) = self.resident {
+        let (weights, optimizer_m, optimizer_v) = if let Some(ref native) = self.native_resident {
+            if !native.host_synced {
+                match (native.export_weights(), native.export_optimizer_state()) {
+                    (Ok(w), Ok((m, v))) => (w, m, v),
+                    _ => (
+                        self.export_host_weights(),
+                        self.optimizer_m.clone(),
+                        self.optimizer_v.clone(),
+                    ),
+                }
+            } else {
+                (
+                    self.export_host_weights(),
+                    self.optimizer_m.clone(),
+                    self.optimizer_v.clone(),
+                )
+            }
+        } else if let Some(ref resident) = self.resident {
             if !resident.host_synced {
                 match (resident.export_weights(), resident.export_optimizer_state()) {
                     (Ok(w), Ok((m, v))) => (w, m, v),
@@ -997,7 +1243,8 @@ impl DistributedStageWorker {
 
 impl Drop for DistributedStageWorker {
     fn drop(&mut self) {
-        let had_resident = self.resident.take().is_some();
+        let had_native = self.native_resident.take().is_some();
+        let had_resident = self.resident.take().is_some() || had_native;
         if !had_resident && self.training_backend == "wgpu" {
             let wgpu_dev = burn::tensor::Device::wgpu(Default::default());
             let _ = wgpu_dev.sync();

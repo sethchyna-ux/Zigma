@@ -843,6 +843,8 @@ pub(super) fn run_cli(
         _ => "fp32",
     };
     let worker_backend = match launch.worker_backend.trim() {
+        "native-cuda" => "native-cuda",
+        "metal" => "metal",
         "wgpu" => "wgpu",
         "cuda" => "cuda",
         "cpu" => "cpu",

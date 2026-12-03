@@ -38,6 +38,8 @@ pub struct TrainerConfig {
     pub auto_snapshot_on_failure: bool,
     #[serde(default)]
     pub loss_spike_multiplier: f64,
+    #[serde(default)]
+    pub amp_fp16: bool,
 }
 
 fn default_backend() -> String {
@@ -80,6 +82,7 @@ impl Default for TrainerConfig {
             tokenizer_id: None,
             auto_snapshot_on_failure: default_auto_snapshot_on_failure(),
             loss_spike_multiplier: 0.0,
+            amp_fp16: false,
         }
     }
 }
@@ -445,7 +448,10 @@ impl Trainer {
                     "backend: saved='{}', requested='{}'",
                     restored.backend, config.backend
                 ));
-            } else if !matches!(config.backend.as_str(), "cpu" | "wgpu") {
+            } else if !matches!(
+                config.backend.as_str(),
+                "cpu" | "wgpu" | "metal" | "native-cuda"
+            ) {
                 mismatches.push(format!("backend: unknown backend '{}'", config.backend));
             } else {
                 applied_overrides.push(ConfigOverrideRecord {
@@ -849,6 +855,16 @@ impl Trainer {
         let mut last_saved: Option<(usize, PathBuf)> = None;
         let mut loss_history: VecDeque<f64> = VecDeque::with_capacity(20);
 
+        if matches!(self.config.backend.as_str(), "metal" | "native-cuda") {
+            return self.train_native_gpu_with_validation_and_telemetry(
+                dataset,
+                validation,
+                eval_interval,
+                eval_steps,
+                on_step,
+            );
+        }
+
         while self.step < self.config.max_steps {
             let step_started = Instant::now();
             let step_start_cursor = dataset.cursor();
@@ -1115,6 +1131,345 @@ impl Trainer {
 
         // Save final checkpoint snapshot upon loop completion unless this exact step
         // was already persisted by the periodic checkpoint interval.
+        if !last_saved
+            .as_ref()
+            .is_some_and(|(saved_step, saved_path)| *saved_step == self.step && saved_path.exists())
+        {
+            if let Err(e) = self.save_state(dataset.cursor(), last_loss) {
+                return TrainExitStatus::Aborted(e.to_string());
+            }
+        }
+
+        TrainExitStatus::Completed {
+            final_step: self.step,
+            final_loss: last_loss,
+        }
+    }
+
+    /// Device-resident native GPU training loop (Apple Metal/MPS or NVIDIA CUDA/cuBLAS
+    /// with fused FlashAttention-2 forward & backward kernels).
+    fn train_native_gpu_with_validation_and_telemetry<S, V, F>(
+        &mut self,
+        dataset: &mut S,
+        mut validation: Option<&mut V>,
+        eval_interval: usize,
+        eval_steps: usize,
+        mut on_step: F,
+    ) -> TrainExitStatus
+    where
+        S: TokenStream,
+        V: TokenStream + ?Sized,
+        F: FnMut(TrainingTelemetry),
+    {
+        let requested = self.config.backend.as_str();
+        let compiled = crate::training::native_stage::compiled_native_backend_name();
+        if !crate::training::native_stage::is_native_gpu_compiled() || requested != compiled {
+            return TrainExitStatus::Aborted(format!(
+                "Requested native backend '{requested}' is not compiled in this binary (available native backend: '{compiled}')"
+            ));
+        }
+
+        let initial_weights = self.model.export_weights();
+        let mut native = match crate::training::NativeResidentStage::new_for_stage(
+            &self.model.config,
+            &initial_weights,
+            &self.optimizer_m,
+            &self.optimizer_v,
+            0..self.model.config.num_layers,
+            true,
+            true,
+            self.config.amp_fp16,
+            1,
+        ) {
+            Ok(stage) => stage,
+            Err(e) => return TrainExitStatus::Aborted(e),
+        };
+        tracing::info!(
+            device = %native.device_info(),
+            allocated_mib = native.allocated_bytes() / (1024 * 1024),
+            "Initialized native GPU local training stage"
+        );
+
+        let sync_to_host = |native: &crate::training::NativeResidentStage,
+                            model: &mut TransformerLm,
+                            opt_m: &mut HashMap<String, Vec<f32>>,
+                            opt_v: &mut HashMap<String, Vec<f32>>|
+         -> Result<(), String> {
+            let w = native.export_weights()?;
+            model.load_weights(&w);
+            let (m, v) = native.export_optimizer_state()?;
+            *opt_m = m;
+            *opt_v = v;
+            Ok(())
+        };
+
+        let mut last_loss = self.last_loss;
+        let mut last_saved: Option<(usize, PathBuf)> = None;
+        let mut loss_history: VecDeque<f64> = VecDeque::with_capacity(20);
+        let accumulation_steps = self.config.gradient_accumulation_steps.max(1);
+        let batch_size = self.config.batch_size.max(1);
+        let total_micro_seqs = accumulation_steps.saturating_mul(batch_size);
+
+        while self.step < self.config.max_steps {
+            let step_started = Instant::now();
+            let step_start_cursor = dataset.cursor();
+            if self.pause_flag.load(Ordering::SeqCst) {
+                if !native.host_synced {
+                    if let Err(e) = sync_to_host(
+                        &native,
+                        &mut self.model,
+                        &mut self.optimizer_m,
+                        &mut self.optimizer_v,
+                    ) {
+                        return TrainExitStatus::Aborted(format!(
+                            "Failed syncing native GPU state before pause: {e}"
+                        ));
+                    }
+                    native.host_synced = true;
+                }
+                return match self.save_state(step_start_cursor, last_loss) {
+                    Ok(path) => TrainExitStatus::Paused {
+                        checkpoint_path: path,
+                        step: self.step,
+                        loss: last_loss,
+                    },
+                    Err(e) => {
+                        TrainExitStatus::Aborted(format!("Failed to save pause checkpoint: {e}"))
+                    }
+                };
+            }
+
+            let mut accumulated_loss = 0.0f32;
+            let mut tripped_non_finite: Option<(FailureKind, String)> = None;
+
+            for _ in 0..total_micro_seqs {
+                let (inputs, targets) = match dataset.next_batch(self.config.seq_len) {
+                    Ok(batch) => batch,
+                    Err(e) => return TrainExitStatus::Aborted(e.to_string()),
+                };
+                if let Err(e) =
+                    crate::training::autodiff::validate_batch(&self.model.config, &inputs, &targets)
+                {
+                    return TrainExitStatus::Aborted(e);
+                }
+                let masked: Vec<i64> = targets.iter().map(|&t| i64::from(t)).collect();
+                let loss_value =
+                    match native.forward_backward_full_tokens(&inputs, &masked, 0, None, true) {
+                        Ok(v) => v,
+                        Err(e) => return TrainExitStatus::Aborted(e),
+                    };
+                if !loss_value.is_finite() {
+                    tripped_non_finite = Some((
+                        FailureKind::NonFiniteLoss,
+                        format!(
+                            "Runtime guard tripped at step {}: non-finite loss ({loss_value})",
+                            self.step + 1
+                        ),
+                    ));
+                    break;
+                }
+                accumulated_loss += loss_value;
+            }
+
+            if let Some((kind, reason)) = tripped_non_finite {
+                native.clear_pending_gradients();
+                if !native.host_synced {
+                    let _ = sync_to_host(
+                        &native,
+                        &mut self.model,
+                        &mut self.optimizer_m,
+                        &mut self.optimizer_v,
+                    );
+                    native.host_synced = true;
+                }
+                return self.trip_with_last_good_snapshot(
+                    kind,
+                    reason,
+                    step_start_cursor,
+                    last_saved.as_ref(),
+                );
+            }
+
+            let candidate_loss = accumulated_loss / total_micro_seqs as f32;
+            if !candidate_loss.is_finite() {
+                native.clear_pending_gradients();
+                if !native.host_synced {
+                    let _ = sync_to_host(
+                        &native,
+                        &mut self.model,
+                        &mut self.optimizer_m,
+                        &mut self.optimizer_v,
+                    );
+                    native.host_synced = true;
+                }
+                return self.trip_with_last_good_snapshot(
+                    FailureKind::NonFiniteLoss,
+                    format!(
+                        "Runtime guard tripped at step {}: non-finite accumulated loss ({candidate_loss})",
+                        self.step + 1
+                    ),
+                    step_start_cursor,
+                    last_saved.as_ref(),
+                );
+            }
+
+            if total_micro_seqs > 1 {
+                if let Err(e) = native.average_pending_gradients(total_micro_seqs as f32) {
+                    return TrainExitStatus::Aborted(e);
+                }
+            }
+
+            let (grads_finite, norm_sq) = match native.pending_grad_norm_sq_checked() {
+                Ok(pair) => pair,
+                Err(e) => return TrainExitStatus::Aborted(e),
+            };
+            let gradient_norm = norm_sq.sqrt();
+            if !grads_finite || !gradient_norm.is_finite() {
+                native.clear_pending_gradients();
+                if !native.host_synced {
+                    let _ = sync_to_host(
+                        &native,
+                        &mut self.model,
+                        &mut self.optimizer_m,
+                        &mut self.optimizer_v,
+                    );
+                    native.host_synced = true;
+                }
+                return self.trip_with_last_good_snapshot(
+                    FailureKind::NonFiniteGradient,
+                    format!(
+                        "Runtime guard tripped at step {}: non-finite gradient detected before optimizer update",
+                        self.step + 1
+                    ),
+                    step_start_cursor,
+                    last_saved.as_ref(),
+                );
+            }
+
+            if self.config.loss_spike_multiplier > 0.0
+                && self.config.loss_spike_multiplier.is_finite()
+                && loss_history.len() >= 5
+            {
+                let avg = loss_history.iter().sum::<f64>() / loss_history.len() as f64;
+                if avg.is_finite()
+                    && avg > 0.0
+                    && f64::from(candidate_loss) > self.config.loss_spike_multiplier * avg
+                {
+                    native.clear_pending_gradients();
+                    if !native.host_synced {
+                        let _ = sync_to_host(
+                            &native,
+                            &mut self.model,
+                            &mut self.optimizer_m,
+                            &mut self.optimizer_v,
+                        );
+                        native.host_synced = true;
+                    }
+                    let reason = format!(
+                        "Runtime guard tripped at step {}: loss {candidate_loss:.4} exceeded {:.2}x moving avg ({avg:.4})",
+                        self.step + 1,
+                        self.config.loss_spike_multiplier
+                    );
+                    return self.trip_with_last_good_snapshot(
+                        FailureKind::LossSpike {
+                            loss: candidate_loss,
+                            moving_avg: avg,
+                            multiplier: self.config.loss_spike_multiplier,
+                        },
+                        reason,
+                        step_start_cursor,
+                        last_saved.as_ref(),
+                    );
+                }
+            }
+
+            let clip_scale = crate::training::autodiff::compute_grad_clip_scale(
+                gradient_norm,
+                self.config.grad_clip_norm,
+            );
+            if let Err(e) = native.adamw_step(&self.config, self.step, clip_scale) {
+                return TrainExitStatus::Aborted(e);
+            }
+
+            last_loss = candidate_loss;
+            self.last_loss = last_loss;
+            self.step += 1;
+            if loss_history.len() >= 20 {
+                loss_history.pop_front();
+            }
+            loss_history.push_back(f64::from(last_loss));
+
+            let elapsed = step_started.elapsed().as_secs_f64();
+
+            let mut step_validation_loss = None;
+            if let Some(validation_stream) = validation.as_deref_mut() {
+                if eval_interval > 0 && self.step.is_multiple_of(eval_interval) {
+                    if let Err(e) = sync_to_host(
+                        &native,
+                        &mut self.model,
+                        &mut self.optimizer_m,
+                        &mut self.optimizer_v,
+                    ) {
+                        return TrainExitStatus::Aborted(e);
+                    }
+                    native.host_synced = true;
+                    match self.evaluate(validation_stream, eval_steps) {
+                        Ok(loss) => {
+                            self.validation_loss = Some(loss);
+                            step_validation_loss = Some(loss);
+                        }
+                        Err(e) => return TrainExitStatus::Aborted(e),
+                    }
+                }
+            }
+
+            on_step(TrainingTelemetry {
+                step: self.step,
+                loss: last_loss,
+                validation_loss: step_validation_loss,
+                step_time_ms: elapsed * 1000.0,
+                tokens_per_second: if elapsed > 0.0 {
+                    (total_micro_seqs * self.config.seq_len) as f64 / elapsed
+                } else {
+                    0.0
+                },
+                learning_rate: self.config.learning_rate,
+                gradient_norm,
+            });
+
+            if self
+                .step
+                .is_multiple_of(self.config.checkpoint_interval_steps)
+            {
+                if !native.host_synced {
+                    if let Err(e) = sync_to_host(
+                        &native,
+                        &mut self.model,
+                        &mut self.optimizer_m,
+                        &mut self.optimizer_v,
+                    ) {
+                        return TrainExitStatus::Aborted(e);
+                    }
+                    native.host_synced = true;
+                }
+                match self.save_state(dataset.cursor(), last_loss) {
+                    Ok(path) => last_saved = Some((self.step, path)),
+                    Err(e) => return TrainExitStatus::Aborted(e.to_string()),
+                }
+            }
+        }
+
+        if !native.host_synced {
+            if let Err(e) = sync_to_host(
+                &native,
+                &mut self.model,
+                &mut self.optimizer_m,
+                &mut self.optimizer_v,
+            ) {
+                return TrainExitStatus::Aborted(e);
+            }
+            native.host_synced = true;
+        }
         if !last_saved
             .as_ref()
             .is_some_and(|(saved_step, saved_path)| *saved_step == self.step && saved_path.exists())

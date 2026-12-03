@@ -117,6 +117,10 @@ async fn main() -> anyhow::Result<()> {
     println!("================================================================================");
     println!("Node Identifier:        {}", args.node_id);
     println!("Compute Backend:        Selected per training session");
+    println!(
+        "Native GPU Engine:      {}",
+        zigma_core::training::compiled_native_backend_name()
+    );
     println!("Listening Endpoint:     {} (gRPC HTTP/2 Transport)", addr);
     println!(
         "Authentication:         {}",

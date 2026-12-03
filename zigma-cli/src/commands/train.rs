@@ -390,6 +390,7 @@ pub(crate) async fn run(
             .or_else(|| active_bin_meta.map(|m| m.tokenizer_id.clone())),
         auto_snapshot_on_failure: effective_auto_snapshot,
         loss_spike_multiplier: effective_loss_spike_multiplier,
+        amp_fp16: args.amp == "fp16",
     };
 
     // Determine vocabulary size

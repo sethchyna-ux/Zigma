@@ -196,7 +196,12 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 ));
             }
             let backend_trimmed = req.training_backend.trim();
-            if !backend_trimmed.is_empty() && !matches!(backend_trimmed, "cpu" | "wgpu" | "cuda") {
+            if !backend_trimmed.is_empty()
+                && !matches!(
+                    backend_trimmed,
+                    "auto" | "cpu" | "wgpu" | "cuda" | "native-cuda" | "metal"
+                )
+            {
                 return Err(Status::invalid_argument("unknown training backend"));
             }
             let effective_backend = if backend_trimmed.is_empty() {
@@ -206,11 +211,38 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     "init_training_session received empty training_backend; defaulting to 'cpu'"
                 );
                 "cpu"
+            } else if backend_trimmed == "auto" {
+                if cfg!(has_native_cuda) {
+                    "native-cuda"
+                } else if cfg!(has_native_metal) {
+                    "metal"
+                } else if cfg!(feature = "burn-cuda") {
+                    "cuda"
+                } else if service.gpu.is_some() {
+                    "wgpu"
+                } else {
+                    "cpu"
+                }
             } else {
                 backend_trimmed
             };
+            if effective_backend == "metal" && !cfg!(has_native_metal) {
+                return Err(Status::invalid_argument(
+                    "worker was not compiled with native Metal support (macOS only); pass --worker-backend native-cuda or wgpu",
+                ));
+            }
+            if effective_backend == "native-cuda" && !cfg!(has_native_cuda) {
+                return Err(Status::invalid_argument(
+                    "worker was not compiled with native CUDA/cuBLAS support; rebuild zigma-node with `--features native-cuda` or pass --worker-backend wgpu",
+                ));
+            }
             let allocated_layers = req.stage_end_layer.saturating_sub(req.stage_start_layer);
-            let backend = format!("Burn autodiff / {effective_backend}");
+            let backend = match effective_backend {
+                "native-cuda" => "Native CUDA (cuBLAS + FA2)".to_string(),
+                "cuda" if cfg!(has_native_cuda) => "Native CUDA (cuBLAS + FA2)".to_string(),
+                "metal" => "Native Metal (MPS + FA2)".to_string(),
+                other => format!("Burn autodiff / {other}"),
+            };
             let requested_wire = if req.requested_wire_dtype != 0 {
                 TensorWireDtype::try_from(req.requested_wire_dtype).map_err(|_| {
                     Status::invalid_argument(format!(
@@ -259,6 +291,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     existing.optimizer_m.extend(snapshot.optimizer_m);
                     existing.optimizer_v.extend(snapshot.optimizer_v);
                     existing.resident = None;
+                    existing.native_resident = None;
                     if snapshot.step > 0 {
                         if existing.optimizer_m.len() != expected.len()
                             || existing.optimizer_v.len() != expected.len()
