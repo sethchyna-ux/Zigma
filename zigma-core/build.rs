@@ -18,6 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-env-changed=ZIGMA_ZIG_PORTABLE");
     println!("cargo:rerun-if-env-changed=ZIGMA_DISABLE_NATIVE_METAL");
     println!("cargo:rerun-if-env-changed=NVCC");
+    println!("cargo:rerun-if-env-changed=NVCC_CCBIN");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=ZIGMA_CUDA_GENCODE");
 
@@ -270,6 +271,26 @@ fn build_native_cuda(
         .arg("-fPIC")
         .arg(format!("-I{}", native_dir.display()));
 
+    if let Ok(ccbin) = std::env::var("NVCC_CCBIN") {
+        if !ccbin.trim().is_empty() {
+            cmd.arg("-ccbin").arg(ccbin);
+        }
+    } else if let Some(ref root) = cuda_root {
+        let bundled_gxx = root.join("bin/g++");
+        if bundled_gxx.is_file() {
+            cmd.arg("-ccbin").arg(bundled_gxx);
+        }
+    }
+
+    if let Some(ref root) = cuda_root {
+        for inc_sub in ["include", "targets/x86_64-linux/include"] {
+            let inc_dir = root.join(inc_sub);
+            if inc_dir.is_dir() {
+                cmd.arg(format!("-I{}", inc_dir.display()));
+            }
+        }
+    }
+
     if let Ok(custom_gencode) = std::env::var("ZIGMA_CUDA_GENCODE") {
         for flag in custom_gencode.split_whitespace() {
             cmd.arg(flag);
@@ -313,6 +334,7 @@ fn build_native_cuda(
             let lib_dir = root.join(sub);
             if lib_dir.is_dir() {
                 println!("cargo:rustc-link-search=native={}", lib_dir.display());
+                println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
             }
         }
     }
