@@ -113,8 +113,13 @@ fn main() -> Result<(), eframe::Error> {
         viewport,
         ..Default::default()
     };
+    let window_title = format!(
+        "Zigma v{} ({})",
+        env!("CARGO_PKG_VERSION"),
+        env!("ZIGMA_GIT_SHA")
+    );
     eframe::run_native(
-        "Zigma",
+        &window_title,
         options,
         Box::new(|_cc| {
             #[cfg(target_os = "macos")]

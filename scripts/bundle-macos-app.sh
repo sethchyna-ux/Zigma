@@ -71,6 +71,12 @@ rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$CLIP_DIR"
 
 cp "$INFO_PLIST" "$APP_DIR/Contents/Info.plist"
+APP_VERSION=$(awk -F'"' '/^version = / {print $2; exit}' "$ROOT_DIR/zigma-ui/Cargo.toml")
+GIT_SHA=$(git -C "$ROOT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo "dev")
+if [ -n "$APP_VERSION" ] && [ -x /usr/libexec/PlistBuddy ]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$APP_DIR/Contents/Info.plist" >/dev/null 2>&1 || true
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${APP_VERSION}+${GIT_SHA}" "$APP_DIR/Contents/Info.plist" >/dev/null 2>&1 || true
+fi
 
 cp "$UI_BIN" "$MACOS_DIR/Zigma"
 cp "$UI_BIN" "$MACOS_DIR/zigma-ui"

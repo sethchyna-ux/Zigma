@@ -897,6 +897,33 @@ impl eframe::App for ZigmaApp {
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let version_short = format!(
+                        "v{} · {}",
+                        env!("CARGO_PKG_VERSION"),
+                        env!("ZIGMA_GIT_SHA")
+                    );
+                    let version_full = format!(
+                        "Zigma v{} ({} · {} · {})",
+                        env!("CARGO_PKG_VERSION"),
+                        env!("ZIGMA_GIT_SHA"),
+                        env!("ZIGMA_BUILD_DATE"),
+                        env!("ZIGMA_BUILD_PROFILE")
+                    );
+                    let badge = egui::Button::new(
+                        egui::RichText::new(&version_short)
+                            .monospace()
+                            .small()
+                            .color(egui::Color32::from_rgb(155, 175, 200)),
+                    )
+                    .frame(false);
+                    if ui
+                        .add(badge)
+                        .on_hover_text(format!("{version_full}\nClick to copy build version"))
+                        .clicked()
+                    {
+                        ctx.copy_text(version_full);
+                    }
+                    ui.separator();
                     ui.small(format!("Zoom {:.0}%", ctx.zoom_factor() * 100.0));
                 });
             });
