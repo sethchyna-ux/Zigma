@@ -788,6 +788,35 @@ pub(super) fn run_cli(
     if !launch.auto_snapshot_on_failure {
         command.arg("--no-auto-snapshot-on-failure");
     }
+    let effective_vocab_size = if launch.resume.is_none() {
+        if let Some(ref tok_path) = launch.tokenizer_path {
+            let cfg = zigma_core::training::TokenizerConfig::new(
+                zigma_core::training::TokenizerKind::Auto,
+                Some(tok_path.clone()),
+            );
+            match zigma_core::training::ModularTokenizer::load(cfg) {
+                Ok(tok) => {
+                    let actual = zigma_core::training::Tokenizer::vocab_size(&tok);
+                    if actual > 0 && actual != launch.vocab_size {
+                        let _ = tx.send(UiEvent::TrainingLine(format!(
+                            "[ZIGMA GUARDRAIL] Auto-synced vocab_size {} -> {} to match {}",
+                            launch.vocab_size,
+                            actual,
+                            tok_path.display()
+                        )));
+                        actual
+                    } else {
+                        launch.vocab_size
+                    }
+                }
+                Err(_) => launch.vocab_size,
+            }
+        } else {
+            launch.vocab_size
+        }
+    } else {
+        launch.vocab_size
+    };
     if launch.resume.is_none() {
         command
             .arg("--d-model")
@@ -799,11 +828,33 @@ pub(super) fn run_cli(
             .arg("--d-ff")
             .arg(launch.d_ff.to_string())
             .arg("--vocab-size")
-            .arg(launch.vocab_size.to_string());
+            .arg(effective_vocab_size.to_string());
     }
     if let Some(tokenizer_path) = launch.tokenizer_path {
         command.arg("--tokenizer-path").arg(tokenizer_path);
     }
+    let ckpt_mode = match launch.gradient_checkpointing.trim() {
+        "on" => "on",
+        "off" => "off",
+        _ => "auto",
+    };
+    let amp_mode = match launch.amp.trim() {
+        "fp16" => "fp16",
+        _ => "fp32",
+    };
+    let worker_backend = match launch.worker_backend.trim() {
+        "wgpu" => "wgpu",
+        "cuda" => "cuda",
+        "cpu" => "cpu",
+        _ => "auto",
+    };
+    command
+        .arg("--gradient-checkpointing")
+        .arg(ckpt_mode)
+        .arg("--amp")
+        .arg(amp_mode)
+        .arg("--worker-backend")
+        .arg(worker_backend);
     if let Some(expected_sha) = launch.expected_data_sha256 {
         command.arg("--expected-data-sha256").arg(expected_sha);
     }

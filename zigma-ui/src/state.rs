@@ -368,6 +368,22 @@ fn default_vision_heads() -> String {
     "4".into()
 }
 
+fn default_gradient_checkpointing() -> String {
+    "auto".into()
+}
+
+fn default_amp_mode() -> String {
+    if cfg!(target_os = "macos") {
+        "fp16".into()
+    } else {
+        "fp32".into()
+    }
+}
+
+fn default_worker_backend() -> String {
+    "auto".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrainingForm {
@@ -427,6 +443,12 @@ pub struct TrainingForm {
     pub vision_layers: String,
     #[serde(default = "default_vision_heads")]
     pub vision_heads: String,
+    #[serde(default = "default_gradient_checkpointing")]
+    pub gradient_checkpointing: String,
+    #[serde(default = "default_amp_mode")]
+    pub amp: String,
+    #[serde(default = "default_worker_backend")]
+    pub worker_backend: String,
 }
 
 impl Default for TrainingForm {
@@ -478,6 +500,9 @@ impl Default for TrainingForm {
             vision_dim: default_vision_dim(),
             vision_layers: default_vision_layers(),
             vision_heads: default_vision_heads(),
+            gradient_checkpointing: default_gradient_checkpointing(),
+            amp: default_amp_mode(),
+            worker_backend: default_worker_backend(),
         }
     }
 }

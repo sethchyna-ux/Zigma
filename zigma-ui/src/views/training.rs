@@ -163,9 +163,22 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                         .clicked()
                     {
                         match value {
-                            "byte" => state.training.vocab_size = "256".into(),
+                            "byte" => {
+                                state.training.tokenizer_path.clear();
+                                state.training.vocab_size = "256".into();
+                            }
                             "bpe" | "gpt2-bpe" => {
-                                state.training.vocab_size = "50257".into()
+                                if state.training.tokenizer_path.trim().is_empty() {
+                                    state.training.vocab_size = "50257".into();
+                                } else {
+                                    let cfg = TokenizerConfig::new(
+                                        TokenizerKind::Auto,
+                                        Some(PathBuf::from(state.training.tokenizer_path.trim())),
+                                    );
+                                    if let Ok(tok) = ModularTokenizer::load(cfg) {
+                                        state.training.vocab_size = tok.vocab_size().to_string();
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -205,6 +218,62 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
             );
         if state.training.boundary_dtype != prev_boundary {
             state.to_persisted().save();
+        }
+        ui.label("Ckpt");
+        egui::ComboBox::from_id_salt("training-grad-ckpt")
+            .selected_text(match state.training.gradient_checkpointing.as_str() {
+                "on" => "On (low VRAM)",
+                "off" => "Off (fast)",
+                _ => "Auto (fast)",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut state.training.gradient_checkpointing,
+                    "auto".into(),
+                    "Auto (fast)",
+                );
+                ui.selectable_value(
+                    &mut state.training.gradient_checkpointing,
+                    "on".into(),
+                    "On (low VRAM)",
+                );
+                ui.selectable_value(
+                    &mut state.training.gradient_checkpointing,
+                    "off".into(),
+                    "Off (fast)",
+                );
+            })
+            .response
+            .on_hover_text("Stage 1 gradient checkpointing (--gradient-checkpointing)");
+        ui.label("AMP");
+        egui::ComboBox::from_id_salt("training-amp-mode")
+            .selected_text(match state.training.amp.as_str() {
+                "fp16" => "FP16 (M4)",
+                _ => "FP32",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.training.amp, "fp16".into(), "FP16 (M4)");
+                ui.selectable_value(&mut state.training.amp, "fp32".into(), "FP32");
+            })
+            .response
+            .on_hover_text("Stage 1 mixed-precision compute (--amp); FP32 master weights & norms");
+        if state.training.distributed {
+            ui.label("Worker");
+            egui::ComboBox::from_id_salt("training-worker-backend")
+                .selected_text(match state.training.worker_backend.as_str() {
+                    "cuda" => "CUDA",
+                    "wgpu" => "WGPU",
+                    "cpu" => "CPU",
+                    _ => "Auto",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.training.worker_backend, "auto".into(), "Auto");
+                    ui.selectable_value(&mut state.training.worker_backend, "wgpu".into(), "WGPU");
+                    ui.selectable_value(&mut state.training.worker_backend, "cuda".into(), "CUDA");
+                    ui.selectable_value(&mut state.training.worker_backend, "cpu".into(), "CPU");
+                })
+                .response
+                .on_hover_text("Remote zigma-node compute backend (--worker-backend)");
         }
         let dist_changed = ui
             .checkbox(&mut state.training.distributed, "Distributed pipeline")
@@ -1427,6 +1496,9 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
         vision_dim: parse(&state.training.vision_dim).max(32),
         vision_layers: parse(&state.training.vision_layers).max(1),
         vision_heads: parse(&state.training.vision_heads).max(1),
+        gradient_checkpointing: state.training.gradient_checkpointing.clone(),
+        amp: state.training.amp.clone(),
+        worker_backend: state.training.worker_backend.clone(),
     };
     state.record_recent_checkpoint_dir(&state.training.checkpoint_dir.clone());
     state.to_persisted().save();

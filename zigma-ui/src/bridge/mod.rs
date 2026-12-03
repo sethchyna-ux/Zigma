@@ -77,6 +77,9 @@ pub struct TrainingLaunch {
     pub vision_dim: usize,
     pub vision_layers: usize,
     pub vision_heads: usize,
+    pub gradient_checkpointing: String,
+    pub amp: String,
+    pub worker_backend: String,
 }
 
 #[derive(Debug, Clone)]
