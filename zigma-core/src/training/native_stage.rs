@@ -23,10 +23,15 @@ use std::ptr::NonNull;
 #[derive(Debug)]
 pub struct NativeStage1Ticket {
     slot: usize,
+    batch_size: usize,
     seq_len: usize,
 }
 
 impl NativeStage1Ticket {
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
+    }
+
     pub fn seq_len(&self) -> usize {
         self.seq_len
     }
@@ -105,6 +110,7 @@ mod ffi {
         pub num_layers: u32,
         pub d_ff: u32,
         pub max_seq_len: u32,
+        pub max_batch_size: u32,
         pub start_layer: u32,
         pub end_layer: u32,
         pub max_in_flight: u32,
@@ -170,6 +176,7 @@ mod ffi {
             stage: *mut ZigmaNativeStage,
             cache_slot: u32,
             tokens: *const u32,
+            batch_size: u32,
             seq_len: u32,
             prefix_len: u32,
             vlm_grid: u32,
@@ -182,6 +189,7 @@ mod ffi {
             stage: *mut ZigmaNativeStage,
             cache_slot: u32,
             input_embeddings: *const f32,
+            batch_size: u32,
             seq_len: u32,
             prefix_len: u32,
             vlm_grid: u32,
@@ -194,6 +202,7 @@ mod ffi {
             stage: *mut ZigmaNativeStage,
             cache_slot: u32,
             grad_output: *const f32,
+            batch_size: u32,
             seq_len: u32,
             compute_param_grads: u8,
             out_grad_input: *mut f32,
@@ -205,6 +214,7 @@ mod ffi {
             stage: *mut ZigmaNativeStage,
             input_activations: *const f32,
             masked_targets: *const i64,
+            batch_size: u32,
             seq_len: u32,
             prefix_len: u32,
             vlm_grid: u32,
@@ -219,6 +229,7 @@ mod ffi {
             stage: *mut ZigmaNativeStage,
             tokens: *const u32,
             masked_targets: *const i64,
+            batch_size: u32,
             seq_len: u32,
             prefix_len: u32,
             vlm_grid: u32,
@@ -231,6 +242,7 @@ mod ffi {
         pub fn zigma_native_stage_eval_stage1_tokens(
             stage: *mut ZigmaNativeStage,
             tokens: *const u32,
+            batch_size: u32,
             seq_len: u32,
             out_boundary: *mut f32,
             err_buf: *mut c_char,
@@ -241,6 +253,7 @@ mod ffi {
             stage: *mut ZigmaNativeStage,
             input_activations: *const f32,
             masked_targets: *const i64,
+            batch_size: u32,
             seq_len: u32,
             prefix_len: u32,
             vlm_grid: u32,
@@ -326,6 +339,7 @@ pub struct NativeResidentStage {
     pub include_embeddings: bool,
     pub include_head: bool,
     pub amp_fp16: bool,
+    pub max_batch_size: usize,
     pub host_synced: bool,
     params: Vec<ParamDescriptor>,
     state: Mutex<StageRuntimeState>,
@@ -447,6 +461,33 @@ impl NativeResidentStage {
         amp_fp16: bool,
         max_in_flight: usize,
     ) -> Result<Self, String> {
+        Self::new_for_stage_with_batch(
+            config,
+            weights,
+            host_optimizer_m,
+            host_optimizer_v,
+            layer_range,
+            include_embeddings,
+            include_head,
+            amp_fp16,
+            max_in_flight,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_stage_with_batch(
+        config: &TransformerConfig,
+        weights: &Weights,
+        host_optimizer_m: &Weights,
+        host_optimizer_v: &Weights,
+        layer_range: Range<usize>,
+        include_embeddings: bool,
+        include_head: bool,
+        amp_fp16: bool,
+        max_in_flight: usize,
+        max_batch_size: usize,
+    ) -> Result<Self, String> {
         config.validate()?;
         if layer_range.start > layer_range.end || layer_range.end > config.num_layers {
             return Err(format!(
@@ -461,6 +502,7 @@ impl NativeResidentStage {
             ));
         }
         let max_in_flight = max_in_flight.clamp(1, 16);
+        let max_batch_size = max_batch_size.clamp(1, 64);
         let params =
             build_param_descriptors(config, &layer_range, include_embeddings, include_head)?;
 
@@ -498,6 +540,8 @@ impl NativeResidentStage {
                 d_ff: u32::try_from(config.d_ff).map_err(|_| "d_ff overflow".to_string())?,
                 max_seq_len: u32::try_from(config.max_seq_len)
                     .map_err(|_| "max_seq_len overflow".to_string())?,
+                max_batch_size: u32::try_from(max_batch_size)
+                    .map_err(|_| "max_batch_size overflow".to_string())?,
                 start_layer: u32::try_from(layer_range.start)
                     .map_err(|_| "start_layer overflow".to_string())?,
                 end_layer: u32::try_from(layer_range.end)
@@ -594,6 +638,7 @@ impl NativeResidentStage {
                 include_embeddings,
                 include_head,
                 amp_fp16,
+                max_batch_size,
                 host_synced: true,
                 params,
                 state: Mutex::new(StageRuntimeState {
@@ -606,7 +651,7 @@ impl NativeResidentStage {
 
         #[cfg(not(any(has_native_metal, has_native_cuda)))]
         {
-            let _ = (params, max_in_flight, amp_fp16);
+            let _ = (params, max_in_flight, max_batch_size, amp_fp16);
             Err("Native GPU training engine is not compiled into this binary (enable macOS Metal or Linux `--features native-cuda`)".into())
         }
     }
@@ -657,19 +702,35 @@ impl NativeResidentStage {
         prefix_len: usize,
         vlm_grid: Option<usize>,
     ) -> Result<(Vec<f32>, NativeStage1Ticket), String> {
+        self.forward_stage1_tokens_batched(tokens, 1, tokens.len(), prefix_len, vlm_grid)
+    }
+
+    pub fn forward_stage1_tokens_batched(
+        &mut self,
+        tokens: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+        prefix_len: usize,
+        vlm_grid: Option<usize>,
+    ) -> Result<(Vec<f32>, NativeStage1Ticket), String> {
         if !self.include_embeddings {
             return Err("Stage does not own token_embeddings".into());
         }
-        let seq_len = tokens.len();
-        if seq_len == 0
+        let total_tokens = batch_size
+            .checked_mul(seq_len)
+            .ok_or_else(|| "Token count overflow".to_string())?;
+        if batch_size == 0
+            || batch_size > self.max_batch_size
+            || seq_len == 0
             || seq_len > self.config.max_seq_len
+            || tokens.len() != total_tokens
             || tokens
                 .iter()
                 .any(|&t| (t as usize) >= self.config.vocab_size)
         {
             return Err("Invalid token batch for native Stage 1 forward".into());
         }
-        let out_len = seq_len
+        let out_len = total_tokens
             .checked_mul(self.config.d_model)
             .ok_or_else(|| "Boundary size overflow".to_string())?;
         let mut out_boundary = vec![0.0f32; out_len];
@@ -693,6 +754,7 @@ impl NativeResidentStage {
                     guard.handle.0.as_ptr(),
                     slot as u32,
                     tokens.as_ptr(),
+                    batch_size as u32,
                     seq_len as u32,
                     prefix_len as u32,
                     vlm_grid.unwrap_or(0) as u32,
@@ -708,7 +770,14 @@ impl NativeResidentStage {
                 ));
             }
             guard.slot_in_use[slot] = true;
-            Ok((out_boundary, NativeStage1Ticket { slot, seq_len }))
+            Ok((
+                out_boundary,
+                NativeStage1Ticket {
+                    slot,
+                    batch_size,
+                    seq_len,
+                },
+            ))
         }
         #[cfg(not(any(has_native_metal, has_native_cuda)))]
         {
@@ -724,10 +793,26 @@ impl NativeResidentStage {
         prefix_len: usize,
         vlm_grid: Option<usize>,
     ) -> Result<(Vec<f32>, NativeStage1Ticket), String> {
-        let expected_len = seq_len
+        self.forward_stage1_embeddings_batched(input_embeddings, 1, seq_len, prefix_len, vlm_grid)
+    }
+
+    pub fn forward_stage1_embeddings_batched(
+        &mut self,
+        input_embeddings: &[f32],
+        batch_size: usize,
+        seq_len: usize,
+        prefix_len: usize,
+        vlm_grid: Option<usize>,
+    ) -> Result<(Vec<f32>, NativeStage1Ticket), String> {
+        let total_tokens = batch_size
+            .checked_mul(seq_len)
+            .ok_or_else(|| "Embedding batch overflow".to_string())?;
+        let expected_len = total_tokens
             .checked_mul(self.config.d_model)
             .ok_or_else(|| "Embedding size overflow".to_string())?;
-        if seq_len == 0
+        if batch_size == 0
+            || batch_size > self.max_batch_size
+            || seq_len == 0
             || seq_len > self.config.max_seq_len
             || input_embeddings.len() != expected_len
         {
@@ -754,6 +839,7 @@ impl NativeResidentStage {
                     guard.handle.0.as_ptr(),
                     slot as u32,
                     input_embeddings.as_ptr(),
+                    batch_size as u32,
                     seq_len as u32,
                     prefix_len as u32,
                     vlm_grid.unwrap_or(0) as u32,
@@ -769,7 +855,14 @@ impl NativeResidentStage {
                 ));
             }
             guard.slot_in_use[slot] = true;
-            Ok((out_boundary, NativeStage1Ticket { slot, seq_len }))
+            Ok((
+                out_boundary,
+                NativeStage1Ticket {
+                    slot,
+                    batch_size,
+                    seq_len,
+                },
+            ))
         }
         #[cfg(not(any(has_native_metal, has_native_cuda)))]
         {
@@ -795,8 +888,9 @@ impl NativeResidentStage {
         return_grad_input: bool,
     ) -> Result<Option<Vec<f32>>, String> {
         let expected_len = ticket
-            .seq_len
-            .checked_mul(self.config.d_model)
+            .batch_size
+            .checked_mul(ticket.seq_len)
+            .and_then(|n| n.checked_mul(self.config.d_model))
             .ok_or_else(|| "Boundary gradient size overflow".to_string())?;
         if grad_output.len() != expected_len {
             self.release_stage1_ticket(ticket);
@@ -823,6 +917,7 @@ impl NativeResidentStage {
                     guard.handle.0.as_ptr(),
                     ticket.slot as u32,
                     grad_output.as_ptr(),
+                    ticket.batch_size as u32,
                     ticket.seq_len as u32,
                     u8::from(compute_param_grads),
                     out_ptr,
@@ -858,16 +953,43 @@ impl NativeResidentStage {
         vlm_grid: Option<usize>,
         compute_param_grads: bool,
     ) -> Result<(f32, Vec<f32>), String> {
+        self.forward_backward_stage2_batched(
+            input_activations,
+            masked_targets,
+            1,
+            seq_len,
+            prefix_len,
+            vlm_grid,
+            compute_param_grads,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_backward_stage2_batched(
+        &mut self,
+        input_activations: &[f32],
+        masked_targets: &[i64],
+        batch_size: usize,
+        seq_len: usize,
+        prefix_len: usize,
+        vlm_grid: Option<usize>,
+        compute_param_grads: bool,
+    ) -> Result<(f32, Vec<f32>), String> {
         if !self.include_head {
             return Err("Stage does not own final_norm / lm_head".into());
         }
-        let expected_len = seq_len
+        let total_tokens = batch_size
+            .checked_mul(seq_len)
+            .ok_or_else(|| "Stage-2 batch overflow".to_string())?;
+        let expected_len = total_tokens
             .checked_mul(self.config.d_model)
             .ok_or_else(|| "Stage-2 activation size overflow".to_string())?;
-        if seq_len == 0
+        if batch_size == 0
+            || batch_size > self.max_batch_size
+            || seq_len == 0
             || seq_len > self.config.max_seq_len
             || input_activations.len() != expected_len
-            || masked_targets.len() != seq_len
+            || masked_targets.len() != total_tokens
         {
             return Err("Invalid Stage-2 batch dimensions".into());
         }
@@ -888,6 +1010,7 @@ impl NativeResidentStage {
                     guard.handle.0.as_ptr(),
                     input_activations.as_ptr(),
                     masked_targets.as_ptr(),
+                    batch_size as u32,
                     seq_len as u32,
                     prefix_len as u32,
                     vlm_grid.unwrap_or(0) as u32,
@@ -924,15 +1047,42 @@ impl NativeResidentStage {
         vlm_grid: Option<usize>,
         compute_param_grads: bool,
     ) -> Result<f32, String> {
+        self.forward_backward_full_tokens_batched(
+            tokens,
+            masked_targets,
+            1,
+            tokens.len(),
+            prefix_len,
+            vlm_grid,
+            compute_param_grads,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_backward_full_tokens_batched(
+        &mut self,
+        tokens: &[u32],
+        masked_targets: &[i64],
+        batch_size: usize,
+        seq_len: usize,
+        prefix_len: usize,
+        vlm_grid: Option<usize>,
+        compute_param_grads: bool,
+    ) -> Result<f32, String> {
         if !self.include_embeddings || !self.include_head {
             return Err(
                 "Full-token step requires both embeddings and LM head on this stage".into(),
             );
         }
-        let seq_len = tokens.len();
-        if seq_len == 0
+        let total_tokens = batch_size
+            .checked_mul(seq_len)
+            .ok_or_else(|| "Full-token batch overflow".to_string())?;
+        if batch_size == 0
+            || batch_size > self.max_batch_size
+            || seq_len == 0
             || seq_len > self.config.max_seq_len
-            || masked_targets.len() != seq_len
+            || tokens.len() != total_tokens
+            || masked_targets.len() != total_tokens
             || tokens
                 .iter()
                 .any(|&t| (t as usize) >= self.config.vocab_size)
@@ -954,6 +1104,7 @@ impl NativeResidentStage {
                     guard.handle.0.as_ptr(),
                     tokens.as_ptr(),
                     masked_targets.as_ptr(),
+                    batch_size as u32,
                     seq_len as u32,
                     prefix_len as u32,
                     vlm_grid.unwrap_or(0) as u32,
@@ -982,19 +1133,33 @@ impl NativeResidentStage {
     }
 
     pub fn evaluate_stage1_boundary(&self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        self.evaluate_stage1_boundary_batched(tokens, 1, tokens.len())
+    }
+
+    pub fn evaluate_stage1_boundary_batched(
+        &self,
+        tokens: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+    ) -> Result<Vec<f32>, String> {
         if !self.include_embeddings {
             return Err("Stage does not own token_embeddings".into());
         }
-        let seq_len = tokens.len();
-        if seq_len == 0
+        let total_tokens = batch_size
+            .checked_mul(seq_len)
+            .ok_or_else(|| "Eval token batch overflow".to_string())?;
+        if batch_size == 0
+            || batch_size > self.max_batch_size
+            || seq_len == 0
             || seq_len > self.config.max_seq_len
+            || tokens.len() != total_tokens
             || tokens
                 .iter()
                 .any(|&t| (t as usize) >= self.config.vocab_size)
         {
             return Err("Invalid evaluation token batch".into());
         }
-        let out_len = seq_len
+        let out_len = total_tokens
             .checked_mul(self.config.d_model)
             .ok_or_else(|| "Boundary size overflow".to_string())?;
         let mut out_boundary = vec![0.0f32; out_len];
@@ -1010,6 +1175,7 @@ impl NativeResidentStage {
                 ffi::zigma_native_stage_eval_stage1_tokens(
                     guard.handle.0.as_ptr(),
                     tokens.as_ptr(),
+                    batch_size as u32,
                     seq_len as u32,
                     out_boundary.as_mut_ptr(),
                     err_buf.as_mut_ptr(),
@@ -1036,16 +1202,40 @@ impl NativeResidentStage {
         prefix_len: usize,
         vlm_grid: Option<usize>,
     ) -> Result<f32, String> {
+        self.evaluate_stage_loss_masked_prefix_vlm_batched(
+            activations,
+            masked_targets,
+            1,
+            seq_len,
+            prefix_len,
+            vlm_grid,
+        )
+    }
+
+    pub fn evaluate_stage_loss_masked_prefix_vlm_batched(
+        &self,
+        activations: &[f32],
+        masked_targets: &[i64],
+        batch_size: usize,
+        seq_len: usize,
+        prefix_len: usize,
+        vlm_grid: Option<usize>,
+    ) -> Result<f32, String> {
         if !self.include_head {
             return Err("Stage does not own final_norm / lm_head".into());
         }
-        let expected_len = seq_len
+        let total_tokens = batch_size
+            .checked_mul(seq_len)
+            .ok_or_else(|| "Eval batch overflow".to_string())?;
+        let expected_len = total_tokens
             .checked_mul(self.config.d_model)
             .ok_or_else(|| "Eval activation size overflow".to_string())?;
-        if seq_len == 0
+        if batch_size == 0
+            || batch_size > self.max_batch_size
+            || seq_len == 0
             || seq_len > self.config.max_seq_len
             || activations.len() != expected_len
-            || masked_targets.len() != seq_len
+            || masked_targets.len() != total_tokens
         {
             return Err("Invalid evaluation batch".into());
         }
@@ -1064,6 +1254,7 @@ impl NativeResidentStage {
                     guard.handle.0.as_ptr(),
                     activations.as_ptr(),
                     masked_targets.as_ptr(),
+                    batch_size as u32,
                     seq_len as u32,
                     prefix_len as u32,
                     vlm_grid.unwrap_or(0) as u32,
@@ -1811,6 +2002,158 @@ mod tests {
     }
 
     #[test]
+    fn native_gpu_batched_b2_matches_burn_autodiff() {
+        if !is_native_gpu_compiled() {
+            return;
+        }
+        let cfg = TransformerConfig {
+            vocab_size: 48,
+            d_model: 128,
+            num_layers: 4,
+            num_heads: 2, // head_dim = 64 -> exercises simdgroup/CUDA FA2 with batchIdx.z
+            num_kv_heads: 2,
+            d_ff: 256,
+            max_seq_len: 48,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+        };
+        let lm = TransformerLm::new_seeded(cfg.clone(), 77);
+        let weights = lm.export_weights();
+        let empty = Weights::new();
+        let batch_size = 2usize;
+        let seq_len = 37usize;
+        let total = batch_size * seq_len;
+
+        let tokens: Vec<u32> = (0..total)
+            .map(|i| ((i * 11 + 5) % cfg.vocab_size) as u32)
+            .collect();
+        let mut targets: Vec<i64> = (0..total)
+            .map(|i| ((i * 7 + 3) % cfg.vocab_size) as i64)
+            .collect();
+        targets[0] = IGNORE_INDEX;
+        targets[seq_len] = IGNORE_INDEX;
+        targets[total - 1] = IGNORE_INDEX;
+
+        // Burn Flex CPU batched reference
+        let burn_model = DifferentiableModel::new_for_stage_with_checkpointing(
+            &cfg,
+            &weights,
+            Device::flex(),
+            0..4,
+            true,
+            true,
+            false,
+        )
+        .expect("burn init");
+        let h_ref =
+            burn_model.layers_batched(burn_model.embeddings(&tokens), batch_size, seq_len, 0, 4);
+        let logits_ref = burn_model.head(h_ref);
+        let loss_t = burn_model
+            .loss_masked(logits_ref, &targets)
+            .expect("burn loss");
+        let loss_ref = values(loss_t.clone()).expect("loss val")[0];
+        let grads_ref = burn_model.gradients(loss_t).expect("burn grads");
+
+        // 1. Native full-model batched B=2
+        let mut native = NativeResidentStage::new_for_stage_with_batch(
+            &cfg,
+            &weights,
+            &empty,
+            &empty,
+            0..4,
+            true,
+            true,
+            false,
+            1,
+            batch_size,
+        )
+        .expect("native init");
+        let loss_nat = native
+            .forward_backward_full_tokens_batched(
+                &tokens, &targets, batch_size, seq_len, 0, None, true,
+            )
+            .expect("native batched full step");
+        assert!(
+            (loss_ref - loss_nat).abs() < 1e-4,
+            "batched full loss mismatch: ref={loss_ref} nat={loss_nat}"
+        );
+        let grads_nat = native.export_gradients().expect("export native grads");
+        assert_eq!(grads_ref.len(), grads_nat.len());
+        for (name, ref_g) in &grads_ref {
+            assert_close_slice(
+                &format!("batched_grad({name})"),
+                ref_g,
+                &grads_nat[name],
+                2e-4,
+            );
+        }
+
+        // 2. Native split Stage 1 (0..2) <-> Stage 2 (2..4) batched B=2 + eval parity
+        let mut s1 = NativeResidentStage::new_for_stage_with_batch(
+            &cfg,
+            &weights,
+            &empty,
+            &empty,
+            0..2,
+            true,
+            false,
+            false,
+            2,
+            batch_size,
+        )
+        .expect("s1 init");
+        let mut s2 = NativeResidentStage::new_for_stage_with_batch(
+            &cfg,
+            &weights,
+            &empty,
+            &empty,
+            2..4,
+            false,
+            true,
+            false,
+            1,
+            batch_size,
+        )
+        .expect("s2 init");
+        let (boundary, ticket) = s1
+            .forward_stage1_tokens_batched(&tokens, batch_size, seq_len, 0, None)
+            .expect("s1 batched fwd");
+        let (loss_split, grad_boundary) = s2
+            .forward_backward_stage2_batched(
+                &boundary, &targets, batch_size, seq_len, 0, None, true,
+            )
+            .expect("s2 batched step");
+        assert!(
+            (loss_ref - loss_split).abs() < 1e-4,
+            "batched split loss mismatch: ref={loss_ref} split={loss_split}"
+        );
+        s1.backward_stage1_from_boundary(ticket, &grad_boundary, true, false)
+            .expect("s1 batched bwd");
+        let g1 = s1.export_gradients().expect("s1 grads");
+        let g2 = s2.export_gradients().expect("s2 grads");
+        for (name, v) in g1.iter().chain(g2.iter()) {
+            assert_close_slice(
+                &format!("split_batched_grad({name})"),
+                &grads_ref[name],
+                v,
+                2e-4,
+            );
+        }
+        let b_eval = s1
+            .evaluate_stage1_boundary_batched(&tokens, batch_size, seq_len)
+            .expect("eval s1 batched");
+        let eval_loss = s2
+            .evaluate_stage_loss_masked_prefix_vlm_batched(
+                &b_eval, &targets, batch_size, seq_len, 0, None,
+            )
+            .expect("eval s2 batched");
+        assert!(
+            (loss_ref - eval_loss).abs() < 1e-4,
+            "batched eval loss mismatch: ref={loss_ref} eval={eval_loss}"
+        );
+    }
+
+    #[test]
     #[ignore = "Manual GPU speed benchmark for 49.3M Llama at seq_len=1024"]
     fn bench_native_gpu_50m_llama_seq1024() {
         if !is_native_gpu_compiled() {
@@ -1837,17 +2180,42 @@ mod tests {
             ..Default::default()
         };
         let seq_len = 1024usize;
-        let tokens: Vec<u32> = (0..seq_len)
+        let tokens_b1: Vec<u32> = (0..seq_len)
             .map(|i| ((i * 13 + 7) % cfg.vocab_size) as u32)
             .collect();
-        let targets: Vec<i64> = (0..seq_len)
+        let targets_b1: Vec<i64> = (0..seq_len)
             .map(|i| ((i * 17 + 11) % cfg.vocab_size) as i64)
             .collect();
-        let fake_grad = vec![0.001f32; seq_len * cfg.d_model];
+        let fake_grad_b1 = vec![0.001f32; seq_len * cfg.d_model];
 
-        for amp in [false, true] {
-            // 1. 6-layer Stage 1 (matching balanced distributed Mac half)
-            let mut s1 = NativeResidentStage::new_for_stage(
+        let tokens_b2: Vec<u32> = (0..(2 * seq_len))
+            .map(|i| ((i * 13 + 7) % cfg.vocab_size) as u32)
+            .collect();
+        let targets_b2: Vec<i64> = (0..(2 * seq_len))
+            .map(|i| ((i * 17 + 11) % cfg.vocab_size) as i64)
+            .collect();
+        let fake_grad_b2 = vec![0.001f32; 2 * seq_len * cfg.d_model];
+
+        for &(batch_size, micro_batches) in &[(1usize, 4usize), (2usize, 2usize)] {
+            let tokens = if batch_size == 1 {
+                &tokens_b1
+            } else {
+                &tokens_b2
+            };
+            let targets = if batch_size == 1 {
+                &targets_b1
+            } else {
+                &targets_b2
+            };
+            let fake_grad = if batch_size == 1 {
+                &fake_grad_b1
+            } else {
+                &fake_grad_b2
+            };
+            let amp = false;
+
+            // 1. 6-layer Stage 1
+            let mut s1 = NativeResidentStage::new_for_stage_with_batch(
                 &cfg,
                 &weights,
                 &empty,
@@ -1857,40 +2225,45 @@ mod tests {
                 false,
                 amp,
                 2,
+                batch_size,
             )
             .expect("s1 init");
-            // Warmup 2 iterations
             for _ in 0..2 {
-                let (_, t) = s1.forward_stage1_tokens(&tokens, 0, None).expect("s1 fwd");
-                s1.backward_stage1_from_boundary(t, &fake_grad, true, false)
+                let (_, t) = s1
+                    .forward_stage1_tokens_batched(tokens, batch_size, seq_len, 0, None)
+                    .expect("s1 fwd");
+                s1.backward_stage1_from_boundary(t, fake_grad, true, false)
                     .expect("s1 bwd");
                 s1.adamw_step(&trainer_cfg, 0, 1.0).expect("s1 opt");
             }
             let iters = 8usize;
             let t0 = std::time::Instant::now();
             for step in 0..iters {
-                for _ in 0..4 {
-                    let (_, t) = s1.forward_stage1_tokens(&tokens, 0, None).expect("s1 fwd");
-                    s1.backward_stage1_from_boundary(t, &fake_grad, true, false)
+                for _ in 0..micro_batches {
+                    let (_, t) = s1
+                        .forward_stage1_tokens_batched(tokens, batch_size, seq_len, 0, None)
+                        .expect("s1 fwd");
+                    s1.backward_stage1_from_boundary(t, fake_grad, true, false)
                         .expect("s1 bwd");
                 }
-                s1.average_pending_gradients(4.0).expect("avg");
+                s1.average_pending_gradients(micro_batches as f32)
+                    .expect("avg");
                 let _ = s1.pending_grad_norm_sq_checked().expect("norm");
                 s1.adamw_step(&trainer_cfg, step + 1, 1.0).expect("opt");
             }
             let s1_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
             println!(
-                "[BENCH Stage1 6L | {}] {:.1} MiB | 4096-tok step: {:.1} ms ({:.1} ms / 1024-tok mb) -> {:.1} tok/s",
+                "[BENCH B={batch_size} Stage1 6L | {}] {:.1} MiB | 4096-tok step: {:.1} ms ({:.1} ms / mb) -> {:.1} tok/s",
                 s1.device_info(),
                 s1.allocated_bytes() as f64 / (1024.0 * 1024.0),
                 s1_ms,
-                s1_ms / 4.0,
+                s1_ms / micro_batches as f64,
                 4096.0 / (s1_ms / 1000.0)
             );
             drop(s1);
 
-            // 2. Full 12-layer local model (49.3M params + 8192 LM head!)
-            let mut full = NativeResidentStage::new_for_stage(
+            // 2. Full 12-layer local model
+            let mut full = NativeResidentStage::new_for_stage_with_batch(
                 &cfg,
                 &weights,
                 &empty,
@@ -1900,34 +2273,40 @@ mod tests {
                 true,
                 amp,
                 1,
+                batch_size,
             )
             .expect("full init");
             for _ in 0..2 {
                 let _ = full
-                    .forward_backward_full_tokens(&tokens, &targets, 0, None, true)
+                    .forward_backward_full_tokens_batched(
+                        tokens, targets, batch_size, seq_len, 0, None, true,
+                    )
                     .expect("full");
                 full.adamw_step(&trainer_cfg, 0, 1.0).expect("full opt");
             }
             let t1 = std::time::Instant::now();
             let mut last_loss = 0.0f32;
             for step in 0..iters {
-                for _ in 0..4 {
+                for _ in 0..micro_batches {
                     last_loss = full
-                        .forward_backward_full_tokens(&tokens, &targets, 0, None, true)
+                        .forward_backward_full_tokens_batched(
+                            tokens, targets, batch_size, seq_len, 0, None, true,
+                        )
                         .expect("full");
                 }
-                full.average_pending_gradients(4.0).expect("avg");
+                full.average_pending_gradients(micro_batches as f32)
+                    .expect("avg");
                 let _ = full.pending_grad_norm_sq_checked().expect("norm");
                 full.adamw_step(&trainer_cfg, step + 1, 1.0).expect("opt");
             }
             let full_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
             println!(
-                "[BENCH Full 12L 49.3M | {}] {:.1} MiB | loss={:.4} | 4096-tok step: {:.1} ms ({:.1} ms / 1024-tok mb) -> {:.1} tok/s",
+                "[BENCH B={batch_size} Full 12L 49.3M | {}] {:.1} MiB | loss={:.4} | 4096-tok step: {:.1} ms ({:.1} ms / mb) -> {:.1} tok/s",
                 full.device_info(),
                 full.allocated_bytes() as f64 / (1024.0 * 1024.0),
                 last_loss,
                 full_ms,
-                full_ms / 4.0,
+                full_ms / micro_batches as f64,
                 4096.0 / (full_ms / 1000.0)
             );
         }

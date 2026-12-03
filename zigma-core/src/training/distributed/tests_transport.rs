@@ -429,12 +429,14 @@ async fn binary_wire_rpc_rejects_non_finite_and_handles_tp_matmul_and_parity() {
 }
 
 mod phase4_tests {
+    use super::codec::decode_wire_tensor;
     use crate::training::autodiff::DifferentiableModel;
     use crate::training::distributed::{
-        distributed_vision_train_step_accumulated, pack_f32_to_fp16_bytes, pack_weights_bin,
-        unpack_fp16_bytes_to_f32, validate_remote_sdxl_policy, ChunkedBlobAssembler,
-        DistributedCoordinatorClient, DistributedTrainingWorkerService, DistributedVlmStepConfig,
-        WorkerHardwareCapability, IMAGE_LORA_STREAM_CHUNK_BYTES,
+        distributed_vision_train_step_accumulated, int8_block_wire_byte_len,
+        pack_f32_to_fp16_bytes, pack_f32_to_int8_block_bytes, pack_weights_bin,
+        unpack_fp16_bytes_to_f32, unpack_int8_block_bytes_to_f32, validate_remote_sdxl_policy,
+        ChunkedBlobAssembler, DistributedCoordinatorClient, DistributedTrainingWorkerService,
+        DistributedVlmStepConfig, WorkerHardwareCapability, IMAGE_LORA_STREAM_CHUNK_BYTES,
     };
     use crate::training::image_lora::{ImageLoraEvent, ImageLoraSummary};
     use crate::training::model::{TransformerConfig, TransformerLm};
@@ -452,6 +454,7 @@ mod phase4_tests {
     use burn::tensor::Device;
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::time::Duration;
     use tonic::Request;
 
     fn tiny_vlm_llm_config() -> TransformerConfig {
@@ -1115,5 +1118,247 @@ mod phase4_tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn int8_block_wire_codec_roundtrip_and_validation() {
+        for &len in &[0usize, 17, 64, 65, 512] {
+            let mut src = Vec::with_capacity(len);
+            for i in 0..len {
+                let scale = if (i / 64) % 2 == 0 { 1.0 } else { 1e-12 };
+                src.push(((i as f32 * 0.137).sin()) * scale);
+            }
+            let packed = pack_f32_to_int8_block_bytes(&src).expect("pack int8");
+            assert_eq!(
+                Some(packed.len()),
+                int8_block_wire_byte_len(len),
+                "unexpected byte len for {len}"
+            );
+            let decoded = unpack_int8_block_bytes_to_f32(&packed).expect("unpack int8");
+            assert_eq!(decoded.len(), len);
+            if len > 0 {
+                let mut dot = 0.0f64;
+                let mut norm_a = 0.0f64;
+                let mut norm_b = 0.0f64;
+                for (&a, &b) in src.iter().zip(decoded.iter()) {
+                    dot += f64::from(a) * f64::from(b);
+                    norm_a += f64::from(a) * f64::from(a);
+                    norm_b += f64::from(b) * f64::from(b);
+                }
+                let cos = dot / (norm_a.sqrt() * norm_b.sqrt());
+                assert!(
+                    cos > 0.999,
+                    "cosine similarity too low for len {len}: {cos}"
+                );
+            }
+            let wire_dec = decode_wire_tensor(
+                &packed,
+                TensorWireDtype::TensorWireInt8BlockLe as i32,
+                &[],
+                &[],
+                len,
+                "test_int8",
+            )
+            .expect("decode_wire_tensor int8");
+            assert_eq!(wire_dec.len(), len);
+        }
+
+        // All-zero block decodes cleanly to zeros.
+        let zeros = vec![0.0f32; 70];
+        let z_packed = pack_f32_to_int8_block_bytes(&zeros).expect("pack zeros");
+        let z_decoded = unpack_int8_block_bytes_to_f32(&z_packed).expect("unpack zeros");
+        assert!(z_decoded.iter().all(|&v| v == 0.0));
+
+        // Reject NaN/Inf on pack.
+        assert!(pack_f32_to_int8_block_bytes(&[1.0, f32::NAN]).is_err());
+        assert!(pack_f32_to_int8_block_bytes(&[1.0, f32::INFINITY]).is_err());
+
+        // Reject malformed header / truncated payload / non-finite or negative block scale.
+        assert!(unpack_int8_block_bytes_to_f32(&[0, 1, 2]).is_err());
+        let mut bad_scale = pack_f32_to_int8_block_bytes(&vec![1.0f32; 64]).expect("pack 64");
+        bad_scale[4..8].copy_from_slice(&(-1.0f32).to_le_bytes());
+        assert!(unpack_int8_block_bytes_to_f32(&bad_scale).is_err());
+        bad_scale[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(unpack_int8_block_bytes_to_f32(&bad_scale).is_err());
+        assert!(unpack_int8_block_bytes_to_f32(&bad_scale[..bad_scale.len() - 1]).is_err());
+    }
+
+    #[tokio::test]
+    async fn loopback_distributed_batched_b2_and_int8_wire_parity() {
+        let cfg = TransformerConfig {
+            vocab_size: 24,
+            d_model: 16,
+            num_layers: 2,
+            num_heads: 2,
+            num_kv_heads: 2,
+            d_ff: 32,
+            max_seq_len: 16,
+            ..Default::default()
+        };
+        let model = crate::training::model::TransformerLm::new_seeded(cfg.clone(), 42);
+        let init_weights = model.export_weights();
+        let trainer_cfg = crate::training::trainer::TrainerConfig {
+            seq_len: 6,
+            batch_size: 2,
+            learning_rate: 1e-3,
+            weight_decay: 0.0,
+            max_steps: 2,
+            ..Default::default()
+        };
+
+        let svc_f32 = DistributedTrainingWorkerService::new("loopback-b2-f32");
+        let listener_f32 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind f32 port");
+        let addr_f32 = listener_f32.local_addr().expect("f32 addr");
+        drop(listener_f32);
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(DistributedTrainingServiceServer::new(svc_f32))
+                .serve(addr_f32)
+                .await;
+        });
+
+        let svc_int8 = DistributedTrainingWorkerService::new("loopback-b2-int8");
+        let listener_int8 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind int8 port");
+        let addr_int8 = listener_int8.local_addr().expect("int8 addr");
+        drop(listener_int8);
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(DistributedTrainingServiceServer::new(svc_int8))
+                .serve(addr_int8)
+                .await;
+        });
+
+        let mut client_f32 = loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if let Ok(c) =
+                DistributedCoordinatorClient::connect(&format!("http://{addr_f32}")).await
+            {
+                break c;
+            }
+        };
+        let mut client_int8 = loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if let Ok(c) =
+                DistributedCoordinatorClient::connect(&format!("http://{addr_int8}")).await
+            {
+                break c;
+            }
+        };
+
+        client_f32
+            .init_session_state_with_batch_options(
+                "b2-f32",
+                &cfg,
+                1,
+                2,
+                trainer_cfg.learning_rate,
+                trainer_cfg.weight_decay,
+                Some(&init_weights),
+                None,
+                &trainer_cfg,
+                TensorWireDtype::TensorWireF32Le,
+                false,
+                2,
+            )
+            .await
+            .expect("init f32 b2 session");
+        client_int8
+            .init_session_state_with_batch_options(
+                "b2-int8",
+                &cfg,
+                1,
+                2,
+                trainer_cfg.learning_rate,
+                trainer_cfg.weight_decay,
+                Some(&init_weights),
+                None,
+                &trainer_cfg,
+                TensorWireDtype::TensorWireInt8BlockLe,
+                false,
+                2,
+            )
+            .await
+            .expect("init int8 b2 session");
+
+        let batch_size = 2usize;
+        let seq_len = 6usize;
+        let boundary: Vec<f32> = (0..(batch_size * seq_len * cfg.d_model))
+            .map(|i| ((i as f32 * 0.11).sin()) * 0.5)
+            .collect();
+        let targets: Vec<u32> = (0..(batch_size * seq_len))
+            .map(|i| ((i * 5 + 3) % cfg.vocab_size) as u32)
+            .collect();
+
+        let eval_f32 = client_f32
+            .evaluate_pipeline_batched_with_wire_dtype(
+                "b2-f32",
+                0,
+                batch_size,
+                seq_len,
+                cfg.d_model,
+                boundary.clone(),
+                targets.clone(),
+                TensorWireDtype::TensorWireF32Le,
+            )
+            .await
+            .expect("eval f32");
+        let eval_int8 = client_int8
+            .evaluate_pipeline_batched_with_wire_dtype(
+                "b2-int8",
+                0,
+                batch_size,
+                seq_len,
+                cfg.d_model,
+                boundary.clone(),
+                targets.clone(),
+                TensorWireDtype::TensorWireInt8BlockLe,
+            )
+            .await
+            .expect("eval int8");
+        assert!(eval_f32.is_finite() && eval_int8.is_finite());
+        assert!(
+            (eval_f32 - eval_int8).abs() < 0.05,
+            "eval loss drift: f32={eval_f32}, int8={eval_int8}"
+        );
+
+        let (loss_f32, grad_f32, sent_f32, recv_f32) = client_f32
+            .step_pipeline_batched_with_wire_dtype(
+                "b2-f32",
+                0,
+                batch_size,
+                seq_len,
+                cfg.d_model,
+                boundary.clone(),
+                targets.clone(),
+                true,
+                TensorWireDtype::TensorWireF32Le,
+            )
+            .await
+            .expect("step f32");
+        let (loss_int8, grad_int8, sent_int8, recv_int8) = client_int8
+            .step_pipeline_batched_with_wire_dtype(
+                "b2-int8",
+                0,
+                batch_size,
+                seq_len,
+                cfg.d_model,
+                boundary,
+                targets,
+                true,
+                TensorWireDtype::TensorWireInt8BlockLe,
+            )
+            .await
+            .expect("step int8");
+        assert_eq!(grad_f32.len(), batch_size * seq_len * cfg.d_model);
+        assert_eq!(grad_int8.len(), batch_size * seq_len * cfg.d_model);
+        assert!(sent_int8 < sent_f32 / 3 && recv_int8 < recv_f32 / 3);
+        assert!(
+            (loss_f32 - loss_int8).abs() < 0.05,
+            "step loss drift: f32={loss_f32}, int8={loss_int8}"
+        );
+        assert!(grad_int8.iter().all(|v| v.is_finite()));
+
+        let _ = client_f32.terminate_session("b2-f32").await;
+        let _ = client_int8.terminate_session("b2-int8").await;
     }
 }

@@ -1170,7 +1170,10 @@ impl Trainer {
         }
 
         let initial_weights = self.model.export_weights();
-        let mut native = match crate::training::NativeResidentStage::new_for_stage(
+        let accumulation_steps = self.config.gradient_accumulation_steps.max(1);
+        let batch_size = self.config.batch_size.max(1);
+        let total_micro_seqs = accumulation_steps.saturating_mul(batch_size);
+        let mut native = match crate::training::NativeResidentStage::new_for_stage_with_batch(
             &self.model.config,
             &initial_weights,
             &self.optimizer_m,
@@ -1180,6 +1183,7 @@ impl Trainer {
             true,
             self.config.amp_fp16,
             1,
+            batch_size,
         ) {
             Ok(stage) => stage,
             Err(e) => return TrainExitStatus::Aborted(e),
@@ -1187,6 +1191,7 @@ impl Trainer {
         tracing::info!(
             device = %native.device_info(),
             allocated_mib = native.allocated_bytes() / (1024 * 1024),
+            batch_size,
             "Initialized native GPU local training stage"
         );
 
@@ -1206,9 +1211,6 @@ impl Trainer {
         let mut last_loss = self.last_loss;
         let mut last_saved: Option<(usize, PathBuf)> = None;
         let mut loss_history: VecDeque<f64> = VecDeque::with_capacity(20);
-        let accumulation_steps = self.config.gradient_accumulation_steps.max(1);
-        let batch_size = self.config.batch_size.max(1);
-        let total_micro_seqs = accumulation_steps.saturating_mul(batch_size);
 
         while self.step < self.config.max_steps {
             let step_started = Instant::now();
@@ -1242,22 +1244,36 @@ impl Trainer {
             let mut accumulated_loss = 0.0f32;
             let mut tripped_non_finite: Option<(FailureKind, String)> = None;
 
-            for _ in 0..total_micro_seqs {
-                let (inputs, targets) = match dataset.next_batch(self.config.seq_len) {
-                    Ok(batch) => batch,
-                    Err(e) => return TrainExitStatus::Aborted(e.to_string()),
-                };
-                if let Err(e) =
-                    crate::training::autodiff::validate_batch(&self.model.config, &inputs, &targets)
-                {
-                    return TrainExitStatus::Aborted(e);
-                }
-                let masked: Vec<i64> = targets.iter().map(|&t| i64::from(t)).collect();
-                let loss_value =
-                    match native.forward_backward_full_tokens(&inputs, &masked, 0, None, true) {
-                        Ok(v) => v,
-                        Err(e) => return TrainExitStatus::Aborted(e),
+            for _ in 0..accumulation_steps {
+                let mut batch_inputs = Vec::with_capacity(batch_size * self.config.seq_len);
+                let mut batch_masked = Vec::with_capacity(batch_size * self.config.seq_len);
+                for _ in 0..batch_size {
+                    let (inputs, targets) = match dataset.next_batch(self.config.seq_len) {
+                        Ok(batch) => batch,
+                        Err(e) => return TrainExitStatus::Aborted(e.to_string()),
                     };
+                    if let Err(e) = crate::training::autodiff::validate_batch(
+                        &self.model.config,
+                        &inputs,
+                        &targets,
+                    ) {
+                        return TrainExitStatus::Aborted(e);
+                    }
+                    batch_inputs.extend_from_slice(&inputs);
+                    batch_masked.extend(targets.into_iter().map(i64::from));
+                }
+                let loss_value = match native.forward_backward_full_tokens_batched(
+                    &batch_inputs,
+                    &batch_masked,
+                    batch_size,
+                    self.config.seq_len,
+                    0,
+                    None,
+                    true,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return TrainExitStatus::Aborted(e),
+                };
                 if !loss_value.is_finite() {
                     tripped_non_finite = Some((
                         FailureKind::NonFiniteLoss,
@@ -1290,7 +1306,7 @@ impl Trainer {
                 );
             }
 
-            let candidate_loss = accumulated_loss / total_micro_seqs as f32;
+            let candidate_loss = accumulated_loss / accumulation_steps as f32;
             if !candidate_loss.is_finite() {
                 native.clear_pending_gradients();
                 if !native.host_synced {
@@ -1313,8 +1329,8 @@ impl Trainer {
                 );
             }
 
-            if total_micro_seqs > 1 {
-                if let Err(e) = native.average_pending_gradients(total_micro_seqs as f32) {
+            if accumulation_steps > 1 {
+                if let Err(e) = native.average_pending_gradients(accumulation_steps as f32) {
                     return TrainExitStatus::Aborted(e);
                 }
             }

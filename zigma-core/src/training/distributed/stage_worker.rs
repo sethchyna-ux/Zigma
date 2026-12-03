@@ -30,6 +30,7 @@ pub struct DistributedStageWorker {
     pub use_bf16_boundary: bool,
     pub boundary_wire_dtype: TensorWireDtype,
     pub freeze_llm: bool,
+    pub max_batch_size: usize,
     pub(super) resident: Option<crate::training::autodiff::DeviceResidentStage>,
     pub(super) native_resident: Option<crate::training::native_stage::NativeResidentStage>,
     force_resident: bool,
@@ -92,6 +93,7 @@ impl DistributedStageWorker {
             use_bf16_boundary: false,
             boundary_wire_dtype: TensorWireDtype::TensorWireF32Le,
             freeze_llm: false,
+            max_batch_size: 1,
             resident: None,
             native_resident: None,
             force_resident: false,
@@ -164,18 +166,20 @@ impl DistributedStageWorker {
     ) -> Result<&mut crate::training::native_stage::NativeResidentStage, DistributedError> {
         if self.native_resident.is_none() {
             let host_weights = self.export_host_weights();
-            let native = crate::training::native_stage::NativeResidentStage::new_for_stage(
-                &self.config,
-                &host_weights,
-                &self.optimizer_m,
-                &self.optimizer_v,
-                self.stage_start_layer..self.stage_end_layer,
-                false,
-                true,
-                self.optimizer_config.amp_fp16,
-                1,
-            )
-            .map_err(DistributedError::Worker)?;
+            let native =
+                crate::training::native_stage::NativeResidentStage::new_for_stage_with_batch(
+                    &self.config,
+                    &host_weights,
+                    &self.optimizer_m,
+                    &self.optimizer_v,
+                    self.stage_start_layer..self.stage_end_layer,
+                    false,
+                    true,
+                    self.optimizer_config.amp_fp16,
+                    1,
+                    self.max_batch_size.max(1),
+                )
+                .map_err(DistributedError::Worker)?;
             tracing::info!(
                 session_id = %self.session_id,
                 device = %native.device_info(),
@@ -469,12 +473,38 @@ impl DistributedStageWorker {
         freeze_weights: bool,
         activations_prevalidated: bool,
     ) -> Result<(f32, Vec<f32>), DistributedError> {
+        self.step_async_batched_masked_with_commit_inner(
+            activations,
+            masked_targets,
+            1,
+            seq_len,
+            commit_update,
+            freeze_weights,
+            activations_prevalidated,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn step_async_batched_masked_with_commit_inner(
+        &mut self,
+        activations: &[f32],
+        masked_targets: &[i64],
+        batch_size: usize,
+        seq_len: usize,
+        commit_update: bool,
+        freeze_weights: bool,
+        activations_prevalidated: bool,
+    ) -> Result<(f32, Vec<f32>), DistributedError> {
         if self.pending_averaged {
             return Err(DistributedError::Session(
                 "cannot accumulate micro-batches after prepare_pending_gradients until committed or discarded"
                     .into(),
             ));
         }
+        let total_tokens = batch_size
+            .checked_mul(seq_len)
+            .ok_or_else(|| DistributedError::Worker("training batch overflow".into()))?;
         let valid_targets = masked_targets
             .iter()
             .filter(|&&t| t != IGNORE_INDEX)
@@ -482,10 +512,11 @@ impl DistributedStageWorker {
         let bad_target = masked_targets
             .iter()
             .any(|&t| t != IGNORE_INDEX && (t < 0 || (t as usize) >= self.config.vocab_size));
-        if seq_len == 0
+        if batch_size == 0
+            || seq_len == 0
             || seq_len > self.config.max_seq_len
-            || activations.len() != seq_len * self.config.d_model
-            || masked_targets.len() != seq_len
+            || activations.len() != total_tokens * self.config.d_model
+            || masked_targets.len() != total_tokens
             || valid_targets == 0
             || bad_target
             || (!activations_prevalidated
@@ -500,9 +531,10 @@ impl DistributedStageWorker {
             let (loss_value, grad_activations) = {
                 let native = self.ensure_native_resident()?;
                 native
-                    .forward_backward_stage2(
+                    .forward_backward_stage2_batched(
                         activations,
                         masked_targets,
+                        batch_size,
                         seq_len,
                         0,
                         None,
@@ -541,10 +573,15 @@ impl DistributedStageWorker {
                 })?;
                 let graph = &resident.model;
                 let input = graph
-                    .tensor(activations, seq_len, self.config.d_model)
+                    .tensor(activations, total_tokens, self.config.d_model)
                     .require_grad();
-                let hidden =
-                    graph.layers(input.clone(), self.stage_start_layer, self.stage_end_layer);
+                let hidden = graph.layers_batched(
+                    input.clone(),
+                    batch_size,
+                    seq_len,
+                    self.stage_start_layer,
+                    self.stage_end_layer,
+                );
                 let (loss_detached, grad_input_tensor, step_grads) = graph
                     .head_loss_masked_backward_chunked(
                         hidden,
@@ -562,9 +599,11 @@ impl DistributedStageWorker {
             // two sequential device sync roundtrips per micro-batch.
             let grad_input_t = grad_input_tensor
                 .ok_or_else(|| DistributedError::Worker("Missing boundary gradient".into()))?;
-            let grad_elems = seq_len.checked_mul(self.config.d_model).ok_or_else(|| {
-                DistributedError::Worker("Boundary gradient size overflow".into())
-            })?;
+            let grad_elems = total_tokens
+                .checked_mul(self.config.d_model)
+                .ok_or_else(|| {
+                    DistributedError::Worker("Boundary gradient size overflow".into())
+                })?;
             let combined_readback = burn::tensor::Tensor::cat(
                 vec![loss_detached, grad_input_t.reshape([grad_elems])],
                 0,
@@ -647,9 +686,15 @@ impl DistributedStageWorker {
             .map_err(DistributedError::Worker)?;
 
             let input = graph
-                .tensor(activations, seq_len, self.config.d_model)
+                .tensor(activations, total_tokens, self.config.d_model)
                 .require_grad();
-            let hidden = graph.layers(input.clone(), self.stage_start_layer, self.stage_end_layer);
+            let hidden = graph.layers_batched(
+                input.clone(),
+                batch_size,
+                seq_len,
+                self.stage_start_layer,
+                self.stage_end_layer,
+            );
             let logits = graph.head(hidden);
             let loss = graph
                 .loss_masked(logits, masked_targets)
@@ -769,6 +814,26 @@ impl DistributedStageWorker {
         seq_len: usize,
         activations_prevalidated: bool,
     ) -> Result<f32, DistributedError> {
+        self.evaluate_batch_batched_masked_inner(
+            activations,
+            masked_targets,
+            1,
+            seq_len,
+            activations_prevalidated,
+        )
+    }
+
+    pub(super) fn evaluate_batch_batched_masked_inner(
+        &self,
+        activations: &[f32],
+        masked_targets: &[i64],
+        batch_size: usize,
+        seq_len: usize,
+        activations_prevalidated: bool,
+    ) -> Result<f32, DistributedError> {
+        let total_tokens = batch_size
+            .checked_mul(seq_len)
+            .ok_or_else(|| DistributedError::Worker("evaluation batch overflow".into()))?;
         let valid_targets = masked_targets
             .iter()
             .filter(|&&t| t != IGNORE_INDEX)
@@ -776,10 +841,11 @@ impl DistributedStageWorker {
         let bad_target = masked_targets
             .iter()
             .any(|&t| t != IGNORE_INDEX && (t < 0 || (t as usize) >= self.config.vocab_size));
-        if seq_len == 0
+        if batch_size == 0
+            || seq_len == 0
             || seq_len > self.config.max_seq_len
-            || activations.len() != seq_len * self.config.d_model
-            || masked_targets.len() != seq_len
+            || activations.len() != total_tokens * self.config.d_model
+            || masked_targets.len() != total_tokens
             || valid_targets == 0
             || bad_target
             || (!activations_prevalidated
@@ -789,9 +855,10 @@ impl DistributedStageWorker {
         }
         if let Some(ref native) = self.native_resident {
             return native
-                .evaluate_stage_loss_masked_prefix_vlm(
+                .evaluate_stage_loss_masked_prefix_vlm_batched(
                     activations,
                     masked_targets,
+                    batch_size,
                     seq_len,
                     0,
                     None,
@@ -800,9 +867,10 @@ impl DistributedStageWorker {
         }
         if let Some(ref resident) = self.resident {
             let res = resident
-                .evaluate_stage_loss_masked(
+                .evaluate_stage_loss_masked_batched(
                     activations,
                     masked_targets,
+                    batch_size,
                     seq_len,
                     self.stage_start_layer,
                     self.stage_end_layer,
@@ -811,13 +879,18 @@ impl DistributedStageWorker {
             resident.flush_memory();
             return res;
         }
-        let mut hidden = activations.to_vec();
-        for layer in &self.layers {
-            hidden = layer.forward(&hidden, seq_len);
-        }
-        let normalized = self.final_norm.forward(&hidden, seq_len);
-        let vocab = self.config.vocab_size;
         let d_model = self.config.d_model;
+        let vocab = self.config.vocab_size;
+        let mut hidden = Vec::with_capacity(activations.len());
+        let seq_stride = seq_len * d_model;
+        for b in 0..batch_size {
+            let mut h = activations[b * seq_stride..(b + 1) * seq_stride].to_vec();
+            for layer in &self.layers {
+                h = layer.forward(&h, seq_len);
+            }
+            hidden.extend_from_slice(&h);
+        }
+        let normalized = self.final_norm.forward(&hidden, total_tokens);
         let mut logits = vec![0.0f32; vocab];
         let mut loss = 0.0f32;
         for (row, &target) in masked_targets.iter().enumerate() {

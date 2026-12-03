@@ -208,6 +208,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
             .selected_text(match state.training.boundary_dtype.as_str() {
                 "f32" => "FP32 (exact)",
                 "fp16" => "FP16 (Pascal wire)",
+                "int8" => "INT8 (3.8x smaller, block-64)",
                 _ => "BF16 (2x smaller)",
             })
             .show_ui(ui, |ui| {
@@ -220,6 +221,11 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                     &mut state.training.boundary_dtype,
                     "fp16".into(),
                     "FP16 (Pascal wire)",
+                );
+                ui.selectable_value(
+                    &mut state.training.boundary_dtype,
+                    "int8".into(),
+                    "INT8 (3.8x smaller, block-64)",
                 );
                 ui.selectable_value(
                     &mut state.training.boundary_dtype,

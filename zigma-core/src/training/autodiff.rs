@@ -597,7 +597,21 @@ impl DifferentiableModel {
     /// Runs Stage-1 embeddings + layers `[0..end)` on the inner non-autodiff backend so
     /// distributed validation never retains autodiff tapes or leaks Metal/WGPU activation memory.
     pub fn forward_stage1_no_grad(&self, tokens: &[u32], end: usize) -> Result<Vec<f32>, String> {
-        if tokens.is_empty() || tokens.len() > self.config.max_seq_len {
+        self.forward_stage1_batched_no_grad(tokens, 1, tokens.len(), end)
+    }
+
+    pub fn forward_stage1_batched_no_grad(
+        &self,
+        tokens: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+        end: usize,
+    ) -> Result<Vec<f32>, String> {
+        if batch_size == 0
+            || seq_len == 0
+            || seq_len > self.config.max_seq_len
+            || tokens.len() != batch_size * seq_len
+        {
             return Err("Invalid evaluation token batch".into());
         }
         let eval_device = self.device.clone().inner();
@@ -619,8 +633,8 @@ impl DifferentiableModel {
             &self.config,
             &eval_device,
             x,
-            1,
-            tokens.len(),
+            batch_size,
+            seq_len,
             0,
             end,
             0,
@@ -640,10 +654,38 @@ impl DifferentiableModel {
         prefix_len: usize,
         vlm_grid: Option<usize>,
     ) -> Result<f32, String> {
-        if seq_len == 0
+        self.forward_stage_loss_masked_prefix_vlm_batched_no_grad(
+            activations,
+            masked_targets,
+            1,
+            seq_len,
+            start,
+            end,
+            prefix_len,
+            vlm_grid,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_stage_loss_masked_prefix_vlm_batched_no_grad(
+        &self,
+        activations: &[f32],
+        masked_targets: &[i64],
+        batch_size: usize,
+        seq_len: usize,
+        start: usize,
+        end: usize,
+        prefix_len: usize,
+        vlm_grid: Option<usize>,
+    ) -> Result<f32, String> {
+        let total_rows = batch_size
+            .checked_mul(seq_len)
+            .ok_or_else(|| "Eval batch overflow".to_string())?;
+        if batch_size == 0
+            || seq_len == 0
             || seq_len > self.config.max_seq_len
-            || activations.len() != seq_len * self.config.d_model
-            || masked_targets.len() != seq_len
+            || activations.len() != total_rows * self.config.d_model
+            || masked_targets.len() != total_rows
         {
             return Err("Invalid evaluation batch".into());
         }
@@ -676,14 +718,14 @@ impl DifferentiableModel {
                 .map(|t| t.clone().without_autodiff())
         };
         let x = Tensor::<2>::from_data(
-            TensorData::new(activations.to_vec(), [seq_len, self.config.d_model]),
+            TensorData::new(activations.to_vec(), [total_rows, self.config.d_model]),
             &eval_device,
         );
         let hidden = forward_layers_prefix_vlm_with(
             &self.config,
             &eval_device,
             x,
-            1,
+            batch_size,
             seq_len,
             start,
             end,
@@ -694,25 +736,26 @@ impl DifferentiableModel {
         let normed = run_norm(hidden, param("final_norm.gamma")?, self.config.rms_norm_eps);
         let lm_head = param("lm_head")?;
         let chunk_tokens = (CHUNKED_LOGITS_MAX_ELEMENTS / self.config.vocab_size.max(1)).max(1);
-        let loss = if seq_len <= chunk_tokens {
+        let loss = if total_rows <= chunk_tokens {
             let logits = normed.matmul(lm_head);
             let ids =
-                Tensor::<1, Int>::from_data(TensorData::new(safe_ids, [seq_len]), &eval_device)
+                Tensor::<1, Int>::from_data(TensorData::new(safe_ids, [total_rows]), &eval_device)
                     .unsqueeze_dim::<2>(1);
             let nll = -activation::log_softmax(logits, 1).gather(1, ids);
-            if valid_tokens == seq_len {
+            if valid_tokens == total_rows {
                 nll.sum() / valid_tokens as f32
             } else {
-                let mask_t = Tensor::<1>::from_data(TensorData::new(mask, [seq_len]), &eval_device)
-                    .unsqueeze_dim::<2>(1);
+                let mask_t =
+                    Tensor::<1>::from_data(TensorData::new(mask, [total_rows]), &eval_device)
+                        .unsqueeze_dim::<2>(1);
                 (nll * mask_t).sum() / valid_tokens as f32
             }
         } else {
             let d_model = self.config.d_model;
             let inv_valid = 1.0_f32 / (valid_tokens as f32);
             let mut acc: Option<Tensor<1>> = None;
-            for chunk_start in (0..seq_len).step_by(chunk_tokens) {
-                let chunk_end = (chunk_start + chunk_tokens).min(seq_len);
+            for chunk_start in (0..total_rows).step_by(chunk_tokens) {
+                let chunk_end = (chunk_start + chunk_tokens).min(total_rows);
                 let chunk_len = chunk_end - chunk_start;
                 let ids_c = Tensor::<1, Int>::from_data(
                     TensorData::new(safe_ids[chunk_start..chunk_end].to_vec(), [chunk_len]),
@@ -724,7 +767,7 @@ impl DifferentiableModel {
                     .slice([chunk_start..chunk_end, 0..d_model])
                     .matmul(lm_head.clone());
                 let nll_c = -activation::log_softmax(logits_c, 1).gather(1, ids_c);
-                let chunk_loss = if valid_tokens == seq_len {
+                let chunk_loss = if valid_tokens == total_rows {
                     nll_c.sum().mul_scalar(inv_valid)
                 } else {
                     let mask_c = Tensor::<1>::from_data(
@@ -1350,7 +1393,19 @@ impl DeviceResidentStage {
     }
 
     pub fn evaluate_stage1_boundary(&self, tokens: &[u32], end: usize) -> Result<Vec<f32>, String> {
-        let out = self.model.forward_stage1_no_grad(tokens, end);
+        self.evaluate_stage1_boundary_batched(tokens, 1, tokens.len(), end)
+    }
+
+    pub fn evaluate_stage1_boundary_batched(
+        &self,
+        tokens: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+        end: usize,
+    ) -> Result<Vec<f32>, String> {
+        let out = self
+            .model
+            .forward_stage1_batched_no_grad(tokens, batch_size, seq_len, end);
         self.flush_memory();
         out
     }
@@ -1363,15 +1418,29 @@ impl DeviceResidentStage {
         start: usize,
         end: usize,
     ) -> Result<f32, String> {
-        self.evaluate_stage_loss_masked_prefix_vlm(
-            activations,
-            masked_targets,
-            seq_len,
-            start,
-            end,
-            0,
-            None,
-        )
+        self.evaluate_stage_loss_masked_batched(activations, masked_targets, 1, seq_len, start, end)
+    }
+
+    pub fn evaluate_stage_loss_masked_batched(
+        &self,
+        activations: &[f32],
+        masked_targets: &[i64],
+        batch_size: usize,
+        seq_len: usize,
+        start: usize,
+        end: usize,
+    ) -> Result<f32, String> {
+        self.model
+            .forward_stage_loss_masked_prefix_vlm_batched_no_grad(
+                activations,
+                masked_targets,
+                batch_size,
+                seq_len,
+                start,
+                end,
+                0,
+                None,
+            )
     }
 
     pub fn evaluate_stage_loss_masked_prefix_vlm(

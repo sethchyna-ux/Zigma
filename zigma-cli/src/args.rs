@@ -296,8 +296,8 @@ pub(crate) struct Args {
     #[arg(long = "rpc-token", value_name = "TOKEN")]
     pub(crate) rpc_token: Option<String>,
 
-    /// Data type used for distributed pipeline boundary activations/gradients: 'f32', 'fp16', or 'bf16'
-    #[arg(long, default_value = "fp16", value_parser = ["f32", "fp16", "bf16"])]
+    /// Data type used for distributed pipeline boundary activations/gradients: 'f32', 'fp16', 'bf16', or 'int8'
+    #[arg(long, default_value = "fp16", value_parser = ["f32", "fp16", "bf16", "int8"])]
     pub(crate) boundary_dtype: String,
 
     /// Maximum in-flight pipeline micro-batch depth for distributed training (1..=16)

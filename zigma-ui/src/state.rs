@@ -1296,7 +1296,7 @@ impl UiState {
                 }
                 "--boundary-dtype" => {
                     let value = take_val(&mut index)?.trim().to_ascii_lowercase();
-                    if matches!(value.as_str(), "bf16" | "fp16" | "f32") {
+                    if matches!(value.as_str(), "bf16" | "fp16" | "int8" | "f32") {
                         self.training.boundary_dtype = value;
                     }
                     applied_flags += 1;

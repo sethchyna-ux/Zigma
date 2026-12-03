@@ -27,19 +27,25 @@ impl CoordinatorStage {
     fn forward_stage1(
         &mut self,
         tokens: &[u32],
+        batch_size: usize,
+        seq_len: usize,
         split_layer: usize,
     ) -> Result<(Vec<f32>, PendingStage1Handle), String> {
         match self {
             Self::Burn(resident) => {
-                let hidden =
-                    resident
-                        .model
-                        .layers(resident.model.embeddings(tokens), 0, split_layer);
+                let hidden = resident.model.layers_batched(
+                    resident.model.embeddings(tokens),
+                    batch_size,
+                    seq_len,
+                    0,
+                    split_layer,
+                );
                 let boundary = autodiff::values(hidden.clone())?;
                 Ok((boundary, PendingStage1Handle::Burn(Box::new(hidden))))
             }
             Self::Native(native) => {
-                let (boundary, ticket) = native.forward_stage1_tokens(tokens, 0, None)?;
+                let (boundary, ticket) =
+                    native.forward_stage1_tokens_batched(tokens, batch_size, seq_len, 0, None)?;
                 Ok((boundary, PendingStage1Handle::Native(ticket)))
             }
         }
@@ -151,11 +157,17 @@ impl CoordinatorStage {
     fn evaluate_stage1_boundary(
         &self,
         tokens: &[u32],
+        batch_size: usize,
+        seq_len: usize,
         split_layer: usize,
     ) -> Result<Vec<f32>, String> {
         match self {
-            Self::Burn(resident) => resident.evaluate_stage1_boundary(tokens, split_layer),
-            Self::Native(native) => native.evaluate_stage1_boundary(tokens),
+            Self::Burn(resident) => {
+                resident.evaluate_stage1_boundary_batched(tokens, batch_size, seq_len, split_layer)
+            }
+            Self::Native(native) => {
+                native.evaluate_stage1_boundary_batched(tokens, batch_size, seq_len)
+            }
         }
     }
 }
@@ -369,8 +381,10 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         // Let the remote worker pick its own optimal compiled GPU backend (e.g. native-cuda on Arch).
         worker_trainer_cfg.backend = "auto".into();
     }
+    let batch_size = ctx.trainer.config.batch_size.max(1);
+    let seq_len = ctx.trainer.config.seq_len;
     let init_resp = client
-        .init_session_state_with_options(
+        .init_session_state_with_batch_options(
             "zigma-training-session",
             &ctx.trainer.model.config,
             dist_spec.stage_split_layer,
@@ -382,6 +396,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             &worker_trainer_cfg,
             requested_wire_dtype,
             false,
+            batch_size,
         )
         .await?;
     let effective_wire_dtype =
@@ -431,7 +446,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             ctx.trainer.config.backend,
             compiled
         );
-        let native = NativeResidentStage::new_for_stage(
+        let native = NativeResidentStage::new_for_stage_with_batch(
             &ctx.trainer.model.config,
             &initial_weights,
             &ctx.trainer.optimizer_m,
@@ -441,6 +456,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             false,
             ctx.args.amp == "fp16",
             ctx.args.pipeline_depth.max(1),
+            batch_size,
         )
         .map_err(anyhow::Error::msg)?;
         println!(
@@ -550,26 +566,40 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         let current_step_idx = ctx.trainer.step;
 
         for _ in 0..micro_batches {
-            let (inputs, targets) = match ctx.dataset.next_batch(ctx.trainer.config.seq_len) {
-                Ok(batch) => batch,
-                Err(err) => {
-                    loop_error = Some(anyhow::Error::from(err));
-                    break;
-                }
-            };
-            if let Err(err) = autodiff::validate_batch(&ctx.trainer.model.config, &inputs, &targets)
-            {
-                loop_error = Some(anyhow::Error::msg(err));
-                break;
-            }
-            let (boundary, hidden) =
-                match resident.forward_stage1(&inputs, dist_spec.stage_split_layer) {
-                    Ok(pair) => pair,
+            let mut batch_inputs = Vec::with_capacity(batch_size * seq_len);
+            let mut batch_targets = Vec::with_capacity(batch_size * seq_len);
+            for _ in 0..batch_size {
+                let (inputs, targets) = match ctx.dataset.next_batch(seq_len) {
+                    Ok(batch) => batch,
                     Err(err) => {
-                        loop_error = Some(anyhow::Error::msg(err));
+                        loop_error = Some(anyhow::Error::from(err));
                         break;
                     }
                 };
+                if let Err(err) =
+                    autodiff::validate_batch(&ctx.trainer.model.config, &inputs, &targets)
+                {
+                    loop_error = Some(anyhow::Error::msg(err));
+                    break;
+                }
+                batch_inputs.extend_from_slice(&inputs);
+                batch_targets.extend_from_slice(&targets);
+            }
+            if loop_error.is_some() {
+                break;
+            }
+            let (boundary, hidden) = match resident.forward_stage1(
+                &batch_inputs,
+                batch_size,
+                seq_len,
+                dist_spec.stage_split_layer,
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    loop_error = Some(anyhow::Error::msg(err));
+                    break;
+                }
+            };
             // Send forward boundary activations without committing the
             // worker update. Cloned tonic channels let the next
             // coordinator forward pass overlap this RPC's transport
@@ -577,17 +607,18 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             // task isolates RPC + worker latency from window overlap.
             let mut rpc_client = client.clone();
             let rpc_step = current_step_idx as u64;
-            let input_len = inputs.len();
+            let input_len = batch_inputs.len();
             let rpc_handle = tokio::spawn(async move {
                 let rpc_started = std::time::Instant::now();
                 let result = rpc_client
-                    .step_pipeline_with_wire_dtype(
+                    .step_pipeline_batched_with_wire_dtype(
                         "zigma-training-session",
                         rpc_step,
-                        input_len,
+                        batch_size,
+                        seq_len,
                         hidden_dim,
                         boundary,
-                        targets,
+                        batch_targets,
                         false,
                         effective_wire_dtype,
                     )
@@ -924,7 +955,9 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         resident
             .adamw_step(&ctx.trainer.config, ctx.trainer.step, clip_scale)
             .map_err(anyhow::Error::msg)?;
-        resident.clear_pending_gradients();
+        if !matches!(resident, CoordinatorStage::Native(_)) {
+            resident.clear_pending_gradients();
+        }
 
         let commit = commit_handle
             .await
@@ -944,7 +977,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         loss_history.push_back(f64::from(last_loss));
         let step_time = step_started.elapsed().as_secs_f64();
         let tok_per_sec = if step_time > 0.0 {
-            (micro_batches * ctx.trainer.config.seq_len) as f64 / step_time
+            (micro_batches * batch_size * seq_len) as f64 / step_time
         } else {
             0.0
         };
@@ -1092,13 +1125,14 @@ async fn evaluate_distributed(
                 .map_err(anyhow::Error::msg)?;
             let boundary = spec
                 .resident
-                .evaluate_stage1_boundary(&inputs, spec.stage_split_layer)
+                .evaluate_stage1_boundary(&inputs, 1, spec.seq_len, spec.stage_split_layer)
                 .map_err(anyhow::Error::msg)?;
             let loss = client
-                .evaluate_pipeline_with_wire_dtype(
+                .evaluate_pipeline_batched_with_wire_dtype(
                     "zigma-training-session",
                     spec.step,
-                    inputs.len(),
+                    1,
+                    spec.seq_len,
                     spec.model_config.d_model,
                     boundary,
                     targets,

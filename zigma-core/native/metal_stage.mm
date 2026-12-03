@@ -17,7 +17,7 @@
 
 namespace {
 
-constexpr size_t CHUNKED_LOGITS_MAX_ELEMENTS = 8000000;
+constexpr size_t CHUNKED_LOGITS_MAX_ELEMENTS = 16u * 1024u * 1024u;
 
 struct EmbedParams {
     uint32_t seq_len;
@@ -31,11 +31,16 @@ struct RmsNormParams {
     uint32_t add_to_dx;
 };
 
-struct RopeParams {
+struct QkvRopeParams {
+    uint32_t total_rows;
     uint32_t seq_len;
     uint32_t num_heads;
     uint32_t head_dim;
-    uint32_t inverse;
+};
+
+struct SwigluFusedParams {
+    uint32_t total_rows;
+    uint32_t d_ff;
 };
 
 struct Fa2Params {
@@ -43,6 +48,7 @@ struct Fa2Params {
     uint32_t num_heads;
     uint32_t head_dim;
     uint32_t prefix_len;
+    uint32_t batch_size;
     float inv_sqrt_d;
 };
 
@@ -120,40 +126,45 @@ struct MetalParamBuf {
 
 struct MetalLayerParams {
     MetalParamBuf norm1_gamma;
-    MetalParamBuf w_q;
-    MetalParamBuf w_k;
-    MetalParamBuf w_v;
+    MetalParamBuf w_qkv;
     MetalParamBuf w_out;
     MetalParamBuf norm2_gamma;
-    MetalParamBuf w_gate;
-    MetalParamBuf w_up;
+    MetalParamBuf w_gate_up;
     MetalParamBuf w_down;
 };
 
+struct ParamSliceView {
+    MetalParamBuf* buf = nullptr;
+    size_t rows = 0;
+    size_t slice_cols = 0;
+    size_t full_cols = 0;
+    size_t col_offset = 0;
+};
+
 struct MetalLayerActCache {
-    id<MTLBuffer> x_in = nil;       // [T, D]
-    id<MTLBuffer> inv_rms1 = nil;   // [T]
-    id<MTLBuffer> z1 = nil;         // [T, D]
-    id<MTLBuffer> q_rot = nil;      // [T, D]
-    id<MTLBuffer> k_rot = nil;      // [T, D]
-    id<MTLBuffer> v = nil;          // [T, D]
-    id<MTLBuffer> attn_out = nil;   // [T, D]
-    id<MTLBuffer> lse = nil;        // [H, T]
-    id<MTLBuffer> x_mid = nil;      // [T, D]
-    id<MTLBuffer> inv_rms2 = nil;   // [T]
-    id<MTLBuffer> z2 = nil;         // [T, D]
-    id<MTLBuffer> gate = nil;       // [T, F]
-    id<MTLBuffer> up = nil;         // [T, F]
-    id<MTLBuffer> mlp_hidden = nil; // [T, F]
+    id<MTLBuffer> x_in = nil;       // [B*T, D]
+    id<MTLBuffer> inv_rms1 = nil;   // [B*T]
+    id<MTLBuffer> z1 = nil;         // [B*T, D]
+    id<MTLBuffer> q_rot = nil;      // [B*T, D]
+    id<MTLBuffer> k_rot = nil;      // [B*T, D]
+    id<MTLBuffer> v = nil;          // [B*T, D]
+    id<MTLBuffer> attn_out = nil;   // [B*T, D]
+    id<MTLBuffer> lse = nil;        // [B*H*T]
+    id<MTLBuffer> x_mid = nil;      // [B*T, D]
+    id<MTLBuffer> inv_rms2 = nil;   // [B*T]
+    id<MTLBuffer> z2 = nil;         // [B*T, D]
+    id<MTLBuffer> gate_up = nil;    // [B*T, 2*F]
+    id<MTLBuffer> mlp_hidden = nil; // [B*T, F]
 };
 
 struct MetalSlotCache {
     std::vector<MetalLayerActCache> layers;
-    id<MTLBuffer> tokens_buf = nil;   // [T] uint32 (shared)
-    id<MTLBuffer> cos_buf = nil;      // [T, pairs] float (shared)
-    id<MTLBuffer> sin_buf = nil;      // [T, pairs] float (shared)
+    id<MTLBuffer> tokens_buf = nil;   // [max_B * max_T] uint32 (shared)
+    id<MTLBuffer> cos_buf = nil;      // [max_T, pairs] float (shared)
+    id<MTLBuffer> sin_buf = nil;      // [max_T, pairs] float (shared)
     uint32_t cached_rope_seq = 0;
     uint32_t cached_rope_grid = UINT32_MAX;
+    uint32_t saved_batch_size = 0;
     uint32_t saved_seq_len = 0;
     uint32_t saved_prefix_len = 0;
     uint32_t saved_vlm_grid = 0;
@@ -169,13 +180,14 @@ struct MetalPipelines {
     id<MTLComputePipelineState> rmsnorm_fwd = nil;
     id<MTLComputePipelineState> rmsnorm_bwd_dx = nil;
     id<MTLComputePipelineState> rmsnorm_bwd_dgamma = nil;
-    id<MTLComputePipelineState> rope_apply = nil;
+    id<MTLComputePipelineState> split_qkv_rope_fwd = nil;
+    id<MTLComputePipelineState> merge_dqkv_rope_bwd = nil;
     id<MTLComputePipelineState> fa2_bwd_preprocess = nil;
     id<MTLComputePipelineState> fa2_fwd = nil;
     id<MTLComputePipelineState> fa2_bwd_dkv = nil;
     id<MTLComputePipelineState> fa2_bwd_dq = nil;
-    id<MTLComputePipelineState> swiglu_fwd = nil;
-    id<MTLComputePipelineState> swiglu_bwd = nil;
+    id<MTLComputePipelineState> swiglu_fused_fwd = nil;
+    id<MTLComputePipelineState> swiglu_fused_bwd = nil;
     id<MTLComputePipelineState> cross_entropy_fwd_bwd = nil;
     id<MTLComputePipelineState> grad_norm_sq_reduce = nil;
     id<MTLComputePipelineState> adamw_update = nil;
@@ -188,6 +200,8 @@ struct ZigmaNativeStage {
     ZigmaNativeStageConfig cfg{};
     uint32_t stage_layers = 0;
     uint32_t head_dim = 0;
+    uint32_t max_batch_size = 1;
+    uint32_t max_total_rows = 1;
     uint32_t chunk_tokens = 1;
     uint64_t allocated_bytes = 0;
     std::string device_summary;
@@ -208,28 +222,28 @@ struct ZigmaNativeStage {
     std::vector<MetalSlotCache> slots;
 
     // Shared scratch buffers
-    id<MTLBuffer> io_boundary = nil;    // [T, D] shared
-    id<MTLBuffer> x_scratch_a = nil;    // [T, D] private (no-grad eval / final hidden)
-    id<MTLBuffer> x_scratch_b = nil;    // [T, D] private
-    id<MTLBuffer> d_curr = nil;         // [T, D] private
-    id<MTLBuffer> d_attn_out = nil;     // [T, D] private
-    id<MTLBuffer> d_q = nil;            // [T, D] private
-    id<MTLBuffer> d_k = nil;            // [T, D] private
-    id<MTLBuffer> d_v = nil;            // [T, D] private
-    id<MTLBuffer> d_z = nil;            // [T, D] private
-    id<MTLBuffer> d_mlp_hidden = nil;   // [T, F] private
-    id<MTLBuffer> d_gate = nil;         // [T, F] private
-    id<MTLBuffer> d_up = nil;           // [T, F] private
-    id<MTLBuffer> fa2_D = nil;          // [H, T] private
+    id<MTLBuffer> io_boundary = nil;    // [B*T, D] shared
+    id<MTLBuffer> x_scratch_a = nil;    // [B*T, D] private
+    id<MTLBuffer> x_scratch_b = nil;    // [B*T, D] private
+    id<MTLBuffer> qkv_scratch = nil;    // [B*T, 3*D] private (fwd QKV & bwd dQKV)
+    id<MTLBuffer> d_curr = nil;         // [B*T, D] private
+    id<MTLBuffer> d_attn_out = nil;     // [B*T, D] private
+    id<MTLBuffer> d_q = nil;            // [B*T, D] private
+    id<MTLBuffer> d_k = nil;            // [B*T, D] private
+    id<MTLBuffer> d_v = nil;            // [B*T, D] private
+    id<MTLBuffer> d_z = nil;            // [B*T, D] private
+    id<MTLBuffer> d_mlp_hidden = nil;   // [B*T, F] private
+    id<MTLBuffer> d_gate_up = nil;      // [B*T, 2*F] private
+    id<MTLBuffer> fa2_D = nil;          // [B*H*T] private
     id<MTLBuffer> f16_scratch_a = nil;  // FP16 cast scratch when amp_fp16
     id<MTLBuffer> f16_scratch_b = nil;  // FP16 cast scratch when amp_fp16
 
     // Stage 2 head scratch (when include_head)
-    id<MTLBuffer> final_inv_rms = nil;  // [T] private
-    id<MTLBuffer> final_normed = nil;   // [T, D] private
+    id<MTLBuffer> final_inv_rms = nil;  // [B*T] private
+    id<MTLBuffer> final_normed = nil;   // [B*T, D] private
     id<MTLBuffer> logits_chunk = nil;   // [chunk_tokens, V] private
-    id<MTLBuffer> row_losses = nil;     // [T] shared
-    id<MTLBuffer> targets_buf = nil;    // [T] int64 shared
+    id<MTLBuffer> row_losses = nil;     // [B*T] shared
+    id<MTLBuffer> targets_buf = nil;    // [B*T] int64 shared
 
     // Grad-norm reduction scratch (shared)
     id<MTLBuffer> partial_sq = nil;     // [total_norm_blocks] float shared
@@ -272,30 +286,38 @@ struct ZigmaNativeStage {
         return true;
     }
 
-    MetalParamBuf* lookup_param(uint32_t kind, uint32_t local_layer) {
+    ParamSliceView lookup_param_slice(uint32_t kind, uint32_t local_layer) {
+        size_t D = cfg.d_model;
+        size_t F = cfg.d_ff;
         switch (kind) {
             case ZIGMA_PARAM_TOKEN_EMBEDDINGS:
-                return cfg.include_embeddings ? &token_embeddings : nullptr;
+                return cfg.include_embeddings
+                    ? ParamSliceView{&token_embeddings, 1, token_embeddings.len, token_embeddings.len, 0}
+                    : ParamSliceView{};
             case ZIGMA_PARAM_FINAL_NORM_GAMMA:
-                return cfg.include_head ? &final_norm_gamma : nullptr;
+                return cfg.include_head
+                    ? ParamSliceView{&final_norm_gamma, 1, final_norm_gamma.len, final_norm_gamma.len, 0}
+                    : ParamSliceView{};
             case ZIGMA_PARAM_LM_HEAD:
-                return cfg.include_head ? &lm_head : nullptr;
+                return cfg.include_head
+                    ? ParamSliceView{&lm_head, 1, lm_head.len, lm_head.len, 0}
+                    : ParamSliceView{};
             default:
                 break;
         }
-        if (local_layer >= stage_layers) return nullptr;
+        if (local_layer >= stage_layers) return ParamSliceView{};
         MetalLayerParams& lp = layers[local_layer];
         switch (kind) {
-            case ZIGMA_PARAM_NORM1_GAMMA: return &lp.norm1_gamma;
-            case ZIGMA_PARAM_ATTN_WQ:     return &lp.w_q;
-            case ZIGMA_PARAM_ATTN_WK:     return &lp.w_k;
-            case ZIGMA_PARAM_ATTN_WV:     return &lp.w_v;
-            case ZIGMA_PARAM_ATTN_WOUT:   return &lp.w_out;
-            case ZIGMA_PARAM_NORM2_GAMMA: return &lp.norm2_gamma;
-            case ZIGMA_PARAM_MLP_WGATE:   return &lp.w_gate;
-            case ZIGMA_PARAM_MLP_WUP:     return &lp.w_up;
-            case ZIGMA_PARAM_MLP_WDOWN:   return &lp.w_down;
-            default: return nullptr;
+            case ZIGMA_PARAM_NORM1_GAMMA: return ParamSliceView{&lp.norm1_gamma, 1, D, D, 0};
+            case ZIGMA_PARAM_ATTN_WQ:     return ParamSliceView{&lp.w_qkv, D, D, 3 * D, 0};
+            case ZIGMA_PARAM_ATTN_WK:     return ParamSliceView{&lp.w_qkv, D, D, 3 * D, D};
+            case ZIGMA_PARAM_ATTN_WV:     return ParamSliceView{&lp.w_qkv, D, D, 3 * D, 2 * D};
+            case ZIGMA_PARAM_ATTN_WOUT:   return ParamSliceView{&lp.w_out, 1, lp.w_out.len, lp.w_out.len, 0};
+            case ZIGMA_PARAM_NORM2_GAMMA: return ParamSliceView{&lp.norm2_gamma, 1, D, D, 0};
+            case ZIGMA_PARAM_MLP_WGATE:   return ParamSliceView{&lp.w_gate_up, D, F, 2 * F, 0};
+            case ZIGMA_PARAM_MLP_WUP:     return ParamSliceView{&lp.w_gate_up, D, F, 2 * F, F};
+            case ZIGMA_PARAM_MLP_WDOWN:   return ParamSliceView{&lp.w_down, 1, lp.w_down.len, lp.w_down.len, 0};
+            default: return ParamSliceView{};
         }
     }
 
@@ -525,6 +547,7 @@ struct ZigmaNativeStage {
         MetalSlotCache& slot,
         id<MTLBuffer> x_in_src,
         id<MTLBuffer> x_out_dst,
+        uint32_t batch_size,
         uint32_t seq_len,
         uint32_t prefix_len
     ) {
@@ -532,8 +555,9 @@ struct ZigmaNativeStage {
         MetalLayerActCache& ac = slot.layers[local_layer];
         uint32_t D = cfg.d_model;
         uint32_t F = cfg.d_ff;
-        uint32_t td = seq_len * D;
-        uint32_t tf = seq_len * F;
+        uint32_t total_rows = batch_size * seq_len;
+        uint32_t td = total_rows * D;
+        uint32_t tf = total_rows * F;
 
         // Save layer input into ac.x_in if x_in_src isn't already ac.x_in.
         if (x_in_src != ac.x_in) {
@@ -543,32 +567,30 @@ struct ZigmaNativeStage {
         }
 
         // 1. Pre-attention RMSNorm: z1 = rmsnorm(x_in, norm1.gamma)
-        encode_rmsnorm_fwd(cmd, ac.x_in, lp.norm1_gamma.w, ac.z1, ac.inv_rms1, seq_len);
+        encode_rmsnorm_fwd(cmd, ac.x_in, lp.norm1_gamma.w, ac.z1, ac.inv_rms1, total_rows);
 
-        // 2. Q, K, V projections via MPSMatrixMultiplication
-        encode_gemm(cmd, ac.z1, 0, seq_len, D, false, lp.w_q.w, lp.w_q.w_f16, 0, D, D, false, ac.q_rot, 0, seq_len, D, D, false, true);
-        encode_gemm(cmd, ac.z1, 0, seq_len, D, false, lp.w_k.w, lp.w_k.w_f16, 0, D, D, false, ac.k_rot, 0, seq_len, D, D, false, true);
-        encode_gemm(cmd, ac.z1, 0, seq_len, D, false, lp.w_v.w, lp.w_v.w_f16, 0, D, D, false, ac.v, 0, seq_len, D, D, false, true);
+        // 2. Fused QKV projection: qkv_scratch [total_rows, 3*D] = z1 @ w_qkv
+        encode_gemm(cmd, ac.z1, 0, total_rows, D, false, lp.w_qkv.w, lp.w_qkv.w_f16, 0, D, 3 * D, false, qkv_scratch, 0, total_rows, 3 * D, D, false, true);
 
-        // 3. Fused encoder: RoPE(Q) + RoPE(K) + FlashAttention-2 forward
+        // 3. Fused encoder: split_qkv_rope_fwd + FlashAttention-2 forward across batch_size sequences
         {
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-            RopeParams rp{seq_len, cfg.num_heads, head_dim, 0};
-            uint32_t rope_pairs = seq_len * cfg.num_heads * (head_dim / 2);
+            QkvRopeParams rp{total_rows, seq_len, cfg.num_heads, head_dim};
+            uint32_t rope_pairs = total_rows * cfg.num_heads * (head_dim / 2);
             MTLSize rope_grid = MTLSizeMake(rope_pairs, 1, 1);
             MTLSize rope_tg = MTLSizeMake(std::min<uint32_t>(256, std::max<uint32_t>(1, rope_pairs)), 1, 1);
 
-            [enc setComputePipelineState:pso.rope_apply];
-            [enc setBuffer:ac.q_rot offset:0 atIndex:0];
+            [enc setComputePipelineState:pso.split_qkv_rope_fwd];
+            [enc setBuffer:qkv_scratch offset:0 atIndex:0];
             [enc setBuffer:slot.cos_buf offset:0 atIndex:1];
             [enc setBuffer:slot.sin_buf offset:0 atIndex:2];
-            [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+            [enc setBuffer:ac.q_rot offset:0 atIndex:3];
+            [enc setBuffer:ac.k_rot offset:0 atIndex:4];
+            [enc setBuffer:ac.v offset:0 atIndex:5];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:6];
             [enc dispatchThreads:rope_grid threadsPerThreadgroup:rope_tg];
 
-            [enc setBuffer:ac.k_rot offset:0 atIndex:0];
-            [enc dispatchThreads:rope_grid threadsPerThreadgroup:rope_tg];
-
-            Fa2Params fp{seq_len, cfg.num_heads, head_dim, prefix_len, 1.0f / std::sqrt(static_cast<float>(head_dim))};
+            Fa2Params fp{seq_len, cfg.num_heads, head_dim, prefix_len, batch_size, 1.0f / std::sqrt(static_cast<float>(head_dim))};
             uint32_t q_blocks = (seq_len + pso.fa2_br - 1u) / pso.fa2_br;
             [enc setComputePipelineState:pso.fa2_fwd];
             [enc setBuffer:ac.q_rot offset:0 atIndex:0];
@@ -577,35 +599,34 @@ struct ZigmaNativeStage {
             [enc setBuffer:ac.attn_out offset:0 atIndex:3];
             [enc setBuffer:ac.lse offset:0 atIndex:4];
             [enc setBytes:&fp length:sizeof(fp) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(q_blocks, cfg.num_heads, 1)
+            [enc dispatchThreadgroups:MTLSizeMake(q_blocks, cfg.num_heads, batch_size)
                 threadsPerThreadgroup:MTLSizeMake(pso.fa2_br * 4u, 1, 1)];
             [enc endEncoding];
         }
 
         // 4. Output projection + residual: x_mid = x_in + attn_out @ W_out
-        encode_gemm(cmd, ac.attn_out, 0, seq_len, D, false, lp.w_out.w, lp.w_out.w_f16, 0, D, D, false, ac.x_mid, 0, seq_len, D, D, false, true);
+        encode_gemm(cmd, ac.attn_out, 0, total_rows, D, false, lp.w_out.w, lp.w_out.w_f16, 0, D, D, false, ac.x_mid, 0, total_rows, D, D, false, true);
         encode_add_inplace(cmd, ac.x_mid, ac.x_in, td);
 
         // 5. Pre-MLP RMSNorm: z2 = rmsnorm(x_mid, norm2.gamma)
-        encode_rmsnorm_fwd(cmd, ac.x_mid, lp.norm2_gamma.w, ac.z2, ac.inv_rms2, seq_len);
+        encode_rmsnorm_fwd(cmd, ac.x_mid, lp.norm2_gamma.w, ac.z2, ac.inv_rms2, total_rows);
 
-        // 6. SwiGLU MLP: gate = z2 @ W_gate, up = z2 @ W_up, hidden = silu(gate) * up
-        encode_gemm(cmd, ac.z2, 0, seq_len, D, false, lp.w_gate.w, lp.w_gate.w_f16, 0, D, F, false, ac.gate, 0, seq_len, F, D, false, true);
-        encode_gemm(cmd, ac.z2, 0, seq_len, D, false, lp.w_up.w, lp.w_up.w_f16, 0, D, F, false, ac.up, 0, seq_len, F, D, false, true);
+        // 6. Fused Gate+Up projection & SwiGLU MLP: gate_up [total_rows, 2*F] = z2 @ w_gate_up
+        encode_gemm(cmd, ac.z2, 0, total_rows, D, false, lp.w_gate_up.w, lp.w_gate_up.w_f16, 0, D, 2 * F, false, ac.gate_up, 0, total_rows, 2 * F, D, false, true);
         {
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-            [enc setComputePipelineState:pso.swiglu_fwd];
-            [enc setBuffer:ac.gate offset:0 atIndex:0];
-            [enc setBuffer:ac.up offset:0 atIndex:1];
-            [enc setBuffer:ac.mlp_hidden offset:0 atIndex:2];
-            [enc setBytes:&tf length:sizeof(uint32_t) atIndex:3];
+            SwigluFusedParams sp{total_rows, F};
+            [enc setComputePipelineState:pso.swiglu_fused_fwd];
+            [enc setBuffer:ac.gate_up offset:0 atIndex:0];
+            [enc setBuffer:ac.mlp_hidden offset:0 atIndex:1];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:2];
             [enc dispatchThreads:MTLSizeMake(tf, 1, 1)
            threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(256, std::max<uint32_t>(1, tf)), 1, 1)];
             [enc endEncoding];
         }
 
         // 7. Down projection + residual: x_out = x_mid + mlp_hidden @ W_down
-        encode_gemm(cmd, ac.mlp_hidden, 0, seq_len, F, false, lp.w_down.w, lp.w_down.w_f16, 0, F, D, false, x_out_dst, 0, seq_len, D, F, false, true);
+        encode_gemm(cmd, ac.mlp_hidden, 0, total_rows, F, false, lp.w_down.w, lp.w_down.w_f16, 0, F, D, false, x_out_dst, 0, total_rows, D, F, false, true);
         encode_add_inplace(cmd, x_out_dst, ac.x_mid, td);
     }
 
@@ -613,6 +634,7 @@ struct ZigmaNativeStage {
         id<MTLCommandBuffer> cmd,
         uint32_t local_layer,
         MetalSlotCache& slot,
+        uint32_t batch_size,
         uint32_t seq_len,
         uint32_t prefix_len,
         bool compute_param_grads
@@ -621,63 +643,61 @@ struct ZigmaNativeStage {
         MetalLayerActCache& ac = slot.layers[local_layer];
         uint32_t D = cfg.d_model;
         uint32_t F = cfg.d_ff;
-        uint32_t tf = seq_len * F;
+        uint32_t total_rows = batch_size * seq_len;
+        uint32_t tf = total_rows * F;
 
         // ---- MLP Backward (d_curr holds dL/d(x_out)) ----
         // d_mlp_hidden = d_curr @ W_down^T
-        encode_gemm(cmd, d_curr, 0, seq_len, D, false, lp.w_down.w, lp.w_down.w_f16, 0, F, D, true, d_mlp_hidden, 0, seq_len, F, D, false, true);
+        encode_gemm(cmd, d_curr, 0, total_rows, D, false, lp.w_down.w, lp.w_down.w_f16, 0, F, D, true, d_mlp_hidden, 0, total_rows, F, D, false, true);
         if (compute_param_grads) {
             // dW_down += mlp_hidden^T @ d_curr
-            encode_gemm(cmd, ac.mlp_hidden, 0, seq_len, F, true, d_curr, nil, 0, seq_len, D, false, lp.w_down.grad, 0, F, D, seq_len, true, true);
+            encode_gemm(cmd, ac.mlp_hidden, 0, total_rows, F, true, d_curr, nil, 0, total_rows, D, false, lp.w_down.grad, 0, F, D, total_rows, true, true);
         }
 
-        // SwiGLU backward: (d_gate, d_up)
+        // Fused SwiGLU backward -> d_gate_up [total_rows, 2*F]
         {
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-            [enc setComputePipelineState:pso.swiglu_bwd];
+            SwigluFusedParams sp{total_rows, F};
+            [enc setComputePipelineState:pso.swiglu_fused_bwd];
             [enc setBuffer:d_mlp_hidden offset:0 atIndex:0];
-            [enc setBuffer:ac.gate offset:0 atIndex:1];
-            [enc setBuffer:ac.up offset:0 atIndex:2];
-            [enc setBuffer:d_gate offset:0 atIndex:3];
-            [enc setBuffer:d_up offset:0 atIndex:4];
-            [enc setBytes:&tf length:sizeof(uint32_t) atIndex:5];
+            [enc setBuffer:ac.gate_up offset:0 atIndex:1];
+            [enc setBuffer:d_gate_up offset:0 atIndex:2];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:3];
             [enc dispatchThreads:MTLSizeMake(tf, 1, 1)
            threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(256, std::max<uint32_t>(1, tf)), 1, 1)];
             [enc endEncoding];
         }
 
-        // d_z = d_gate @ W_gate^T + d_up @ W_up^T
-        encode_gemm(cmd, d_gate, 0, seq_len, F, false, lp.w_gate.w, lp.w_gate.w_f16, 0, D, F, true, d_z, 0, seq_len, D, F, false, true);
-        encode_gemm(cmd, d_up, 0, seq_len, F, false, lp.w_up.w, lp.w_up.w_f16, 0, D, F, true, d_z, 0, seq_len, D, F, true, true);
+        // Fused d_z = d_gate_up @ w_gate_up^T and dW_gate_up += z2^T @ d_gate_up
+        encode_gemm(cmd, d_gate_up, 0, total_rows, 2 * F, false, lp.w_gate_up.w, lp.w_gate_up.w_f16, 0, D, 2 * F, true, d_z, 0, total_rows, D, 2 * F, false, true);
         if (compute_param_grads) {
-            encode_gemm(cmd, ac.z2, 0, seq_len, D, true, d_gate, nil, 0, seq_len, F, false, lp.w_gate.grad, 0, D, F, seq_len, true, true);
-            encode_gemm(cmd, ac.z2, 0, seq_len, D, true, d_up, nil, 0, seq_len, F, false, lp.w_up.grad, 0, D, F, seq_len, true, true);
+            encode_gemm(cmd, ac.z2, 0, total_rows, D, true, d_gate_up, nil, 0, total_rows, 2 * F, false, lp.w_gate_up.grad, 0, D, 2 * F, total_rows, true, true);
         }
 
         // RMSNorm2 backward fused with residual add: d_curr += rmsnorm_bwd(d_z, x_mid)
-        encode_rmsnorm_bwd(cmd, d_z, ac.x_mid, lp.norm2_gamma.w, ac.inv_rms2, d_curr, lp.norm2_gamma.grad, seq_len, true, compute_param_grads);
+        encode_rmsnorm_bwd(cmd, d_z, ac.x_mid, lp.norm2_gamma.w, ac.inv_rms2, d_curr, lp.norm2_gamma.grad, total_rows, true, compute_param_grads);
 
         // ---- Attention Backward (d_curr now holds dL/d(x_mid)) ----
-        encode_gemm(cmd, d_curr, 0, seq_len, D, false, lp.w_out.w, lp.w_out.w_f16, 0, D, D, true, d_attn_out, 0, seq_len, D, D, false, true);
+        encode_gemm(cmd, d_curr, 0, total_rows, D, false, lp.w_out.w, lp.w_out.w_f16, 0, D, D, true, d_attn_out, 0, total_rows, D, D, false, true);
         if (compute_param_grads) {
-            encode_gemm(cmd, ac.attn_out, 0, seq_len, D, true, d_curr, nil, 0, seq_len, D, false, lp.w_out.grad, 0, D, D, seq_len, true, true);
+            encode_gemm(cmd, ac.attn_out, 0, total_rows, D, true, d_curr, nil, 0, total_rows, D, false, lp.w_out.grad, 0, D, D, total_rows, true, true);
         }
 
-        // Fused encoder: FA2 backward preprocess + dKV + dQ + inverse RoPE(dQ, dK)
+        // Fused encoder: FA2 backward preprocess + dKV + dQ + inverse RoPE & pack dQKV
         {
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-            Fa2Params fp{seq_len, cfg.num_heads, head_dim, prefix_len, 1.0f / std::sqrt(static_cast<float>(head_dim))};
+            Fa2Params fp{seq_len, cfg.num_heads, head_dim, prefix_len, batch_size, 1.0f / std::sqrt(static_cast<float>(head_dim))};
 
             [enc setComputePipelineState:pso.fa2_bwd_preprocess];
             [enc setBuffer:ac.attn_out offset:0 atIndex:0];
             [enc setBuffer:d_attn_out offset:0 atIndex:1];
             [enc setBuffer:fa2_D offset:0 atIndex:2];
             [enc setBytes:&fp length:sizeof(fp) atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(seq_len, cfg.num_heads, 1)
+            [enc dispatchThreads:MTLSizeMake(seq_len, cfg.num_heads, batch_size)
            threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(64, std::max<uint32_t>(1, seq_len)), 1, 1)];
 
             uint32_t blocks = (seq_len + pso.fa2_br - 1u) / pso.fa2_br;
-            MTLSize fa_grid = MTLSizeMake(blocks, cfg.num_heads, 1);
+            MTLSize fa_grid = MTLSizeMake(blocks, cfg.num_heads, batch_size);
             MTLSize fa_tg = MTLSizeMake(pso.fa2_br * 4u, 1, 1);
 
             [enc setComputePipelineState:pso.fa2_bwd_dkv];
@@ -703,51 +723,47 @@ struct ZigmaNativeStage {
             [enc setBytes:&fp length:sizeof(fp) atIndex:7];
             [enc dispatchThreadgroups:fa_grid threadsPerThreadgroup:fa_tg];
 
-            RopeParams rp{seq_len, cfg.num_heads, head_dim, 1};
-            uint32_t rope_pairs = seq_len * cfg.num_heads * (head_dim / 2);
+            QkvRopeParams rp{total_rows, seq_len, cfg.num_heads, head_dim};
+            uint32_t rope_pairs = total_rows * cfg.num_heads * (head_dim / 2);
             MTLSize rope_grid = MTLSizeMake(rope_pairs, 1, 1);
             MTLSize rope_tg = MTLSizeMake(std::min<uint32_t>(256, std::max<uint32_t>(1, rope_pairs)), 1, 1);
 
-            [enc setComputePipelineState:pso.rope_apply];
+            [enc setComputePipelineState:pso.merge_dqkv_rope_bwd];
             [enc setBuffer:d_q offset:0 atIndex:0];
-            [enc setBuffer:slot.cos_buf offset:0 atIndex:1];
-            [enc setBuffer:slot.sin_buf offset:0 atIndex:2];
-            [enc setBytes:&rp length:sizeof(rp) atIndex:3];
-            [enc dispatchThreads:rope_grid threadsPerThreadgroup:rope_tg];
-
-            [enc setBuffer:d_k offset:0 atIndex:0];
+            [enc setBuffer:d_k offset:0 atIndex:1];
+            [enc setBuffer:d_v offset:0 atIndex:2];
+            [enc setBuffer:slot.cos_buf offset:0 atIndex:3];
+            [enc setBuffer:slot.sin_buf offset:0 atIndex:4];
+            [enc setBuffer:qkv_scratch offset:0 atIndex:5];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:6];
             [enc dispatchThreads:rope_grid threadsPerThreadgroup:rope_tg];
             [enc endEncoding];
         }
 
-        // Q/K/V projection backward: d_z = d_q @ W_q^T + d_k @ W_k^T + d_v @ W_v^T
-        encode_gemm(cmd, d_q, 0, seq_len, D, false, lp.w_q.w, lp.w_q.w_f16, 0, D, D, true, d_z, 0, seq_len, D, D, false, true);
-        encode_gemm(cmd, d_k, 0, seq_len, D, false, lp.w_k.w, lp.w_k.w_f16, 0, D, D, true, d_z, 0, seq_len, D, D, true, true);
-        encode_gemm(cmd, d_v, 0, seq_len, D, false, lp.w_v.w, lp.w_v.w_f16, 0, D, D, true, d_z, 0, seq_len, D, D, true, true);
+        // Fused QKV projection backward: d_z = d_qkv @ w_qkv^T and dW_qkv += z1^T @ d_qkv
+        encode_gemm(cmd, qkv_scratch, 0, total_rows, 3 * D, false, lp.w_qkv.w, lp.w_qkv.w_f16, 0, D, 3 * D, true, d_z, 0, total_rows, D, 3 * D, false, true);
         if (compute_param_grads) {
-            encode_gemm(cmd, ac.z1, 0, seq_len, D, true, d_q, nil, 0, seq_len, D, false, lp.w_q.grad, 0, D, D, seq_len, true, true);
-            encode_gemm(cmd, ac.z1, 0, seq_len, D, true, d_k, nil, 0, seq_len, D, false, lp.w_k.grad, 0, D, D, seq_len, true, true);
-            encode_gemm(cmd, ac.z1, 0, seq_len, D, true, d_v, nil, 0, seq_len, D, false, lp.w_v.grad, 0, D, D, seq_len, true, true);
+            encode_gemm(cmd, ac.z1, 0, total_rows, D, true, qkv_scratch, nil, 0, total_rows, 3 * D, false, lp.w_qkv.grad, 0, D, 3 * D, total_rows, true, true);
         }
 
         // RMSNorm1 backward fused with residual add: d_curr += rmsnorm_bwd(d_z, x_in)
-        encode_rmsnorm_bwd(cmd, d_z, ac.x_in, lp.norm1_gamma.w, ac.inv_rms1, d_curr, lp.norm1_gamma.grad, seq_len, true, compute_param_grads);
+        encode_rmsnorm_bwd(cmd, d_z, ac.x_in, lp.norm1_gamma.w, ac.inv_rms1, d_curr, lp.norm1_gamma.grad, total_rows, true, compute_param_grads);
     }
 
     void encode_head_loss_and_optional_backward(
         id<MTLCommandBuffer> cmd,
         id<MTLBuffer> x_last,
-        uint32_t seq_len,
+        uint32_t total_rows,
         float inv_valid,
         bool run_backward,
         bool compute_param_grads
     ) {
         uint32_t D = cfg.d_model;
         uint32_t V = cfg.vocab_size;
-        encode_rmsnorm_fwd(cmd, x_last, final_norm_gamma.w, final_normed, final_inv_rms, seq_len);
+        encode_rmsnorm_fwd(cmd, x_last, final_norm_gamma.w, final_normed, final_inv_rms, total_rows);
 
-        for (uint32_t c_start = 0; c_start < seq_len; c_start += chunk_tokens) {
-            uint32_t c_len = std::min(chunk_tokens, seq_len - c_start);
+        for (uint32_t c_start = 0; c_start < total_rows; c_start += chunk_tokens) {
+            uint32_t c_len = std::min(chunk_tokens, total_rows - c_start);
             size_t normed_off = size_t(c_start) * size_t(D) * sizeof(float);
 
             // Logits chunk in FP32 (matching autodiff.rs head() precision)
@@ -783,7 +799,7 @@ struct ZigmaNativeStage {
 
         if (run_backward) {
             encode_rmsnorm_bwd(cmd, d_z, x_last, final_norm_gamma.w, final_inv_rms,
-                               d_curr, final_norm_gamma.grad, seq_len, false, compute_param_grads);
+                               d_curr, final_norm_gamma.grad, total_rows, false, compute_param_grads);
         }
     }
 
@@ -872,6 +888,8 @@ ZigmaNativeStage* zigma_native_stage_create(
 
         auto* s = new ZigmaNativeStage();
         s->cfg = *cfg;
+        s->max_batch_size = std::max<uint32_t>(1, cfg->max_batch_size);
+        s->max_total_rows = s->max_batch_size * cfg->max_seq_len;
         s->stage_layers = cfg->end_layer > cfg->start_layer ? (cfg->end_layer - cfg->start_layer) : 0;
         s->head_dim = head_dim;
         s->chunk_tokens = static_cast<uint32_t>(
@@ -880,7 +898,7 @@ ZigmaNativeStage* zigma_native_stage_create(
         s->device = dev;
         s->queue = queue;
         s->library = lib;
-        s->device_summary = std::string([[dev name] UTF8String]) + " (Native Metal + MPS + FA2" +
+        s->device_summary = std::string([[dev name] UTF8String]) + " (Native Metal + MPS + Fused QKV/MLP + FA2" +
                             (cfg->amp_fp16 ? ", AMP FP16" : ", FP32") + ")";
 
         const char* fa2_fwd_name = (head_dim == 64) ? "fa2_fwd_simd64"
@@ -903,13 +921,14 @@ ZigmaNativeStage* zigma_native_stage_create(
             if (!(s->pso.rmsnorm_fwd = make_pso(dev, lib, "rmsnorm_fwd", err_buf, err_cap))) return false;
             if (!(s->pso.rmsnorm_bwd_dx = make_pso(dev, lib, "rmsnorm_bwd_dx", err_buf, err_cap))) return false;
             if (!(s->pso.rmsnorm_bwd_dgamma = make_pso(dev, lib, "rmsnorm_bwd_dgamma", err_buf, err_cap))) return false;
-            if (!(s->pso.rope_apply = make_pso(dev, lib, "rope_apply", err_buf, err_cap))) return false;
+            if (!(s->pso.split_qkv_rope_fwd = make_pso(dev, lib, "split_qkv_rope_fwd", err_buf, err_cap))) return false;
+            if (!(s->pso.merge_dqkv_rope_bwd = make_pso(dev, lib, "merge_dqkv_rope_bwd", err_buf, err_cap))) return false;
             if (!(s->pso.fa2_bwd_preprocess = make_pso(dev, lib, "fa2_bwd_preprocess", err_buf, err_cap))) return false;
             if (!(s->pso.fa2_fwd = make_pso(dev, lib, fa2_fwd_name, err_buf, err_cap))) return false;
             if (!(s->pso.fa2_bwd_dkv = make_pso(dev, lib, fa2_dkv_name, err_buf, err_cap))) return false;
             if (!(s->pso.fa2_bwd_dq = make_pso(dev, lib, fa2_dq_name, err_buf, err_cap))) return false;
-            if (!(s->pso.swiglu_fwd = make_pso(dev, lib, "swiglu_fwd", err_buf, err_cap))) return false;
-            if (!(s->pso.swiglu_bwd = make_pso(dev, lib, "swiglu_bwd", err_buf, err_cap))) return false;
+            if (!(s->pso.swiglu_fused_fwd = make_pso(dev, lib, "swiglu_fused_fwd", err_buf, err_cap))) return false;
+            if (!(s->pso.swiglu_fused_bwd = make_pso(dev, lib, "swiglu_fused_bwd", err_buf, err_cap))) return false;
             if (!(s->pso.cross_entropy_fwd_bwd = make_pso(dev, lib, "cross_entropy_fwd_bwd", err_buf, err_cap))) return false;
             if (!(s->pso.grad_norm_sq_reduce = make_pso(dev, lib, "grad_norm_sq_reduce", err_buf, err_cap))) return false;
             if (!(s->pso.adamw_update = make_pso(dev, lib, "adamw_update", err_buf, err_cap))) return false;
@@ -918,6 +937,8 @@ ZigmaNativeStage* zigma_native_stage_create(
             size_t F = cfg->d_ff;
             size_t V = cfg->vocab_size;
             size_t T = cfg->max_seq_len;
+            size_t B = s->max_batch_size;
+            size_t BT = B * T;
             size_t H = cfg->num_heads;
             bool use_f16_shadow = cfg->amp_fp16 != 0;
 
@@ -928,13 +949,10 @@ ZigmaNativeStage* zigma_native_stage_create(
             for (uint32_t l = 0; l < s->stage_layers; ++l) {
                 auto& lp = s->layers[l];
                 if (!s->alloc_param(lp.norm1_gamma, D, false, err_buf, err_cap)) return false;
-                if (!s->alloc_param(lp.w_q, D * D, use_f16_shadow, err_buf, err_cap)) return false;
-                if (!s->alloc_param(lp.w_k, D * D, use_f16_shadow, err_buf, err_cap)) return false;
-                if (!s->alloc_param(lp.w_v, D * D, use_f16_shadow, err_buf, err_cap)) return false;
+                if (!s->alloc_param(lp.w_qkv, 3 * D * D, use_f16_shadow, err_buf, err_cap)) return false;
                 if (!s->alloc_param(lp.w_out, D * D, use_f16_shadow, err_buf, err_cap)) return false;
                 if (!s->alloc_param(lp.norm2_gamma, D, false, err_buf, err_cap)) return false;
-                if (!s->alloc_param(lp.w_gate, D * F, use_f16_shadow, err_buf, err_cap)) return false;
-                if (!s->alloc_param(lp.w_up, D * F, use_f16_shadow, err_buf, err_cap)) return false;
+                if (!s->alloc_param(lp.w_gate_up, 2 * D * F, use_f16_shadow, err_buf, err_cap)) return false;
                 if (!s->alloc_param(lp.w_down, F * D, use_f16_shadow, err_buf, err_cap)) return false;
             }
             if (cfg->include_head) {
@@ -947,7 +965,7 @@ ZigmaNativeStage* zigma_native_stage_create(
             s->slots.resize(num_slots);
             for (uint32_t sl = 0; sl < num_slots; ++sl) {
                 auto& sc = s->slots[sl];
-                sc.tokens_buf = s->alloc_buf(T * sizeof(uint32_t), MTLResourceStorageModeShared, err_buf, err_cap);
+                sc.tokens_buf = s->alloc_buf(BT * sizeof(uint32_t), MTLResourceStorageModeShared, err_buf, err_cap);
                 sc.cos_buf = s->alloc_buf(T * (head_dim / 2) * sizeof(float), MTLResourceStorageModeShared, err_buf, err_cap);
                 sc.sin_buf = s->alloc_buf(T * (head_dim / 2) * sizeof(float), MTLResourceStorageModeShared, err_buf, err_cap);
                 if (!sc.tokens_buf || !sc.cos_buf || !sc.sin_buf) return false;
@@ -956,52 +974,51 @@ ZigmaNativeStage* zigma_native_stage_create(
                 for (uint32_t l = 0; l < s->stage_layers; ++l) {
                     auto& ac = sc.layers[l];
                     auto priv = MTLResourceStorageModePrivate;
-                    if (!(ac.x_in = s->alloc_buf(T * D * sizeof(float), priv, err_buf, err_cap))) return false;
-                    if (!(ac.inv_rms1 = s->alloc_buf(T * sizeof(float), priv, err_buf, err_cap))) return false;
-                    if (!(ac.z1 = s->alloc_buf(T * D * sizeof(float), priv, err_buf, err_cap))) return false;
-                    if (!(ac.q_rot = s->alloc_buf(T * D * sizeof(float), priv, err_buf, err_cap))) return false;
-                    if (!(ac.k_rot = s->alloc_buf(T * D * sizeof(float), priv, err_buf, err_cap))) return false;
-                    if (!(ac.v = s->alloc_buf(T * D * sizeof(float), priv, err_buf, err_cap))) return false;
-                    if (!(ac.attn_out = s->alloc_buf(T * D * sizeof(float), priv, err_buf, err_cap))) return false;
-                    if (!(ac.lse = s->alloc_buf(H * T * sizeof(float), priv, err_buf, err_cap))) return false;
-                    if (!(ac.x_mid = s->alloc_buf(T * D * sizeof(float), priv, err_buf, err_cap))) return false;
-                    if (!(ac.inv_rms2 = s->alloc_buf(T * sizeof(float), priv, err_buf, err_cap))) return false;
-                    if (!(ac.z2 = s->alloc_buf(T * D * sizeof(float), priv, err_buf, err_cap))) return false;
-                    if (!(ac.gate = s->alloc_buf(T * F * sizeof(float), priv, err_buf, err_cap))) return false;
-                    if (!(ac.up = s->alloc_buf(T * F * sizeof(float), priv, err_buf, err_cap))) return false;
-                    if (!(ac.mlp_hidden = s->alloc_buf(T * F * sizeof(float), priv, err_buf, err_cap))) return false;
+                    if (!(ac.x_in = s->alloc_buf(BT * D * sizeof(float), priv, err_buf, err_cap))) return false;
+                    if (!(ac.inv_rms1 = s->alloc_buf(BT * sizeof(float), priv, err_buf, err_cap))) return false;
+                    if (!(ac.z1 = s->alloc_buf(BT * D * sizeof(float), priv, err_buf, err_cap))) return false;
+                    if (!(ac.q_rot = s->alloc_buf(BT * D * sizeof(float), priv, err_buf, err_cap))) return false;
+                    if (!(ac.k_rot = s->alloc_buf(BT * D * sizeof(float), priv, err_buf, err_cap))) return false;
+                    if (!(ac.v = s->alloc_buf(BT * D * sizeof(float), priv, err_buf, err_cap))) return false;
+                    if (!(ac.attn_out = s->alloc_buf(BT * D * sizeof(float), priv, err_buf, err_cap))) return false;
+                    if (!(ac.lse = s->alloc_buf(B * H * T * sizeof(float), priv, err_buf, err_cap))) return false;
+                    if (!(ac.x_mid = s->alloc_buf(BT * D * sizeof(float), priv, err_buf, err_cap))) return false;
+                    if (!(ac.inv_rms2 = s->alloc_buf(BT * sizeof(float), priv, err_buf, err_cap))) return false;
+                    if (!(ac.z2 = s->alloc_buf(BT * D * sizeof(float), priv, err_buf, err_cap))) return false;
+                    if (!(ac.gate_up = s->alloc_buf(BT * 2 * F * sizeof(float), priv, err_buf, err_cap))) return false;
+                    if (!(ac.mlp_hidden = s->alloc_buf(BT * F * sizeof(float), priv, err_buf, err_cap))) return false;
                 }
             }
 
             // Shared & private working scratch arena
             auto priv = MTLResourceStorageModePrivate;
-            if (!(s->io_boundary = s->alloc_buf(T * D * sizeof(float), MTLResourceStorageModeShared, err_buf, err_cap))) return false;
-            if (!(s->x_scratch_a = s->alloc_buf(T * D * sizeof(float), priv, err_buf, err_cap))) return false;
-            if (!(s->x_scratch_b = s->alloc_buf(T * D * sizeof(float), priv, err_buf, err_cap))) return false;
-            if (!(s->d_curr = s->alloc_buf(T * D * sizeof(float), priv, err_buf, err_cap))) return false;
-            if (!(s->d_attn_out = s->alloc_buf(T * D * sizeof(float), priv, err_buf, err_cap))) return false;
-            if (!(s->d_q = s->alloc_buf(T * D * sizeof(float), priv, err_buf, err_cap))) return false;
-            if (!(s->d_k = s->alloc_buf(T * D * sizeof(float), priv, err_buf, err_cap))) return false;
-            if (!(s->d_v = s->alloc_buf(T * D * sizeof(float), priv, err_buf, err_cap))) return false;
-            if (!(s->d_z = s->alloc_buf(T * D * sizeof(float), priv, err_buf, err_cap))) return false;
-            if (!(s->d_mlp_hidden = s->alloc_buf(T * F * sizeof(float), priv, err_buf, err_cap))) return false;
-            if (!(s->d_gate = s->alloc_buf(T * F * sizeof(float), priv, err_buf, err_cap))) return false;
-            if (!(s->d_up = s->alloc_buf(T * F * sizeof(float), priv, err_buf, err_cap))) return false;
-            if (!(s->fa2_D = s->alloc_buf(H * T * sizeof(float), priv, err_buf, err_cap))) return false;
+            if (!(s->io_boundary = s->alloc_buf(BT * D * sizeof(float), MTLResourceStorageModeShared, err_buf, err_cap))) return false;
+            if (!(s->x_scratch_a = s->alloc_buf(BT * D * sizeof(float), priv, err_buf, err_cap))) return false;
+            if (!(s->x_scratch_b = s->alloc_buf(BT * D * sizeof(float), priv, err_buf, err_cap))) return false;
+            if (!(s->qkv_scratch = s->alloc_buf(BT * 3 * D * sizeof(float), priv, err_buf, err_cap))) return false;
+            if (!(s->d_curr = s->alloc_buf(BT * D * sizeof(float), priv, err_buf, err_cap))) return false;
+            if (!(s->d_attn_out = s->alloc_buf(BT * D * sizeof(float), priv, err_buf, err_cap))) return false;
+            if (!(s->d_q = s->alloc_buf(BT * D * sizeof(float), priv, err_buf, err_cap))) return false;
+            if (!(s->d_k = s->alloc_buf(BT * D * sizeof(float), priv, err_buf, err_cap))) return false;
+            if (!(s->d_v = s->alloc_buf(BT * D * sizeof(float), priv, err_buf, err_cap))) return false;
+            if (!(s->d_z = s->alloc_buf(BT * D * sizeof(float), priv, err_buf, err_cap))) return false;
+            if (!(s->d_mlp_hidden = s->alloc_buf(BT * F * sizeof(float), priv, err_buf, err_cap))) return false;
+            if (!(s->d_gate_up = s->alloc_buf(BT * 2 * F * sizeof(float), priv, err_buf, err_cap))) return false;
+            if (!(s->fa2_D = s->alloc_buf(B * H * T * sizeof(float), priv, err_buf, err_cap))) return false;
 
             if (use_f16_shadow) {
-                size_t max_act = std::max(T * D, T * F);
+                size_t max_act = std::max({BT * 3 * D, BT * 2 * F, D * 3 * D, D * 2 * F});
                 if (!(s->f16_scratch_a = s->alloc_buf(max_act * sizeof(uint16_t), priv, err_buf, err_cap))) return false;
                 if (!(s->f16_scratch_b = s->alloc_buf(max_act * sizeof(uint16_t), priv, err_buf, err_cap))) return false;
             }
 
             if (cfg->include_head) {
-                if (!(s->final_inv_rms = s->alloc_buf(T * sizeof(float), priv, err_buf, err_cap))) return false;
-                if (!(s->final_normed = s->alloc_buf(T * D * sizeof(float), priv, err_buf, err_cap))) return false;
-                size_t chunk_elems = std::min<size_t>(T, s->chunk_tokens) * V;
+                if (!(s->final_inv_rms = s->alloc_buf(BT * sizeof(float), priv, err_buf, err_cap))) return false;
+                if (!(s->final_normed = s->alloc_buf(BT * D * sizeof(float), priv, err_buf, err_cap))) return false;
+                size_t chunk_elems = std::min<size_t>(BT, s->chunk_tokens) * V;
                 if (!(s->logits_chunk = s->alloc_buf(chunk_elems * sizeof(float), priv, err_buf, err_cap))) return false;
-                if (!(s->row_losses = s->alloc_buf(T * sizeof(float), MTLResourceStorageModeShared, err_buf, err_cap))) return false;
-                if (!(s->targets_buf = s->alloc_buf(T * sizeof(int64_t), MTLResourceStorageModeShared, err_buf, err_cap))) return false;
+                if (!(s->row_losses = s->alloc_buf(BT * sizeof(float), MTLResourceStorageModeShared, err_buf, err_cap))) return false;
+                if (!(s->targets_buf = s->alloc_buf(BT * sizeof(int64_t), MTLResourceStorageModeShared, err_buf, err_cap))) return false;
             }
 
             // Grad-norm partial block budget (up to 512 blocks per parameter)
@@ -1060,11 +1077,12 @@ int32_t zigma_native_stage_upload_param(
             set_err(err_buf, err_cap, "Null pointer in upload_param");
             return -1;
         }
-        MetalParamBuf* p = stage->lookup_param(kind, local_layer_idx);
-        if (!p || p->len != len) {
+        ParamSliceView view = stage->lookup_param_slice(kind, local_layer_idx);
+        if (!view.buf || view.rows * view.slice_cols != len) {
             set_err(err_buf, err_cap, "Invalid parameter kind/layer/length in upload_param");
             return -1;
         }
+        MetalParamBuf* p = view.buf;
         id<MTLBuffer> dst = nil;
         switch (slot) {
             case ZIGMA_SLOT_WEIGHT: dst = p->w; break;
@@ -1075,10 +1093,21 @@ int32_t zigma_native_stage_upload_param(
                 set_err(err_buf, err_cap, "Invalid parameter slot");
                 return -1;
         }
-        std::memcpy([dst contents], data, len * sizeof(float));
+        float* dst_ptr = static_cast<float*>([dst contents]);
+        if (view.slice_cols == view.full_cols) {
+            std::memcpy(dst_ptr, data, len * sizeof(float));
+        } else {
+            for (size_t r = 0; r < view.rows; ++r) {
+                std::memcpy(
+                    dst_ptr + r * view.full_cols + view.col_offset,
+                    data + r * view.slice_cols,
+                    view.slice_cols * sizeof(float)
+                );
+            }
+        }
         if (slot == ZIGMA_SLOT_WEIGHT && p->w_f16 != nil) {
             id<MTLCommandBuffer> cmd = [stage->queue commandBuffer];
-            stage->encode_cast_f16(cmd, p->w, p->w_f16, static_cast<uint32_t>(len));
+            stage->encode_cast_f16(cmd, p->w, p->w_f16, static_cast<uint32_t>(p->len));
             if (!stage->commit_and_wait(cmd, err_buf, err_cap, "upload_param_f16_sync")) {
                 return -1;
             }
@@ -1103,11 +1132,12 @@ int32_t zigma_native_stage_download_param(
             return -1;
         }
         auto* mut_stage = const_cast<ZigmaNativeStage*>(stage);
-        MetalParamBuf* p = mut_stage->lookup_param(kind, local_layer_idx);
-        if (!p || p->len != len) {
+        ParamSliceView view = mut_stage->lookup_param_slice(kind, local_layer_idx);
+        if (!view.buf || view.rows * view.slice_cols != len) {
             set_err(err_buf, err_cap, "Invalid parameter kind/layer/length in download_param");
             return -1;
         }
+        MetalParamBuf* p = view.buf;
         id<MTLBuffer> src = nil;
         switch (slot) {
             case ZIGMA_SLOT_WEIGHT: src = p->w; break;
@@ -1118,7 +1148,18 @@ int32_t zigma_native_stage_download_param(
                 set_err(err_buf, err_cap, "Invalid parameter slot");
                 return -1;
         }
-        std::memcpy(out_data, [src contents], len * sizeof(float));
+        const float* src_ptr = static_cast<const float*>([src contents]);
+        if (view.slice_cols == view.full_cols) {
+            std::memcpy(out_data, src_ptr, len * sizeof(float));
+        } else {
+            for (size_t r = 0; r < view.rows; ++r) {
+                std::memcpy(
+                    out_data + r * view.slice_cols,
+                    src_ptr + r * view.full_cols + view.col_offset,
+                    view.slice_cols * sizeof(float)
+                );
+            }
+        }
         return 0;
     }
 }
@@ -1128,6 +1169,7 @@ static int32_t run_stage1_forward_common(
     uint32_t cache_slot,
     const uint32_t* tokens,
     const float* embeddings,
+    uint32_t batch_size,
     uint32_t seq_len,
     uint32_t prefix_len,
     uint32_t vlm_grid,
@@ -1135,25 +1177,27 @@ static int32_t run_stage1_forward_common(
     char* err_buf,
     size_t err_cap
 ) {
-    if (!stage || !out_boundary || seq_len == 0 || seq_len > stage->cfg.max_seq_len ||
-        cache_slot >= stage->slots.size()) {
+    if (!stage || !out_boundary || batch_size == 0 || batch_size > stage->max_batch_size ||
+        seq_len == 0 || seq_len > stage->cfg.max_seq_len || cache_slot >= stage->slots.size()) {
         set_err(err_buf, err_cap, "Invalid arguments to Stage-1 forward");
         return -1;
     }
     MetalSlotCache& sc = stage->slots[cache_slot];
     stage->ensure_rope_tables(sc, seq_len, vlm_grid);
+    sc.saved_batch_size = batch_size;
     sc.saved_seq_len = seq_len;
     sc.saved_prefix_len = prefix_len;
     sc.saved_vlm_grid = vlm_grid;
     sc.saved_from_tokens = (tokens != nullptr);
 
-    size_t td_bytes = size_t(seq_len) * size_t(stage->cfg.d_model) * sizeof(float);
+    uint32_t total_rows = batch_size * seq_len;
+    size_t td_bytes = size_t(total_rows) * size_t(stage->cfg.d_model) * sizeof(float);
     if (tokens) {
         if (!stage->cfg.include_embeddings) {
             set_err(err_buf, err_cap, "Stage does not own token_embeddings");
             return -1;
         }
-        std::memcpy([sc.tokens_buf contents], tokens, size_t(seq_len) * sizeof(uint32_t));
+        std::memcpy([sc.tokens_buf contents], tokens, size_t(total_rows) * sizeof(uint32_t));
     } else if (embeddings) {
         std::memcpy([stage->io_boundary contents], embeddings, td_bytes);
     } else {
@@ -1165,8 +1209,8 @@ static int32_t run_stage1_forward_common(
     id<MTLBuffer> cur_x = stage->x_scratch_a;
     if (tokens) {
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-        EmbedParams ep{seq_len, stage->cfg.d_model};
-        uint32_t total = seq_len * stage->cfg.d_model;
+        EmbedParams ep{total_rows, stage->cfg.d_model};
+        uint32_t total = total_rows * stage->cfg.d_model;
         [enc setComputePipelineState:stage->pso.embed_fwd];
         [enc setBuffer:sc.tokens_buf offset:0 atIndex:0];
         [enc setBuffer:stage->token_embeddings.w offset:0 atIndex:1];
@@ -1183,7 +1227,7 @@ static int32_t run_stage1_forward_common(
 
     id<MTLBuffer> next_x = stage->x_scratch_b;
     for (uint32_t l = 0; l < stage->stage_layers; ++l) {
-        stage->encode_layer_forward(cmd, l, sc, cur_x, next_x, seq_len, prefix_len);
+        stage->encode_layer_forward(cmd, l, sc, cur_x, next_x, batch_size, seq_len, prefix_len);
         std::swap(cur_x, next_x);
     }
 
@@ -1204,6 +1248,7 @@ int32_t zigma_native_stage_forward_tokens(
     ZigmaNativeStage* stage,
     uint32_t cache_slot,
     const uint32_t* tokens,
+    uint32_t batch_size,
     uint32_t seq_len,
     uint32_t prefix_len,
     uint32_t vlm_grid,
@@ -1213,7 +1258,7 @@ int32_t zigma_native_stage_forward_tokens(
 ) {
     @autoreleasepool {
         return run_stage1_forward_common(
-            stage, cache_slot, tokens, nullptr, seq_len, prefix_len, vlm_grid, out_boundary, err_buf, err_cap
+            stage, cache_slot, tokens, nullptr, batch_size, seq_len, prefix_len, vlm_grid, out_boundary, err_buf, err_cap
         );
     }
 }
@@ -1222,6 +1267,7 @@ int32_t zigma_native_stage_forward_embeddings(
     ZigmaNativeStage* stage,
     uint32_t cache_slot,
     const float* input_embeddings,
+    uint32_t batch_size,
     uint32_t seq_len,
     uint32_t prefix_len,
     uint32_t vlm_grid,
@@ -1231,7 +1277,7 @@ int32_t zigma_native_stage_forward_embeddings(
 ) {
     @autoreleasepool {
         return run_stage1_forward_common(
-            stage, cache_slot, nullptr, input_embeddings, seq_len, prefix_len, vlm_grid, out_boundary, err_buf, err_cap
+            stage, cache_slot, nullptr, input_embeddings, batch_size, seq_len, prefix_len, vlm_grid, out_boundary, err_buf, err_cap
         );
     }
 }
@@ -1240,6 +1286,7 @@ int32_t zigma_native_stage_backward_from_boundary(
     ZigmaNativeStage* stage,
     uint32_t cache_slot,
     const float* grad_output,
+    uint32_t batch_size,
     uint32_t seq_len,
     uint8_t compute_param_grads,
     float* out_grad_input,
@@ -1252,11 +1299,13 @@ int32_t zigma_native_stage_backward_from_boundary(
             return -1;
         }
         MetalSlotCache& sc = stage->slots[cache_slot];
-        if (sc.saved_seq_len != seq_len || seq_len == 0) {
-            set_err(err_buf, err_cap, "Stage-1 cache slot seq_len mismatch");
+        if (sc.saved_batch_size != batch_size || sc.saved_seq_len != seq_len ||
+            batch_size == 0 || seq_len == 0) {
+            set_err(err_buf, err_cap, "Stage-1 cache slot batch/seq_len mismatch");
             return -1;
         }
-        size_t td_bytes = size_t(seq_len) * size_t(stage->cfg.d_model) * sizeof(float);
+        uint32_t total_rows = batch_size * seq_len;
+        size_t td_bytes = size_t(total_rows) * size_t(stage->cfg.d_model) * sizeof(float);
         std::memcpy([stage->io_boundary contents], grad_output, td_bytes);
 
         id<MTLCommandBuffer> cmd = [stage->queue commandBuffer];
@@ -1267,13 +1316,13 @@ int32_t zigma_native_stage_backward_from_boundary(
         }
 
         for (uint32_t l = stage->stage_layers; l-- > 0;) {
-            stage->encode_layer_backward(cmd, l, sc, seq_len, sc.saved_prefix_len, compute_param_grads != 0);
+            stage->encode_layer_backward(cmd, l, sc, batch_size, seq_len, sc.saved_prefix_len, compute_param_grads != 0);
         }
 
         if (sc.saved_from_tokens && compute_param_grads != 0 && stage->cfg.include_embeddings) {
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-            EmbedParams ep{seq_len, stage->cfg.d_model};
-            uint32_t total = seq_len * stage->cfg.d_model;
+            EmbedParams ep{total_rows, stage->cfg.d_model};
+            uint32_t total = total_rows * stage->cfg.d_model;
             [enc setComputePipelineState:stage->pso.embed_bwd];
             [enc setBuffer:sc.tokens_buf offset:0 atIndex:0];
             [enc setBuffer:stage->d_curr offset:0 atIndex:1];
@@ -1300,9 +1349,9 @@ int32_t zigma_native_stage_backward_from_boundary(
     }
 }
 
-static int32_t count_valid_targets(const int64_t* targets, uint32_t seq_len, uint32_t vocab_size) {
+static int32_t count_valid_targets(const int64_t* targets, uint32_t total_rows, uint32_t vocab_size) {
     int32_t valid = 0;
-    for (uint32_t i = 0; i < seq_len; ++i) {
+    for (uint32_t i = 0; i < total_rows; ++i) {
         int64_t t = targets[i];
         if (t == -100) continue;
         if (t < 0 || static_cast<uint64_t>(t) >= static_cast<uint64_t>(vocab_size)) {
@@ -1317,6 +1366,7 @@ int32_t zigma_native_stage_forward_backward_stage2(
     ZigmaNativeStage* stage,
     const float* input_activations,
     const int64_t* masked_targets,
+    uint32_t batch_size,
     uint32_t seq_len,
     uint32_t prefix_len,
     uint32_t vlm_grid,
@@ -1328,11 +1378,13 @@ int32_t zigma_native_stage_forward_backward_stage2(
 ) {
     @autoreleasepool {
         if (!stage || !stage->cfg.include_head || !input_activations || !masked_targets ||
-            !out_loss || !out_grad_input || seq_len == 0 || seq_len > stage->cfg.max_seq_len) {
+            !out_loss || !out_grad_input || batch_size == 0 || batch_size > stage->max_batch_size ||
+            seq_len == 0 || seq_len > stage->cfg.max_seq_len) {
             set_err(err_buf, err_cap, "Invalid arguments to Stage-2 forward/backward");
             return -1;
         }
-        int32_t valid = count_valid_targets(masked_targets, seq_len, stage->cfg.vocab_size);
+        uint32_t total_rows = batch_size * seq_len;
+        int32_t valid = count_valid_targets(masked_targets, total_rows, stage->cfg.vocab_size);
         if (valid <= 0) {
             set_err(err_buf, err_cap, "Invalid or all-masked targets in Stage-2");
             return -1;
@@ -1342,9 +1394,9 @@ int32_t zigma_native_stage_forward_backward_stage2(
         MetalSlotCache& sc = stage->slots[0];
         stage->ensure_rope_tables(sc, seq_len, vlm_grid);
 
-        size_t td_bytes = size_t(seq_len) * size_t(stage->cfg.d_model) * sizeof(float);
+        size_t td_bytes = size_t(total_rows) * size_t(stage->cfg.d_model) * sizeof(float);
         std::memcpy([stage->io_boundary contents], input_activations, td_bytes);
-        std::memcpy([stage->targets_buf contents], masked_targets, size_t(seq_len) * sizeof(int64_t));
+        std::memcpy([stage->targets_buf contents], masked_targets, size_t(total_rows) * sizeof(int64_t));
 
         id<MTLCommandBuffer> cmd = [stage->queue commandBuffer];
         id<MTLBuffer> cur_x = stage->x_scratch_a;
@@ -1356,16 +1408,16 @@ int32_t zigma_native_stage_forward_backward_stage2(
 
         id<MTLBuffer> next_x = stage->x_scratch_b;
         for (uint32_t l = 0; l < stage->stage_layers; ++l) {
-            stage->encode_layer_forward(cmd, l, sc, cur_x, next_x, seq_len, prefix_len);
+            stage->encode_layer_forward(cmd, l, sc, cur_x, next_x, batch_size, seq_len, prefix_len);
             std::swap(cur_x, next_x);
         }
 
         stage->encode_head_loss_and_optional_backward(
-            cmd, cur_x, seq_len, inv_valid, true, compute_param_grads != 0
+            cmd, cur_x, total_rows, inv_valid, true, compute_param_grads != 0
         );
 
         for (uint32_t l = stage->stage_layers; l-- > 0;) {
-            stage->encode_layer_backward(cmd, l, sc, seq_len, prefix_len, compute_param_grads != 0);
+            stage->encode_layer_backward(cmd, l, sc, batch_size, seq_len, prefix_len, compute_param_grads != 0);
         }
 
         {
@@ -1380,7 +1432,7 @@ int32_t zigma_native_stage_forward_backward_stage2(
 
         const float* losses = static_cast<const float*>([stage->row_losses contents]);
         double total_loss = 0.0;
-        for (uint32_t i = 0; i < seq_len; ++i) {
+        for (uint32_t i = 0; i < total_rows; ++i) {
             total_loss += static_cast<double>(losses[i]);
         }
         *out_loss = static_cast<float>(total_loss);
@@ -1393,6 +1445,7 @@ int32_t zigma_native_stage_forward_backward_full_tokens(
     ZigmaNativeStage* stage,
     const uint32_t* tokens,
     const int64_t* masked_targets,
+    uint32_t batch_size,
     uint32_t seq_len,
     uint32_t prefix_len,
     uint32_t vlm_grid,
@@ -1403,11 +1456,13 @@ int32_t zigma_native_stage_forward_backward_full_tokens(
 ) {
     @autoreleasepool {
         if (!stage || !stage->cfg.include_embeddings || !stage->cfg.include_head ||
-            !tokens || !masked_targets || !out_loss || seq_len == 0 || seq_len > stage->cfg.max_seq_len) {
+            !tokens || !masked_targets || !out_loss || batch_size == 0 ||
+            batch_size > stage->max_batch_size || seq_len == 0 || seq_len > stage->cfg.max_seq_len) {
             set_err(err_buf, err_cap, "Invalid arguments to full-token forward/backward");
             return -1;
         }
-        int32_t valid = count_valid_targets(masked_targets, seq_len, stage->cfg.vocab_size);
+        uint32_t total_rows = batch_size * seq_len;
+        int32_t valid = count_valid_targets(masked_targets, total_rows, stage->cfg.vocab_size);
         if (valid <= 0) {
             set_err(err_buf, err_cap, "Invalid or all-masked targets in full-token step");
             return -1;
@@ -1416,15 +1471,15 @@ int32_t zigma_native_stage_forward_backward_full_tokens(
 
         MetalSlotCache& sc = stage->slots[0];
         stage->ensure_rope_tables(sc, seq_len, vlm_grid);
-        std::memcpy([sc.tokens_buf contents], tokens, size_t(seq_len) * sizeof(uint32_t));
-        std::memcpy([stage->targets_buf contents], masked_targets, size_t(seq_len) * sizeof(int64_t));
+        std::memcpy([sc.tokens_buf contents], tokens, size_t(total_rows) * sizeof(uint32_t));
+        std::memcpy([stage->targets_buf contents], masked_targets, size_t(total_rows) * sizeof(int64_t));
 
         id<MTLCommandBuffer> cmd = [stage->queue commandBuffer];
         id<MTLBuffer> cur_x = stage->x_scratch_a;
         {
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-            EmbedParams ep{seq_len, stage->cfg.d_model};
-            uint32_t total = seq_len * stage->cfg.d_model;
+            EmbedParams ep{total_rows, stage->cfg.d_model};
+            uint32_t total = total_rows * stage->cfg.d_model;
             [enc setComputePipelineState:stage->pso.embed_fwd];
             [enc setBuffer:sc.tokens_buf offset:0 atIndex:0];
             [enc setBuffer:stage->token_embeddings.w offset:0 atIndex:1];
@@ -1437,22 +1492,22 @@ int32_t zigma_native_stage_forward_backward_full_tokens(
 
         id<MTLBuffer> next_x = stage->x_scratch_b;
         for (uint32_t l = 0; l < stage->stage_layers; ++l) {
-            stage->encode_layer_forward(cmd, l, sc, cur_x, next_x, seq_len, prefix_len);
+            stage->encode_layer_forward(cmd, l, sc, cur_x, next_x, batch_size, seq_len, prefix_len);
             std::swap(cur_x, next_x);
         }
 
         stage->encode_head_loss_and_optional_backward(
-            cmd, cur_x, seq_len, inv_valid, true, compute_param_grads != 0
+            cmd, cur_x, total_rows, inv_valid, true, compute_param_grads != 0
         );
 
         for (uint32_t l = stage->stage_layers; l-- > 0;) {
-            stage->encode_layer_backward(cmd, l, sc, seq_len, prefix_len, compute_param_grads != 0);
+            stage->encode_layer_backward(cmd, l, sc, batch_size, seq_len, prefix_len, compute_param_grads != 0);
         }
 
         if (compute_param_grads != 0) {
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-            EmbedParams ep{seq_len, stage->cfg.d_model};
-            uint32_t total = seq_len * stage->cfg.d_model;
+            EmbedParams ep{total_rows, stage->cfg.d_model};
+            uint32_t total = total_rows * stage->cfg.d_model;
             [enc setComputePipelineState:stage->pso.embed_bwd];
             [enc setBuffer:sc.tokens_buf offset:0 atIndex:0];
             [enc setBuffer:stage->d_curr offset:0 atIndex:1];
@@ -1469,7 +1524,7 @@ int32_t zigma_native_stage_forward_backward_full_tokens(
 
         const float* losses = static_cast<const float*>([stage->row_losses contents]);
         double total_loss = 0.0;
-        for (uint32_t i = 0; i < seq_len; ++i) {
+        for (uint32_t i = 0; i < total_rows; ++i) {
             total_loss += static_cast<double>(losses[i]);
         }
         *out_loss = static_cast<float>(total_loss);
@@ -1480,6 +1535,7 @@ int32_t zigma_native_stage_forward_backward_full_tokens(
 int32_t zigma_native_stage_eval_stage1_tokens(
     ZigmaNativeStage* stage,
     const uint32_t* tokens,
+    uint32_t batch_size,
     uint32_t seq_len,
     float* out_boundary,
     char* err_buf,
@@ -1488,7 +1544,7 @@ int32_t zigma_native_stage_eval_stage1_tokens(
     @autoreleasepool {
         // Eval runs cleanly on slot 0 (called only between steps when no micro-batches are in flight).
         return run_stage1_forward_common(
-            stage, 0, tokens, nullptr, seq_len, 0, 0, out_boundary, err_buf, err_cap
+            stage, 0, tokens, nullptr, batch_size, seq_len, 0, 0, out_boundary, err_buf, err_cap
         );
     }
 }
@@ -1497,6 +1553,7 @@ int32_t zigma_native_stage_eval_stage2_loss(
     ZigmaNativeStage* stage,
     const float* input_activations,
     const int64_t* masked_targets,
+    uint32_t batch_size,
     uint32_t seq_len,
     uint32_t prefix_len,
     uint32_t vlm_grid,
@@ -1506,11 +1563,13 @@ int32_t zigma_native_stage_eval_stage2_loss(
 ) {
     @autoreleasepool {
         if (!stage || !stage->cfg.include_head || !input_activations || !masked_targets ||
-            !out_loss || seq_len == 0 || seq_len > stage->cfg.max_seq_len) {
+            !out_loss || batch_size == 0 || batch_size > stage->max_batch_size ||
+            seq_len == 0 || seq_len > stage->cfg.max_seq_len) {
             set_err(err_buf, err_cap, "Invalid arguments to Stage-2 eval");
             return -1;
         }
-        int32_t valid = count_valid_targets(masked_targets, seq_len, stage->cfg.vocab_size);
+        uint32_t total_rows = batch_size * seq_len;
+        int32_t valid = count_valid_targets(masked_targets, total_rows, stage->cfg.vocab_size);
         if (valid <= 0) {
             set_err(err_buf, err_cap, "Invalid or all-masked targets in Stage-2 eval");
             return -1;
@@ -1520,9 +1579,9 @@ int32_t zigma_native_stage_eval_stage2_loss(
         MetalSlotCache& sc = stage->slots[0];
         stage->ensure_rope_tables(sc, seq_len, vlm_grid);
 
-        size_t td_bytes = size_t(seq_len) * size_t(stage->cfg.d_model) * sizeof(float);
+        size_t td_bytes = size_t(total_rows) * size_t(stage->cfg.d_model) * sizeof(float);
         std::memcpy([stage->io_boundary contents], input_activations, td_bytes);
-        std::memcpy([stage->targets_buf contents], masked_targets, size_t(seq_len) * sizeof(int64_t));
+        std::memcpy([stage->targets_buf contents], masked_targets, size_t(total_rows) * sizeof(int64_t));
 
         id<MTLCommandBuffer> cmd = [stage->queue commandBuffer];
         id<MTLBuffer> cur_x = stage->x_scratch_a;
@@ -1534,18 +1593,18 @@ int32_t zigma_native_stage_eval_stage2_loss(
 
         id<MTLBuffer> next_x = stage->x_scratch_b;
         for (uint32_t l = 0; l < stage->stage_layers; ++l) {
-            stage->encode_layer_forward(cmd, l, sc, cur_x, next_x, seq_len, prefix_len);
+            stage->encode_layer_forward(cmd, l, sc, cur_x, next_x, batch_size, seq_len, prefix_len);
             std::swap(cur_x, next_x);
         }
 
-        stage->encode_head_loss_and_optional_backward(cmd, cur_x, seq_len, inv_valid, false, false);
+        stage->encode_head_loss_and_optional_backward(cmd, cur_x, total_rows, inv_valid, false, false);
 
         if (!stage->commit_and_wait(cmd, err_buf, err_cap, "stage2_eval")) {
             return -1;
         }
         const float* losses = static_cast<const float*>([stage->row_losses contents]);
         double total_loss = 0.0;
-        for (uint32_t i = 0; i < seq_len; ++i) {
+        for (uint32_t i = 0; i < total_rows; ++i) {
             total_loss += static_cast<double>(losses[i]);
         }
         *out_loss = static_cast<float>(total_loss);

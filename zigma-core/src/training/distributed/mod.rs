@@ -12,10 +12,11 @@ mod tests_transport;
 
 pub use crate::zgeneration::distributed_training_service_server::DistributedTrainingServiceServer;
 pub use codec::{
-    decode_snapshot, encode_snapshot, pack_f32_le_bytes, pack_f32_to_bf16_bytes,
-    pack_f32_to_fp16_bytes, pack_weights_bin, unpack_bf16_bytes_to_f32, unpack_f32_le_bytes,
-    unpack_fp16_bytes_to_f32, unpack_weights_bin, ChunkedBlobAssembler, FP16_MAX_FINITE,
-    IMAGE_LORA_STREAM_CHUNK_BYTES,
+    decode_snapshot, encode_snapshot, int8_block_wire_byte_len, pack_f32_le_bytes,
+    pack_f32_to_bf16_bytes, pack_f32_to_fp16_bytes, pack_f32_to_int8_block_bytes, pack_weights_bin,
+    unpack_bf16_bytes_to_f32, unpack_f32_le_bytes, unpack_fp16_bytes_to_f32,
+    unpack_int8_block_bytes_to_f32, unpack_weights_bin, ChunkedBlobAssembler, FP16_MAX_FINITE,
+    IMAGE_LORA_STREAM_CHUNK_BYTES, INT8_WIRE_BLOCK_SIZE,
 };
 pub use coordinator::DistributedCoordinatorClient;
 pub use diffusion_worker::{DiffusionBackend, DiffusionWorkerSession};
@@ -320,15 +321,16 @@ pub fn negotiate_wire_dtype(
     }
 }
 
-/// Parses `--boundary-dtype` strings (`f32`, `fp16`, `bf16`).
+/// Parses `--boundary-dtype` strings (`f32`, `fp16`, `bf16`, `int8`).
 pub fn parse_boundary_dtype(raw: &str) -> Result<crate::zgeneration::TensorWireDtype, String> {
     use crate::zgeneration::TensorWireDtype;
     match raw.trim().to_ascii_lowercase().as_str() {
         "f32" | "fp32" => Ok(TensorWireDtype::TensorWireF32Le),
         "fp16" | "f16" => Ok(TensorWireDtype::TensorWireFp16Le),
         "bf16" => Ok(TensorWireDtype::TensorWireBf16Le),
+        "int8" | "q8" => Ok(TensorWireDtype::TensorWireInt8BlockLe),
         other => Err(format!(
-            "Unsupported boundary dtype '{other}'; expected f32, fp16, or bf16"
+            "Unsupported boundary dtype '{other}'; expected f32, fp16, bf16, or int8"
         )),
     }
 }
@@ -340,6 +342,7 @@ pub fn boundary_dtype_label(dtype: crate::zgeneration::TensorWireDtype) -> &'sta
         TensorWireDtype::TensorWireF32Le => "f32",
         TensorWireDtype::TensorWireBf16Le => "bf16",
         TensorWireDtype::TensorWireFp16Le => "fp16",
+        TensorWireDtype::TensorWireInt8BlockLe => "int8",
     }
 }
 

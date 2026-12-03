@@ -867,6 +867,7 @@ pub(super) fn run_cli(
         let boundary_dtype = match launch.boundary_dtype.trim() {
             "f32" => "f32",
             "fp16" => "fp16",
+            "int8" => "int8",
             _ => "bf16",
         };
         command

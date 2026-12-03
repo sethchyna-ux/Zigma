@@ -35,13 +35,14 @@ pub use distributed::{
     boundary_dtype_label, configured_grpc_max_message_bytes, detect_local_worker_capability,
     distributed_vision_eval_loss, distributed_vision_train_step_accumulated,
     distributed_vision_train_step_resident, negotiate_wire_dtype, pack_f32_le_bytes,
-    pack_f32_to_bf16_bytes, pack_f32_to_fp16_bytes, parse_boundary_dtype, unpack_bf16_bytes_to_f32,
-    unpack_f32_le_bytes, unpack_fp16_bytes_to_f32, validate_remote_sdxl_policy,
-    ChunkedBlobAssembler, DistributedCoordinatorClient, DistributedError, DistributedStageWorker,
+    pack_f32_to_bf16_bytes, pack_f32_to_fp16_bytes, pack_f32_to_int8_block_bytes,
+    parse_boundary_dtype, unpack_bf16_bytes_to_f32, unpack_f32_le_bytes, unpack_fp16_bytes_to_f32,
+    unpack_int8_block_bytes_to_f32, validate_remote_sdxl_policy, ChunkedBlobAssembler,
+    DistributedCoordinatorClient, DistributedError, DistributedStageWorker,
     DistributedTrainingServiceServer, DistributedTrainingSpec, DistributedTrainingWorkerService,
     DistributedVlmStepConfig, DistributedVlmStepOutcome, NodeHardwareProfile, TrainingNodeRole,
     WorkerHardwareCapability, DEFAULT_GRPC_MAX_MESSAGE_BYTES, FP16_MAX_FINITE,
-    IMAGE_LORA_STREAM_CHUNK_BYTES, MAX_GRPC_MESSAGE_BYTES,
+    IMAGE_LORA_STREAM_CHUNK_BYTES, INT8_WIRE_BLOCK_SIZE, MAX_GRPC_MESSAGE_BYTES,
 };
 pub use generator::{GenerationConfig, TextGenerator};
 pub use image_lora::{

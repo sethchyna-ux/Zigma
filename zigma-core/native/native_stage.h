@@ -20,6 +20,7 @@ typedef struct ZigmaNativeStageConfig {
     uint32_t num_layers;
     uint32_t d_ff;
     uint32_t max_seq_len;
+    uint32_t max_batch_size;     ///< Maximum batch size per forward/backward call (>= 1).
     uint32_t start_layer;
     uint32_t end_layer;
     uint32_t max_in_flight;      ///< Number of Stage-1 activation cache slots (>= 1).
@@ -114,13 +115,14 @@ int32_t zigma_native_stage_download_param(
     size_t err_cap
 );
 
-/// Runs Stage 1 forward from token IDs (`[seq_len]`), saving per-layer activations
-/// in cache slot `cache_slot` (`0..max_in_flight`) and writing `[seq_len, d_model]`
+/// Runs Stage 1 forward from token IDs (`[batch_size, seq_len]`), saving per-layer activations
+/// in cache slot `cache_slot` (`0..max_in_flight`) and writing `[batch_size * seq_len, d_model]`
 /// boundary activations into `out_boundary`.
 int32_t zigma_native_stage_forward_tokens(
     ZigmaNativeStage* stage,
     uint32_t cache_slot,
     const uint32_t* tokens,
+    uint32_t batch_size,
     uint32_t seq_len,
     uint32_t prefix_len,
     uint32_t vlm_grid,
@@ -129,13 +131,14 @@ int32_t zigma_native_stage_forward_tokens(
     size_t err_cap
 );
 
-/// Runs Stage 1 forward from arbitrary FP32 input embeddings (`[seq_len, d_model]`),
+/// Runs Stage 1 forward from arbitrary FP32 input embeddings (`[batch_size * seq_len, d_model]`),
 /// saving per-layer activations in `cache_slot` and writing boundary activations
 /// into `out_boundary`. Used by VLM prefix training and local stage tests.
 int32_t zigma_native_stage_forward_embeddings(
     ZigmaNativeStage* stage,
     uint32_t cache_slot,
     const float* input_embeddings,
+    uint32_t batch_size,
     uint32_t seq_len,
     uint32_t prefix_len,
     uint32_t vlm_grid,
@@ -145,13 +148,14 @@ int32_t zigma_native_stage_forward_embeddings(
 );
 
 /// Runs Stage 1 backward using activations saved in `cache_slot` and upstream
-/// boundary gradient `grad_output` (`[seq_len, d_model]`).
+/// boundary gradient `grad_output` (`[batch_size * seq_len, d_model]`).
 /// Accumulates parameter gradients in-place on GPU (`compute_param_grads != 0`).
-/// If `out_grad_input` is non-NULL, writes `[seq_len, d_model]` input gradient there.
+/// If `out_grad_input` is non-NULL, writes `[batch_size * seq_len, d_model]` input gradient there.
 int32_t zigma_native_stage_backward_from_boundary(
     ZigmaNativeStage* stage,
     uint32_t cache_slot,
     const float* grad_output,
+    uint32_t batch_size,
     uint32_t seq_len,
     uint8_t compute_param_grads,
     float* out_grad_input,
@@ -161,13 +165,14 @@ int32_t zigma_native_stage_backward_from_boundary(
 
 /// Runs Stage 2 forward + chunked LM-head masked cross-entropy + backward in one
 /// fused GPU submission.
-/// Writes scalar loss into `*out_loss` and `[seq_len, d_model]` boundary gradient
+/// Writes scalar loss into `*out_loss` and `[batch_size * seq_len, d_model]` boundary gradient
 /// into `out_grad_input`. Accumulates parameter gradients on GPU when
 /// `compute_param_grads != 0`.
 int32_t zigma_native_stage_forward_backward_stage2(
     ZigmaNativeStage* stage,
     const float* input_activations,
     const int64_t* masked_targets,
+    uint32_t batch_size,
     uint32_t seq_len,
     uint32_t prefix_len,
     uint32_t vlm_grid,
@@ -185,6 +190,7 @@ int32_t zigma_native_stage_forward_backward_full_tokens(
     ZigmaNativeStage* stage,
     const uint32_t* tokens,
     const int64_t* masked_targets,
+    uint32_t batch_size,
     uint32_t seq_len,
     uint32_t prefix_len,
     uint32_t vlm_grid,
@@ -198,6 +204,7 @@ int32_t zigma_native_stage_forward_backward_full_tokens(
 int32_t zigma_native_stage_eval_stage1_tokens(
     ZigmaNativeStage* stage,
     const uint32_t* tokens,
+    uint32_t batch_size,
     uint32_t seq_len,
     float* out_boundary,
     char* err_buf,
@@ -209,6 +216,7 @@ int32_t zigma_native_stage_eval_stage2_loss(
     ZigmaNativeStage* stage,
     const float* input_activations,
     const int64_t* masked_targets,
+    uint32_t batch_size,
     uint32_t seq_len,
     uint32_t prefix_len,
     uint32_t vlm_grid,

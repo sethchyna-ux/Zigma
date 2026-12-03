@@ -95,6 +95,7 @@ message InitSessionRequest {
   bool use_bf16_boundary = 12;
   TensorWireDtype requested_wire_dtype = 13;
   bool freeze_llm = 14;
+  uint32 max_batch_size = 15;
 }
 
 message InitSessionResponse {
@@ -113,6 +114,7 @@ enum TensorWireDtype {
   TENSOR_WIRE_F32_LE = 0;
   TENSOR_WIRE_BF16_LE = 1;
   TENSOR_WIRE_FP16_LE = 2;
+  TENSOR_WIRE_INT8_BLOCK_LE = 3;
 }
 
 message PipelineStepRequest {
@@ -129,6 +131,7 @@ message PipelineStepRequest {
   TensorWireDtype wire_dtype = 10;
   repeated int64 masked_target_tokens = 11;
   bool freeze_weights = 12;
+  uint32 batch_size = 13;
 }
 
 message PipelineStepResponse {
@@ -151,6 +154,7 @@ message EvaluatePipelineRequest {
   bytes activations_bin = 8;
   TensorWireDtype wire_dtype = 9;
   repeated int64 masked_target_tokens = 10;
+  uint32 batch_size = 11;
 }
 
 message EvaluatePipelineResponse {

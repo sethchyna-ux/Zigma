@@ -1525,6 +1525,7 @@ fn command_line(state: &UiState) -> String {
             let boundary_dtype = match t.boundary_dtype.trim() {
                 "f32" => "f32",
                 "fp16" | "f16" => "fp16",
+                "int8" | "q8" => "int8",
                 _ => "bf16",
             };
             command.push_str(&format!(" --boundary-dtype {boundary_dtype}"));

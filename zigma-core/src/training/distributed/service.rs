@@ -387,6 +387,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             stage_worker.boundary_wire_dtype = negotiated_wire;
             stage_worker.use_bf16_boundary = negotiated_wire == TensorWireDtype::TensorWireBf16Le;
             stage_worker.freeze_llm = req.freeze_llm;
+            stage_worker.max_batch_size = usize::try_from(req.max_batch_size).unwrap_or(1).clamp(1, 64);
             if !req.optimizer_config_json.is_empty() {
                 stage_worker.optimizer_config = serde_json::from_str(&req.optimizer_config_json)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -505,117 +506,131 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         request: Request<PipelineStepRequest>,
     ) -> Result<Response<PipelineStepResponse>, Status> {
         self.check_auth(&request)?;
-        let service = self.clone();
-        blocking_worker_rpc(async move {
-            let req = request.into_inner();
-            let seq = req.seq_len as usize;
-            let hidden_dim = req.hidden_dim as usize;
-            if seq == 0 || hidden_dim == 0 {
+        let req = request.into_inner();
+        let batch_size = (req.batch_size as usize).max(1);
+        let seq = req.seq_len as usize;
+        let hidden_dim = req.hidden_dim as usize;
+        if seq == 0 || hidden_dim == 0 {
+            return Err(Status::invalid_argument(
+                "invalid pipeline tensor dimensions or target tokens",
+            ));
+        }
+        let total_tokens = batch_size
+            .checked_mul(seq)
+            .ok_or_else(|| Status::invalid_argument("pipeline batch size overflow"))?;
+        let masked_targets: Vec<i64> = if !req.masked_target_tokens.is_empty() {
+            if req.masked_target_tokens.len() != total_tokens {
+                return Err(Status::invalid_argument(
+                    "masked_target_tokens length must match batch_size * seq_len",
+                ));
+            }
+            req.masked_target_tokens
+        } else {
+            if req.target_tokens.len() != total_tokens {
                 return Err(Status::invalid_argument(
                     "invalid pipeline tensor dimensions or target tokens",
                 ));
             }
-            let masked_targets: Vec<i64> = if !req.masked_target_tokens.is_empty() {
-                if req.masked_target_tokens.len() != seq {
-                    return Err(Status::invalid_argument(
-                        "masked_target_tokens length must match seq_len",
-                    ));
-                }
-                req.masked_target_tokens
-            } else {
-                if req.target_tokens.len() != seq {
-                    return Err(Status::invalid_argument(
-                        "invalid pipeline tensor dimensions or target tokens",
-                    ));
-                }
-                req.target_tokens.into_iter().map(i64::from).collect()
-            };
-            let expected_elems = seq
-                .checked_mul(hidden_dim)
-                .ok_or_else(|| Status::invalid_argument("pipeline tensor size overflow"))?;
-            let req_used_legacy_bf16 =
-                req.activations_bin.is_empty() && !req.activations_bf16.is_empty();
-            let req_wire = TensorWireDtype::try_from(req.wire_dtype)
-                .unwrap_or(TensorWireDtype::TensorWireF32Le);
-            let activations = decode_wire_tensor(
-                &req.activations_bin,
-                req.wire_dtype,
-                &req.activations_bf16,
-                &req.activations,
-                expected_elems,
-                "pipeline boundary activations",
-            )?;
+            req.target_tokens.into_iter().map(i64::from).collect()
+        };
+        let expected_elems = total_tokens
+            .checked_mul(hidden_dim)
+            .ok_or_else(|| Status::invalid_argument("pipeline tensor size overflow"))?;
+        let req_used_legacy_bf16 =
+            req.activations_bin.is_empty() && !req.activations_bf16.is_empty();
+        let has_activations_bin = !req.activations_bin.is_empty();
+        let req_wire =
+            TensorWireDtype::try_from(req.wire_dtype).unwrap_or(TensorWireDtype::TensorWireF32Le);
+        // Decode boundary activations BEFORE acquiring the dedicated GPU worker thread/mutex
+        // so wire decoding of RPC k+1 overlaps 100% with GPU compute of RPC k.
+        let activations = decode_wire_tensor(
+            &req.activations_bin,
+            req.wire_dtype,
+            &req.activations_bf16,
+            &req.activations,
+            expected_elems,
+            "pipeline boundary activations",
+        )?;
 
-            let (loss, grad_activations, resp_wire_dtype) = {
-                let mut lock = service.worker.lock().await;
-                let worker = lock.as_mut().ok_or_else(|| {
-                    Status::failed_precondition(
-                        "Distributed training session uninitialized on worker",
-                    )
-                })?;
+        let service = self.clone();
+        let session_id = req.session_id;
+        let step = req.step;
+        let commit_update = req.commit_update;
+        let freeze_weights = req.freeze_weights;
 
-                if req.session_id != worker.session_id || req.step != worker.step as u64 {
-                    return Err(Status::failed_precondition("session/step mismatch; restore the last complete checkpoint after transport failure"));
-                }
-                if seq > worker.config.max_seq_len || hidden_dim != worker.config.d_model {
-                    return Err(Status::invalid_argument(
-                        "invalid pipeline tensor dimensions, tokens, or values",
-                    ));
-                }
-                let resp_wire_dtype =
-                    if worker.boundary_wire_dtype != TensorWireDtype::TensorWireF32Le {
-                        worker.boundary_wire_dtype
-                    } else if !req.activations_bin.is_empty()
-                        && req_wire != TensorWireDtype::TensorWireF32Le
-                    {
-                        req_wire
-                    } else if req_used_legacy_bf16 {
-                        TensorWireDtype::TensorWireBf16Le
-                    } else {
-                        TensorWireDtype::TensorWireF32Le
-                    };
-                let (loss, grad_activations) = worker
-                    .step_async_masked_with_commit_inner(
-                        &activations,
-                        &masked_targets,
-                        seq,
-                        req.commit_update,
-                        req.freeze_weights,
-                        true,
-                    )
-                    .await
-                    .map_err(|e| match e {
-                        DistributedError::NonFinite(msg) => {
-                            Status::failed_precondition(format!("NON_FINITE: {msg}"))
-                        }
-                        DistributedError::Worker(msg) if msg.contains("invalid training batch") => {
-                            Status::invalid_argument(msg)
-                        }
-                        other => Status::internal(other.to_string()),
-                    })?;
-                (loss, grad_activations, resp_wire_dtype)
-            };
-
-            let (grad_activations_bf16, grad_activations_bin) = if req_used_legacy_bf16 {
-                (pack_f32_to_bf16_bytes(&grad_activations), Vec::new())
-            } else {
-                (
-                    Vec::new(),
-                    encode_wire_tensor(&grad_activations, resp_wire_dtype)
-                        .map_err(|e| Status::failed_precondition(format!("NON_FINITE: {e}")))?,
+        let (loss, grad_activations, resp_wire_dtype) = blocking_worker_rpc(async move {
+            let mut lock = service.worker.lock().await;
+            let worker = lock.as_mut().ok_or_else(|| {
+                Status::failed_precondition(
+                    "Distributed training session uninitialized on worker",
                 )
-            };
+            })?;
 
-            Ok(Response::new(PipelineStepResponse {
-                loss,
-                grad_activations: Vec::new(),
-                grad_activations_bf16,
-                grad_activations_bin,
-                wire_dtype: resp_wire_dtype as i32,
-                step: req.step,
-            }))
+            if session_id != worker.session_id || step != worker.step as u64 {
+                return Err(Status::failed_precondition("session/step mismatch; restore the last complete checkpoint after transport failure"));
+            }
+            if seq > worker.config.max_seq_len
+                || (worker.use_native_backend() && batch_size > worker.max_batch_size)
+                || hidden_dim != worker.config.d_model
+            {
+                return Err(Status::invalid_argument(
+                    "invalid pipeline tensor dimensions, tokens, or values",
+                ));
+            }
+            let resp_wire_dtype =
+                if worker.boundary_wire_dtype != TensorWireDtype::TensorWireF32Le {
+                    worker.boundary_wire_dtype
+                } else if has_activations_bin && req_wire != TensorWireDtype::TensorWireF32Le {
+                    req_wire
+                } else if req_used_legacy_bf16 {
+                    TensorWireDtype::TensorWireBf16Le
+                } else {
+                    TensorWireDtype::TensorWireF32Le
+                };
+            let (loss, grad_activations) = worker
+                .step_async_batched_masked_with_commit_inner(
+                    &activations,
+                    &masked_targets,
+                    batch_size,
+                    seq,
+                    commit_update,
+                    freeze_weights,
+                    true,
+                )
+                .await
+                .map_err(|e| match e {
+                    DistributedError::NonFinite(msg) => {
+                        Status::failed_precondition(format!("NON_FINITE: {msg}"))
+                    }
+                    DistributedError::Worker(msg) if msg.contains("invalid training batch") => {
+                        Status::invalid_argument(msg)
+                    }
+                    other => Status::internal(other.to_string()),
+                })?;
+            Ok((loss, grad_activations, resp_wire_dtype))
         })
-        .await
+        .await?;
+
+        // Encode response boundary gradients AFTER releasing the GPU worker thread so
+        // encoding/flushing overlaps the next incoming RPC's GPU pass.
+        let (grad_activations_bf16, grad_activations_bin) = if req_used_legacy_bf16 {
+            (pack_f32_to_bf16_bytes(&grad_activations), Vec::new())
+        } else {
+            (
+                Vec::new(),
+                encode_wire_tensor(&grad_activations, resp_wire_dtype)
+                    .map_err(|e| Status::failed_precondition(format!("NON_FINITE: {e}")))?,
+            )
+        };
+
+        Ok(Response::new(PipelineStepResponse {
+            loss,
+            grad_activations: Vec::new(),
+            grad_activations_bf16,
+            grad_activations_bin,
+            wire_dtype: resp_wire_dtype as i32,
+            step,
+        }))
     }
 
     async fn evaluate_pipeline(
@@ -623,43 +638,50 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         request: Request<EvaluatePipelineRequest>,
     ) -> Result<Response<EvaluatePipelineResponse>, Status> {
         self.check_auth(&request)?;
-        let service = self.clone();
-        blocking_worker_rpc(async move {
-            let req = request.into_inner();
-            let seq = req.seq_len as usize;
-            let hidden_dim = req.hidden_dim as usize;
-            if seq == 0 || hidden_dim == 0 {
+        let req = request.into_inner();
+        let batch_size = (req.batch_size as usize).max(1);
+        let seq = req.seq_len as usize;
+        let hidden_dim = req.hidden_dim as usize;
+        if seq == 0 || hidden_dim == 0 {
+            return Err(Status::invalid_argument(
+                "invalid evaluation tensor dimensions or target tokens",
+            ));
+        }
+        let total_tokens = batch_size
+            .checked_mul(seq)
+            .ok_or_else(|| Status::invalid_argument("evaluation batch size overflow"))?;
+        let masked_targets: Vec<i64> = if !req.masked_target_tokens.is_empty() {
+            if req.masked_target_tokens.len() != total_tokens {
+                return Err(Status::invalid_argument(
+                    "masked_target_tokens length must match batch_size * seq_len",
+                ));
+            }
+            req.masked_target_tokens
+        } else {
+            if req.target_tokens.len() != total_tokens {
                 return Err(Status::invalid_argument(
                     "invalid evaluation tensor dimensions or target tokens",
                 ));
             }
-            let masked_targets: Vec<i64> = if !req.masked_target_tokens.is_empty() {
-                if req.masked_target_tokens.len() != seq {
-                    return Err(Status::invalid_argument(
-                        "masked_target_tokens length must match seq_len",
-                    ));
-                }
-                req.masked_target_tokens
-            } else {
-                if req.target_tokens.len() != seq {
-                    return Err(Status::invalid_argument(
-                        "invalid evaluation tensor dimensions or target tokens",
-                    ));
-                }
-                req.target_tokens.into_iter().map(i64::from).collect()
-            };
-            let expected_elems = seq
-                .checked_mul(hidden_dim)
-                .ok_or_else(|| Status::invalid_argument("evaluation tensor size overflow"))?;
-            let activations = decode_wire_tensor(
-                &req.activations_bin,
-                req.wire_dtype,
-                &req.activations_bf16,
-                &req.activations,
-                expected_elems,
-                "evaluation boundary activations",
-            )?;
+            req.target_tokens.into_iter().map(i64::from).collect()
+        };
+        let expected_elems = total_tokens
+            .checked_mul(hidden_dim)
+            .ok_or_else(|| Status::invalid_argument("evaluation tensor size overflow"))?;
+        let activations = decode_wire_tensor(
+            &req.activations_bin,
+            req.wire_dtype,
+            &req.activations_bf16,
+            &req.activations,
+            expected_elems,
+            "evaluation boundary activations",
+        )?;
 
+        let service = self.clone();
+        let session_id = req.session_id;
+        let step = req.step;
+
+        blocking_worker_rpc(async move {
             let loss = {
                 let lock = service.worker.lock().await;
                 let worker = lock.as_ref().ok_or_else(|| {
@@ -667,7 +689,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                         "Distributed training session uninitialized on worker",
                     )
                 })?;
-                if req.session_id != worker.session_id || req.step != worker.step as u64 {
+                if session_id != worker.session_id || step != worker.step as u64 {
                     return Err(Status::failed_precondition("session/step mismatch"));
                 }
                 if hidden_dim != worker.config.d_model {
@@ -676,7 +698,13 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     ));
                 }
                 worker
-                    .evaluate_batch_masked_inner(&activations, &masked_targets, seq, true)
+                    .evaluate_batch_batched_masked_inner(
+                        &activations,
+                        &masked_targets,
+                        batch_size,
+                        seq,
+                        true,
+                    )
                     .map_err(|error| Status::invalid_argument(error.to_string()))?
             };
             Ok(Response::new(EvaluatePipelineResponse { loss }))

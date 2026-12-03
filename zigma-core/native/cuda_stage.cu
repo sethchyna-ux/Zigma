@@ -15,7 +15,7 @@
 
 namespace {
 
-constexpr size_t CHUNKED_LOGITS_MAX_ELEMENTS = 8000000;
+constexpr size_t CHUNKED_LOGITS_MAX_ELEMENTS = 16u * 1024u * 1024u;
 
 void set_err(char* err_buf, size_t err_cap, const std::string& msg) {
     if (!err_buf || err_cap == 0) return;
@@ -262,6 +262,102 @@ __global__ void k_rmsnorm_bwd_dgamma(
     }
 }
 
+__global__ void k_split_qkv_rope_fwd(
+    const float* __restrict__ qkv,
+    const float* __restrict__ cos_tab,
+    const float* __restrict__ sin_tab,
+    float* __restrict__ q_rot,
+    float* __restrict__ k_rot,
+    float* __restrict__ v,
+    uint32_t total_rows,
+    uint32_t seq_len,
+    uint32_t num_heads,
+    uint32_t head_dim
+) {
+    uint32_t pairs = head_dim >> 1u;
+    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total = total_rows * num_heads * pairs;
+    if (gid >= total) return;
+
+    uint32_t pair_idx = gid % pairs;
+    uint32_t tmp = gid / pairs;
+    uint32_t head = tmp % num_heads;
+    uint32_t row = tmp / num_heads;
+    uint32_t pos = row % seq_len;
+
+    uint32_t tab_idx = pos * pairs + pair_idx;
+    float c = cos_tab[tab_idx];
+    float s = sin_tab[tab_idx];
+
+    uint32_t d_model = num_heads * head_dim;
+    uint32_t d_off = head * head_dim + (pair_idx << 1u);
+    uint32_t in_base = row * (3u * d_model) + d_off;
+    uint32_t out_base = row * d_model + d_off;
+
+    float q0 = qkv[in_base];
+    float q1 = qkv[in_base + 1u];
+    q_rot[out_base] = q0 * c - q1 * s;
+    q_rot[out_base + 1u] = q0 * s + q1 * c;
+
+    uint32_t k_in = in_base + d_model;
+    float k0 = qkv[k_in];
+    float k1 = qkv[k_in + 1u];
+    k_rot[out_base] = k0 * c - k1 * s;
+    k_rot[out_base + 1u] = k0 * s + k1 * c;
+
+    uint32_t v_in = k_in + d_model;
+    v[out_base] = qkv[v_in];
+    v[out_base + 1u] = qkv[v_in + 1u];
+}
+
+__global__ void k_merge_dqkv_rope_bwd(
+    const float* __restrict__ dq,
+    const float* __restrict__ dk,
+    const float* __restrict__ dv,
+    const float* __restrict__ cos_tab,
+    const float* __restrict__ sin_tab,
+    float* __restrict__ dqkv,
+    uint32_t total_rows,
+    uint32_t seq_len,
+    uint32_t num_heads,
+    uint32_t head_dim
+) {
+    uint32_t pairs = head_dim >> 1u;
+    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total = total_rows * num_heads * pairs;
+    if (gid >= total) return;
+
+    uint32_t pair_idx = gid % pairs;
+    uint32_t tmp = gid / pairs;
+    uint32_t head = tmp % num_heads;
+    uint32_t row = tmp / num_heads;
+    uint32_t pos = row % seq_len;
+
+    uint32_t tab_idx = pos * pairs + pair_idx;
+    float c = cos_tab[tab_idx];
+    float s = -sin_tab[tab_idx];
+
+    uint32_t d_model = num_heads * head_dim;
+    uint32_t d_off = head * head_dim + (pair_idx << 1u);
+    uint32_t src_base = row * d_model + d_off;
+    uint32_t dst_base = row * (3u * d_model) + d_off;
+
+    float dq0 = dq[src_base];
+    float dq1 = dq[src_base + 1u];
+    dqkv[dst_base] = dq0 * c - dq1 * s;
+    dqkv[dst_base + 1u] = dq0 * s + dq1 * c;
+
+    uint32_t dk_dst = dst_base + d_model;
+    float dk0 = dk[src_base];
+    float dk1 = dk[src_base + 1u];
+    dqkv[dk_dst] = dk0 * c - dk1 * s;
+    dqkv[dk_dst + 1u] = dk0 * s + dk1 * c;
+
+    uint32_t dv_dst = dk_dst + d_model;
+    dqkv[dv_dst] = dv[src_base];
+    dqkv[dv_dst + 1u] = dv[src_base + 1u];
+}
+
 __global__ void k_rope_apply(
     float* __restrict__ x,
     const float* __restrict__ cos_tab,
@@ -300,18 +396,21 @@ __global__ void k_fa2_bwd_preprocess(
     float* __restrict__ D_buf,
     uint32_t seq_len,
     uint32_t num_heads,
-    uint32_t head_dim
+    uint32_t head_dim,
+    uint32_t batch_size
 ) {
     uint32_t q = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t h = blockIdx.y;
-    if (q >= seq_len || h >= num_heads) return;
+    uint32_t b = blockIdx.z;
+    if (q >= seq_len || h >= num_heads || b >= batch_size) return;
     uint32_t d_model = num_heads * head_dim;
-    uint32_t base = q * d_model + h * head_dim;
+    size_t row = size_t(b) * size_t(seq_len) + size_t(q);
+    size_t base = row * size_t(d_model) + size_t(h * head_dim);
     float sum = 0.0f;
     for (uint32_t d = 0; d < head_dim; ++d) {
         sum = fmaf(dO[base + d], O[base + d], sum);
     }
-    D_buf[h * seq_len + q] = sum;
+    D_buf[(size_t(b) * size_t(num_heads) + size_t(h)) * size_t(seq_len) + size_t(q)] = sum;
 }
 
 template <uint32_t BR, uint32_t BC, uint32_t HD_BUCKET, uint32_t MAX_D_PER_LANE>
@@ -325,6 +424,7 @@ __global__ void k_fa2_fwd(
     uint32_t num_heads,
     uint32_t head_dim,
     uint32_t prefix_len,
+    uint32_t batch_size,
     float inv_sqrt_d
 ) {
     constexpr uint32_t TG_SIZE = BR * 4u;
@@ -333,14 +433,23 @@ __global__ void k_fa2_fwd(
 
     uint32_t q_block_start = blockIdx.x * BR;
     uint32_t h = blockIdx.y;
-    if (q_block_start >= seq_len || h >= num_heads) return;
+    uint32_t b = blockIdx.z;
+    if (q_block_start >= seq_len || h >= num_heads || b >= batch_size) return;
+
+    uint32_t d_model = num_heads * head_dim;
+    size_t batch_tok_off = size_t(b) * size_t(seq_len) * size_t(d_model);
+    size_t batch_lse_off = size_t(b) * size_t(num_heads) * size_t(seq_len);
+    Q += batch_tok_off;
+    K += batch_tok_off;
+    V += batch_tok_off;
+    O += batch_tok_off;
+    L += batch_lse_off;
 
     uint32_t tid = threadIdx.x;
     uint32_t row = tid >> 2u;
     uint32_t lane = tid & 3u;
     uint32_t q = q_block_start + row;
     bool q_valid = (q < seq_len);
-    uint32_t d_model = num_heads * head_dim;
 
     float q_reg[MAX_D_PER_LANE];
     float acc[MAX_D_PER_LANE];
@@ -448,6 +557,7 @@ __global__ void k_fa2_bwd_dkv(
     uint32_t num_heads,
     uint32_t head_dim,
     uint32_t prefix_len,
+    uint32_t batch_size,
     float inv_sqrt_d
 ) {
     constexpr uint32_t TG_SIZE = BR * 4u;
@@ -458,14 +568,26 @@ __global__ void k_fa2_bwd_dkv(
 
     uint32_t k_block_start = blockIdx.x * BR;
     uint32_t h = blockIdx.y;
-    if (k_block_start >= seq_len || h >= num_heads) return;
+    uint32_t b = blockIdx.z;
+    if (k_block_start >= seq_len || h >= num_heads || b >= batch_size) return;
+
+    uint32_t d_model = num_heads * head_dim;
+    size_t batch_tok_off = size_t(b) * size_t(seq_len) * size_t(d_model);
+    size_t batch_lse_off = size_t(b) * size_t(num_heads) * size_t(seq_len);
+    Q += batch_tok_off;
+    K += batch_tok_off;
+    V += batch_tok_off;
+    dO += batch_tok_off;
+    dK += batch_tok_off;
+    dV += batch_tok_off;
+    L += batch_lse_off;
+    D_buf += batch_lse_off;
 
     uint32_t tid = threadIdx.x;
     uint32_t row = tid >> 2u;
     uint32_t lane = tid & 3u;
     uint32_t k = k_block_start + row;
     bool k_valid = (k < seq_len);
-    uint32_t d_model = num_heads * head_dim;
 
     float k_reg[MAX_D_PER_LANE];
     float v_reg[MAX_D_PER_LANE];
@@ -563,6 +685,7 @@ __global__ void k_fa2_bwd_dq(
     uint32_t num_heads,
     uint32_t head_dim,
     uint32_t prefix_len,
+    uint32_t batch_size,
     float inv_sqrt_d
 ) {
     constexpr uint32_t TG_SIZE = BR * 4u;
@@ -571,14 +694,25 @@ __global__ void k_fa2_bwd_dq(
 
     uint32_t q_block_start = blockIdx.x * BR;
     uint32_t h = blockIdx.y;
-    if (q_block_start >= seq_len || h >= num_heads) return;
+    uint32_t b = blockIdx.z;
+    if (q_block_start >= seq_len || h >= num_heads || b >= batch_size) return;
+
+    uint32_t d_model = num_heads * head_dim;
+    size_t batch_tok_off = size_t(b) * size_t(seq_len) * size_t(d_model);
+    size_t batch_lse_off = size_t(b) * size_t(num_heads) * size_t(seq_len);
+    Q += batch_tok_off;
+    K += batch_tok_off;
+    V += batch_tok_off;
+    dO += batch_tok_off;
+    dQ += batch_tok_off;
+    L += batch_lse_off;
+    D_buf += batch_lse_off;
 
     uint32_t tid = threadIdx.x;
     uint32_t row = tid >> 2u;
     uint32_t lane = tid & 3u;
     uint32_t q = q_block_start + row;
     bool q_valid = (q < seq_len);
-    uint32_t d_model = num_heads * head_dim;
 
     float q_reg[MAX_D_PER_LANE];
     float do_reg[MAX_D_PER_LANE];
@@ -657,6 +791,47 @@ __global__ void k_fa2_bwd_dq(
             }
         }
     }
+}
+
+__global__ void k_swiglu_fused_fwd(
+    const float* __restrict__ gate_up,
+    float* __restrict__ hidden,
+    uint32_t total_rows,
+    uint32_t d_ff
+) {
+    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total = total_rows * d_ff;
+    if (gid >= total) return;
+    uint32_t row = gid / d_ff;
+    uint32_t f = gid - row * d_ff;
+    uint32_t base = row * (2u * d_ff) + f;
+    float g = gate_up[base];
+    float u = gate_up[base + d_ff];
+    float s = 1.0f / (1.0f + __expf(-g));
+    hidden[gid] = (g * s) * u;
+}
+
+__global__ void k_swiglu_fused_bwd(
+    const float* __restrict__ dh,
+    const float* __restrict__ gate_up,
+    float* __restrict__ d_gate_up,
+    uint32_t total_rows,
+    uint32_t d_ff
+) {
+    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total = total_rows * d_ff;
+    if (gid >= total) return;
+    uint32_t row = gid / d_ff;
+    uint32_t f = gid - row * d_ff;
+    uint32_t base = row * (2u * d_ff) + f;
+    float g = gate_up[base];
+    float u = gate_up[base + d_ff];
+    float d = dh[gid];
+    float s = 1.0f / (1.0f + __expf(-g));
+    float silu_g = g * s;
+    float dsilu = s * (1.0f + g * (1.0f - s));
+    d_gate_up[base] = d * u * dsilu;
+    d_gate_up[base + d_ff] = d * silu_g;
 }
 
 __global__ void k_swiglu_fwd(
@@ -833,14 +1008,19 @@ struct CudaParamBuf {
 
 struct CudaLayerParams {
     CudaParamBuf norm1_gamma;
-    CudaParamBuf w_q;
-    CudaParamBuf w_k;
-    CudaParamBuf w_v;
+    CudaParamBuf w_qkv;
     CudaParamBuf w_out;
     CudaParamBuf norm2_gamma;
-    CudaParamBuf w_gate;
-    CudaParamBuf w_up;
+    CudaParamBuf w_gate_up;
     CudaParamBuf w_down;
+};
+
+struct CudaParamSliceView {
+    CudaParamBuf* buf = nullptr;
+    size_t rows = 0;
+    size_t slice_cols = 0;
+    size_t full_cols = 0;
+    size_t col_offset = 0;
 };
 
 struct CudaLayerActCache {
@@ -855,8 +1035,7 @@ struct CudaLayerActCache {
     float* x_mid = nullptr;
     float* inv_rms2 = nullptr;
     float* z2 = nullptr;
-    float* gate = nullptr;
-    float* up = nullptr;
+    float* gate_up = nullptr;
     float* mlp_hidden = nullptr;
 };
 
@@ -869,6 +1048,7 @@ struct CudaSlotCache {
     std::vector<float> h_sin;
     uint32_t cached_rope_seq = 0;
     uint32_t cached_rope_grid = UINT32_MAX;
+    uint32_t saved_batch_size = 0;
     uint32_t saved_seq_len = 0;
     uint32_t saved_prefix_len = 0;
     uint32_t saved_vlm_grid = 0;
@@ -894,6 +1074,8 @@ struct ZigmaNativeStage {
     ZigmaNativeStageConfig cfg{};
     uint32_t stage_layers = 0;
     uint32_t head_dim = 0;
+    uint32_t max_batch_size = 1;
+    uint32_t max_total_rows = 1;
     uint32_t chunk_tokens = 1;
     uint64_t allocated_bytes = 0;
     int cc_major = 0;
@@ -918,6 +1100,7 @@ struct ZigmaNativeStage {
     // Device scratch
     float* d_x_a = nullptr;
     float* d_x_b = nullptr;
+    float* d_qkv_scratch = nullptr;
     float* d_curr = nullptr;
     float* d_attn_out = nullptr;
     float* d_q = nullptr;
@@ -925,8 +1108,7 @@ struct ZigmaNativeStage {
     float* d_v = nullptr;
     float* d_z = nullptr;
     float* d_mlp_hidden = nullptr;
-    float* d_gate = nullptr;
-    float* d_up = nullptr;
+    float* d_gate_up = nullptr;
     float* d_fa2_D = nullptr;
     __half* d_f16_a = nullptr;
     __half* d_f16_b = nullptr;
@@ -1011,30 +1193,38 @@ struct ZigmaNativeStage {
         return true;
     }
 
-    CudaParamBuf* lookup_param(uint32_t kind, uint32_t local_layer) {
+    CudaParamSliceView lookup_param_slice(uint32_t kind, uint32_t local_layer) {
+        size_t D = cfg.d_model;
+        size_t F = cfg.d_ff;
         switch (kind) {
             case ZIGMA_PARAM_TOKEN_EMBEDDINGS:
-                return cfg.include_embeddings ? &token_embeddings : nullptr;
+                return cfg.include_embeddings
+                    ? CudaParamSliceView{&token_embeddings, 1, token_embeddings.len, token_embeddings.len, 0}
+                    : CudaParamSliceView{};
             case ZIGMA_PARAM_FINAL_NORM_GAMMA:
-                return cfg.include_head ? &final_norm_gamma : nullptr;
+                return cfg.include_head
+                    ? CudaParamSliceView{&final_norm_gamma, 1, final_norm_gamma.len, final_norm_gamma.len, 0}
+                    : CudaParamSliceView{};
             case ZIGMA_PARAM_LM_HEAD:
-                return cfg.include_head ? &lm_head : nullptr;
+                return cfg.include_head
+                    ? CudaParamSliceView{&lm_head, 1, lm_head.len, lm_head.len, 0}
+                    : CudaParamSliceView{};
             default:
                 break;
         }
-        if (local_layer >= stage_layers) return nullptr;
+        if (local_layer >= stage_layers) return CudaParamSliceView{};
         auto& lp = layers[local_layer];
         switch (kind) {
-            case ZIGMA_PARAM_NORM1_GAMMA: return &lp.norm1_gamma;
-            case ZIGMA_PARAM_ATTN_WQ:     return &lp.w_q;
-            case ZIGMA_PARAM_ATTN_WK:     return &lp.w_k;
-            case ZIGMA_PARAM_ATTN_WV:     return &lp.w_v;
-            case ZIGMA_PARAM_ATTN_WOUT:   return &lp.w_out;
-            case ZIGMA_PARAM_NORM2_GAMMA: return &lp.norm2_gamma;
-            case ZIGMA_PARAM_MLP_WGATE:   return &lp.w_gate;
-            case ZIGMA_PARAM_MLP_WUP:     return &lp.w_up;
-            case ZIGMA_PARAM_MLP_WDOWN:   return &lp.w_down;
-            default: return nullptr;
+            case ZIGMA_PARAM_NORM1_GAMMA: return CudaParamSliceView{&lp.norm1_gamma, 1, D, D, 0};
+            case ZIGMA_PARAM_ATTN_WQ:     return CudaParamSliceView{&lp.w_qkv, D, D, 3 * D, 0};
+            case ZIGMA_PARAM_ATTN_WK:     return CudaParamSliceView{&lp.w_qkv, D, D, 3 * D, D};
+            case ZIGMA_PARAM_ATTN_WV:     return CudaParamSliceView{&lp.w_qkv, D, D, 3 * D, 2 * D};
+            case ZIGMA_PARAM_ATTN_WOUT:   return CudaParamSliceView{&lp.w_out, 1, lp.w_out.len, lp.w_out.len, 0};
+            case ZIGMA_PARAM_NORM2_GAMMA: return CudaParamSliceView{&lp.norm2_gamma, 1, D, D, 0};
+            case ZIGMA_PARAM_MLP_WGATE:   return CudaParamSliceView{&lp.w_gate_up, D, F, 2 * F, 0};
+            case ZIGMA_PARAM_MLP_WUP:     return CudaParamSliceView{&lp.w_gate_up, D, F, 2 * F, F};
+            case ZIGMA_PARAM_MLP_WDOWN:   return CudaParamSliceView{&lp.w_down, 1, lp.w_down.len, lp.w_down.len, 0};
+            default: return CudaParamSliceView{};
         }
     }
 
@@ -1140,52 +1330,53 @@ struct ZigmaNativeStage {
         return check_cublas(st, err_buf, err_cap, "cublasSgemm");
     }
 
-    void launch_fa2_fwd(const float* Q, const float* K, const float* V, float* O, float* L, uint32_t seq_len, uint32_t prefix_len) {
+    void launch_fa2_fwd(const float* Q, const float* K, const float* V, float* O, float* L, uint32_t batch_size, uint32_t seq_len, uint32_t prefix_len) {
         float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
         if (head_dim <= 64) {
-            dim3 grid((seq_len + 31u) / 32u, cfg.num_heads, 1);
-            k_fa2_fwd<32u, 32u, 64u, 16u><<<grid, 128, 0, stream>>>(Q, K, V, O, L, seq_len, cfg.num_heads, head_dim, prefix_len, inv_sqrt_d);
+            dim3 grid((seq_len + 31u) / 32u, cfg.num_heads, batch_size);
+            k_fa2_fwd<32u, 32u, 64u, 16u><<<grid, 128, 0, stream>>>(Q, K, V, O, L, seq_len, cfg.num_heads, head_dim, prefix_len, batch_size, inv_sqrt_d);
         } else if (head_dim <= 128) {
-            dim3 grid((seq_len + 31u) / 32u, cfg.num_heads, 1);
-            k_fa2_fwd<32u, 16u, 128u, 32u><<<grid, 128, 0, stream>>>(Q, K, V, O, L, seq_len, cfg.num_heads, head_dim, prefix_len, inv_sqrt_d);
+            dim3 grid((seq_len + 31u) / 32u, cfg.num_heads, batch_size);
+            k_fa2_fwd<32u, 16u, 128u, 32u><<<grid, 128, 0, stream>>>(Q, K, V, O, L, seq_len, cfg.num_heads, head_dim, prefix_len, batch_size, inv_sqrt_d);
         } else {
-            dim3 grid((seq_len + 15u) / 16u, cfg.num_heads, 1);
-            k_fa2_fwd<16u, 8u, 256u, 64u><<<grid, 64, 0, stream>>>(Q, K, V, O, L, seq_len, cfg.num_heads, head_dim, prefix_len, inv_sqrt_d);
+            dim3 grid((seq_len + 15u) / 16u, cfg.num_heads, batch_size);
+            k_fa2_fwd<16u, 8u, 256u, 64u><<<grid, 64, 0, stream>>>(Q, K, V, O, L, seq_len, cfg.num_heads, head_dim, prefix_len, batch_size, inv_sqrt_d);
         }
     }
 
     void launch_fa2_bwd(
         const float* Q, const float* K, const float* V, const float* O, const float* dO,
-        const float* L, float* dQ, float* dK, float* dV, uint32_t seq_len, uint32_t prefix_len
+        const float* L, float* dQ, float* dK, float* dV, uint32_t batch_size, uint32_t seq_len, uint32_t prefix_len
     ) {
         float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
-        dim3 pre_grid((seq_len + 63u) / 64u, cfg.num_heads, 1);
-        k_fa2_bwd_preprocess<<<pre_grid, 64, 0, stream>>>(O, dO, d_fa2_D, seq_len, cfg.num_heads, head_dim);
+        dim3 pre_grid((seq_len + 63u) / 64u, cfg.num_heads, batch_size);
+        k_fa2_bwd_preprocess<<<pre_grid, 64, 0, stream>>>(O, dO, d_fa2_D, seq_len, cfg.num_heads, head_dim, batch_size);
         if (head_dim <= 64) {
-            dim3 grid((seq_len + 31u) / 32u, cfg.num_heads, 1);
-            k_fa2_bwd_dkv<32u, 32u, 64u, 16u><<<grid, 128, 0, stream>>>(Q, K, V, dO, L, d_fa2_D, dK, dV, seq_len, cfg.num_heads, head_dim, prefix_len, inv_sqrt_d);
-            k_fa2_bwd_dq<32u, 32u, 64u, 16u><<<grid, 128, 0, stream>>>(Q, K, V, dO, L, d_fa2_D, dQ, seq_len, cfg.num_heads, head_dim, prefix_len, inv_sqrt_d);
+            dim3 grid((seq_len + 31u) / 32u, cfg.num_heads, batch_size);
+            k_fa2_bwd_dkv<32u, 32u, 64u, 16u><<<grid, 128, 0, stream>>>(Q, K, V, dO, L, d_fa2_D, dK, dV, seq_len, cfg.num_heads, head_dim, prefix_len, batch_size, inv_sqrt_d);
+            k_fa2_bwd_dq<32u, 32u, 64u, 16u><<<grid, 128, 0, stream>>>(Q, K, V, dO, L, d_fa2_D, dQ, seq_len, cfg.num_heads, head_dim, prefix_len, batch_size, inv_sqrt_d);
         } else if (head_dim <= 128) {
-            dim3 grid((seq_len + 31u) / 32u, cfg.num_heads, 1);
-            k_fa2_bwd_dkv<32u, 16u, 128u, 32u><<<grid, 128, 0, stream>>>(Q, K, V, dO, L, d_fa2_D, dK, dV, seq_len, cfg.num_heads, head_dim, prefix_len, inv_sqrt_d);
-            k_fa2_bwd_dq<32u, 16u, 128u, 32u><<<grid, 128, 0, stream>>>(Q, K, V, dO, L, d_fa2_D, dQ, seq_len, cfg.num_heads, head_dim, prefix_len, inv_sqrt_d);
+            dim3 grid((seq_len + 31u) / 32u, cfg.num_heads, batch_size);
+            k_fa2_bwd_dkv<32u, 16u, 128u, 32u><<<grid, 128, 0, stream>>>(Q, K, V, dO, L, d_fa2_D, dK, dV, seq_len, cfg.num_heads, head_dim, prefix_len, batch_size, inv_sqrt_d);
+            k_fa2_bwd_dq<32u, 16u, 128u, 32u><<<grid, 128, 0, stream>>>(Q, K, V, dO, L, d_fa2_D, dQ, seq_len, cfg.num_heads, head_dim, prefix_len, batch_size, inv_sqrt_d);
         } else {
-            dim3 grid((seq_len + 15u) / 16u, cfg.num_heads, 1);
-            k_fa2_bwd_dkv<16u, 8u, 256u, 64u><<<grid, 64, 0, stream>>>(Q, K, V, dO, L, d_fa2_D, dK, dV, seq_len, cfg.num_heads, head_dim, prefix_len, inv_sqrt_d);
-            k_fa2_bwd_dq<16u, 8u, 256u, 64u><<<grid, 64, 0, stream>>>(Q, K, V, dO, L, d_fa2_D, dQ, seq_len, cfg.num_heads, head_dim, prefix_len, inv_sqrt_d);
+            dim3 grid((seq_len + 15u) / 16u, cfg.num_heads, batch_size);
+            k_fa2_bwd_dkv<16u, 8u, 256u, 64u><<<grid, 64, 0, stream>>>(Q, K, V, dO, L, d_fa2_D, dK, dV, seq_len, cfg.num_heads, head_dim, prefix_len, batch_size, inv_sqrt_d);
+            k_fa2_bwd_dq<16u, 8u, 256u, 64u><<<grid, 64, 0, stream>>>(Q, K, V, dO, L, d_fa2_D, dQ, seq_len, cfg.num_heads, head_dim, prefix_len, batch_size, inv_sqrt_d);
         }
     }
 
     bool layer_forward(
         uint32_t local_layer, CudaSlotCache& sc, const float* x_in_src, float* x_out_dst,
-        uint32_t seq_len, uint32_t prefix_len, char* err_buf, size_t err_cap
+        uint32_t batch_size, uint32_t seq_len, uint32_t prefix_len, char* err_buf, size_t err_cap
     ) {
         auto& lp = layers[local_layer];
         auto& ac = sc.layers[local_layer];
         uint32_t D = cfg.d_model;
         uint32_t F = cfg.d_ff;
-        uint32_t td = seq_len * D;
-        uint32_t tf = seq_len * F;
+        uint32_t total_rows = batch_size * seq_len;
+        uint32_t td = total_rows * D;
+        uint32_t tf = total_rows * F;
 
         if (x_in_src != ac.x_in) {
             if (!check_cuda(cudaMemcpyAsync(ac.x_in, x_in_src, size_t(td) * sizeof(float), cudaMemcpyDeviceToDevice, stream), err_buf, err_cap, "copy x_in")) {
@@ -1193,100 +1384,94 @@ struct ZigmaNativeStage {
             }
         }
 
-        k_rmsnorm_fwd<<<seq_len, 256, 0, stream>>>(ac.x_in, lp.norm1_gamma.w, ac.z1, ac.inv_rms1, seq_len, D, cfg.rms_norm_eps);
+        k_rmsnorm_fwd<<<total_rows, 256, 0, stream>>>(ac.x_in, lp.norm1_gamma.w, ac.z1, ac.inv_rms1, total_rows, D, cfg.rms_norm_eps);
 
-        if (!gemm(ac.z1, seq_len, D, false, lp.w_q.w, lp.w_q.w_f16, D, D, false, ac.q_rot, seq_len, D, D, false, true, err_buf, err_cap)) return false;
-        if (!gemm(ac.z1, seq_len, D, false, lp.w_k.w, lp.w_k.w_f16, D, D, false, ac.k_rot, seq_len, D, D, false, true, err_buf, err_cap)) return false;
-        if (!gemm(ac.z1, seq_len, D, false, lp.w_v.w, lp.w_v.w_f16, D, D, false, ac.v, seq_len, D, D, false, true, err_buf, err_cap)) return false;
+        // Fused QKV GEMM: d_qkv_scratch [total_rows, 3*D] = ac.z1 @ lp.w_qkv
+        if (!gemm(ac.z1, total_rows, D, false, lp.w_qkv.w, lp.w_qkv.w_f16, D, 3 * D, false, d_qkv_scratch, total_rows, 3 * D, D, false, true, err_buf, err_cap)) return false;
 
-        uint32_t rope_pairs = seq_len * cfg.num_heads * (head_dim / 2);
+        uint32_t rope_pairs = total_rows * cfg.num_heads * (head_dim / 2);
         uint32_t rope_blocks = (rope_pairs + 255u) / 256u;
-        k_rope_apply<<<rope_blocks, 256, 0, stream>>>(ac.q_rot, sc.d_cos, sc.d_sin, seq_len, cfg.num_heads, head_dim, 0);
-        k_rope_apply<<<rope_blocks, 256, 0, stream>>>(ac.k_rot, sc.d_cos, sc.d_sin, seq_len, cfg.num_heads, head_dim, 0);
+        k_split_qkv_rope_fwd<<<rope_blocks, 256, 0, stream>>>(d_qkv_scratch, sc.d_cos, sc.d_sin, ac.q_rot, ac.k_rot, ac.v, total_rows, seq_len, cfg.num_heads, head_dim);
 
-        launch_fa2_fwd(ac.q_rot, ac.k_rot, ac.v, ac.attn_out, ac.lse, seq_len, prefix_len);
+        launch_fa2_fwd(ac.q_rot, ac.k_rot, ac.v, ac.attn_out, ac.lse, batch_size, seq_len, prefix_len);
 
-        if (!gemm(ac.attn_out, seq_len, D, false, lp.w_out.w, lp.w_out.w_f16, D, D, false, ac.x_mid, seq_len, D, D, false, true, err_buf, err_cap)) return false;
+        if (!gemm(ac.attn_out, total_rows, D, false, lp.w_out.w, lp.w_out.w_f16, D, D, false, ac.x_mid, total_rows, D, D, false, true, err_buf, err_cap)) return false;
         k_add_inplace_f32<<<(td + 255u) / 256u, 256, 0, stream>>>(ac.x_mid, ac.x_in, td);
 
-        k_rmsnorm_fwd<<<seq_len, 256, 0, stream>>>(ac.x_mid, lp.norm2_gamma.w, ac.z2, ac.inv_rms2, seq_len, D, cfg.rms_norm_eps);
+        k_rmsnorm_fwd<<<total_rows, 256, 0, stream>>>(ac.x_mid, lp.norm2_gamma.w, ac.z2, ac.inv_rms2, total_rows, D, cfg.rms_norm_eps);
 
-        if (!gemm(ac.z2, seq_len, D, false, lp.w_gate.w, lp.w_gate.w_f16, D, F, false, ac.gate, seq_len, F, D, false, true, err_buf, err_cap)) return false;
-        if (!gemm(ac.z2, seq_len, D, false, lp.w_up.w, lp.w_up.w_f16, D, F, false, ac.up, seq_len, F, D, false, true, err_buf, err_cap)) return false;
-        k_swiglu_fwd<<<(tf + 255u) / 256u, 256, 0, stream>>>(ac.gate, ac.up, ac.mlp_hidden, tf);
+        // Fused Gate+Up GEMM: ac.gate_up [total_rows, 2*F] = ac.z2 @ lp.w_gate_up
+        if (!gemm(ac.z2, total_rows, D, false, lp.w_gate_up.w, lp.w_gate_up.w_f16, D, 2 * F, false, ac.gate_up, total_rows, 2 * F, D, false, true, err_buf, err_cap)) return false;
+        k_swiglu_fused_fwd<<<(tf + 255u) / 256u, 256, 0, stream>>>(ac.gate_up, ac.mlp_hidden, total_rows, F);
 
-        if (!gemm(ac.mlp_hidden, seq_len, F, false, lp.w_down.w, lp.w_down.w_f16, F, D, false, x_out_dst, seq_len, D, F, false, true, err_buf, err_cap)) return false;
+        if (!gemm(ac.mlp_hidden, total_rows, F, false, lp.w_down.w, lp.w_down.w_f16, F, D, false, x_out_dst, total_rows, D, F, false, true, err_buf, err_cap)) return false;
         k_add_inplace_f32<<<(td + 255u) / 256u, 256, 0, stream>>>(x_out_dst, ac.x_mid, td);
         return true;
     }
 
     bool layer_backward(
-        uint32_t local_layer, CudaSlotCache& sc, uint32_t seq_len, uint32_t prefix_len,
+        uint32_t local_layer, CudaSlotCache& sc, uint32_t batch_size, uint32_t seq_len, uint32_t prefix_len,
         bool compute_param_grads, char* err_buf, size_t err_cap
     ) {
         auto& lp = layers[local_layer];
         auto& ac = sc.layers[local_layer];
         uint32_t D = cfg.d_model;
         uint32_t F = cfg.d_ff;
-        uint32_t tf = seq_len * F;
+        uint32_t total_rows = batch_size * seq_len;
+        uint32_t tf = total_rows * F;
         uint32_t d_groups = (D + 31u) / 32u;
 
         // MLP backward
-        if (!gemm(d_curr, seq_len, D, false, lp.w_down.w, lp.w_down.w_f16, F, D, true, d_mlp_hidden, seq_len, F, D, false, true, err_buf, err_cap)) return false;
+        if (!gemm(d_curr, total_rows, D, false, lp.w_down.w, lp.w_down.w_f16, F, D, true, d_mlp_hidden, total_rows, F, D, false, true, err_buf, err_cap)) return false;
         if (compute_param_grads) {
-            if (!gemm(ac.mlp_hidden, seq_len, F, true, d_curr, nullptr, seq_len, D, false, lp.w_down.grad, F, D, seq_len, true, true, err_buf, err_cap)) return false;
+            if (!gemm(ac.mlp_hidden, total_rows, F, true, d_curr, nullptr, total_rows, D, false, lp.w_down.grad, F, D, total_rows, true, true, err_buf, err_cap)) return false;
         }
-        k_swiglu_bwd<<<(tf + 255u) / 256u, 256, 0, stream>>>(d_mlp_hidden, ac.gate, ac.up, d_gate, d_up, tf);
+        k_swiglu_fused_bwd<<<(tf + 255u) / 256u, 256, 0, stream>>>(d_mlp_hidden, ac.gate_up, d_gate_up, total_rows, F);
 
-        if (!gemm(d_gate, seq_len, F, false, lp.w_gate.w, lp.w_gate.w_f16, D, F, true, d_z, seq_len, D, F, false, true, err_buf, err_cap)) return false;
-        if (!gemm(d_up, seq_len, F, false, lp.w_up.w, lp.w_up.w_f16, D, F, true, d_z, seq_len, D, F, true, true, err_buf, err_cap)) return false;
+        // Fused Gate+Up backward: d_z = d_gate_up @ w_gate_up^T, dW_gate_up += z2^T @ d_gate_up
+        if (!gemm(d_gate_up, total_rows, 2 * F, false, lp.w_gate_up.w, lp.w_gate_up.w_f16, D, 2 * F, true, d_z, total_rows, D, 2 * F, false, true, err_buf, err_cap)) return false;
         if (compute_param_grads) {
-            if (!gemm(ac.z2, seq_len, D, true, d_gate, nullptr, seq_len, F, false, lp.w_gate.grad, D, F, seq_len, true, true, err_buf, err_cap)) return false;
-            if (!gemm(ac.z2, seq_len, D, true, d_up, nullptr, seq_len, F, false, lp.w_up.grad, D, F, seq_len, true, true, err_buf, err_cap)) return false;
+            if (!gemm(ac.z2, total_rows, D, true, d_gate_up, nullptr, total_rows, 2 * F, false, lp.w_gate_up.grad, D, 2 * F, total_rows, true, true, err_buf, err_cap)) return false;
         }
-        k_rmsnorm_bwd_dx<<<seq_len, 256, 0, stream>>>(d_z, ac.x_mid, lp.norm2_gamma.w, ac.inv_rms2, d_curr, seq_len, D, 1);
+        k_rmsnorm_bwd_dx<<<total_rows, 256, 0, stream>>>(d_z, ac.x_mid, lp.norm2_gamma.w, ac.inv_rms2, d_curr, total_rows, D, 1);
         if (compute_param_grads) {
-            k_rmsnorm_bwd_dgamma<<<d_groups, 256, 0, stream>>>(d_z, ac.x_mid, ac.inv_rms2, lp.norm2_gamma.grad, seq_len, D);
+            k_rmsnorm_bwd_dgamma<<<d_groups, 256, 0, stream>>>(d_z, ac.x_mid, ac.inv_rms2, lp.norm2_gamma.grad, total_rows, D);
         }
 
         // Attention backward
-        if (!gemm(d_curr, seq_len, D, false, lp.w_out.w, lp.w_out.w_f16, D, D, true, d_attn_out, seq_len, D, D, false, true, err_buf, err_cap)) return false;
+        if (!gemm(d_curr, total_rows, D, false, lp.w_out.w, lp.w_out.w_f16, D, D, true, d_attn_out, total_rows, D, D, false, true, err_buf, err_cap)) return false;
         if (compute_param_grads) {
-            if (!gemm(ac.attn_out, seq_len, D, true, d_curr, nullptr, seq_len, D, false, lp.w_out.grad, D, D, seq_len, true, true, err_buf, err_cap)) return false;
+            if (!gemm(ac.attn_out, total_rows, D, true, d_curr, nullptr, total_rows, D, false, lp.w_out.grad, D, D, total_rows, true, true, err_buf, err_cap)) return false;
         }
-        launch_fa2_bwd(ac.q_rot, ac.k_rot, ac.v, ac.attn_out, d_attn_out, ac.lse, d_q, d_k, d_v, seq_len, prefix_len);
+        launch_fa2_bwd(ac.q_rot, ac.k_rot, ac.v, ac.attn_out, d_attn_out, ac.lse, d_q, d_k, d_v, batch_size, seq_len, prefix_len);
 
-        uint32_t rope_pairs = seq_len * cfg.num_heads * (head_dim / 2);
+        uint32_t rope_pairs = total_rows * cfg.num_heads * (head_dim / 2);
         uint32_t rope_blocks = (rope_pairs + 255u) / 256u;
-        k_rope_apply<<<rope_blocks, 256, 0, stream>>>(d_q, sc.d_cos, sc.d_sin, seq_len, cfg.num_heads, head_dim, 1);
-        k_rope_apply<<<rope_blocks, 256, 0, stream>>>(d_k, sc.d_cos, sc.d_sin, seq_len, cfg.num_heads, head_dim, 1);
+        k_merge_dqkv_rope_bwd<<<rope_blocks, 256, 0, stream>>>(d_q, d_k, d_v, sc.d_cos, sc.d_sin, d_qkv_scratch, total_rows, seq_len, cfg.num_heads, head_dim);
 
-        if (!gemm(d_q, seq_len, D, false, lp.w_q.w, lp.w_q.w_f16, D, D, true, d_z, seq_len, D, D, false, true, err_buf, err_cap)) return false;
-        if (!gemm(d_k, seq_len, D, false, lp.w_k.w, lp.w_k.w_f16, D, D, true, d_z, seq_len, D, D, true, true, err_buf, err_cap)) return false;
-        if (!gemm(d_v, seq_len, D, false, lp.w_v.w, lp.w_v.w_f16, D, D, true, d_z, seq_len, D, D, true, true, err_buf, err_cap)) return false;
+        // Fused QKV backward: d_z = d_qkv_scratch @ w_qkv^T, dW_qkv += z1^T @ d_qkv_scratch
+        if (!gemm(d_qkv_scratch, total_rows, 3 * D, false, lp.w_qkv.w, lp.w_qkv.w_f16, D, 3 * D, true, d_z, total_rows, D, 3 * D, false, true, err_buf, err_cap)) return false;
         if (compute_param_grads) {
-            if (!gemm(ac.z1, seq_len, D, true, d_q, nullptr, seq_len, D, false, lp.w_q.grad, D, D, seq_len, true, true, err_buf, err_cap)) return false;
-            if (!gemm(ac.z1, seq_len, D, true, d_k, nullptr, seq_len, D, false, lp.w_k.grad, D, D, seq_len, true, true, err_buf, err_cap)) return false;
-            if (!gemm(ac.z1, seq_len, D, true, d_v, nullptr, seq_len, D, false, lp.w_v.grad, D, D, seq_len, true, true, err_buf, err_cap)) return false;
+            if (!gemm(ac.z1, total_rows, D, true, d_qkv_scratch, nullptr, total_rows, 3 * D, false, lp.w_qkv.grad, D, 3 * D, total_rows, true, true, err_buf, err_cap)) return false;
         }
-        k_rmsnorm_bwd_dx<<<seq_len, 256, 0, stream>>>(d_z, ac.x_in, lp.norm1_gamma.w, ac.inv_rms1, d_curr, seq_len, D, 1);
+        k_rmsnorm_bwd_dx<<<total_rows, 256, 0, stream>>>(d_z, ac.x_in, lp.norm1_gamma.w, ac.inv_rms1, d_curr, total_rows, D, 1);
         if (compute_param_grads) {
-            k_rmsnorm_bwd_dgamma<<<d_groups, 256, 0, stream>>>(d_z, ac.x_in, ac.inv_rms1, lp.norm1_gamma.grad, seq_len, D);
+            k_rmsnorm_bwd_dgamma<<<d_groups, 256, 0, stream>>>(d_z, ac.x_in, ac.inv_rms1, lp.norm1_gamma.grad, total_rows, D);
         }
         return true;
     }
 
     bool head_loss_and_optional_backward(
-        const float* x_last, uint32_t seq_len, float inv_valid,
+        const float* x_last, uint32_t total_rows, float inv_valid,
         bool run_backward, bool compute_param_grads,
         char* err_buf, size_t err_cap
     ) {
         uint32_t D = cfg.d_model;
         uint32_t V = cfg.vocab_size;
-        k_rmsnorm_fwd<<<seq_len, 256, 0, stream>>>(x_last, final_norm_gamma.w, d_final_normed, d_final_inv_rms, seq_len, D, cfg.rms_norm_eps);
+        k_rmsnorm_fwd<<<total_rows, 256, 0, stream>>>(x_last, final_norm_gamma.w, d_final_normed, d_final_inv_rms, total_rows, D, cfg.rms_norm_eps);
 
-        for (uint32_t c_start = 0; c_start < seq_len; c_start += chunk_tokens) {
-            uint32_t c_len = std::min(chunk_tokens, seq_len - c_start);
+        for (uint32_t c_start = 0; c_start < total_rows; c_start += chunk_tokens) {
+            uint32_t c_len = std::min(chunk_tokens, total_rows - c_start);
             const float* normed_c = d_final_normed + size_t(c_start) * D;
             if (!gemm(normed_c, c_len, D, false, lm_head.w, nullptr, D, V, false, d_logits_chunk, c_len, V, D, false, false, err_buf, err_cap)) {
                 return false;
@@ -1308,10 +1493,10 @@ struct ZigmaNativeStage {
         }
 
         if (run_backward) {
-            k_rmsnorm_bwd_dx<<<seq_len, 256, 0, stream>>>(d_z, x_last, final_norm_gamma.w, d_final_inv_rms, d_curr, seq_len, D, 0);
+            k_rmsnorm_bwd_dx<<<total_rows, 256, 0, stream>>>(d_z, x_last, final_norm_gamma.w, d_final_inv_rms, d_curr, total_rows, D, 0);
             if (compute_param_grads) {
                 uint32_t d_groups = (D + 31u) / 32u;
-                k_rmsnorm_bwd_dgamma<<<d_groups, 256, 0, stream>>>(d_z, x_last, d_final_inv_rms, final_norm_gamma.grad, seq_len, D);
+                k_rmsnorm_bwd_dgamma<<<d_groups, 256, 0, stream>>>(d_z, x_last, d_final_inv_rms, final_norm_gamma.grad, total_rows, D);
             }
         }
         return true;
@@ -1351,6 +1536,8 @@ ZigmaNativeStage* zigma_native_stage_create(
 
     auto* s = new ZigmaNativeStage();
     s->cfg = *cfg;
+    s->max_batch_size = std::max<uint32_t>(1, cfg->max_batch_size);
+    s->max_total_rows = s->max_batch_size * cfg->max_seq_len;
     s->stage_layers = cfg->end_layer > cfg->start_layer ? (cfg->end_layer - cfg->start_layer) : 0;
     s->head_dim = head_dim;
     s->chunk_tokens = static_cast<uint32_t>(
@@ -1361,7 +1548,7 @@ ZigmaNativeStage* zigma_native_stage_create(
     // Pascal sm_61 (GTX 1070/1080) throttles native FP16 to 1:64 of FP32; use full-speed SGEMM on < sm_70.
     s->use_tc_amp = (cfg->amp_fp16 != 0) && (prop.major >= 7);
     s->device_summary = std::string(prop.name) + " (sm_" + std::to_string(prop.major) +
-                        std::to_string(prop.minor) + ", Native CUDA + cuBLAS " +
+                        std::to_string(prop.minor) + ", Native CUDA + cuBLAS Fused " +
                         (s->use_tc_amp ? "TensorCore FP16" : "SGEMM FP32") + " + FA2)";
 
     auto init_all = [&]() -> bool {
@@ -1374,6 +1561,8 @@ ZigmaNativeStage* zigma_native_stage_create(
         size_t F = cfg->d_ff;
         size_t V = cfg->vocab_size;
         size_t T = cfg->max_seq_len;
+        size_t B = s->max_batch_size;
+        size_t BT = B * T;
         size_t H = cfg->num_heads;
 
         if (cfg->include_embeddings) {
@@ -1383,13 +1572,10 @@ ZigmaNativeStage* zigma_native_stage_create(
         for (uint32_t l = 0; l < s->stage_layers; ++l) {
             auto& lp = s->layers[l];
             if (!s->alloc_param(lp.norm1_gamma, D, false, err_buf, err_cap)) return false;
-            if (!s->alloc_param(lp.w_q, D * D, s->use_tc_amp, err_buf, err_cap)) return false;
-            if (!s->alloc_param(lp.w_k, D * D, s->use_tc_amp, err_buf, err_cap)) return false;
-            if (!s->alloc_param(lp.w_v, D * D, s->use_tc_amp, err_buf, err_cap)) return false;
+            if (!s->alloc_param(lp.w_qkv, 3 * D * D, s->use_tc_amp, err_buf, err_cap)) return false;
             if (!s->alloc_param(lp.w_out, D * D, s->use_tc_amp, err_buf, err_cap)) return false;
             if (!s->alloc_param(lp.norm2_gamma, D, false, err_buf, err_cap)) return false;
-            if (!s->alloc_param(lp.w_gate, D * F, s->use_tc_amp, err_buf, err_cap)) return false;
-            if (!s->alloc_param(lp.w_up, D * F, s->use_tc_amp, err_buf, err_cap)) return false;
+            if (!s->alloc_param(lp.w_gate_up, 2 * D * F, s->use_tc_amp, err_buf, err_cap)) return false;
             if (!s->alloc_param(lp.w_down, F * D, s->use_tc_amp, err_buf, err_cap)) return false;
         }
         if (cfg->include_head) {
@@ -1401,61 +1587,60 @@ ZigmaNativeStage* zigma_native_stage_create(
         s->slots.resize(num_slots);
         for (uint32_t sl = 0; sl < num_slots; ++sl) {
             auto& sc = s->slots[sl];
-            if (!(sc.d_tokens = s->alloc_dev<uint32_t>(T, false, err_buf, err_cap))) return false;
+            if (!(sc.d_tokens = s->alloc_dev<uint32_t>(BT, false, err_buf, err_cap))) return false;
             if (!(sc.d_cos = s->alloc_dev<float>(T * (head_dim / 2), false, err_buf, err_cap))) return false;
             if (!(sc.d_sin = s->alloc_dev<float>(T * (head_dim / 2), false, err_buf, err_cap))) return false;
             sc.layers.resize(s->stage_layers);
             for (uint32_t l = 0; l < s->stage_layers; ++l) {
                 auto& ac = sc.layers[l];
-                if (!(ac.x_in = s->alloc_dev<float>(T * D, false, err_buf, err_cap))) return false;
-                if (!(ac.inv_rms1 = s->alloc_dev<float>(T, false, err_buf, err_cap))) return false;
-                if (!(ac.z1 = s->alloc_dev<float>(T * D, false, err_buf, err_cap))) return false;
-                if (!(ac.q_rot = s->alloc_dev<float>(T * D, false, err_buf, err_cap))) return false;
-                if (!(ac.k_rot = s->alloc_dev<float>(T * D, false, err_buf, err_cap))) return false;
-                if (!(ac.v = s->alloc_dev<float>(T * D, false, err_buf, err_cap))) return false;
-                if (!(ac.attn_out = s->alloc_dev<float>(T * D, false, err_buf, err_cap))) return false;
-                if (!(ac.lse = s->alloc_dev<float>(H * T, false, err_buf, err_cap))) return false;
-                if (!(ac.x_mid = s->alloc_dev<float>(T * D, false, err_buf, err_cap))) return false;
-                if (!(ac.inv_rms2 = s->alloc_dev<float>(T, false, err_buf, err_cap))) return false;
-                if (!(ac.z2 = s->alloc_dev<float>(T * D, false, err_buf, err_cap))) return false;
-                if (!(ac.gate = s->alloc_dev<float>(T * F, false, err_buf, err_cap))) return false;
-                if (!(ac.up = s->alloc_dev<float>(T * F, false, err_buf, err_cap))) return false;
-                if (!(ac.mlp_hidden = s->alloc_dev<float>(T * F, false, err_buf, err_cap))) return false;
+                if (!(ac.x_in = s->alloc_dev<float>(BT * D, false, err_buf, err_cap))) return false;
+                if (!(ac.inv_rms1 = s->alloc_dev<float>(BT, false, err_buf, err_cap))) return false;
+                if (!(ac.z1 = s->alloc_dev<float>(BT * D, false, err_buf, err_cap))) return false;
+                if (!(ac.q_rot = s->alloc_dev<float>(BT * D, false, err_buf, err_cap))) return false;
+                if (!(ac.k_rot = s->alloc_dev<float>(BT * D, false, err_buf, err_cap))) return false;
+                if (!(ac.v = s->alloc_dev<float>(BT * D, false, err_buf, err_cap))) return false;
+                if (!(ac.attn_out = s->alloc_dev<float>(BT * D, false, err_buf, err_cap))) return false;
+                if (!(ac.lse = s->alloc_dev<float>(B * H * T, false, err_buf, err_cap))) return false;
+                if (!(ac.x_mid = s->alloc_dev<float>(BT * D, false, err_buf, err_cap))) return false;
+                if (!(ac.inv_rms2 = s->alloc_dev<float>(BT, false, err_buf, err_cap))) return false;
+                if (!(ac.z2 = s->alloc_dev<float>(BT * D, false, err_buf, err_cap))) return false;
+                if (!(ac.gate_up = s->alloc_dev<float>(BT * 2 * F, false, err_buf, err_cap))) return false;
+                if (!(ac.mlp_hidden = s->alloc_dev<float>(BT * F, false, err_buf, err_cap))) return false;
             }
         }
 
-        if (!(s->d_x_a = s->alloc_dev<float>(T * D, false, err_buf, err_cap))) return false;
-        if (!(s->d_x_b = s->alloc_dev<float>(T * D, false, err_buf, err_cap))) return false;
-        if (!(s->d_curr = s->alloc_dev<float>(T * D, false, err_buf, err_cap))) return false;
-        if (!(s->d_attn_out = s->alloc_dev<float>(T * D, false, err_buf, err_cap))) return false;
-        if (!(s->d_q = s->alloc_dev<float>(T * D, false, err_buf, err_cap))) return false;
-        if (!(s->d_k = s->alloc_dev<float>(T * D, false, err_buf, err_cap))) return false;
-        if (!(s->d_v = s->alloc_dev<float>(T * D, false, err_buf, err_cap))) return false;
-        if (!(s->d_z = s->alloc_dev<float>(T * D, false, err_buf, err_cap))) return false;
-        if (!(s->d_mlp_hidden = s->alloc_dev<float>(T * F, false, err_buf, err_cap))) return false;
-        if (!(s->d_gate = s->alloc_dev<float>(T * F, false, err_buf, err_cap))) return false;
-        if (!(s->d_up = s->alloc_dev<float>(T * F, false, err_buf, err_cap))) return false;
-        if (!(s->d_fa2_D = s->alloc_dev<float>(H * T, false, err_buf, err_cap))) return false;
+        if (!(s->d_x_a = s->alloc_dev<float>(BT * D, false, err_buf, err_cap))) return false;
+        if (!(s->d_x_b = s->alloc_dev<float>(BT * D, false, err_buf, err_cap))) return false;
+        if (!(s->d_qkv_scratch = s->alloc_dev<float>(BT * 3 * D, false, err_buf, err_cap))) return false;
+        if (!(s->d_curr = s->alloc_dev<float>(BT * D, false, err_buf, err_cap))) return false;
+        if (!(s->d_attn_out = s->alloc_dev<float>(BT * D, false, err_buf, err_cap))) return false;
+        if (!(s->d_q = s->alloc_dev<float>(BT * D, false, err_buf, err_cap))) return false;
+        if (!(s->d_k = s->alloc_dev<float>(BT * D, false, err_buf, err_cap))) return false;
+        if (!(s->d_v = s->alloc_dev<float>(BT * D, false, err_buf, err_cap))) return false;
+        if (!(s->d_z = s->alloc_dev<float>(BT * D, false, err_buf, err_cap))) return false;
+        if (!(s->d_mlp_hidden = s->alloc_dev<float>(BT * F, false, err_buf, err_cap))) return false;
+        if (!(s->d_gate_up = s->alloc_dev<float>(BT * 2 * F, false, err_buf, err_cap))) return false;
+        if (!(s->d_fa2_D = s->alloc_dev<float>(B * H * T, false, err_buf, err_cap))) return false;
 
         if (s->use_tc_amp) {
-            size_t max_act = std::max(T * D, T * F);
+            size_t max_act = std::max({BT * 3 * D, BT * 2 * F, D * 3 * D, D * 2 * F});
             if (!(s->d_f16_a = s->alloc_dev<__half>(max_act, false, err_buf, err_cap))) return false;
             if (!(s->d_f16_b = s->alloc_dev<__half>(max_act, false, err_buf, err_cap))) return false;
         }
 
         if (cfg->include_head) {
-            if (!(s->d_final_inv_rms = s->alloc_dev<float>(T, false, err_buf, err_cap))) return false;
-            if (!(s->d_final_normed = s->alloc_dev<float>(T * D, false, err_buf, err_cap))) return false;
-            size_t chunk_elems = std::min<size_t>(T, s->chunk_tokens) * V;
+            if (!(s->d_final_inv_rms = s->alloc_dev<float>(BT, false, err_buf, err_cap))) return false;
+            if (!(s->d_final_normed = s->alloc_dev<float>(BT * D, false, err_buf, err_cap))) return false;
+            size_t chunk_elems = std::min<size_t>(BT, s->chunk_tokens) * V;
             if (!(s->d_logits_chunk = s->alloc_dev<float>(chunk_elems, false, err_buf, err_cap))) return false;
-            if (!(s->d_row_losses = s->alloc_dev<float>(T, false, err_buf, err_cap))) return false;
-            if (!(s->d_targets = s->alloc_dev<int64_t>(T, false, err_buf, err_cap))) return false;
-            if (!(s->h_row_losses = s->alloc_pinned<float>(T, err_buf, err_cap))) return false;
-            if (!(s->h_targets = s->alloc_pinned<int64_t>(T, err_buf, err_cap))) return false;
+            if (!(s->d_row_losses = s->alloc_dev<float>(BT, false, err_buf, err_cap))) return false;
+            if (!(s->d_targets = s->alloc_dev<int64_t>(BT, false, err_buf, err_cap))) return false;
+            if (!(s->h_row_losses = s->alloc_pinned<float>(BT, err_buf, err_cap))) return false;
+            if (!(s->h_targets = s->alloc_pinned<int64_t>(BT, err_buf, err_cap))) return false;
         }
 
-        if (!(s->h_io_boundary = s->alloc_pinned<float>(T * D, err_buf, err_cap))) return false;
-        if (!(s->h_tokens = s->alloc_pinned<uint32_t>(T, err_buf, err_cap))) return false;
+        if (!(s->h_io_boundary = s->alloc_pinned<float>(BT * D, err_buf, err_cap))) return false;
+        if (!(s->h_tokens = s->alloc_pinned<uint32_t>(BT, err_buf, err_cap))) return false;
 
         uint32_t total_blocks = 0;
         for (const auto* param : s->all_params) {
@@ -1510,11 +1695,12 @@ int32_t zigma_native_stage_upload_param(
         set_err(err_buf, err_cap, "Null pointer in upload_param");
         return -1;
     }
-    CudaParamBuf* p = stage->lookup_param(kind, local_layer_idx);
-    if (!p || p->len != len) {
+    CudaParamSliceView view = stage->lookup_param_slice(kind, local_layer_idx);
+    if (!view.buf || view.rows * view.slice_cols != len) {
         set_err(err_buf, err_cap, "Invalid parameter in upload_param");
         return -1;
     }
+    CudaParamBuf* p = view.buf;
     float* dst = nullptr;
     switch (slot) {
         case ZIGMA_SLOT_WEIGHT: dst = p->w; break;
@@ -1525,11 +1711,31 @@ int32_t zigma_native_stage_upload_param(
             set_err(err_buf, err_cap, "Invalid parameter slot");
             return -1;
     }
-    if (!check_cuda(cudaMemcpyAsync(dst, data, len * sizeof(float), cudaMemcpyHostToDevice, stage->stream), err_buf, err_cap, "upload_param")) {
-        return -1;
+    if (view.slice_cols == view.full_cols) {
+        if (!check_cuda(cudaMemcpyAsync(dst, data, len * sizeof(float), cudaMemcpyHostToDevice, stage->stream), err_buf, err_cap, "upload_param")) {
+            return -1;
+        }
+    } else {
+        if (!check_cuda(
+                cudaMemcpy2DAsync(
+                    dst + view.col_offset,
+                    view.full_cols * sizeof(float),
+                    data,
+                    view.slice_cols * sizeof(float),
+                    view.slice_cols * sizeof(float),
+                    view.rows,
+                    cudaMemcpyHostToDevice,
+                    stage->stream
+                ),
+                err_buf,
+                err_cap,
+                "upload_param_2d"
+            )) {
+            return -1;
+        }
     }
     if (slot == ZIGMA_SLOT_WEIGHT && p->w_f16 != nullptr) {
-        uint32_t count = static_cast<uint32_t>(len);
+        uint32_t count = static_cast<uint32_t>(p->len);
         k_cast_f32_to_f16<<<(count + 255u) / 256u, 256, 0, stage->stream>>>(p->w, p->w_f16, count);
     }
     return check_cuda(cudaStreamSynchronize(stage->stream), err_buf, err_cap, "upload_param sync") ? 0 : -1;
@@ -1550,11 +1756,12 @@ int32_t zigma_native_stage_download_param(
         return -1;
     }
     auto* mut_stage = const_cast<ZigmaNativeStage*>(stage);
-    CudaParamBuf* p = mut_stage->lookup_param(kind, local_layer_idx);
-    if (!p || p->len != len) {
+    CudaParamSliceView view = mut_stage->lookup_param_slice(kind, local_layer_idx);
+    if (!view.buf || view.rows * view.slice_cols != len) {
         set_err(err_buf, err_cap, "Invalid parameter in download_param");
         return -1;
     }
+    CudaParamBuf* p = view.buf;
     const float* src = nullptr;
     switch (slot) {
         case ZIGMA_SLOT_WEIGHT: src = p->w; break;
@@ -1565,8 +1772,28 @@ int32_t zigma_native_stage_download_param(
             set_err(err_buf, err_cap, "Invalid parameter slot");
             return -1;
     }
-    if (!check_cuda(cudaMemcpyAsync(out_data, src, len * sizeof(float), cudaMemcpyDeviceToHost, mut_stage->stream), err_buf, err_cap, "download_param")) {
-        return -1;
+    if (view.slice_cols == view.full_cols) {
+        if (!check_cuda(cudaMemcpyAsync(out_data, src, len * sizeof(float), cudaMemcpyDeviceToHost, mut_stage->stream), err_buf, err_cap, "download_param")) {
+            return -1;
+        }
+    } else {
+        if (!check_cuda(
+                cudaMemcpy2DAsync(
+                    out_data,
+                    view.slice_cols * sizeof(float),
+                    src + view.col_offset,
+                    view.full_cols * sizeof(float),
+                    view.slice_cols * sizeof(float),
+                    view.rows,
+                    cudaMemcpyDeviceToHost,
+                    mut_stage->stream
+                ),
+                err_buf,
+                err_cap,
+                "download_param_2d"
+            )) {
+            return -1;
+        }
     }
     return check_cuda(cudaStreamSynchronize(mut_stage->stream), err_buf, err_cap, "download_param sync") ? 0 : -1;
 }
@@ -1576,6 +1803,7 @@ static int32_t run_stage1_forward_cuda(
     uint32_t cache_slot,
     const uint32_t* tokens,
     const float* embeddings,
+    uint32_t batch_size,
     uint32_t seq_len,
     uint32_t prefix_len,
     uint32_t vlm_grid,
@@ -1583,19 +1811,21 @@ static int32_t run_stage1_forward_cuda(
     char* err_buf,
     size_t err_cap
 ) {
-    if (!stage || !out_boundary || seq_len == 0 || seq_len > stage->cfg.max_seq_len ||
-        cache_slot >= stage->slots.size()) {
+    if (!stage || !out_boundary || batch_size == 0 || batch_size > stage->max_batch_size ||
+        seq_len == 0 || seq_len > stage->cfg.max_seq_len || cache_slot >= stage->slots.size()) {
         set_err(err_buf, err_cap, "Invalid arguments to CUDA Stage-1 forward");
         return -1;
     }
     auto& sc = stage->slots[cache_slot];
     if (!stage->ensure_rope_tables(sc, seq_len, vlm_grid, err_buf, err_cap)) return -1;
+    sc.saved_batch_size = batch_size;
     sc.saved_seq_len = seq_len;
     sc.saved_prefix_len = prefix_len;
     sc.saved_vlm_grid = vlm_grid;
     sc.saved_from_tokens = (tokens != nullptr);
 
-    size_t td_bytes = size_t(seq_len) * stage->cfg.d_model * sizeof(float);
+    uint32_t total_rows = batch_size * seq_len;
+    size_t td_bytes = size_t(total_rows) * stage->cfg.d_model * sizeof(float);
     float* cur_x = stage->d_x_a;
     float* next_x = stage->d_x_b;
     if (tokens) {
@@ -1603,10 +1833,10 @@ static int32_t run_stage1_forward_cuda(
             set_err(err_buf, err_cap, "Stage does not own token_embeddings");
             return -1;
         }
-        std::memcpy(stage->h_tokens, tokens, size_t(seq_len) * sizeof(uint32_t));
-        if (!check_cuda(cudaMemcpyAsync(sc.d_tokens, stage->h_tokens, size_t(seq_len) * sizeof(uint32_t), cudaMemcpyHostToDevice, stage->stream), err_buf, err_cap, "copy tokens")) return -1;
-        uint32_t total = seq_len * stage->cfg.d_model;
-        k_embed_fwd<<<(total + 255u) / 256u, 256, 0, stage->stream>>>(sc.d_tokens, stage->token_embeddings.w, cur_x, seq_len, stage->cfg.d_model);
+        std::memcpy(stage->h_tokens, tokens, size_t(total_rows) * sizeof(uint32_t));
+        if (!check_cuda(cudaMemcpyAsync(sc.d_tokens, stage->h_tokens, size_t(total_rows) * sizeof(uint32_t), cudaMemcpyHostToDevice, stage->stream), err_buf, err_cap, "copy tokens")) return -1;
+        uint32_t total = total_rows * stage->cfg.d_model;
+        k_embed_fwd<<<(total + 255u) / 256u, 256, 0, stage->stream>>>(sc.d_tokens, stage->token_embeddings.w, cur_x, total_rows, stage->cfg.d_model);
     } else if (embeddings) {
         std::memcpy(stage->h_io_boundary, embeddings, td_bytes);
         if (!check_cuda(cudaMemcpyAsync(cur_x, stage->h_io_boundary, td_bytes, cudaMemcpyHostToDevice, stage->stream), err_buf, err_cap, "copy embeddings")) return -1;
@@ -1616,7 +1846,7 @@ static int32_t run_stage1_forward_cuda(
     }
 
     for (uint32_t l = 0; l < stage->stage_layers; ++l) {
-        if (!stage->layer_forward(l, sc, cur_x, next_x, seq_len, prefix_len, err_buf, err_cap)) return -1;
+        if (!stage->layer_forward(l, sc, cur_x, next_x, batch_size, seq_len, prefix_len, err_buf, err_cap)) return -1;
         std::swap(cur_x, next_x);
     }
 
@@ -1628,23 +1858,23 @@ static int32_t run_stage1_forward_cuda(
 
 int32_t zigma_native_stage_forward_tokens(
     ZigmaNativeStage* stage, uint32_t cache_slot, const uint32_t* tokens,
-    uint32_t seq_len, uint32_t prefix_len, uint32_t vlm_grid,
+    uint32_t batch_size, uint32_t seq_len, uint32_t prefix_len, uint32_t vlm_grid,
     float* out_boundary, char* err_buf, size_t err_cap
 ) {
-    return run_stage1_forward_cuda(stage, cache_slot, tokens, nullptr, seq_len, prefix_len, vlm_grid, out_boundary, err_buf, err_cap);
+    return run_stage1_forward_cuda(stage, cache_slot, tokens, nullptr, batch_size, seq_len, prefix_len, vlm_grid, out_boundary, err_buf, err_cap);
 }
 
 int32_t zigma_native_stage_forward_embeddings(
     ZigmaNativeStage* stage, uint32_t cache_slot, const float* input_embeddings,
-    uint32_t seq_len, uint32_t prefix_len, uint32_t vlm_grid,
+    uint32_t batch_size, uint32_t seq_len, uint32_t prefix_len, uint32_t vlm_grid,
     float* out_boundary, char* err_buf, size_t err_cap
 ) {
-    return run_stage1_forward_cuda(stage, cache_slot, nullptr, input_embeddings, seq_len, prefix_len, vlm_grid, out_boundary, err_buf, err_cap);
+    return run_stage1_forward_cuda(stage, cache_slot, nullptr, input_embeddings, batch_size, seq_len, prefix_len, vlm_grid, out_boundary, err_buf, err_cap);
 }
 
 int32_t zigma_native_stage_backward_from_boundary(
     ZigmaNativeStage* stage, uint32_t cache_slot, const float* grad_output,
-    uint32_t seq_len, uint8_t compute_param_grads, float* out_grad_input,
+    uint32_t batch_size, uint32_t seq_len, uint8_t compute_param_grads, float* out_grad_input,
     char* err_buf, size_t err_cap
 ) {
     if (!stage || !grad_output || cache_slot >= stage->slots.size()) {
@@ -1652,20 +1882,22 @@ int32_t zigma_native_stage_backward_from_boundary(
         return -1;
     }
     auto& sc = stage->slots[cache_slot];
-    if (sc.saved_seq_len != seq_len || seq_len == 0) {
-        set_err(err_buf, err_cap, "Stage-1 cache slot seq_len mismatch");
+    if (sc.saved_batch_size != batch_size || sc.saved_seq_len != seq_len ||
+        batch_size == 0 || seq_len == 0) {
+        set_err(err_buf, err_cap, "Stage-1 cache slot batch/seq_len mismatch");
         return -1;
     }
-    size_t td_bytes = size_t(seq_len) * stage->cfg.d_model * sizeof(float);
+    uint32_t total_rows = batch_size * seq_len;
+    size_t td_bytes = size_t(total_rows) * stage->cfg.d_model * sizeof(float);
     std::memcpy(stage->h_io_boundary, grad_output, td_bytes);
     if (!check_cuda(cudaMemcpyAsync(stage->d_curr, stage->h_io_boundary, td_bytes, cudaMemcpyHostToDevice, stage->stream), err_buf, err_cap, "copy grad_output")) return -1;
 
     for (uint32_t l = stage->stage_layers; l-- > 0;) {
-        if (!stage->layer_backward(l, sc, seq_len, sc.saved_prefix_len, compute_param_grads != 0, err_buf, err_cap)) return -1;
+        if (!stage->layer_backward(l, sc, batch_size, seq_len, sc.saved_prefix_len, compute_param_grads != 0, err_buf, err_cap)) return -1;
     }
     if (sc.saved_from_tokens && compute_param_grads != 0 && stage->cfg.include_embeddings) {
-        uint32_t total = seq_len * stage->cfg.d_model;
-        k_embed_bwd<<<(total + 255u) / 256u, 256, 0, stage->stream>>>(sc.d_tokens, stage->d_curr, stage->token_embeddings.grad, seq_len, stage->cfg.d_model);
+        uint32_t total = total_rows * stage->cfg.d_model;
+        k_embed_bwd<<<(total + 255u) / 256u, 256, 0, stage->stream>>>(sc.d_tokens, stage->d_curr, stage->token_embeddings.grad, total_rows, stage->cfg.d_model);
     }
     if (out_grad_input != nullptr) {
         if (!check_cuda(cudaMemcpyAsync(stage->h_io_boundary, stage->d_curr, td_bytes, cudaMemcpyDeviceToHost, stage->stream), err_buf, err_cap, "copy grad_input")) return -1;
@@ -1679,15 +1911,17 @@ int32_t zigma_native_stage_backward_from_boundary(
 
 int32_t zigma_native_stage_forward_backward_stage2(
     ZigmaNativeStage* stage, const float* input_activations, const int64_t* masked_targets,
-    uint32_t seq_len, uint32_t prefix_len, uint32_t vlm_grid, uint8_t compute_param_grads,
+    uint32_t batch_size, uint32_t seq_len, uint32_t prefix_len, uint32_t vlm_grid, uint8_t compute_param_grads,
     float* out_loss, float* out_grad_input, char* err_buf, size_t err_cap
 ) {
     if (!stage || !stage->cfg.include_head || !input_activations || !masked_targets ||
-        !out_loss || !out_grad_input || seq_len == 0 || seq_len > stage->cfg.max_seq_len) {
+        !out_loss || !out_grad_input || batch_size == 0 || batch_size > stage->max_batch_size ||
+        seq_len == 0 || seq_len > stage->cfg.max_seq_len) {
         set_err(err_buf, err_cap, "Invalid arguments to CUDA Stage-2");
         return -1;
     }
-    int32_t valid = count_valid_targets(masked_targets, seq_len, stage->cfg.vocab_size);
+    uint32_t total_rows = batch_size * seq_len;
+    int32_t valid = count_valid_targets(masked_targets, total_rows, stage->cfg.vocab_size);
     if (valid <= 0) {
         set_err(err_buf, err_cap, "Invalid or all-masked targets");
         return -1;
@@ -1697,30 +1931,30 @@ int32_t zigma_native_stage_forward_backward_stage2(
     auto& sc = stage->slots[0];
     if (!stage->ensure_rope_tables(sc, seq_len, vlm_grid, err_buf, err_cap)) return -1;
 
-    size_t td_bytes = size_t(seq_len) * stage->cfg.d_model * sizeof(float);
+    size_t td_bytes = size_t(total_rows) * stage->cfg.d_model * sizeof(float);
     std::memcpy(stage->h_io_boundary, input_activations, td_bytes);
-    std::memcpy(stage->h_targets, masked_targets, size_t(seq_len) * sizeof(int64_t));
+    std::memcpy(stage->h_targets, masked_targets, size_t(total_rows) * sizeof(int64_t));
 
     float* cur_x = stage->d_x_a;
     float* next_x = stage->d_x_b;
     if (!check_cuda(cudaMemcpyAsync(cur_x, stage->h_io_boundary, td_bytes, cudaMemcpyHostToDevice, stage->stream), err_buf, err_cap, "copy s2 in")) return -1;
-    if (!check_cuda(cudaMemcpyAsync(stage->d_targets, stage->h_targets, size_t(seq_len) * sizeof(int64_t), cudaMemcpyHostToDevice, stage->stream), err_buf, err_cap, "copy targets")) return -1;
+    if (!check_cuda(cudaMemcpyAsync(stage->d_targets, stage->h_targets, size_t(total_rows) * sizeof(int64_t), cudaMemcpyHostToDevice, stage->stream), err_buf, err_cap, "copy targets")) return -1;
 
     for (uint32_t l = 0; l < stage->stage_layers; ++l) {
-        if (!stage->layer_forward(l, sc, cur_x, next_x, seq_len, prefix_len, err_buf, err_cap)) return -1;
+        if (!stage->layer_forward(l, sc, cur_x, next_x, batch_size, seq_len, prefix_len, err_buf, err_cap)) return -1;
         std::swap(cur_x, next_x);
     }
-    if (!stage->head_loss_and_optional_backward(cur_x, seq_len, inv_valid, true, compute_param_grads != 0, err_buf, err_cap)) return -1;
+    if (!stage->head_loss_and_optional_backward(cur_x, total_rows, inv_valid, true, compute_param_grads != 0, err_buf, err_cap)) return -1;
     for (uint32_t l = stage->stage_layers; l-- > 0;) {
-        if (!stage->layer_backward(l, sc, seq_len, prefix_len, compute_param_grads != 0, err_buf, err_cap)) return -1;
+        if (!stage->layer_backward(l, sc, batch_size, seq_len, prefix_len, compute_param_grads != 0, err_buf, err_cap)) return -1;
     }
 
-    if (!check_cuda(cudaMemcpyAsync(stage->h_row_losses, stage->d_row_losses, size_t(seq_len) * sizeof(float), cudaMemcpyDeviceToHost, stage->stream), err_buf, err_cap, "copy losses")) return -1;
+    if (!check_cuda(cudaMemcpyAsync(stage->h_row_losses, stage->d_row_losses, size_t(total_rows) * sizeof(float), cudaMemcpyDeviceToHost, stage->stream), err_buf, err_cap, "copy losses")) return -1;
     if (!check_cuda(cudaMemcpyAsync(stage->h_io_boundary, stage->d_curr, td_bytes, cudaMemcpyDeviceToHost, stage->stream), err_buf, err_cap, "copy grad_in")) return -1;
     if (!check_cuda(cudaStreamSynchronize(stage->stream), err_buf, err_cap, "stage2 sync")) return -1;
 
     double total_loss = 0.0;
-    for (uint32_t i = 0; i < seq_len; ++i) total_loss += double(stage->h_row_losses[i]);
+    for (uint32_t i = 0; i < total_rows; ++i) total_loss += double(stage->h_row_losses[i]);
     *out_loss = static_cast<float>(total_loss);
     std::memcpy(out_grad_input, stage->h_io_boundary, td_bytes);
     return 0;
@@ -1728,15 +1962,17 @@ int32_t zigma_native_stage_forward_backward_stage2(
 
 int32_t zigma_native_stage_forward_backward_full_tokens(
     ZigmaNativeStage* stage, const uint32_t* tokens, const int64_t* masked_targets,
-    uint32_t seq_len, uint32_t prefix_len, uint32_t vlm_grid, uint8_t compute_param_grads,
+    uint32_t batch_size, uint32_t seq_len, uint32_t prefix_len, uint32_t vlm_grid, uint8_t compute_param_grads,
     float* out_loss, char* err_buf, size_t err_cap
 ) {
     if (!stage || !stage->cfg.include_embeddings || !stage->cfg.include_head ||
-        !tokens || !masked_targets || !out_loss || seq_len == 0 || seq_len > stage->cfg.max_seq_len) {
+        !tokens || !masked_targets || !out_loss || batch_size == 0 ||
+        batch_size > stage->max_batch_size || seq_len == 0 || seq_len > stage->cfg.max_seq_len) {
         set_err(err_buf, err_cap, "Invalid arguments to CUDA full-token step");
         return -1;
     }
-    int32_t valid = count_valid_targets(masked_targets, seq_len, stage->cfg.vocab_size);
+    uint32_t total_rows = batch_size * seq_len;
+    int32_t valid = count_valid_targets(masked_targets, total_rows, stage->cfg.vocab_size);
     if (valid <= 0) {
         set_err(err_buf, err_cap, "Invalid or all-masked targets");
         return -1;
@@ -1746,55 +1982,57 @@ int32_t zigma_native_stage_forward_backward_full_tokens(
     auto& sc = stage->slots[0];
     if (!stage->ensure_rope_tables(sc, seq_len, vlm_grid, err_buf, err_cap)) return -1;
 
-    std::memcpy(stage->h_tokens, tokens, size_t(seq_len) * sizeof(uint32_t));
-    std::memcpy(stage->h_targets, masked_targets, size_t(seq_len) * sizeof(int64_t));
-    if (!check_cuda(cudaMemcpyAsync(sc.d_tokens, stage->h_tokens, size_t(seq_len) * sizeof(uint32_t), cudaMemcpyHostToDevice, stage->stream), err_buf, err_cap, "copy tokens")) return -1;
-    if (!check_cuda(cudaMemcpyAsync(stage->d_targets, stage->h_targets, size_t(seq_len) * sizeof(int64_t), cudaMemcpyHostToDevice, stage->stream), err_buf, err_cap, "copy targets")) return -1;
+    std::memcpy(stage->h_tokens, tokens, size_t(total_rows) * sizeof(uint32_t));
+    std::memcpy(stage->h_targets, masked_targets, size_t(total_rows) * sizeof(int64_t));
+    if (!check_cuda(cudaMemcpyAsync(sc.d_tokens, stage->h_tokens, size_t(total_rows) * sizeof(uint32_t), cudaMemcpyHostToDevice, stage->stream), err_buf, err_cap, "copy tokens")) return -1;
+    if (!check_cuda(cudaMemcpyAsync(stage->d_targets, stage->h_targets, size_t(total_rows) * sizeof(int64_t), cudaMemcpyHostToDevice, stage->stream), err_buf, err_cap, "copy targets")) return -1;
 
     float* cur_x = stage->d_x_a;
     float* next_x = stage->d_x_b;
-    uint32_t total = seq_len * stage->cfg.d_model;
-    k_embed_fwd<<<(total + 255u) / 256u, 256, 0, stage->stream>>>(sc.d_tokens, stage->token_embeddings.w, cur_x, seq_len, stage->cfg.d_model);
+    uint32_t total = total_rows * stage->cfg.d_model;
+    k_embed_fwd<<<(total + 255u) / 256u, 256, 0, stage->stream>>>(sc.d_tokens, stage->token_embeddings.w, cur_x, total_rows, stage->cfg.d_model);
 
     for (uint32_t l = 0; l < stage->stage_layers; ++l) {
-        if (!stage->layer_forward(l, sc, cur_x, next_x, seq_len, prefix_len, err_buf, err_cap)) return -1;
+        if (!stage->layer_forward(l, sc, cur_x, next_x, batch_size, seq_len, prefix_len, err_buf, err_cap)) return -1;
         std::swap(cur_x, next_x);
     }
-    if (!stage->head_loss_and_optional_backward(cur_x, seq_len, inv_valid, true, compute_param_grads != 0, err_buf, err_cap)) return -1;
+    if (!stage->head_loss_and_optional_backward(cur_x, total_rows, inv_valid, true, compute_param_grads != 0, err_buf, err_cap)) return -1;
     for (uint32_t l = stage->stage_layers; l-- > 0;) {
-        if (!stage->layer_backward(l, sc, seq_len, prefix_len, compute_param_grads != 0, err_buf, err_cap)) return -1;
+        if (!stage->layer_backward(l, sc, batch_size, seq_len, prefix_len, compute_param_grads != 0, err_buf, err_cap)) return -1;
     }
     if (compute_param_grads != 0) {
-        k_embed_bwd<<<(total + 255u) / 256u, 256, 0, stage->stream>>>(sc.d_tokens, stage->d_curr, stage->token_embeddings.grad, seq_len, stage->cfg.d_model);
+        k_embed_bwd<<<(total + 255u) / 256u, 256, 0, stage->stream>>>(sc.d_tokens, stage->d_curr, stage->token_embeddings.grad, total_rows, stage->cfg.d_model);
     }
 
-    if (!check_cuda(cudaMemcpyAsync(stage->h_row_losses, stage->d_row_losses, size_t(seq_len) * sizeof(float), cudaMemcpyDeviceToHost, stage->stream), err_buf, err_cap, "copy losses")) return -1;
+    if (!check_cuda(cudaMemcpyAsync(stage->h_row_losses, stage->d_row_losses, size_t(total_rows) * sizeof(float), cudaMemcpyDeviceToHost, stage->stream), err_buf, err_cap, "copy losses")) return -1;
     if (!check_cuda(cudaStreamSynchronize(stage->stream), err_buf, err_cap, "full_tokens sync")) return -1;
 
     double total_loss = 0.0;
-    for (uint32_t i = 0; i < seq_len; ++i) total_loss += double(stage->h_row_losses[i]);
+    for (uint32_t i = 0; i < total_rows; ++i) total_loss += double(stage->h_row_losses[i]);
     *out_loss = static_cast<float>(total_loss);
     return 0;
 }
 
 int32_t zigma_native_stage_eval_stage1_tokens(
-    ZigmaNativeStage* stage, const uint32_t* tokens, uint32_t seq_len,
+    ZigmaNativeStage* stage, const uint32_t* tokens, uint32_t batch_size, uint32_t seq_len,
     float* out_boundary, char* err_buf, size_t err_cap
 ) {
-    return run_stage1_forward_cuda(stage, 0, tokens, nullptr, seq_len, 0, 0, out_boundary, err_buf, err_cap);
+    return run_stage1_forward_cuda(stage, 0, tokens, nullptr, batch_size, seq_len, 0, 0, out_boundary, err_buf, err_cap);
 }
 
 int32_t zigma_native_stage_eval_stage2_loss(
     ZigmaNativeStage* stage, const float* input_activations, const int64_t* masked_targets,
-    uint32_t seq_len, uint32_t prefix_len, uint32_t vlm_grid,
+    uint32_t batch_size, uint32_t seq_len, uint32_t prefix_len, uint32_t vlm_grid,
     float* out_loss, char* err_buf, size_t err_cap
 ) {
     if (!stage || !stage->cfg.include_head || !input_activations || !masked_targets ||
-        !out_loss || seq_len == 0 || seq_len > stage->cfg.max_seq_len) {
+        !out_loss || batch_size == 0 || batch_size > stage->max_batch_size ||
+        seq_len == 0 || seq_len > stage->cfg.max_seq_len) {
         set_err(err_buf, err_cap, "Invalid arguments to CUDA Stage-2 eval");
         return -1;
     }
-    int32_t valid = count_valid_targets(masked_targets, seq_len, stage->cfg.vocab_size);
+    uint32_t total_rows = batch_size * seq_len;
+    int32_t valid = count_valid_targets(masked_targets, total_rows, stage->cfg.vocab_size);
     if (valid <= 0) {
         set_err(err_buf, err_cap, "Invalid or all-masked targets");
         return -1;
@@ -1803,25 +2041,25 @@ int32_t zigma_native_stage_eval_stage2_loss(
     auto& sc = stage->slots[0];
     if (!stage->ensure_rope_tables(sc, seq_len, vlm_grid, err_buf, err_cap)) return -1;
 
-    size_t td_bytes = size_t(seq_len) * stage->cfg.d_model * sizeof(float);
+    size_t td_bytes = size_t(total_rows) * stage->cfg.d_model * sizeof(float);
     std::memcpy(stage->h_io_boundary, input_activations, td_bytes);
-    std::memcpy(stage->h_targets, masked_targets, size_t(seq_len) * sizeof(int64_t));
+    std::memcpy(stage->h_targets, masked_targets, size_t(total_rows) * sizeof(int64_t));
 
     float* cur_x = stage->d_x_a;
     float* next_x = stage->d_x_b;
     if (!check_cuda(cudaMemcpyAsync(cur_x, stage->h_io_boundary, td_bytes, cudaMemcpyHostToDevice, stage->stream), err_buf, err_cap, "copy eval in")) return -1;
-    if (!check_cuda(cudaMemcpyAsync(stage->d_targets, stage->h_targets, size_t(seq_len) * sizeof(int64_t), cudaMemcpyHostToDevice, stage->stream), err_buf, err_cap, "copy targets")) return -1;
+    if (!check_cuda(cudaMemcpyAsync(stage->d_targets, stage->h_targets, size_t(total_rows) * sizeof(int64_t), cudaMemcpyHostToDevice, stage->stream), err_buf, err_cap, "copy targets")) return -1;
 
     for (uint32_t l = 0; l < stage->stage_layers; ++l) {
-        if (!stage->layer_forward(l, sc, cur_x, next_x, seq_len, prefix_len, err_buf, err_cap)) return -1;
+        if (!stage->layer_forward(l, sc, cur_x, next_x, batch_size, seq_len, prefix_len, err_buf, err_cap)) return -1;
         std::swap(cur_x, next_x);
     }
-    if (!stage->head_loss_and_optional_backward(cur_x, seq_len, inv_valid, false, false, err_buf, err_cap)) return -1;
-    if (!check_cuda(cudaMemcpyAsync(stage->h_row_losses, stage->d_row_losses, size_t(seq_len) * sizeof(float), cudaMemcpyDeviceToHost, stage->stream), err_buf, err_cap, "copy losses")) return -1;
+    if (!stage->head_loss_and_optional_backward(cur_x, total_rows, inv_valid, false, false, err_buf, err_cap)) return -1;
+    if (!check_cuda(cudaMemcpyAsync(stage->h_row_losses, stage->d_row_losses, size_t(total_rows) * sizeof(float), cudaMemcpyDeviceToHost, stage->stream), err_buf, err_cap, "copy losses")) return -1;
     if (!check_cuda(cudaStreamSynchronize(stage->stream), err_buf, err_cap, "eval sync")) return -1;
 
     double total_loss = 0.0;
-    for (uint32_t i = 0; i < seq_len; ++i) total_loss += double(stage->h_row_losses[i]);
+    for (uint32_t i = 0; i < total_rows; ++i) total_loss += double(stage->h_row_losses[i]);
     *out_loss = static_cast<float>(total_loss);
     return 0;
 }

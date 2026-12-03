@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use tonic::Status;
 
 pub const FP16_MAX_FINITE: f32 = 65504.0;
+pub const INT8_WIRE_BLOCK_SIZE: usize = 64;
 pub const IMAGE_LORA_STREAM_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
 /// Packs a dictionary of named tensor arrays into a compact, zero-overhead binary buffer.
@@ -252,6 +253,93 @@ pub fn unpack_fp16_bytes_to_f32(bytes: &[u8]) -> Result<Vec<f32>, String> {
     crate::compute::zig_kernels::unpack_fp16_bytes(bytes)
 }
 
+/// Computes the exact wire payload byte length for block-64 symmetric INT8 compression.
+#[inline]
+pub fn int8_block_wire_byte_len(num_elems: usize) -> Option<usize> {
+    let blocks = num_elems.div_ceil(INT8_WIRE_BLOCK_SIZE);
+    let scale_bytes = blocks.checked_mul(4)?;
+    4usize.checked_add(scale_bytes)?.checked_add(num_elems)
+}
+
+/// Packs finite `f32` activations/gradients using per-64-element block symmetric INT8 quantization:
+/// `[num_elems: u32 LE] { [scale: f32 LE][q0..qN-1: i8] }`.
+/// Reduces boundary payloads by ~3.76x vs FP32 (~1.88x vs FP16) while preserving dynamic range
+/// across arbitrarily tiny gradients and large activations.
+pub fn pack_f32_to_int8_block_bytes(src: &[f32]) -> Result<Vec<u8>, String> {
+    let num_elems_u32 =
+        u32::try_from(src.len()).map_err(|_| "int8 wire tensor exceeds u32 length".to_string())?;
+    let total_bytes = int8_block_wire_byte_len(src.len())
+        .ok_or_else(|| "int8 wire tensor byte length overflow".to_string())?;
+    let mut out = Vec::with_capacity(total_bytes);
+    out.extend_from_slice(&num_elems_u32.to_le_bytes());
+
+    for block in src.chunks(INT8_WIRE_BLOCK_SIZE) {
+        let mut max_abs = 0.0f32;
+        for &v in block {
+            if !v.is_finite() {
+                return Err("non-finite value in int8 block wire tensor".into());
+            }
+            let abs = v.abs();
+            if abs > max_abs {
+                max_abs = abs;
+            }
+        }
+        let scale = max_abs / 127.0f32;
+        if !scale.is_finite() {
+            return Err("non-finite block scale in int8 wire tensor".into());
+        }
+        out.extend_from_slice(&scale.to_le_bytes());
+        let inv_scale = if scale > 0.0f32 {
+            1.0f32 / scale
+        } else {
+            0.0f32
+        };
+        for &v in block {
+            let q = (v * inv_scale).round().clamp(-127.0f32, 127.0f32) as i8;
+            out.push(q as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Unpacks a block-64 symmetric INT8 wire payload back into an `f32` vector.
+pub fn unpack_int8_block_bytes_to_f32(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    let header: [u8; 4] = bytes
+        .get(..4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| "truncated int8 wire header".to_string())?;
+    let num_elems = u32::from_le_bytes(header) as usize;
+    let expected_bytes = int8_block_wire_byte_len(num_elems)
+        .ok_or_else(|| "int8 wire byte length overflow".to_string())?;
+    if bytes.len() != expected_bytes {
+        return Err(format!(
+            "invalid int8 wire byte length: expected {expected_bytes}, got {}",
+            bytes.len()
+        ));
+    }
+
+    let mut out = Vec::with_capacity(num_elems);
+    let mut offset = 4usize;
+    let mut remaining = num_elems;
+    while remaining > 0 {
+        let block_len = remaining.min(INT8_WIRE_BLOCK_SIZE);
+        let scale_bytes: [u8; 4] = bytes[offset..offset + 4]
+            .try_into()
+            .map_err(|_| "truncated int8 wire block scale".to_string())?;
+        let scale = f32::from_le_bytes(scale_bytes);
+        if !scale.is_finite() || scale < 0.0f32 {
+            return Err(format!("invalid int8 wire block scale {scale}"));
+        }
+        offset += 4;
+        for &qb in &bytes[offset..offset + block_len] {
+            out.push(f32::from(qb as i8) * scale);
+        }
+        offset += block_len;
+        remaining -= block_len;
+    }
+    Ok(out)
+}
+
 /// Reassembles offset-ordered streamed binary frames with strict bounds & EOF validation.
 pub struct ChunkedBlobAssembler {
     buffer: Vec<u8>,
@@ -331,6 +419,7 @@ pub(super) fn encode_wire_tensor(src: &[f32], dtype: TensorWireDtype) -> Result<
         TensorWireDtype::TensorWireF32Le => Ok(pack_f32_le_bytes(src)),
         TensorWireDtype::TensorWireBf16Le => Ok(pack_f32_to_bf16_bytes(src)),
         TensorWireDtype::TensorWireFp16Le => pack_f32_to_fp16_bytes(src),
+        TensorWireDtype::TensorWireInt8BlockLe => pack_f32_to_int8_block_bytes(src),
     }
 }
 
@@ -390,6 +479,26 @@ pub(super) fn decode_wire_tensor(
                     )));
                 }
                 unpack_fp16_bytes_to_f32(bin).map_err(Status::invalid_argument)?
+            }
+            TensorWireDtype::TensorWireInt8BlockLe => {
+                let expected_bytes = int8_block_wire_byte_len(expected_elems).ok_or_else(|| {
+                    Status::invalid_argument(format!("{label} int8 byte length overflow"))
+                })?;
+                if bin.len() != expected_bytes {
+                    return Err(Status::invalid_argument(format!(
+                        "invalid int8 {label} byte length: expected {expected_bytes}, got {}",
+                        bin.len()
+                    )));
+                }
+                let decoded =
+                    unpack_int8_block_bytes_to_f32(bin).map_err(Status::invalid_argument)?;
+                if decoded.len() != expected_elems {
+                    return Err(Status::invalid_argument(format!(
+                        "invalid int8 {label} element count: expected {expected_elems}, got {}",
+                        decoded.len()
+                    )));
+                }
+                decoded
             }
         }
     } else if !legacy_bf16.is_empty() {
@@ -454,6 +563,11 @@ pub(super) fn decode_wire_tensor_response(
             }
             TensorWireDtype::TensorWireFp16Le => {
                 let values = unpack_fp16_bytes_to_f32(bin).map_err(DistributedError::Session)?;
+                Ok((values, bin.len()))
+            }
+            TensorWireDtype::TensorWireInt8BlockLe => {
+                let values =
+                    unpack_int8_block_bytes_to_f32(bin).map_err(DistributedError::Session)?;
                 Ok((values, bin.len()))
             }
         };

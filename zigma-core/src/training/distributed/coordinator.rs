@@ -237,9 +237,43 @@ impl DistributedCoordinatorClient {
         requested_wire_dtype: TensorWireDtype,
         freeze_llm: bool,
     ) -> Result<InitSessionResponse, DistributedError> {
+        self.init_session_state_with_batch_options(
+            session_id,
+            config,
+            stage_start_layer,
+            stage_end_layer,
+            learning_rate,
+            weight_decay,
+            initial_weights,
+            snapshot,
+            optimizer,
+            requested_wire_dtype,
+            freeze_llm,
+            1,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn init_session_state_with_batch_options(
+        &mut self,
+        session_id: &str,
+        config: &TransformerConfig,
+        stage_start_layer: usize,
+        stage_end_layer: usize,
+        learning_rate: f64,
+        weight_decay: f64,
+        initial_weights: Option<&HashMap<String, Vec<f32>>>,
+        snapshot: Option<&crate::training::checkpoint::WorkerSnapshot>,
+        optimizer: &crate::training::trainer::TrainerConfig,
+        requested_wire_dtype: TensorWireDtype,
+        freeze_llm: bool,
+        max_batch_size: usize,
+    ) -> Result<InitSessionResponse, DistributedError> {
         let config_json = serde_json::to_string(config)?;
         let optimizer_config_json = serde_json::to_string(optimizer)?;
         let use_bf16_boundary = requested_wire_dtype == TensorWireDtype::TensorWireBf16Le;
+        let max_batch_u32 = max_batch_size.clamp(1, 64) as u32;
 
         if let Some(snap) = snapshot {
             let total_floats: usize = snap
@@ -267,6 +301,7 @@ impl DistributedCoordinatorClient {
                     use_bf16_boundary,
                     requested_wire_dtype: requested_wire_dtype as i32,
                     freeze_llm,
+                    max_batch_size: max_batch_u32,
                 })?;
                 let mut last_resp = self
                     .client
@@ -349,6 +384,7 @@ impl DistributedCoordinatorClient {
                         use_bf16_boundary,
                         requested_wire_dtype: requested_wire_dtype as i32,
                         freeze_llm,
+                        max_batch_size: max_batch_u32,
                     })?;
                     last_resp = self
                         .client
@@ -385,6 +421,7 @@ impl DistributedCoordinatorClient {
             use_bf16_boundary,
             requested_wire_dtype: requested_wire_dtype as i32,
             freeze_llm,
+            max_batch_size: max_batch_u32,
         })?;
         let resp = self.client.init_training_session(req).await?.into_inner();
         Ok(resp)
@@ -458,6 +495,33 @@ impl DistributedCoordinatorClient {
         commit_update: bool,
         wire_dtype: TensorWireDtype,
     ) -> Result<(f32, Vec<f32>, usize, usize), DistributedError> {
+        self.step_pipeline_batched_with_wire_dtype(
+            session_id,
+            step,
+            1,
+            seq_len,
+            hidden_dim,
+            activations,
+            target_tokens,
+            commit_update,
+            wire_dtype,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn step_pipeline_batched_with_wire_dtype(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        batch_size: usize,
+        seq_len: usize,
+        hidden_dim: usize,
+        activations: Vec<f32>,
+        target_tokens: Vec<u32>,
+        commit_update: bool,
+        wire_dtype: TensorWireDtype,
+    ) -> Result<(f32, Vec<f32>, usize, usize), DistributedError> {
         let activations_bin =
             encode_wire_tensor(&activations, wire_dtype).map_err(DistributedError::NonFinite)?;
         let sent_wire_bytes = activations_bin.len();
@@ -474,6 +538,7 @@ impl DistributedCoordinatorClient {
             masked_target_tokens: Vec::new(),
             freeze_weights: false,
             commit_update,
+            batch_size: batch_size.max(1) as u32,
         })?;
         let resp = self.client.step_pipeline(req).await?.into_inner();
         let (grad_activations, recv_wire_bytes) = decode_wire_tensor_response(
@@ -521,6 +586,7 @@ impl DistributedCoordinatorClient {
             masked_target_tokens,
             freeze_weights,
             commit_update,
+            batch_size: 1,
         })?;
         let resp = self.client.step_pipeline(req).await?.into_inner();
         let (grad_activations, recv_wire_bytes) = decode_wire_tensor_response(
@@ -721,6 +787,31 @@ impl DistributedCoordinatorClient {
         target_tokens: Vec<u32>,
         wire_dtype: TensorWireDtype,
     ) -> Result<f32, DistributedError> {
+        self.evaluate_pipeline_batched_with_wire_dtype(
+            session_id,
+            step,
+            1,
+            seq_len,
+            hidden_dim,
+            activations,
+            target_tokens,
+            wire_dtype,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn evaluate_pipeline_batched_with_wire_dtype(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        batch_size: usize,
+        seq_len: usize,
+        hidden_dim: usize,
+        activations: Vec<f32>,
+        target_tokens: Vec<u32>,
+        wire_dtype: TensorWireDtype,
+    ) -> Result<f32, DistributedError> {
         let activations_bin =
             encode_wire_tensor(&activations, wire_dtype).map_err(DistributedError::NonFinite)?;
         let req = self.authorized_request(EvaluatePipelineRequest {
@@ -734,6 +825,7 @@ impl DistributedCoordinatorClient {
             activations_bf16: Vec::new(),
             activations_bin,
             wire_dtype: wire_dtype as i32,
+            batch_size: batch_size.max(1) as u32,
         })?;
         let response = self.client.evaluate_pipeline(req).await?.into_inner();
         Ok(response.loss)
@@ -763,6 +855,7 @@ impl DistributedCoordinatorClient {
             activations_bf16: Vec::new(),
             activations_bin,
             wire_dtype: wire_dtype as i32,
+            batch_size: 1,
         })?;
         let response = self.client.evaluate_pipeline(req).await?.into_inner();
         Ok(response.loss)

@@ -254,6 +254,106 @@ kernel void rmsnorm_bwd_dgamma(
     }
 }
 
+struct QkvRopeParams {
+    uint total_rows;
+    uint seq_len;
+    uint num_heads;
+    uint head_dim;
+};
+
+// Splits fused [total_rows, 3 * D] QKV output into [total_rows, D] Q_rot, K_rot, and V
+// while applying rotary embeddings to Q and K (mod seq_len for batched sequences).
+kernel void split_qkv_rope_fwd(
+    device const float* qkv [[buffer(0)]],
+    device const float* cos_tab [[buffer(1)]],
+    device const float* sin_tab [[buffer(2)]],
+    device float* q_rot [[buffer(3)]],
+    device float* k_rot [[buffer(4)]],
+    device float* v [[buffer(5)]],
+    constant QkvRopeParams& p [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint pairs = p.head_dim >> 1u;
+    uint total = p.total_rows * p.num_heads * pairs;
+    if (gid >= total) return;
+
+    uint pair_idx = gid % pairs;
+    uint tmp = gid / pairs;
+    uint head = tmp % p.num_heads;
+    uint row = tmp / p.num_heads;
+    uint pos = row % p.seq_len;
+
+    uint tab_idx = pos * pairs + pair_idx;
+    float c = cos_tab[tab_idx];
+    float s = sin_tab[tab_idx];
+
+    uint d_model = p.num_heads * p.head_dim;
+    uint d_off = head * p.head_dim + (pair_idx << 1u);
+    uint in_base = row * (3u * d_model) + d_off;
+    uint out_base = row * d_model + d_off;
+
+    float q0 = qkv[in_base];
+    float q1 = qkv[in_base + 1u];
+    q_rot[out_base] = q0 * c - q1 * s;
+    q_rot[out_base + 1u] = q0 * s + q1 * c;
+
+    uint k_in = in_base + d_model;
+    float k0 = qkv[k_in];
+    float k1 = qkv[k_in + 1u];
+    k_rot[out_base] = k0 * c - k1 * s;
+    k_rot[out_base + 1u] = k0 * s + k1 * c;
+
+    uint v_in = k_in + d_model;
+    v[out_base] = qkv[v_in];
+    v[out_base + 1u] = qkv[v_in + 1u];
+}
+
+// Applies inverse RoPE to dQ and dK and packs [dQ | dK | dV] into [total_rows, 3 * D].
+kernel void merge_dqkv_rope_bwd(
+    device const float* dq [[buffer(0)]],
+    device const float* dk [[buffer(1)]],
+    device const float* dv [[buffer(2)]],
+    device const float* cos_tab [[buffer(3)]],
+    device const float* sin_tab [[buffer(4)]],
+    device float* dqkv [[buffer(5)]],
+    constant QkvRopeParams& p [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint pairs = p.head_dim >> 1u;
+    uint total = p.total_rows * p.num_heads * pairs;
+    if (gid >= total) return;
+
+    uint pair_idx = gid % pairs;
+    uint tmp = gid / pairs;
+    uint head = tmp % p.num_heads;
+    uint row = tmp / p.num_heads;
+    uint pos = row % p.seq_len;
+
+    uint tab_idx = pos * pairs + pair_idx;
+    float c = cos_tab[tab_idx];
+    float s = -sin_tab[tab_idx];
+
+    uint d_model = p.num_heads * p.head_dim;
+    uint d_off = head * p.head_dim + (pair_idx << 1u);
+    uint src_base = row * d_model + d_off;
+    uint dst_base = row * (3u * d_model) + d_off;
+
+    float dq0 = dq[src_base];
+    float dq1 = dq[src_base + 1u];
+    dqkv[dst_base] = dq0 * c - dq1 * s;
+    dqkv[dst_base + 1u] = dq0 * s + dq1 * c;
+
+    uint dk_dst = dst_base + d_model;
+    float dk0 = dk[src_base];
+    float dk1 = dk[src_base + 1u];
+    dqkv[dk_dst] = dk0 * c - dk1 * s;
+    dqkv[dk_dst + 1u] = dk0 * s + dk1 * c;
+
+    uint dv_dst = dk_dst + d_model;
+    dqkv[dv_dst] = dv[src_base];
+    dqkv[dv_dst + 1u] = dv[src_base + 1u];
+}
+
 // ============================================================================
 // Rotary Position Embedding (1D & VLM 2D via cached cos/sin tables, in-place)
 // ============================================================================
@@ -308,28 +408,31 @@ struct Fa2Params {
     uint num_heads;
     uint head_dim;
     uint prefix_len;
+    uint batch_size;
     float inv_sqrt_d;
 };
 
-// Preprocess D[h, q] = dot(dO[q, h, :], O[q, h, :]) for FlashAttention-2 backward.
+// Preprocess D[(b * H + h), q] = dot(dO[b, q, h, :], O[b, q, h, :]) for FlashAttention-2 backward.
 kernel void fa2_bwd_preprocess(
     device const float* O [[buffer(0)]],
     device const float* dO [[buffer(1)]],
     device float* D_buf [[buffer(2)]],
     constant Fa2Params& p [[buffer(3)]],
-    uint2 gid [[thread_position_in_grid]]
+    uint3 gid [[thread_position_in_grid]]
 ) {
     uint q = gid.x;
     uint h = gid.y;
-    if (q >= p.seq_len || h >= p.num_heads) return;
+    uint b = gid.z;
+    if (q >= p.seq_len || h >= p.num_heads || b >= p.batch_size) return;
 
     uint d_model = p.num_heads * p.head_dim;
-    uint base = q * d_model + h * p.head_dim;
+    ulong row = ulong(b) * ulong(p.seq_len) + ulong(q);
+    ulong base = row * ulong(d_model) + ulong(h * p.head_dim);
     float sum = 0.0f;
     for (uint d = 0; d < p.head_dim; ++d) {
         sum = fma(dO[base + d], O[base + d], sum);
     }
-    D_buf[h * p.seq_len + q] = sum;
+    D_buf[(ulong(b) * ulong(p.num_heads) + ulong(h)) * ulong(p.seq_len) + ulong(q)] = sum;
 }
 
 template <uint BR, uint BC, uint HD_BUCKET, uint MAX_D_PER_LANE>
@@ -340,7 +443,7 @@ kernel void fa2_fwd_impl(
     device float* O [[buffer(3)]],
     device float* L [[buffer(4)]],
     constant Fa2Params& p [[buffer(5)]],
-    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     constexpr uint TG_SIZE = BR * 4u;
@@ -349,13 +452,22 @@ kernel void fa2_fwd_impl(
 
     uint q_block_start = tg_id.x * BR;
     uint h = tg_id.y;
-    if (q_block_start >= p.seq_len || h >= p.num_heads) return;
+    uint b = tg_id.z;
+    if (q_block_start >= p.seq_len || h >= p.num_heads || b >= p.batch_size) return;
+
+    uint d_model = p.num_heads * p.head_dim;
+    ulong batch_tok_off = ulong(b) * ulong(p.seq_len) * ulong(d_model);
+    ulong batch_lse_off = ulong(b) * ulong(p.num_heads) * ulong(p.seq_len);
+    Q += batch_tok_off;
+    K += batch_tok_off;
+    V += batch_tok_off;
+    O += batch_tok_off;
+    L += batch_lse_off;
 
     uint row = tid >> 2u;
     uint lane = tid & 3u;
     uint q = q_block_start + row;
     bool q_valid = (q < p.seq_len);
-    uint d_model = p.num_heads * p.head_dim;
     uint d_iters = (p.head_dim + 3u) >> 2u;
 
     float q_reg[MAX_D_PER_LANE];
@@ -462,7 +574,7 @@ kernel void fa2_bwd_dkv_impl(
     device float* dK [[buffer(6)]],
     device float* dV [[buffer(7)]],
     constant Fa2Params& p [[buffer(8)]],
-    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     constexpr uint TG_SIZE = BR * 4u;
@@ -473,13 +585,25 @@ kernel void fa2_bwd_dkv_impl(
 
     uint k_block_start = tg_id.x * BR;
     uint h = tg_id.y;
-    if (k_block_start >= p.seq_len || h >= p.num_heads) return;
+    uint b = tg_id.z;
+    if (k_block_start >= p.seq_len || h >= p.num_heads || b >= p.batch_size) return;
+
+    uint d_model = p.num_heads * p.head_dim;
+    ulong batch_tok_off = ulong(b) * ulong(p.seq_len) * ulong(d_model);
+    ulong batch_lse_off = ulong(b) * ulong(p.num_heads) * ulong(p.seq_len);
+    Q += batch_tok_off;
+    K += batch_tok_off;
+    V += batch_tok_off;
+    dO += batch_tok_off;
+    dK += batch_tok_off;
+    dV += batch_tok_off;
+    L += batch_lse_off;
+    D_buf += batch_lse_off;
 
     uint row = tid >> 2u;
     uint lane = tid & 3u;
     uint k = k_block_start + row;
     bool k_valid = (k < p.seq_len);
-    uint d_model = p.num_heads * p.head_dim;
     uint d_iters = (p.head_dim + 3u) >> 2u;
 
     float k_reg[MAX_D_PER_LANE];
@@ -571,7 +695,7 @@ kernel void fa2_bwd_dq_impl(
     device const float* D_buf [[buffer(5)]],
     device float* dQ [[buffer(6)]],
     constant Fa2Params& p [[buffer(7)]],
-    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     constexpr uint TG_SIZE = BR * 4u;
@@ -580,13 +704,24 @@ kernel void fa2_bwd_dq_impl(
 
     uint q_block_start = tg_id.x * BR;
     uint h = tg_id.y;
-    if (q_block_start >= p.seq_len || h >= p.num_heads) return;
+    uint b = tg_id.z;
+    if (q_block_start >= p.seq_len || h >= p.num_heads || b >= p.batch_size) return;
+
+    uint d_model = p.num_heads * p.head_dim;
+    ulong batch_tok_off = ulong(b) * ulong(p.seq_len) * ulong(d_model);
+    ulong batch_lse_off = ulong(b) * ulong(p.num_heads) * ulong(p.seq_len);
+    Q += batch_tok_off;
+    K += batch_tok_off;
+    V += batch_tok_off;
+    dO += batch_tok_off;
+    dQ += batch_tok_off;
+    L += batch_lse_off;
+    D_buf += batch_lse_off;
 
     uint row = tid >> 2u;
     uint lane = tid & 3u;
     uint q = q_block_start + row;
     bool q_valid = (q < p.seq_len);
-    uint d_model = p.num_heads * p.head_dim;
     uint d_iters = (p.head_dim + 3u) >> 2u;
 
     float q_reg[MAX_D_PER_LANE];
@@ -668,53 +803,53 @@ kernel void fa2_bwd_dq_impl(
 template [[host_name("fa2_fwd_64")]]
 kernel void fa2_fwd_impl<32u, 32u, 64u, 16u>(
     device const float*, device const float*, device const float*,
-    device float*, device float*, constant Fa2Params&, uint2, uint);
+    device float*, device float*, constant Fa2Params&, uint3, uint);
 
 template [[host_name("fa2_fwd_128")]]
 kernel void fa2_fwd_impl<32u, 16u, 128u, 32u>(
     device const float*, device const float*, device const float*,
-    device float*, device float*, constant Fa2Params&, uint2, uint);
+    device float*, device float*, constant Fa2Params&, uint3, uint);
 
 template [[host_name("fa2_fwd_256")]]
 kernel void fa2_fwd_impl<16u, 8u, 256u, 64u>(
     device const float*, device const float*, device const float*,
-    device float*, device float*, constant Fa2Params&, uint2, uint);
+    device float*, device float*, constant Fa2Params&, uint3, uint);
 
 template [[host_name("fa2_bwd_dkv_64")]]
 kernel void fa2_bwd_dkv_impl<32u, 32u, 64u, 16u>(
     device const float*, device const float*, device const float*,
     device const float*, device const float*, device const float*,
-    device float*, device float*, constant Fa2Params&, uint2, uint);
+    device float*, device float*, constant Fa2Params&, uint3, uint);
 
 template [[host_name("fa2_bwd_dkv_128")]]
 kernel void fa2_bwd_dkv_impl<32u, 16u, 128u, 32u>(
     device const float*, device const float*, device const float*,
     device const float*, device const float*, device const float*,
-    device float*, device float*, constant Fa2Params&, uint2, uint);
+    device float*, device float*, constant Fa2Params&, uint3, uint);
 
 template [[host_name("fa2_bwd_dkv_256")]]
 kernel void fa2_bwd_dkv_impl<16u, 8u, 256u, 64u>(
     device const float*, device const float*, device const float*,
     device const float*, device const float*, device const float*,
-    device float*, device float*, constant Fa2Params&, uint2, uint);
+    device float*, device float*, constant Fa2Params&, uint3, uint);
 
 template [[host_name("fa2_bwd_dq_64")]]
 kernel void fa2_bwd_dq_impl<32u, 32u, 64u, 16u>(
     device const float*, device const float*, device const float*,
     device const float*, device const float*, device const float*,
-    device float*, constant Fa2Params&, uint2, uint);
+    device float*, constant Fa2Params&, uint3, uint);
 
 template [[host_name("fa2_bwd_dq_128")]]
 kernel void fa2_bwd_dq_impl<32u, 16u, 128u, 32u>(
     device const float*, device const float*, device const float*,
     device const float*, device const float*, device const float*,
-    device float*, constant Fa2Params&, uint2, uint);
+    device float*, constant Fa2Params&, uint3, uint);
 
 template [[host_name("fa2_bwd_dq_256")]]
 kernel void fa2_bwd_dq_impl<16u, 8u, 256u, 64u>(
     device const float*, device const float*, device const float*,
     device const float*, device const float*, device const float*,
-    device float*, constant Fa2Params&, uint2, uint);
+    device float*, constant Fa2Params&, uint3, uint);
 
 // ============================================================================
 // Hardware simdgroup_float8x8 FlashAttention-2 Forward & Backward (head_dim=64)
@@ -729,7 +864,7 @@ kernel void fa2_fwd_simd64(
     device float* O [[buffer(3)]],
     device float* L [[buffer(4)]],
     constant Fa2Params& p [[buffer(5)]],
-    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
@@ -745,9 +880,18 @@ kernel void fa2_fwd_simd64(
 
     uint q_block_start = tg_id.x * BR;
     uint h = tg_id.y;
-    if (q_block_start >= p.seq_len || h >= p.num_heads) return;
+    uint b = tg_id.z;
+    if (q_block_start >= p.seq_len || h >= p.num_heads || b >= p.batch_size) return;
 
     uint d_model = p.num_heads * HD;
+    ulong batch_tok_off = ulong(b) * ulong(p.seq_len) * ulong(d_model);
+    ulong batch_lse_off = ulong(b) * ulong(p.num_heads) * ulong(p.seq_len);
+    Q += batch_tok_off;
+    K += batch_tok_off;
+    V += batch_tok_off;
+    O += batch_tok_off;
+    L += batch_lse_off;
+
     uint q_sg_start = q_block_start + sg * 8u;
 
     // 1. Cooperatively load Q block [32, 64] into KV_smem, then into simdgroup registers.
@@ -903,7 +1047,7 @@ kernel void fa2_bwd_dkv_simd64(
     device float* dK [[buffer(6)]],
     device float* dV [[buffer(7)]],
     constant Fa2Params& p [[buffer(8)]],
-    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
@@ -922,9 +1066,21 @@ kernel void fa2_bwd_dkv_simd64(
 
     uint k_block_start = tg_id.x * BR;
     uint h = tg_id.y;
-    if (k_block_start >= p.seq_len || h >= p.num_heads) return;
+    uint b = tg_id.z;
+    if (k_block_start >= p.seq_len || h >= p.num_heads || b >= p.batch_size) return;
 
     uint d_model = p.num_heads * HD;
+    ulong batch_tok_off = ulong(b) * ulong(p.seq_len) * ulong(d_model);
+    ulong batch_lse_off = ulong(b) * ulong(p.num_heads) * ulong(p.seq_len);
+    Q += batch_tok_off;
+    K += batch_tok_off;
+    V += batch_tok_off;
+    dO += batch_tok_off;
+    dK += batch_tok_off;
+    dV += batch_tok_off;
+    L += batch_lse_off;
+    D_buf += batch_lse_off;
+
     uint k_sg_start = k_block_start + sg * 8u;
 
     // Load K and V block [32, 64] via Q_smem/dO_smem into simdgroup registers
@@ -1063,7 +1219,7 @@ kernel void fa2_bwd_dq_simd64(
     device const float* D_buf [[buffer(5)]],
     device float* dQ [[buffer(6)]],
     constant Fa2Params& p [[buffer(7)]],
-    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
@@ -1080,9 +1236,20 @@ kernel void fa2_bwd_dq_simd64(
 
     uint q_block_start = tg_id.x * BR;
     uint h = tg_id.y;
-    if (q_block_start >= p.seq_len || h >= p.num_heads) return;
+    uint b = tg_id.z;
+    if (q_block_start >= p.seq_len || h >= p.num_heads || b >= p.batch_size) return;
 
     uint d_model = p.num_heads * HD;
+    ulong batch_tok_off = ulong(b) * ulong(p.seq_len) * ulong(d_model);
+    ulong batch_lse_off = ulong(b) * ulong(p.num_heads) * ulong(p.seq_len);
+    Q += batch_tok_off;
+    K += batch_tok_off;
+    V += batch_tok_off;
+    dO += batch_tok_off;
+    dQ += batch_tok_off;
+    L += batch_lse_off;
+    D_buf += batch_lse_off;
+
     uint q_sg_start = q_block_start + sg * 8u;
 
     // Load Q and dO block [32, 64] via K_smem/V_smem into simdgroup registers
@@ -1206,8 +1373,52 @@ kernel void fa2_bwd_dq_simd64(
 }
 
 // ============================================================================
-// Fused SwiGLU Forward & Backward
+// Fused SwiGLU Forward & Backward (Separate and Interleaved Gate|Up Buffers)
 // ============================================================================
+
+struct SwigluFusedParams {
+    uint total_rows;
+    uint d_ff;
+};
+
+kernel void swiglu_fused_fwd(
+    device const float* gate_up [[buffer(0)]],
+    device float* hidden [[buffer(1)]],
+    constant SwigluFusedParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = p.total_rows * p.d_ff;
+    if (gid >= total) return;
+    uint row = gid / p.d_ff;
+    uint f = gid - row * p.d_ff;
+    uint base = row * (2u * p.d_ff) + f;
+    float g = gate_up[base];
+    float u = gate_up[base + p.d_ff];
+    float s = 1.0f / (1.0f + exp(-g));
+    hidden[gid] = (g * s) * u;
+}
+
+kernel void swiglu_fused_bwd(
+    device const float* dh [[buffer(0)]],
+    device const float* gate_up [[buffer(1)]],
+    device float* d_gate_up [[buffer(2)]],
+    constant SwigluFusedParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = p.total_rows * p.d_ff;
+    if (gid >= total) return;
+    uint row = gid / p.d_ff;
+    uint f = gid - row * p.d_ff;
+    uint base = row * (2u * p.d_ff) + f;
+    float g = gate_up[base];
+    float u = gate_up[base + p.d_ff];
+    float d = dh[gid];
+    float s = 1.0f / (1.0f + exp(-g));
+    float silu_g = g * s;
+    float dsilu = s * (1.0f + g * (1.0f - s));
+    d_gate_up[base] = d * u * dsilu;
+    d_gate_up[base + p.d_ff] = d * silu_g;
+}
 
 kernel void swiglu_fwd(
     device const float* gate [[buffer(0)]],

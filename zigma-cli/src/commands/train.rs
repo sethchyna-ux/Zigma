@@ -290,7 +290,13 @@ pub(crate) async fn run(
         args.seq_len
     };
     let effective_batch_size = if args.arch_worker.is_some() {
-        1
+        if cli_provided(matches, "batch_size") {
+            args.batch_size.max(1)
+        } else if loaded_resume.is_some() {
+            saved_trainer.map(|t| t.batch_size.max(1)).unwrap_or(1)
+        } else {
+            1
+        }
     } else if loaded_resume.is_some() && !cli_provided(matches, "batch_size") {
         saved_trainer
             .map(|t| t.batch_size.max(1))
@@ -667,10 +673,13 @@ pub(crate) async fn run(
         .max(1)
         .saturating_mul(trainer.config.gradient_accumulation_steps.max(1))
         .saturating_mul(trainer.config.seq_len) as u64;
-    if args.arch_worker.is_some() && args.batch_size > 1 {
+    if args.arch_worker.is_some() && effective_batch_size > 1 {
         println!(
-                "[ZIGMA NOTE] Distributed pipeline processes 1 sequence per micro-batch RPC; use --micro-batches for gradient accumulation."
-            );
+            "[ZIGMA NOTE] Distributed pipeline processes {} sequences per micro-batch RPC ({} tokens/step across {} micro-batches).",
+            effective_batch_size,
+            tokens_per_step,
+            trainer.config.gradient_accumulation_steps.max(1),
+        );
     }
     let mut telemetry_sink = CliTelemetrySink::start(
         args,
