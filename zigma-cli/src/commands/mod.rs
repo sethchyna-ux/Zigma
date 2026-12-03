@@ -131,6 +131,16 @@ pub(crate) fn validate_and_resolve_plan_lora(
 ) -> anyhow::Result<(Vec<LoraPatch>, Vec<LoraPatch>, Vec<String>)> {
     if let Some(lp) = loaded_plan.and_then(|plan| plan.lora_plan.as_ref()) {
         let Some(path) = lora_patches_path else {
+            if is_training && lp.adapter_name == "zircon-planner-lora" {
+                return Ok((
+                    Vec::new(),
+                    Vec::new(),
+                    vec![format!(
+                        "Execution plan budgeted synthetic UI planner LoRA '{}' (mode {}), but no --lora-patches FILE was supplied; continuing full-parameter training with the plan's device/layer partition.",
+                        lp.adapter_name, lp.requested_mode
+                    )],
+                ));
+            }
             anyhow::bail!(
                 "Execution plan specifies LoRA adapter '{}' (--lora-apply-mode {}), but --lora-patches FILE was not provided",
                 lp.adapter_name,

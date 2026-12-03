@@ -145,6 +145,32 @@ fn validate_and_resolve_plan_lora_enforces_plan_mode_and_presence() {
     assert_eq!(static_imm_gen.len(), 1);
     assert!(runtime_imm_gen.is_empty());
 
+    // Synthetic UI Planner VRAM-budget LoRA plan should warn instead of failing training
+    let planner_adapter = LoraAdapter::new(
+        "zircon-planner-lora".to_string(),
+        8,
+        16.0,
+        vec!["q_proj".to_string()],
+    );
+    let planner_plan = MultiGpuPlanner::plan(
+        SplitMode::Layer,
+        &devices,
+        &topology,
+        &model,
+        1,
+        8,
+        None,
+        Some(&planner_adapter),
+        Some(LoraApplyMode::Immediately),
+    )
+    .expect("planner plan");
+    let (s_plan, r_plan, warnings) =
+        validate_and_resolve_plan_lora(Some(&planner_plan), None, true)
+            .expect("synthetic zircon-planner-lora plan should warn cleanly without patch file");
+    assert!(s_plan.is_empty());
+    assert!(r_plan.is_empty());
+    assert_eq!(warnings.len(), 1);
+
     let _ = std::fs::remove_file(&patch_file);
 }
 
