@@ -736,10 +736,6 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             .adamw_step(&ctx.trainer.config, ctx.trainer.step, clip_scale)
             .map_err(anyhow::Error::msg)?;
         resident.clear_pending_gradients();
-        // Periodically reclaim temporary Metal/WGPU buffers without forcing a hard sync every micro-batch
-        if (ctx.trainer.step + 1).is_multiple_of(4) {
-            resident.flush_memory();
-        }
 
         let commit = commit_handle
             .await

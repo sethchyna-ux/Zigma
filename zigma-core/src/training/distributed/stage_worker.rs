@@ -141,17 +141,43 @@ impl DistributedStageWorker {
     ) -> Result<&mut crate::training::autodiff::DeviceResidentStage, DistributedError> {
         if self.resident.is_none() {
             let host_weights = self.export_host_weights();
-            let resident = crate::training::autodiff::DeviceResidentStage::new_for_stage(
+            let stage_layers = self.stage_end_layer.saturating_sub(self.stage_start_layer);
+            let stage_floats: u64 = host_weights.values().map(|v| v.len() as u64).sum();
+            // Reserve 4x FP32 (weights + AdamW m/v + pending grads) + 1.5 GiB driver/pool headroom.
+            let weight_opt_mib = stage_floats.saturating_mul(16) / (1024 * 1024);
+            let cap = crate::training::distributed::detect_local_worker_capability();
+            let remaining_vram_mib = if cap.vram_bytes > 0 {
+                let total_mib = cap.vram_bytes / (1024 * 1024);
+                Some(total_mib.saturating_sub(1536u64.saturating_add(weight_opt_mib)))
+            } else {
+                None
+            };
+            let stage2_ckpt = crate::training::autodiff::should_enable_gradient_checkpointing(
                 &self.config,
-                &host_weights,
-                &self.optimizer_m,
-                &self.optimizer_v,
-                self.effective_base_device(),
-                self.stage_start_layer..self.stage_end_layer,
-                false,
+                stage_layers,
                 true,
-            )
-            .map_err(DistributedError::Worker)?;
+                remaining_vram_mib,
+            );
+            let resident =
+                crate::training::autodiff::DeviceResidentStage::new_for_stage_with_checkpointing(
+                    &self.config,
+                    &host_weights,
+                    &self.optimizer_m,
+                    &self.optimizer_v,
+                    self.effective_base_device(),
+                    self.stage_start_layer..self.stage_end_layer,
+                    false,
+                    true,
+                    stage2_ckpt,
+                )
+                .map_err(DistributedError::Worker)?;
+            tracing::info!(
+                session_id = %self.session_id,
+                stage_layers,
+                stage2_ckpt,
+                remaining_vram_mib = ?remaining_vram_mib,
+                "Initialized device-resident Stage 2 worker"
+            );
             self.resident = Some(resident);
         }
         self.resident
@@ -409,13 +435,26 @@ impl DistributedStageWorker {
                 (loss_detached, grad_input_tensor, step_grads)
             };
 
-            let loss_value = crate::training::autodiff::values(loss_detached)
-                .map_err(DistributedError::Worker)?
-                .first()
-                .copied()
-                .ok_or_else(|| DistributedError::Worker("Missing scalar loss".into()))?;
+            // Combine scalar loss + boundary gradient into one GPU->CPU readback to avoid
+            // two sequential device sync roundtrips per micro-batch.
+            let grad_input_t = grad_input_tensor
+                .ok_or_else(|| DistributedError::Worker("Missing boundary gradient".into()))?;
+            let grad_elems = seq_len.checked_mul(self.config.d_model).ok_or_else(|| {
+                DistributedError::Worker("Boundary gradient size overflow".into())
+            })?;
+            let combined_readback = burn::tensor::Tensor::cat(
+                vec![loss_detached, grad_input_t.reshape([grad_elems])],
+                0,
+            );
+            let mut host_buf = crate::training::autodiff::values(combined_readback)
+                .map_err(DistributedError::Worker)?;
+            let Some(loss_value) = host_buf.first().copied() else {
+                drop(step_grads);
+                self.discard_pending_gradients();
+                self.flush_device_memory();
+                return Err(DistributedError::Worker("Missing scalar loss".into()));
+            };
             if !loss_value.is_finite() {
-                drop(grad_input_tensor);
                 drop(step_grads);
                 self.discard_pending_gradients();
                 self.flush_device_memory();
@@ -423,12 +462,7 @@ impl DistributedStageWorker {
                     "worker computed non-finite loss ({loss_value})"
                 )));
             }
-
-            let grad_activations = crate::training::autodiff::values(
-                grad_input_tensor
-                    .ok_or_else(|| DistributedError::Worker("Missing boundary gradient".into()))?,
-            )
-            .map_err(DistributedError::Worker)?;
+            let grad_activations = host_buf.split_off(1);
 
             if !crate::compute::zig_kernels::check_finite_f32(&grad_activations) {
                 drop(step_grads);
@@ -442,14 +476,28 @@ impl DistributedStageWorker {
             if !effective_freeze {
                 if let Some(resident) = self.resident.as_mut() {
                     resident.accumulate_gradients(step_grads);
-                    // Sync & reclaim this micro-batch's autodiff activation buffers before
-                    // the next micro-batch allocates its forward/backward graph.
-                    resident.flush_memory();
+                    // Only force a synchronous mid-step pool flush when operating in tight-VRAM
+                    // checkpointing mode; otherwise adamw_step reclaims periodically.
+                    if resident
+                        .model
+                        .device
+                        .gradient_checkpointing_strategy()
+                        .is_some()
+                    {
+                        resident.flush_memory();
+                    }
                 }
             } else {
                 drop(step_grads);
                 if let Some(resident) = self.resident.as_ref() {
-                    resident.flush_memory();
+                    if resident
+                        .model
+                        .device
+                        .gradient_checkpointing_strategy()
+                        .is_some()
+                    {
+                        resident.flush_memory();
+                    }
                 }
             }
             self.pending_loss += loss_value;
