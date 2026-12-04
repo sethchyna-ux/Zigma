@@ -20,6 +20,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=NVCC_CCBIN");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    println!("cargo:rerun-if-env-changed=CONDA_PREFIX");
     println!("cargo:rerun-if-env-changed=ZIGMA_CUDA_GENCODE");
 
     tonic_prost_build::configure()
@@ -231,6 +233,99 @@ fn build_native_metal(
     Ok(())
 }
 
+fn nvcc_major_version(nvcc: &Path) -> Option<u32> {
+    let output = Command::new(nvcc).arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Matches "... release 12.6, V12.6.85" or "... release 13.5, V13.5.37"
+    let idx = stdout.find("release ")?;
+    let rest = &stdout[idx + "release ".len()..];
+    let major_str = rest.split('.').next()?.trim();
+    major_str.parse::<u32>().ok()
+}
+
+fn push_cuda_candidate(candidates: &mut Vec<PathBuf>, root: PathBuf) {
+    if root.join("bin/nvcc").is_file() && !candidates.iter().any(|p| p == &root) {
+        candidates.push(root);
+    }
+}
+
+fn detect_cuda_root() -> Option<PathBuf> {
+    for var in ["CUDA_PATH", "CUDA_HOME"] {
+        if let Ok(val) = std::env::var(var) {
+            let p = PathBuf::from(val);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+
+    let mut candidates = Vec::new();
+
+    if let Ok(conda_prefix) = std::env::var("CONDA_PREFIX") {
+        push_cuda_candidate(&mut candidates, PathBuf::from(conda_prefix));
+    }
+
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            if dir.join("nvcc").is_file() {
+                if let Some(root) = dir.parent() {
+                    push_cuda_candidate(&mut candidates, root.to_path_buf());
+                }
+            }
+        }
+    }
+
+    for fixed in [
+        "/usr/local/cuda-12.6",
+        "/usr/local/cuda-12",
+        "/opt/cuda-12",
+    ] {
+        push_cuda_candidate(&mut candidates, PathBuf::from(fixed));
+    }
+
+    if let Ok(home) = std::env::var("HOME") {
+        let home_dir = PathBuf::from(home);
+        for conda_dir in ["anaconda3", "miniconda3", "mambaforge", "miniforge3"] {
+            let envs_dir = home_dir.join(conda_dir).join("envs");
+            if let Ok(entries) = std::fs::read_dir(&envs_dir) {
+                let mut env_paths: Vec<PathBuf> =
+                    entries.filter_map(|e| e.ok().map(|d| d.path())).collect();
+                env_paths.sort();
+                for env_path in env_paths {
+                    push_cuda_candidate(&mut candidates, env_path);
+                }
+            }
+        }
+    }
+
+    for fixed in ["/opt/cuda", "/usr/local/cuda"] {
+        push_cuda_candidate(&mut candidates, PathBuf::from(fixed));
+    }
+
+    if candidates.is_empty() {
+        return ["/opt/cuda", "/usr/local/cuda"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_dir());
+    }
+
+    // Default gencode targets Pascal sm_61 / compute_61, which CUDA 13+ removed.
+    // Unless ZIGMA_CUDA_GENCODE overrides the target, prefer a CUDA < 13 toolkit.
+    if std::env::var_os("ZIGMA_CUDA_GENCODE").is_none() {
+        if let Some(cuda12) = candidates
+            .iter()
+            .find(|root| nvcc_major_version(&root.join("bin/nvcc")).is_some_and(|v| v < 13))
+        {
+            return Some(cuda12.clone());
+        }
+    }
+
+    candidates.into_iter().next()
+}
+
 fn build_native_cuda(
     manifest_dir: &Path,
     out_dir: &Path,
@@ -241,16 +336,7 @@ fn build_native_cuda(
         return Err(format!("Missing native CUDA source {}", cu_src.display()).into());
     }
 
-    let cuda_root = std::env::var("CUDA_PATH")
-        .ok()
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .or_else(|| {
-            ["/opt/cuda", "/usr/local/cuda"]
-                .iter()
-                .map(PathBuf::from)
-                .find(|p| p.is_dir())
-        });
+    let cuda_root = detect_cuda_root();
 
     let nvcc_bin = std::env::var("NVCC").unwrap_or_else(|_| {
         cuda_root
@@ -276,8 +362,11 @@ fn build_native_cuda(
             cmd.arg("-ccbin").arg(ccbin);
         }
     } else if let Some(ref root) = cuda_root {
+        let conda_gxx = root.join("bin/x86_64-conda-linux-gnu-g++");
         let bundled_gxx = root.join("bin/g++");
-        if bundled_gxx.is_file() {
+        if conda_gxx.is_file() {
+            cmd.arg("-ccbin").arg(conda_gxx);
+        } else if bundled_gxx.is_file() {
             cmd.arg("-ccbin").arg(bundled_gxx);
         }
     }
