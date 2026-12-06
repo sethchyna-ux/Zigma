@@ -1045,12 +1045,43 @@ impl DistributedCoordinatorClient {
         lora_scale: f32,
         neg_emb_f32: Vec<u8>,
     ) -> Result<InitDiffusionWorkerResponse, DistributedError> {
+        self.init_diffusion_worker_with_conditioning(
+            session_id,
+            model_path,
+            lora_path,
+            lora_scale,
+            neg_emb_f32,
+            77,
+            768,
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn init_diffusion_worker_with_conditioning(
+        &mut self,
+        session_id: &str,
+        model_path: &str,
+        lora_path: &str,
+        lora_scale: f32,
+        neg_emb_f32: Vec<u8>,
+        neg_emb_seq_len: u32,
+        neg_emb_dim: u32,
+        neg_pooled_emb_f32: Vec<u8>,
+        time_ids_f32: Vec<u8>,
+    ) -> Result<InitDiffusionWorkerResponse, DistributedError> {
         let req = self.authorized_request(InitDiffusionWorkerRequest {
             session_id: session_id.to_string(),
             model_path: model_path.to_string(),
             lora_path: lora_path.to_string(),
             lora_scale,
             neg_emb_f32,
+            neg_emb_seq_len,
+            neg_emb_dim,
+            neg_pooled_emb_f32,
+            time_ids_f32,
         })?;
         let resp = self.client.init_diffusion_worker(req).await?.into_inner();
         Ok(resp)

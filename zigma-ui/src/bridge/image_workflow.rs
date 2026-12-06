@@ -14,11 +14,9 @@ use zigma_core::training::{
 pub(super) fn handle_queue_image_workflow(
     launch: Box<ImageWorkflowLaunch>,
     tx: mpsc::Sender<UiEvent>,
-    image_cancel: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
 ) {
-    image_cancel.store(false, Ordering::SeqCst);
     let tx_clone = tx.clone();
-    let cancel_flag = Arc::clone(&image_cancel);
     let _ = thread::Builder::new()
         .name("zigma-image-gen".into())
         .spawn(move || {
@@ -69,6 +67,10 @@ pub(super) fn run_image_workflow(
         }
     };
 
+    if cancel_flag.load(Ordering::SeqCst) {
+        return false;
+    }
+
     // Optional Zigma / Cora LLM Prompt Expander node (only when wired & active in graph)
     let mut final_prompt = launch.prompt.clone();
     let mut prompt_was_expanded = false;
@@ -101,7 +103,7 @@ pub(super) fn run_image_workflow(
                         prompt: format!("Scene idea: {}\nVisual photography tags:", launch.prompt),
                         system_prompt: Some(director_sys.to_string()),
                         max_new_tokens: 48,
-                        temperature: 0.7,
+                        temperature: launch.temperature,
                         top_k: 40,
                         top_p: 0.9,
                         seed: launch.seed,
@@ -137,7 +139,7 @@ pub(super) fn run_image_workflow(
                         let params = SamplingParams {
                             prompt: &launch.prompt,
                             tokens: 18,
-                            temperature: 0.7,
+                            temperature: launch.temperature,
                             top_k: 30,
                             top_p: 0.9,
                             seed: launch.seed,
@@ -169,6 +171,10 @@ pub(super) fn run_image_workflow(
             prompt_was_expanded = true;
             record_node_timing(llm_node_id, t_llm.elapsed().as_secs_f64() * 1000.0);
         }
+    }
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        return false;
     }
 
     let total_steps = launch.steps.max(1);
@@ -332,6 +338,9 @@ pub(super) fn run_image_workflow(
             match zigma_core::inference::video_pipeline::run_safetensors_video_pipeline_with_events(
                 &vid_params,
                 |event| {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return;
+                    }
                     use zigma_core::inference::sd_pipeline::SdPipelineEvent;
                     match event {
                         SdPipelineEvent::StageStarted { status, .. } => {
@@ -505,11 +514,16 @@ pub(super) fn run_image_workflow(
         }
         if !model_file.is_file() {
             let _ = tx.send(UiEvent::Error(format!(
-                "Model checkpoint not found: {}. Use Browse… to pick a .safetensors SD checkpoint.",
+                "Model checkpoint not found: {}. Use Browse… to pick a .safetensors or .gguf checkpoint.",
                 model_file.display()
             )));
             return false;
         }
+
+        let is_gguf_model = model_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
 
         let sd_params = zigma_core::inference::sd_pipeline::SdGenerationParams {
             model_path: model_file,
@@ -518,8 +532,16 @@ pub(super) fn run_image_workflow(
                 .and(launch.lora_path.as_ref())
                 .map(PathBuf::from),
             lora_scale: launch.lora_scale,
-            extra_loras: Vec::new(),
+            extra_loras: if compiled.lora_node_id.is_some() {
+                launch.extra_loras.clone()
+            } else {
+                Vec::new()
+            },
             init_image: launch.init_image_path.clone(),
+            inpaint_mask: launch.inpaint_mask.clone(),
+            control_image: launch.control_image_path.clone(),
+            control_mode: launch.control_mode.clone(),
+            control_strength: launch.control_strength,
             denoise: launch.denoise,
             prompt: final_prompt.clone(),
             negative_prompt: launch.negative_prompt.clone(),
@@ -552,101 +574,126 @@ pub(super) fn run_image_workflow(
 
         let mut step_times = Vec::new();
         let mut active_device_banner = launch.backend.clone();
-        let sd_out =
-            match zigma_core::inference::sd_pipeline::run_safetensors_sd_pipeline_with_events(
-                &sd_params,
-                |event| {
-                    use zigma_core::inference::sd_pipeline::SdPipelineEvent;
-                    match event {
-                        SdPipelineEvent::StageStarted { stage, status } => {
-                            let _ = tx.send(UiEvent::ImageNodeProgress {
-                                node_id: stage_to_node(stage),
-                                step: 0,
-                                total_steps,
-                                ms_per_step: 0.0,
-                                status,
-                                expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
-                                preview_png: None,
-                            });
-                        }
-                        SdPipelineEvent::StageCompleted { stage, elapsed_ms } => {
-                            if let Some(nid) = stage_to_node(stage) {
-                                record_node_timing(nid, elapsed_ms);
-                            }
-                        }
-                        SdPipelineEvent::DenoiseStep {
-                            step,
-                            total_steps: tot,
-                            step_ms,
-                            preview,
-                        } => {
-                            step_times.push(step_ms);
-                            let preview_png = preview.and_then(|buf| {
-                                let preview_w = (launch.width / 4).clamp(128, 320);
-                                let preview_h = (launch.height / 4).clamp(128, 320);
-                                let img =
-                                    image::RgbaImage::from_raw(buf.width, buf.height, buf.rgba)?;
-                                let resized = image::imageops::resize(
-                                    &img,
-                                    preview_w,
-                                    preview_h,
-                                    image::imageops::FilterType::Triangle,
-                                );
-                                let mut bytes = Vec::new();
-                                let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
-                                image::ImageEncoder::write_image(
-                                    encoder,
-                                    resized.as_raw(),
-                                    preview_w,
-                                    preview_h,
-                                    image::ExtendedColorType::Rgba8,
-                                )
-                                .ok()?;
-                                Some(bytes)
-                            });
-                            let _ = tx.send(UiEvent::ImageNodeProgress {
-                                node_id: Some(compiled.sampler_node_id),
-                                step,
-                                total_steps: tot,
-                                ms_per_step: step_ms,
-                                status: format!(
-                                    "KSampler ({} / {}) on {} — step {}/{} ({:.1} ms/step)",
-                                    launch.sampler,
-                                    launch.scheduler,
-                                    active_device_banner,
-                                    step,
-                                    tot,
-                                    step_ms
-                                ),
-                                expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
-                                preview_png,
-                            });
-                        }
-                        SdPipelineEvent::RemoteFallback {
-                            reason,
-                            device_label,
-                        } => {
-                            active_device_banner = device_label;
-                            let _ = tx.send(UiEvent::ImageNodeProgress {
-                                node_id: Some(compiled.sampler_node_id),
-                                step: step_times.len(),
-                                total_steps,
-                                ms_per_step: 0.0,
-                                status: format!(
-                                    "Worker fallback -> {active_device_banner}: {reason}"
-                                ),
-                                expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
-                                preview_png: None,
-                            });
-                        }
+        let mut dispatch_event = |event: zigma_core::inference::sd_pipeline::SdPipelineEvent| {
+            if cancel_flag.load(Ordering::SeqCst) {
+                return;
+            }
+            use zigma_core::inference::sd_pipeline::SdPipelineEvent;
+            match event {
+                SdPipelineEvent::StageStarted { stage, status } => {
+                    let _ = tx.send(UiEvent::ImageNodeProgress {
+                        node_id: stage_to_node(stage),
+                        step: 0,
+                        total_steps,
+                        ms_per_step: 0.0,
+                        status,
+                        expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
+                        preview_png: None,
+                    });
+                }
+                SdPipelineEvent::StageCompleted { stage, elapsed_ms } => {
+                    if let Some(nid) = stage_to_node(stage) {
+                        record_node_timing(nid, elapsed_ms);
                     }
-                },
-            ) {
+                }
+                SdPipelineEvent::DenoiseStep {
+                    step,
+                    total_steps: tot,
+                    step_ms,
+                    preview,
+                } => {
+                    step_times.push(step_ms);
+                    let preview_png = preview.and_then(|buf| {
+                        let preview_w = (launch.width / 4).clamp(128, 320);
+                        let preview_h = (launch.height / 4).clamp(128, 320);
+                        let img = image::RgbaImage::from_raw(buf.width, buf.height, buf.rgba)?;
+                        let resized = image::imageops::resize(
+                            &img,
+                            preview_w,
+                            preview_h,
+                            image::imageops::FilterType::Triangle,
+                        );
+                        let mut bytes = Vec::new();
+                        let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+                        image::ImageEncoder::write_image(
+                            encoder,
+                            resized.as_raw(),
+                            preview_w,
+                            preview_h,
+                            image::ExtendedColorType::Rgba8,
+                        )
+                        .ok()?;
+                        Some(bytes)
+                    });
+                    let _ = tx.send(UiEvent::ImageNodeProgress {
+                        node_id: Some(compiled.sampler_node_id),
+                        step,
+                        total_steps: tot,
+                        ms_per_step: step_ms,
+                        status: format!(
+                            "KSampler ({} / {}) on {} — step {}/{} ({:.1} ms/step)",
+                            launch.sampler,
+                            launch.scheduler,
+                            active_device_banner,
+                            step,
+                            tot,
+                            step_ms
+                        ),
+                        expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
+                        preview_png,
+                    });
+                }
+                SdPipelineEvent::RemoteFallback {
+                    reason,
+                    device_label,
+                } => {
+                    active_device_banner = device_label;
+                    let _ = tx.send(UiEvent::ImageNodeProgress {
+                        node_id: Some(compiled.sampler_node_id),
+                        step: step_times.len(),
+                        total_steps,
+                        ms_per_step: 0.0,
+                        status: format!("Worker fallback -> {active_device_banner}: {reason}"),
+                        expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
+                        preview_png: None,
+                    });
+                }
+            }
+        };
+
+        let pipeline_result = if is_gguf_model {
+            let dit_params = zigma_core::inference::dit_gguf_pipeline::DitGgufParams {
+                model_path: sd_params.model_path.clone(),
+                text_encoder_path: launch.ltx_t5_path.clone(),
+                vae_path: launch.ltx_vae_path.clone(),
+                prompt: sd_params.prompt.clone(),
+                negative_prompt: sd_params.negative_prompt.clone(),
+                width: sd_params.width,
+                height: sd_params.height,
+                steps: sd_params.steps,
+                cfg_scale: sd_params.cfg_scale,
+                seed: sd_params.seed,
+                cancel_flag: sd_params.cancel_flag.clone(),
+            };
+            zigma_core::inference::dit_gguf_pipeline::run_dit_gguf_pipeline(
+                &dit_params,
+                &mut dispatch_event,
+            )
+        } else {
+            zigma_core::inference::sd_pipeline::run_safetensors_sd_pipeline_with_events(
+                &sd_params,
+                &mut dispatch_event,
+            )
+        };
+
+        let sd_out = match pipeline_result {
                 Ok(out) => out,
                 Err(err) => {
-                    let _ = tx.send(UiEvent::Error(format!(
-                        "Stable Diffusion pipeline error: {err}"
-                    )));
+                    if !cancel_flag.load(Ordering::SeqCst) {
+                        let _ = tx.send(UiEvent::Error(format!(
+                            "Stable Diffusion pipeline error: {err}"
+                        )));
+                    }
                     return false;
                 }
             };

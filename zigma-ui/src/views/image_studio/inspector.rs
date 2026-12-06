@@ -136,7 +136,7 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                     drag_num(
                         ui,
                         &mut state.image_studio.lora_scale,
-                        0.0..=2.0,
+                        -2.0..=2.0,
                         0.05,
                         Some(2),
                         Some("w:"),
@@ -156,6 +156,106 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                                 "static",
                             );
                         });
+                    if ui
+                        .small_button("+")
+                        .on_hover_text("Add another stacked LoRA adapter")
+                        .clicked()
+                    {
+                        state
+                            .image_studio
+                            .extra_loras
+                            .push((String::new(), "0.75".into()));
+                    }
+                });
+                ui.end_row();
+
+                let mut remove_lora_idx: Option<usize> = None;
+                for idx in 0..state.image_studio.extra_loras.len() {
+                    ui.label(format!("LoRA #{}", idx + 2));
+                    ui.add(
+                        TextEdit::singleline(&mut state.image_studio.extra_loras[idx].0)
+                            .desired_width(155.0)
+                            .hint_text("stacked_lora.safetensors"),
+                    );
+                    ui.horizontal(|ui| {
+                        let dialog_key = format!("image_studio.extra_lora_{idx}");
+                        if ui.small_button("…").clicked() {
+                            crate::file_dialog::pick_file(
+                                ui.ctx(),
+                                &dialog_key,
+                                Some("Choose Stacked LoRA Adapter (.safetensors)"),
+                                &[("Safetensors", &["safetensors"])],
+                            );
+                        }
+                        if let Some(p) = crate::file_dialog::take(&dialog_key) {
+                            state.image_studio.extra_loras[idx].0 = p.display().to_string();
+                        }
+                        drag_num(
+                            ui,
+                            &mut state.image_studio.extra_loras[idx].1,
+                            -2.0..=2.0,
+                            0.05,
+                            Some(2),
+                            Some("w:"),
+                        );
+                        if ui
+                            .small_button("✕")
+                            .on_hover_text("Remove this stacked LoRA")
+                            .clicked()
+                        {
+                            remove_lora_idx = Some(idx);
+                        }
+                    });
+                    ui.end_row();
+                }
+                if let Some(idx) = remove_lora_idx {
+                    state.image_studio.extra_loras.remove(idx);
+                }
+
+                ui.label("Control / Ref")
+                    .on_hover_text("Optional ControlNet / Reference guide image (Canny, SoftEdge, Depth, or Reference)");
+                ui.add(
+                    TextEdit::singleline(&mut state.image_studio.control_image_path)
+                        .desired_width(155.0)
+                        .hint_text("optional guide.png (canny/depth/ref)"),
+                );
+                ui.horizontal(|ui| {
+                    if ui.small_button("…").clicked() {
+                        crate::file_dialog::pick_file(
+                            ui.ctx(),
+                            "image_studio.control_image_path",
+                            Some("Choose Control / Reference Image"),
+                            &[("Images", &["png", "jpg", "jpeg", "webp"])],
+                        );
+                    }
+                    if let Some(p) = crate::file_dialog::take("image_studio.control_image_path") {
+                        state.image_studio.control_image_path = p.display().to_string();
+                    }
+                    egui::ComboBox::from_id_salt("comfy-control-mode")
+                        .width(74.0)
+                        .selected_text(&state.image_studio.control_mode)
+                        .show_ui(ui, |ui| {
+                            for m in ["canny", "softedge", "depth", "reference"] {
+                                ui.selectable_value(
+                                    &mut state.image_studio.control_mode,
+                                    m.into(),
+                                    m,
+                                );
+                            }
+                        });
+                    drag_num(
+                        ui,
+                        &mut state.image_studio.control_strength,
+                        0.0..=1.5,
+                        0.05,
+                        Some(2),
+                        Some("s:"),
+                    );
+                    if !state.image_studio.control_image_path.is_empty()
+                        && ui.small_button("✕").clicked()
+                    {
+                        state.image_studio.control_image_path.clear();
+                    }
                 });
                 ui.end_row();
 
@@ -228,7 +328,9 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                         );
                     }
                 });
-                ui.label("Steps / CFG / Denoise");
+                ui.label("Steps / CFG / Denoise / Temp").on_hover_text(
+                    "Steps, CFG guidance scale, Img2Img denoise strength, and LLM prompt-expander temperature (0.0 = deterministic, 0.7 = balanced, >1.0 = more creative)",
+                );
                 ui.horizontal(|ui| {
                     drag_num(
                         ui,
@@ -253,6 +355,14 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                         0.05,
                         Some(2),
                         Some("D:"),
+                    );
+                    drag_num(
+                        ui,
+                        &mut state.image_studio.temperature,
+                        0.0..=2.0,
+                        0.05,
+                        Some(2),
+                        Some("T:"),
                     );
                 });
                 ui.label("Sampler / Sched / Seed");

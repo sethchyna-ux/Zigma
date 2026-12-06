@@ -262,6 +262,10 @@ message InitDiffusionWorkerRequest {
   string lora_path = 3;
   float lora_scale = 4;
   bytes neg_emb_f32 = 5;
+  uint32 neg_emb_seq_len = 6;
+  uint32 neg_emb_dim = 7;
+  bytes neg_pooled_emb_f32 = 8;
+  bytes time_ids_f32 = 9;
 }
 
 message InitDiffusionWorkerResponse {

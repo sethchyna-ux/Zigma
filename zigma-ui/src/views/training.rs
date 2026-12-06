@@ -1307,18 +1307,7 @@ fn path_with_browse(
     folder: bool,
 ) -> bool {
     let mut picked = false;
-    ui.horizontal_wrapped(|ui| {
-        let resp = ui.add(
-            TextEdit::singleline(value)
-                // Keep the action visible even when a wide grid cell reports a
-                // very large available width; the field can still grow on
-                // smaller windows, but never pushes Browse out of the row.
-                .desired_width(responsive_field_width(ui, width, 54.0).min(width + 320.0))
-                .hint_text(hint),
-        );
-        if resp.lost_focus() && !value.trim().is_empty() {
-            picked = true;
-        }
+    ui.horizontal(|ui| {
         let dialog_key = format!("training.browse:{dialog_title}");
         if ui.button("Browse…").clicked() {
             if folder {
@@ -1329,6 +1318,14 @@ fn path_with_browse(
         }
         if let Some(path) = crate::file_dialog::take(&dialog_key) {
             *value = path.display().to_string();
+            picked = true;
+        }
+        let resp = ui.add(
+            TextEdit::singleline(value)
+                .desired_width(responsive_field_width(ui, width, 16.0).min(width + 240.0))
+                .hint_text(hint),
+        );
+        if resp.lost_focus() && !value.trim().is_empty() {
             picked = true;
         }
     });
@@ -1343,15 +1340,7 @@ fn path_with_file_or_folder_browse(
     dialog_title: &str,
 ) -> bool {
     let mut picked = false;
-    ui.horizontal_wrapped(|ui| {
-        let response = ui.add(
-            TextEdit::singleline(value)
-                .desired_width(responsive_field_width(ui, width, 125.0).min(width + 320.0))
-                .hint_text(hint),
-        );
-        if response.lost_focus() && !value.trim().is_empty() {
-            picked = true;
-        }
+    ui.horizontal(|ui| {
         let folder_key = format!("training.folder:{dialog_title}");
         let file_key = format!("training.file:{dialog_title}");
         if ui.small_button("Folder…").clicked() {
@@ -1364,6 +1353,14 @@ fn path_with_file_or_folder_browse(
             crate::file_dialog::take(&folder_key).or_else(|| crate::file_dialog::take(&file_key))
         {
             *value = path.display().to_string();
+            picked = true;
+        }
+        let response = ui.add(
+            TextEdit::singleline(value)
+                .desired_width(responsive_field_width(ui, width, 16.0).min(width + 200.0))
+                .hint_text(hint),
+        );
+        if response.lost_focus() && !value.trim().is_empty() {
             picked = true;
         }
     });

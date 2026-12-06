@@ -1,3 +1,4 @@
+pub mod dit_gguf_pipeline;
 pub mod gguf_loader;
 pub mod ltx_dit;
 pub mod ltx_pipeline;
@@ -7,4 +8,5 @@ pub mod model_loader;
 pub mod motion_module;
 pub mod samplers;
 pub mod sd_pipeline;
+pub mod sdxl_unet;
 pub mod video_pipeline;

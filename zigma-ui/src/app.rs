@@ -308,6 +308,27 @@ impl ZigmaApp {
                 UiEvent::GenerationFinished => self.state.inference_running = false,
                 UiEvent::ArenaReport(report) => self.state.arena_report = Some(*report),
                 UiEvent::KernelReport(value) => self.state.inference_kernel_report = value,
+                UiEvent::ClusterNodeProbed {
+                    index,
+                    online,
+                    node_id,
+                    backend,
+                    session_active,
+                    step,
+                    rtt_ms,
+                    detail,
+                } => {
+                    if let Some(node) = self.state.cluster_nodes.get_mut(index) {
+                        node.probing = false;
+                        node.online = Some(online);
+                        node.node_id = node_id;
+                        node.backend = backend;
+                        node.session_active = session_active;
+                        node.step = step;
+                        node.rtt_ms = rtt_ms;
+                        node.status_detail = detail;
+                    }
+                }
                 UiEvent::Planner {
                     report,
                     plan,
@@ -1165,6 +1186,8 @@ impl eframe::App for ZigmaApp {
                     .on_hover_text("Chat with Zigma Agent (local GGUF/LLM or Ollama/API) with built-in Zigma MCP tools");
                 ui.selectable_value(&mut self.state.view, View::Training, "Training studio")
                     .on_hover_text("Configure and run local or distributed Transformer training");
+                ui.selectable_value(&mut self.state.view, View::Nodes, "🖥 Nodes")
+                    .on_hover_text("Monitor & switch between Linux CUDA, Android Tensor, and local Metal compute nodes");
                 ui.selectable_value(&mut self.state.view, View::Checkpoints, "Checkpoints")
                     .on_hover_text("Inspect, verify, compare, and resume atomic ZGS2 checkpoints");
                 ui.selectable_value(&mut self.state.view, View::ModelExport, "📦 Model Export")
@@ -1321,6 +1344,7 @@ impl eframe::App for ZigmaApp {
             match self.state.view {
                 View::Agent => views::agent::draw(ui, &mut self.state, &self.bridge),
                 View::Training => views::training::draw(ui, &mut self.state, &self.bridge),
+                View::Nodes => views::nodes::draw(ui, &mut self.state, &self.bridge),
                 View::Checkpoints => views::checkpoints::draw(ui, &mut self.state, &self.bridge),
                 View::ModelExport => views::model_export::draw(ui, &mut self.state, &self.bridge),
                 View::Datasets => views::datasets::draw(ui, &mut self.state, &self.bridge),

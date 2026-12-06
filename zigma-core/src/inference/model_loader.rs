@@ -121,6 +121,7 @@ struct CachedQwen2 {
     device: Device,
     device_label: String,
     eos_token_ids: Vec<u32>,
+    max_position_embeddings: usize,
 }
 
 static QWEN2_CACHE: OnceLock<Mutex<Option<CachedQwen2>>> = OnceLock::new();
@@ -275,8 +276,8 @@ fn load_qwen2_config(model_path: &Path) -> Qwen2Config {
                 let max_pos = val
                     .get("max_position_embeddings")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(4096)
-                    .min(4096) as usize;
+                    .unwrap_or(32768)
+                    .min(32768) as usize;
                 let tie_word_embeddings = val
                     .get("tie_word_embeddings")
                     .and_then(|v| v.as_bool())
@@ -321,8 +322,8 @@ fn load_qwen2_config(model_path: &Path) -> Qwen2Config {
         num_hidden_layers: 36,
         num_attention_heads: 16,
         num_key_value_heads: 2,
-        max_position_embeddings: 4096,
-        sliding_window: 4096,
+        max_position_embeddings: 32768,
+        sliding_window: 32768,
         max_window_layers: 36,
         tie_word_embeddings: true,
         rope_theta: 1_000_000.0,
@@ -582,6 +583,7 @@ where
             device,
             device_label,
             eos_token_ids,
+            max_position_embeddings: cfg.max_position_embeddings,
         });
     }
 
@@ -608,6 +610,11 @@ where
     let mut prompt_ids: Vec<u32> = encoding.get_ids().to_vec();
     if prompt_ids.is_empty() {
         prompt_ids.push(151643);
+    }
+    let max_prompt_len = cached.max_position_embeddings.saturating_sub(1).max(1);
+    if prompt_ids.len() > max_prompt_len {
+        let drop_count = prompt_ids.len() - max_prompt_len;
+        prompt_ids.drain(0..drop_count);
     }
 
     let mut rng = SimpleRng::new(params.seed);
@@ -643,6 +650,10 @@ where
 
     for step_idx in 0..params.max_new_tokens.max(1) {
         let seqlen_offset = prompt_len + step_idx;
+        if seqlen_offset >= cached.max_position_embeddings {
+            stop_reason = Some("max_context".to_string());
+            break;
+        }
         let sampled = sample_logits_with_repetition_penalty(
             &current_logits,
             &generated_ids,

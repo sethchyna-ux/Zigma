@@ -34,6 +34,15 @@ fn default_canvas_zoom() -> f32 {
 fn default_diffusion_engine_mode() -> String {
     "safetensors-candle".into()
 }
+fn default_temperature() -> String {
+    "0.70".into()
+}
+fn default_control_mode() -> String {
+    "canny".into()
+}
+fn default_control_strength() -> String {
+    "0.65".into()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageStudioProfile {
@@ -44,11 +53,15 @@ pub struct ImageStudioProfile {
     pub lora_path: String,
     pub lora_scale: String,
     pub lora_mode: String,
+    #[serde(default)]
+    pub extra_loras: Vec<(String, String)>,
     pub width: String,
     pub height: String,
     pub steps: String,
     pub cfg_scale: String,
     pub denoise: String,
+    #[serde(default = "default_temperature")]
+    pub temperature: String,
     pub sampler: String,
     pub scheduler: String,
     pub seed: String,
@@ -81,6 +94,12 @@ pub struct ImageStudioProfile {
     pub canvas_zoom: f32,
     #[serde(default = "default_diffusion_engine_mode")]
     pub diffusion_engine_mode: String,
+    #[serde(default)]
+    pub control_image_path: String,
+    #[serde(default = "default_control_mode")]
+    pub control_mode: String,
+    #[serde(default = "default_control_strength")]
+    pub control_strength: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,11 +135,13 @@ impl Default for ProfileStore {
                     lora_path: String::new(),
                     lora_scale: "0.85".into(),
                     lora_mode: "runtime".into(),
+                    extra_loras: Vec::new(),
                     width: "512".into(),
                     height: "512".into(),
                     steps: "20".into(),
                     cfg_scale: "7.0".into(),
                     denoise: "1.00".into(),
+                    temperature: default_temperature(),
                     sampler: "euler_ancestral".into(),
                     scheduler: "normal".into(),
                     seed: "42".into(),
@@ -146,6 +167,50 @@ impl Default for ProfileStore {
                     i2v_noise_aug: default_i2v_noise_aug(),
                     canvas_zoom: default_canvas_zoom(),
                     diffusion_engine_mode: default_diffusion_engine_mode(),
+                    control_image_path: String::new(),
+                    control_mode: default_control_mode(),
+                    control_strength: default_control_strength(),
+                },
+                ImageStudioProfile {
+                    name: "⭐ Lustify v8 Apex SDXL (832x1216)".into(),
+                    is_favorite: true,
+                    pipeline_preset: "SDXL Portrait 832x1216".into(),
+                    model_path: "models/lustify_v8_apex.safetensors".into(),
+                    lora_path: String::new(),
+                    lora_scale: "0.85".into(),
+                    lora_mode: "runtime".into(),
+                    extra_loras: Vec::new(),
+                    width: "832".into(),
+                    height: "1216".into(),
+                    steps: "25".into(),
+                    cfg_scale: "5.0".into(),
+                    denoise: "1.00".into(),
+                    temperature: default_temperature(),
+                    sampler: "dpmpp_2m".into(),
+                    scheduler: "karras".into(),
+                    seed: "42".into(),
+                    execution_target: "split-auto-fit".into(),
+                    auto_fit_enabled: true,
+                    use_llm_expander: false,
+                    llm_checkpoint: String::new(),
+                    prompt: "(photorealistic:1.2), 35mm film photography, natural lighting, sharp focus, ultra-detailed skin texture".into(),
+                    negative_prompt: "blurry, low quality, deformed, watermark, cartoon, 3d render, plastic skin".into(),
+                    nodes: default_comfy_graph_nodes(),
+                    edges: default_comfy_graph_edges(),
+                    canvas_pan: [0.0, 0.0],
+                    workflow_mode: "t2i".into(),
+                    motion_module_path: default_motion_module_path(),
+                    i2v_source_image_path: String::new(),
+                    num_frames: default_num_frames(),
+                    fps: default_fps(),
+                    motion_scale: default_motion_scale(),
+                    camera_motion: default_camera_motion(),
+                    i2v_noise_aug: default_i2v_noise_aug(),
+                    canvas_zoom: default_canvas_zoom(),
+                    diffusion_engine_mode: default_diffusion_engine_mode(),
+                    control_image_path: String::new(),
+                    control_mode: default_control_mode(),
+                    control_strength: default_control_strength(),
                 },
                 ImageStudioProfile {
                     name: "⭐ SDXL Cinema Widescreen (1024x576)".into(),
@@ -155,11 +220,13 @@ impl Default for ProfileStore {
                     lora_path: String::new(),
                     lora_scale: "0.85".into(),
                     lora_mode: "runtime".into(),
+                    extra_loras: Vec::new(),
                     width: "1024".into(),
                     height: "576".into(),
                     steps: "24".into(),
                     cfg_scale: "6.5".into(),
                     denoise: "1.00".into(),
+                    temperature: default_temperature(),
                     sampler: "unipc".into(),
                     scheduler: "karras".into(),
                     seed: "42".into(),
@@ -184,6 +251,9 @@ impl Default for ProfileStore {
                     i2v_noise_aug: default_i2v_noise_aug(),
                     canvas_zoom: default_canvas_zoom(),
                     diffusion_engine_mode: default_diffusion_engine_mode(),
+                    control_image_path: String::new(),
+                    control_mode: default_control_mode(),
+                    control_strength: default_control_strength(),
                 },
             ],
             discovered_models: Vec::new(),
@@ -232,11 +302,13 @@ pub fn capture_profile_from_state(
         lora_path: s.lora_path.clone(),
         lora_scale: s.lora_scale.clone(),
         lora_mode: s.lora_mode.clone(),
+        extra_loras: s.extra_loras.clone(),
         width: s.width.clone(),
         height: s.height.clone(),
         steps: s.steps.clone(),
         cfg_scale: s.cfg_scale.clone(),
         denoise: s.denoise.clone(),
+        temperature: s.temperature.clone(),
         sampler: s.sampler.clone(),
         scheduler: s.scheduler.clone(),
         seed: s.seed.clone(),
@@ -259,6 +331,9 @@ pub fn capture_profile_from_state(
         i2v_noise_aug: s.i2v_noise_aug.clone(),
         canvas_zoom: s.canvas_zoom,
         diffusion_engine_mode: s.diffusion_engine_mode.clone(),
+        control_image_path: s.control_image_path.clone(),
+        control_mode: s.control_mode.clone(),
+        control_strength: s.control_strength.clone(),
     }
 }
 
@@ -269,11 +344,13 @@ pub fn apply_profile_to_state(state: &mut UiState, p: &ImageStudioProfile) {
     s.lora_path = p.lora_path.clone();
     s.lora_scale = p.lora_scale.clone();
     s.lora_mode = p.lora_mode.clone();
+    s.extra_loras = p.extra_loras.clone();
     s.width = p.width.clone();
     s.height = p.height.clone();
     s.steps = p.steps.clone();
     s.cfg_scale = p.cfg_scale.clone();
     s.denoise = p.denoise.clone();
+    s.temperature = p.temperature.clone();
     s.sampler = p.sampler.clone();
     s.scheduler = p.scheduler.clone();
     s.seed = p.seed.clone();
@@ -293,6 +370,9 @@ pub fn apply_profile_to_state(state: &mut UiState, p: &ImageStudioProfile) {
     s.i2v_noise_aug = p.i2v_noise_aug.clone();
     s.canvas_zoom = p.canvas_zoom;
     s.diffusion_engine_mode = p.diffusion_engine_mode.clone();
+    s.control_image_path = p.control_image_path.clone();
+    s.control_mode = p.control_mode.clone();
+    s.control_strength = p.control_strength.clone();
     if !p.nodes.is_empty() {
         s.nodes = p.nodes.clone();
         s.edges = p.edges.clone();

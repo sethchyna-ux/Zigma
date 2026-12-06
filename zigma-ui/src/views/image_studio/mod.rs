@@ -148,11 +148,13 @@ pub fn draw(
         });
         if ui
             .add_enabled(state.image_studio.is_generating, cancel_btn)
-            .on_hover_text("Signal the diffusion worker to cancel after the current denoising step")
+            .on_hover_text("Immediately cancel the active image/video generation")
             .clicked()
         {
             bridge.send(BridgeCommand::CancelImageWorkflow);
-            state.image_studio.status_line = "Cancelling generation after current step...".into();
+            state.image_studio.is_generating = false;
+            state.image_studio.active_execution_node = None;
+            state.image_studio.status_line = "Generation cancelled.".into();
         }
 
         if ui
@@ -491,7 +493,12 @@ pub fn draw(
     egui::CentralPanel::default().show(ui, |ui| {
         fill_available_width(ui);
         let vp_h = ui.available_height();
-        viewport::draw_live_viewport_and_gallery(ui, state, bridge, preview_texture, vp_h);
+        egui::ScrollArea::vertical()
+            .id_salt("img-studio-viewport-pane-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                viewport::draw_live_viewport_and_gallery(ui, state, bridge, preview_texture, vp_h);
+            });
     });
 }
 
@@ -635,6 +642,7 @@ pub(super) fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
         "compiled": &compiled,
         "sampler": &state.image_studio.sampler,
         "scheduler": &state.image_studio.scheduler,
+        "temperature": &state.image_studio.temperature,
         "batch_count": batch_count,
         "target": state.image_studio.execution_target,
     })
@@ -685,10 +693,35 @@ pub(super) fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
         .parse::<f32>()
         .unwrap_or(1.0)
         .clamp(0.0, 1.0);
-    let init_image_path = if state.image_studio.workflow_mode == "upscale"
+    let temperature = state
+        .image_studio
+        .temperature
+        .parse::<f32>()
+        .unwrap_or(0.7)
+        .clamp(0.0, 2.0);
+    let has_active_mask = state.image_studio.inpaint_mode
+        && state.image_studio.inpaint_mask.iter().any(|&p| p > 0);
+    let init_image_path = if has_active_mask {
+        if !state.image_studio.init_image_path.trim().is_empty() {
+            Some(PathBuf::from(state.image_studio.init_image_path.trim()))
+        } else {
+            state
+                .image_studio
+                .latest_output_path
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .map(PathBuf::from)
+        }
+    } else if state.image_studio.workflow_mode == "upscale"
         && !state.image_studio.init_image_path.trim().is_empty()
     {
         Some(PathBuf::from(state.image_studio.init_image_path.trim()))
+    } else {
+        None
+    };
+    let inpaint_mask = if has_active_mask && init_image_path.is_some() {
+        let (mw, mh) = state.image_studio.inpaint_mask_size;
+        Some((mw, mh, state.image_studio.inpaint_mask.clone()))
     } else {
         None
     };
@@ -718,8 +751,41 @@ pub(super) fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
             lora_path: (lora_node_active && !state.image_studio.lora_path.trim().is_empty())
                 .then(|| state.image_studio.lora_path.trim().to_string()),
             lora_scale,
+            extra_loras: if lora_node_active {
+                state
+                    .image_studio
+                    .extra_loras
+                    .iter()
+                    .filter_map(|(path, scale_str)| {
+                        let p = path.trim();
+                        if p.is_empty() {
+                            return None;
+                        }
+                        let s = scale_str
+                            .trim()
+                            .parse::<f32>()
+                            .unwrap_or(0.85)
+                            .clamp(-2.0, 2.0);
+                        Some((PathBuf::from(p), s))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
             init_image_path,
+            inpaint_mask,
+            control_image_path: (!state.image_studio.control_image_path.trim().is_empty())
+                .then(|| PathBuf::from(state.image_studio.control_image_path.trim())),
+            control_mode: state.image_studio.control_mode.clone(),
+            control_strength: state
+                .image_studio
+                .control_strength
+                .trim()
+                .parse::<f32>()
+                .unwrap_or(0.65)
+                .clamp(0.0, 1.5),
             denoise,
+            temperature,
             use_llm_expander: llm_node_active,
             llm_checkpoint: llm_ckpt,
             width,

@@ -4,6 +4,7 @@ pub mod datasets;
 pub mod image_studio;
 pub mod inference;
 pub mod model_export;
+pub mod nodes;
 pub mod planner;
 pub mod security;
 pub mod terminal;

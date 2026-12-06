@@ -175,6 +175,10 @@ pub struct PlanLaunch {
 pub enum BridgeCommand {
     ProbeHardware,
     ProbeNode(String),
+    ProbeClusterNode {
+        index: usize,
+        endpoint: String,
+    },
     ScanExternalRuns,
     AttachExternalRun(DiscoveredRun),
     DetachExternalRun,
@@ -329,8 +333,14 @@ pub struct ImageWorkflowLaunch {
     pub i2v_source_image_path: Option<PathBuf>,
     pub lora_path: Option<String>,
     pub lora_scale: f32,
+    pub extra_loras: Vec<(PathBuf, f32)>,
     pub init_image_path: Option<PathBuf>,
+    pub inpaint_mask: Option<(u32, u32, Vec<u8>)>,
+    pub control_image_path: Option<PathBuf>,
+    pub control_mode: String,
+    pub control_strength: f32,
     pub denoise: f32,
+    pub temperature: f32,
     pub use_llm_expander: bool,
     pub llm_checkpoint: Option<PathBuf>,
     pub width: u32,
@@ -417,6 +427,16 @@ pub enum UiEvent {
     Security(String),
     SecurityAudits(Vec<SecurityAuditRow>),
     KernelReport(String),
+    ClusterNodeProbed {
+        index: usize,
+        online: bool,
+        node_id: String,
+        backend: String,
+        session_active: bool,
+        step: u64,
+        rtt_ms: Option<f64>,
+        detail: String,
+    },
     ImageNodeProgress {
         node_id: Option<usize>,
         step: usize,
@@ -506,7 +526,7 @@ struct BridgeContext {
     terminal_slot: Arc<Mutex<Option<TerminalChildProcess>>>,
     attached_slot: Arc<Mutex<Option<AttachedProcess>>>,
     checkpoint_watch: Arc<Mutex<(PathBuf, bool, u64)>>,
-    image_cancel: Arc<AtomicBool>,
+    image_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     lora_cancel: Arc<AtomicBool>,
     agent_cancel: Arc<AtomicBool>,
 }
@@ -514,7 +534,7 @@ struct BridgeContext {
 pub struct Bridge {
     commands: mpsc::Sender<BridgeCommand>,
     events: mpsc::Receiver<UiEvent>,
-    image_cancel: Arc<AtomicBool>,
+    image_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     lora_cancel: Arc<AtomicBool>,
     agent_cancel: Arc<AtomicBool>,
 }
@@ -527,7 +547,7 @@ impl Bridge {
         let terminal_proc: Arc<Mutex<Option<TerminalChildProcess>>> = Arc::new(Mutex::new(None));
         let attached: Arc<Mutex<Option<AttachedProcess>>> = Arc::new(Mutex::new(None));
         let checkpoint_watch = Arc::new(Mutex::new((PathBuf::from("./checkpoints"), true, 0u64)));
-        let image_cancel = Arc::new(AtomicBool::new(false));
+        let image_cancel = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         let lora_cancel = Arc::new(AtomicBool::new(false));
         let agent_cancel = Arc::new(AtomicBool::new(false));
 
@@ -581,7 +601,9 @@ impl Bridge {
 
     pub fn send(&self, command: BridgeCommand) {
         if matches!(command, BridgeCommand::CancelImageWorkflow) {
-            self.image_cancel.store(true, Ordering::SeqCst);
+            if let Ok(guard) = self.image_cancel.lock() {
+                guard.store(true, Ordering::SeqCst);
+            }
             return;
         }
         if matches!(command, BridgeCommand::CancelImageLoraTraining) {
@@ -660,6 +682,9 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
     match command {
         BridgeCommand::ProbeHardware => probes::handle_probe_hardware(tx),
         BridgeCommand::ProbeNode(endpoint) => probes::handle_probe_node(endpoint, tx),
+        BridgeCommand::ProbeClusterNode { index, endpoint } => {
+            probes::handle_probe_cluster_node(index, endpoint, tx)
+        }
         BridgeCommand::ScanExternalRuns => {
             let db = ZirconDb::open_default().ok();
             let _ = tx.send(UiEvent::ExternalRunsUpdated(
@@ -857,10 +882,18 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
             }
         }
         BridgeCommand::QueueImageWorkflow(launch) => {
-            image_workflow::handle_queue_image_workflow(launch, tx, ctx.image_cancel);
+            let fresh_cancel = Arc::new(AtomicBool::new(false));
+            if let Ok(mut guard) = ctx.image_cancel.lock() {
+                // Permanently cancel any in-flight job so it cannot be un-cancelled by the new run.
+                guard.store(true, Ordering::SeqCst);
+                *guard = Arc::clone(&fresh_cancel);
+            }
+            image_workflow::handle_queue_image_workflow(launch, tx, fresh_cancel);
         }
         BridgeCommand::CancelImageWorkflow => {
-            ctx.image_cancel.store(true, Ordering::SeqCst);
+            if let Ok(guard) = ctx.image_cancel.lock() {
+                guard.store(true, Ordering::SeqCst);
+            }
         }
         BridgeCommand::ClearDiffusionCache => {
             let freed = zigma_core::inference::sd_pipeline::clear_sd_model_cache();
