@@ -516,8 +516,9 @@ pub enum UiEvent {
 }
 
 pub struct TerminalChildProcess {
-    child: Child,
-    stdin: Option<std::process::ChildStdin>,
+    pub(super) child: Child,
+    pub(super) stdin: Option<Box<dyn std::io::Write + Send>>,
+    pub(super) is_pty: bool,
 }
 
 struct BridgeContext {
