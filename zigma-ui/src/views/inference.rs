@@ -1,4 +1,4 @@
-use super::drag_num;
+use super::{drag_num, fill_available_width};
 use crate::bridge::{ArenaLaunch, Bridge, BridgeCommand, GenerationLaunch};
 use crate::state::{TokenSampleTelemetry, UiState};
 use eframe::egui::{self, RichText, TextEdit};
@@ -10,6 +10,7 @@ pub fn draw(
     bridge: &Bridge,
     attached_image_texture: Option<&egui::TextureHandle>,
 ) {
+    fill_available_width(ui);
     if let Some(path) = crate::file_dialog::take("inference_image_path") {
         let display = path.display().to_string();
         state.inference_image_preview_bytes = std::fs::read(&path).ok();
@@ -629,6 +630,7 @@ pub fn draw(
                 .id_salt("wgsl-shader-viewer-scroll")
                 .max_height(200.0)
                 .show(ui, |ui| {
+                    fill_available_width(ui);
                     ui.monospace(&shader_code);
                 });
         });
@@ -638,6 +640,7 @@ pub fn draw(
             .id_salt("kernel-report-scroll")
             .max_height(120.0)
             .show(ui, |ui| {
+                fill_available_width(ui);
                 ui.monospace(&state.inference_kernel_report);
             });
     } else {

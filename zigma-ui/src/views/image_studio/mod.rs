@@ -12,6 +12,7 @@ pub use profiles::{
     record_generation_feedback, ImageStudioProfile, LearnedGenerationFeedback, ProfileStore,
 };
 
+use super::fill_available_width;
 use crate::bridge::{Bridge, BridgeCommand, ImageWorkflowLaunch};
 use crate::state::{
     default_comfy_graph_edges, default_comfy_graph_nodes, default_comfy_video_graph_edges,
@@ -60,6 +61,7 @@ pub fn draw(
     preview_texture: Option<&egui::TextureHandle>,
     lora_preview_texture: Option<&egui::TextureHandle>,
 ) {
+    fill_available_width(ui);
     ui.horizontal(|ui| {
         ui.selectable_value(
             &mut state.image_studio.active_tab,
@@ -476,6 +478,7 @@ pub fn draw(
         .default_size((avail.x * 0.61).max(480.0))
         .size_range(380.0..=(avail.x - 280.0).max(420.0))
         .show(ui, |ui| {
+            fill_available_width(ui);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -486,6 +489,7 @@ pub fn draw(
         });
 
     egui::CentralPanel::default().show(ui, |ui| {
+        fill_available_width(ui);
         let vp_h = ui.available_height();
         viewport::draw_live_viewport_and_gallery(ui, state, bridge, preview_texture, vp_h);
     });

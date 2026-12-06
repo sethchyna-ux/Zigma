@@ -6,6 +6,8 @@
 	<string>Zigma</string>
 	<key>CFBundleExecutable</key>
 	<string>Zigma</string>
+	<key>CFBundleGetInfoString</key>
+	<string>Zigma — Training, inference, datasets, tokenizers, and distributed pipeline tools.</string>
 	<key>CFBundleIconFile</key>
 	<string>icon.icns</string>
 	<key>CFBundleIdentifier</key>
@@ -21,11 +23,13 @@
 	<key>CFBundleSignature</key>
 	<string>ZGMA</string>
 	<key>CFBundleVersion</key>
-	<string>0.1.0+00e8a5c</string>
+	<string>0.1.0+d5634f4</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>12.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>© 2026 Zigma Project. All rights reserved.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Zigma uses the local network to connect to configured training and inference workers.</string>
 </dict>

@@ -1,3 +1,4 @@
+use super::fill_available_width;
 use crate::bridge::{Bridge, BridgeCommand};
 use crate::file_dialog;
 use crate::state::{UiState, View};
@@ -32,6 +33,7 @@ fn default_output_for_format(model_name: &str, format: ExportFormat) -> String {
 }
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+    fill_available_width(ui);
     if let Some(path) = file_dialog::take("model_export_checkpoint") {
         let p_str = path.display().to_string();
         state.model_export.checkpoint_path = p_str.clone();
@@ -68,6 +70,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    fill_available_width(ui);
                     egui::Frame::group(ui.style())
                         .inner_margin(10.0)
                         .show(ui, |ui| {
@@ -310,6 +313,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                fill_available_width(ui);
                 egui::Frame::group(ui.style())
                     .inner_margin(10.0)
                     .show(ui, |ui| {

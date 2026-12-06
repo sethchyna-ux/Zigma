@@ -1,4 +1,4 @@
-use super::drag_num;
+use super::{drag_num, fill_available_width, responsive_field_width};
 use crate::bridge::{Bridge, BridgeCommand, TrainingLaunch};
 use crate::state::{compute_ema, lttb_downsample, UiState, View};
 use eframe::egui::{self, Color32, RichText, TextEdit};
@@ -9,11 +9,13 @@ use zigma_core::training::{
 };
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+    fill_available_width(ui);
     ui.heading("Training & distributed pipeline studio");
     ui.add_space(4.0);
 
     let avail_h = ui.available_height();
-    let max_top = (avail_h - 140.0).max(180.0);
+    // Always leave room for the loss plot and the always-visible training log.
+    let max_top = (avail_h - 360.0).max(180.0);
     let mut total_steps = 100usize;
 
     egui::Panel::top("training_controls_pane")
@@ -21,15 +23,28 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         .default_size((avail_h * 0.56).clamp(180.0, max_top))
         .size_range(80.0..=max_top)
         .show(ui, |ui| {
+            fill_available_width(ui);
             egui::ScrollArea::vertical()
                 .id_salt("training_studio_main_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    fill_available_width(ui);
                     total_steps = draw_training_controls_body(ui, state, bridge);
                 });
         });
 
     egui::CentralPanel::default().show(ui, |ui| {
+        fill_available_width(ui);
+        // Dedicated, always-visible log pane. It cannot be auto-collapsed by log
+        // updates and remains resizable so the loss plot can reclaim space.
+        egui::Panel::bottom("training_log_pane")
+            .resizable(true)
+            .default_size(240.0)
+            .size_range(120.0..=520.0)
+            .show(ui, |ui| {
+                fill_available_width(ui);
+                draw_training_log(ui, state);
+            });
         draw_training_loss_plot(ui, state, total_steps);
     });
 }
@@ -780,44 +795,41 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
             ui.end_row();
 
             ui.label("Tokenizer JSON");
-            ui.horizontal(|ui| {
-                if path_with_browse(
-                    ui,
-                    &mut state.training.tokenizer_path,
-                    210.0,
-                    "optional tokenizer.json",
-                    "Choose BPE tokenizer JSON",
-                    false,
-                ) {
-                    let trimmed = state.training.tokenizer_path.trim();
-                    if !trimmed.is_empty() {
-                        let config = TokenizerConfig::new(
-                            TokenizerKind::Auto,
-                            Some(std::path::PathBuf::from(trimmed)),
-                        );
-                        match ModularTokenizer::load(config) {
-                            Ok(tokenizer) => {
-                                state.training.tokenizer = "auto".into();
-                                state.training.vocab_size = tokenizer.vocab_size().to_string();
-                                state.last_error = None;
-                            }
-                            Err(error) => {
-                                state.last_error = Some(format!("Tokenizer: {error}"));
-                            }
+            if path_with_browse(
+                ui,
+                &mut state.training.tokenizer_path,
+                210.0,
+                "optional tokenizer.json",
+                "Choose BPE tokenizer JSON",
+                false,
+            ) {
+                let trimmed = state.training.tokenizer_path.trim();
+                if !trimmed.is_empty() {
+                    let config = TokenizerConfig::new(
+                        TokenizerKind::Auto,
+                        Some(std::path::PathBuf::from(trimmed)),
+                    );
+                    match ModularTokenizer::load(config) {
+                        Ok(tokenizer) => {
+                            state.training.tokenizer = "auto".into();
+                            state.training.vocab_size = tokenizer.vocab_size().to_string();
+                            state.last_error = None;
+                        }
+                        Err(error) => {
+                            state.last_error = Some(format!("Tokenizer: {error}"));
                         }
                     }
                 }
-                crate::views::tokenizers::draw_labeled_tokenizer_picker(
-                    ui,
-                    state,
-                    "training_labeled_tokenizer_picker",
-                    crate::views::tokenizers::TokenizerPickerTarget::Training,
-                );
-            });
+            }
             ui.end_row();
 
-            ui.label("");
-            ui.label("");
+            ui.label("Labeled tokenizer");
+            crate::views::tokenizers::draw_labeled_tokenizer_picker(
+                ui,
+                state,
+                "training_labeled_tokenizer_picker",
+                crate::views::tokenizers::TokenizerPickerTarget::Training,
+            );
             ui.label("");
             let has_resume_or_warm = !state.training.resume.trim().is_empty()
                 || !state.training.warm_start.trim().is_empty();
@@ -837,8 +849,11 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
     ui.add_space(6.0);
 
     // --- SECTION 2: Compact Numeric Hyperparameters Grid (DragValues) ---
+    // Six columns (three label/value pairs per row) keep every control visible even
+    // at the minimum window width; the previous eight-column layout clipped the
+    // right-most fields (notably Vocab size).
     egui::Grid::new("training_hyperparams_grid")
-        .num_columns(8)
+        .num_columns(6)
         .spacing([14.0, 6.0])
         .striped(true)
         .show(ui, |ui| {
@@ -864,6 +879,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                 None,
                 None,
             );
+            ui.end_row();
 
             ui.label("Micro-batches");
             drag_num(
@@ -874,7 +890,6 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                 None,
                 None,
             );
-            ui.end_row();
 
             ui.label("Ckpt interval");
             drag_num(
@@ -888,6 +903,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
 
             ui.label("Keep ckpts");
             drag_num(ui, &mut state.training.keep, 1..=100, 1.0, None, None);
+            ui.end_row();
 
             ui.label("Eval interval");
             drag_num(
@@ -908,12 +924,12 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                 None,
                 None,
             );
-            ui.end_row();
 
             ui.label("d_model");
             ui.add_enabled_ui(is_custom_arch && !state.training_running, |ui| {
                 drag_num(ui, &mut state.training.d_model, 16..=8192, 16.0, None, None);
             });
+            ui.end_row();
 
             ui.label("Layers");
             ui.add_enabled_ui(is_custom_arch && !state.training_running, |ui| {
@@ -959,6 +975,8 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                     ui.colored_label(Color32::RED, "Invalid dimensions");
                 }
             }
+            ui.end_row();
+
             ui.label("Learning rate");
             ui.horizontal(|ui| {
                 if ui
@@ -981,6 +999,10 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                     }
                 }
             });
+            ui.label("");
+            ui.label("");
+            ui.label("");
+            ui.label("");
             ui.end_row();
         });
 
@@ -1122,20 +1144,39 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
         }
     });
 
-    ui.collapsing(
-        format!("Training log ({} lines)", state.training_log.len()),
-        |ui| {
+    total_steps
+}
+
+fn draw_training_log(ui: &mut egui::Ui, state: &mut UiState) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("Training log · {} lines", state.training_log.len())).strong(),
+        );
+        ui.separator();
+        ui.label(
+            RichText::new("Live output · newest first")
+                .small()
+                .color(Color32::from_rgb(145, 195, 250)),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Clear").clicked() {
+                state.training_log.clear();
+            }
+        });
+    });
+    egui::Frame::group(ui.style())
+        .fill(Color32::from_rgb(20, 23, 29))
+        .inner_margin(8.0)
+        .show(ui, |ui| {
             egui::ScrollArea::vertical()
-                .max_height(220.0)
+                .id_salt("training_log_scroll")
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for line in state.training_log.iter().rev().take(80) {
+                    for line in state.training_log.iter().rev().take(200) {
                         ui.monospace(line);
                     }
                 });
-        },
-    );
-
-    total_steps
+        });
 }
 
 fn draw_training_loss_plot(ui: &mut egui::Ui, state: &mut UiState, total_steps: usize) {
@@ -1266,10 +1307,13 @@ fn path_with_browse(
     folder: bool,
 ) -> bool {
     let mut picked = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let resp = ui.add(
             TextEdit::singleline(value)
-                .desired_width(width)
+                // Keep the action visible even when a wide grid cell reports a
+                // very large available width; the field can still grow on
+                // smaller windows, but never pushes Browse out of the row.
+                .desired_width(responsive_field_width(ui, width, 54.0).min(width + 320.0))
                 .hint_text(hint),
         );
         if resp.lost_focus() && !value.trim().is_empty() {
@@ -1299,10 +1343,10 @@ fn path_with_file_or_folder_browse(
     dialog_title: &str,
 ) -> bool {
     let mut picked = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let response = ui.add(
             TextEdit::singleline(value)
-                .desired_width(width)
+                .desired_width(responsive_field_width(ui, width, 125.0).min(width + 320.0))
                 .hint_text(hint),
         );
         if response.lost_focus() && !value.trim().is_empty() {

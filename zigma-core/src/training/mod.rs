@@ -4,6 +4,7 @@ pub mod corpus_bpe;
 pub mod dataset;
 pub mod distributed;
 pub mod generator;
+pub mod growth;
 pub mod image_lora;
 pub mod kv_cache;
 pub mod lora_unet;
@@ -45,6 +46,11 @@ pub use distributed::{
     IMAGE_LORA_STREAM_CHUNK_BYTES, INT8_WIRE_BLOCK_SIZE, MAX_GRPC_MESSAGE_BYTES,
 };
 pub use generator::{GenerationConfig, TextGenerator};
+pub use growth::{
+    deepen_weights, expected_tensor_lengths, grow_checkpoint, grow_weights,
+    merged_checkpoint_weights, resolve_target_config, validate_growth_targets, validate_weight_map,
+    widen_weights, DepthMode, GrowOptions, GrowthError,
+};
 pub use image_lora::{
     collect_image_samples, compute_aspect_bucket, detect_safetensors_is_sdxl,
     load_preprocessed_image_tensor, min_snr_weight, scheduled_lr, train_sd15_image_lora,

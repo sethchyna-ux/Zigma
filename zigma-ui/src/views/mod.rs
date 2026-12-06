@@ -12,6 +12,22 @@ pub mod training;
 
 use eframe::egui;
 
+/// Keep a view's child content as wide as the space allocated by its parent.
+/// Egui containers otherwise tend to size content to its intrinsic width,
+/// which leaves large unused areas on maximized windows.
+pub fn fill_available_width(ui: &mut egui::Ui) {
+    let width = ui.available_width();
+    if width.is_finite() && width > 0.0 {
+        ui.set_width(width);
+    }
+}
+
+/// Grow flexible fields with their current panel while preserving a compact
+/// minimum width at the smallest supported window size.
+pub fn responsive_field_width(ui: &egui::Ui, minimum: f32, reserved: f32) -> f32 {
+    (ui.available_width() - reserved).max(minimum)
+}
+
 /// Renders a compact numeric control with step decrement (-) and increment (+) buttons and an editable `DragValue`.
 pub fn drag_num<T>(
     ui: &mut egui::Ui,
@@ -48,7 +64,20 @@ pub fn drag_num<T>(
             };
         }
 
-        let mut drag = egui::DragValue::new(&mut num).range(range).speed(speed);
+        // Keep enough room for the current digits (plus any prefix) so large values
+        // such as vocab_size 256000 are never clipped by the compact +/- controls.
+        let digit_width = format!("{}{}", prefix.unwrap_or_default(), num)
+            .len()
+            .max(3) as f32
+            * 8.0
+            + 22.0;
+        let mut drag = egui::DragValue::new(&mut num)
+            .range(range)
+            .speed(speed)
+            .min_size(egui::vec2(
+                digit_width.clamp(52.0, 132.0),
+                ui.spacing().interact_size.y,
+            ));
         if let Some(d) = decimals {
             drag = drag.fixed_decimals(d);
         }

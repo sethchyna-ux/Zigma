@@ -288,6 +288,58 @@ pub(crate) struct Args {
     #[arg(long, value_name = "DIR")]
     pub(crate) reshard_output: Option<PathBuf>,
 
+    /// Offline function-preserving checkpoint growth (deeper and/or wider).
+    #[arg(long)]
+    pub(crate) grow_model: bool,
+
+    /// Source checkpoint directory or file for --grow-model.
+    #[arg(long = "from", value_name = "CKPT")]
+    pub(crate) grow_from: Option<PathBuf>,
+
+    /// Destination directory for the grown checkpoint (--grow-model).
+    #[arg(long = "out", value_name = "DIR")]
+    pub(crate) grow_out: Option<PathBuf>,
+
+    /// Target number of transformer layers for --grow-model.
+    #[arg(long, value_name = "N")]
+    pub(crate) target_layers: Option<usize>,
+
+    /// Target d_model for --grow-model (heads grow in lockstep to preserve head_dim/RoPE).
+    #[arg(long, value_name = "D")]
+    pub(crate) target_d_model: Option<usize>,
+
+    /// Target feed-forward width for --grow-model.
+    #[arg(long, value_name = "F")]
+    pub(crate) target_d_ff: Option<usize>,
+
+    /// Target attention head count for --grow-model.
+    #[arg(long, value_name = "H")]
+    pub(crate) target_heads: Option<usize>,
+
+    /// Placement of new identity blocks: interleave, stack, or append-identity.
+    #[arg(
+        long = "grow-depth-mode",
+        default_value = "interleave",
+        value_parser = ["interleave", "stack", "append-identity"]
+    )]
+    pub(crate) grow_depth_mode: String,
+
+    /// Optional symmetric noise added to duplicated/new neurons to break symmetry.
+    #[arg(long = "noise-std", default_value_t = 0.0)]
+    pub(crate) noise_std: f32,
+
+    /// Verify the grown model against the source on real --data batches.
+    #[arg(long)]
+    pub(crate) verify: bool,
+
+    /// Number of real batches used by --verify.
+    #[arg(long, default_value_t = 4)]
+    pub(crate) verify_batches: usize,
+
+    /// Maximum allowed absolute logit difference for --verify.
+    #[arg(long, default_value_t = 1e-4)]
+    pub(crate) verify_tolerance: f32,
+
     /// Network address of the remote Arch Linux NVIDIA worker (e.g. http://127.0.0.1:50051)
     #[arg(long, alias = "worker", value_name = "ADDR")]
     pub(crate) arch_worker: Option<String>,
@@ -603,6 +655,27 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
             active_modes.is_empty(),
             "--reshard-checkpoint is an offline operation; do not combine it with execution flags"
         );
+    }
+
+    if args.grow_model {
+        anyhow::ensure!(
+            active_modes.is_empty(),
+            "--grow-model is an offline operation; do not combine it with execution flags"
+        );
+        anyhow::ensure!(
+            args.grow_from.is_some(),
+            "--grow-model requires --from <checkpoint dir|file>"
+        );
+        anyhow::ensure!(args.grow_out.is_some(), "--grow-model requires --out <dir>");
+        anyhow::ensure!(
+            args.noise_std.is_finite() && args.noise_std >= 0.0,
+            "--noise-std must be finite and non-negative"
+        );
+        anyhow::ensure!(
+            args.verify_tolerance.is_finite() && args.verify_tolerance > 0.0,
+            "--verify-tolerance must be finite and positive"
+        );
+        anyhow::ensure!(args.verify_batches > 0, "--verify-batches must be positive");
     }
 
     if args.image.is_some() {

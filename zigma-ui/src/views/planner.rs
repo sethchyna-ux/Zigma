@@ -1,10 +1,11 @@
-use super::drag_num;
+use super::{drag_num, fill_available_width};
 use crate::bridge::{Bridge, BridgeCommand, PlanLaunch};
 use crate::state::{UiState, View};
 use eframe::egui::{self, Color32, RichText, TextEdit};
 use zigma_core::compute::SplitMode;
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+    fill_available_width(ui);
     ui.heading("Compute planner & memory placement");
     ui.add_space(4.0);
 
@@ -13,6 +14,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         // LEFT COLUMN: Grouped Configuration Cards (Compact DragValues)
         // =====================================================================
         let left = &mut cols[0];
+        fill_available_width(left);
 
         // CARD 1: Model & Batch Geometry
         egui::Frame::group(left.style()).show(left, |ui| {
@@ -443,6 +445,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         // RIGHT COLUMN: Visual VRAM Placement Bars & Live Telemetry Overlay
         // =====================================================================
         let right = &mut cols[1];
+        fill_available_width(right);
 
         egui::Frame::group(right.style()).show(right, |ui| {
             ui.label(RichText::new("Placement & Memory Budget Estimate").strong());
@@ -639,6 +642,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     egui::ScrollArea::vertical()
                         .max_height((ui.available_height() - 24.0).max(140.0))
                         .show(ui, |ui| {
+                            fill_available_width(ui);
                             ui.monospace(&state.planner_output);
                         });
                 });

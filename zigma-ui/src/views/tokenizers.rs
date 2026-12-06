@@ -1,5 +1,6 @@
 //! Dedicated Tokenizer Creator, Labeler & Registry Studio.
 
+use super::fill_available_width;
 use crate::bridge::{Bridge, BridgeCommand};
 use crate::file_dialog;
 use crate::state::UiState;
@@ -41,7 +42,9 @@ pub fn draw_labeled_tokenizer_picker(
 
     egui::ComboBox::from_id_salt(id_salt)
         .selected_text(active_label)
-        .width(175.0)
+        // The menu text includes `[vocab=… · domain]`; 175 px clipped the vocab
+        // badge, so use a width that fits the full picker label.
+        .width(ui.available_width().clamp(175.0, 320.0))
         .show_ui(ui, |ui| {
             if entries.is_empty() {
                 ui.label(
@@ -99,6 +102,7 @@ fn scan_text_corpora() -> Vec<String> {
 }
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+    fill_available_width(ui);
     // Handle pending file-dialog selections.
     if let Some(path) = file_dialog::take("tokenizer_studio.corpus") {
         state.tokenizer_studio.creator_corpus_path = normalize_display_path(&path);
@@ -192,9 +196,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
     egui::Panel::left("tokenizer_creator_pane")
         .resizable(true)
-        .default_size(440.0)
-        .size_range(310.0..=760.0)
+        .default_size(500.0)
+        .size_range(340.0..=860.0)
         .show(ui, |ui| {
+            fill_available_width(ui);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -294,22 +299,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 TextEdit::singleline(
                                     &mut state.tokenizer_studio.creator_vocab_size,
                                 )
-                                .desired_width(100.0),
+                                .desired_width(130.0),
                             );
-                            ui.horizontal_wrapped(|ui| {
-                                for preset in ["2048", "4096", "8192", "16384", "32768"] {
-                                    if ui
-                                        .selectable_label(
-                                            state.tokenizer_studio.creator_vocab_size == preset,
-                                            preset,
-                                        )
-                                        .clicked()
-                                    {
-                                        state.tokenizer_studio.creator_vocab_size =
-                                            preset.to_string();
-                                    }
-                                }
-                            });
+                            ui.label("");
                             ui.end_row();
 
                             let auto_slug = slugify_label(&state.tokenizer_studio.creator_label);
@@ -341,6 +333,26 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             ui.end_row();
                         });
 
+                    // Keep the presets on their own full-width row so larger values such
+                    // as 16384 / 32768 are never clipped by the narrow creator pane.
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Quick vocab presets:")
+                                .small()
+                                .color(Color32::GRAY),
+                        );
+                        for preset in ["2048", "4096", "8192", "16384", "32768"] {
+                            if ui
+                                .selectable_label(
+                                    state.tokenizer_studio.creator_vocab_size == preset,
+                                    preset,
+                                )
+                                .clicked()
+                            {
+                                state.tokenizer_studio.creator_vocab_size = preset.to_string();
+                            }
+                        }
+                    });
                     ui.add_space(8.0);
                     let parsed_vocab = state
                         .tokenizer_studio
@@ -423,6 +435,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
     // RIGHT PANE: Labeled Tokenizer Library (fills all remaining width & height)
     egui::CentralPanel::default().show(ui, |ui| {
+        fill_available_width(ui);
         egui::Frame::group(ui.style())
             .inner_margin(10.0)
             .show(ui, |ui| {
@@ -492,6 +505,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        fill_available_width(ui);
                         for entry in &mut state.tokenizer_studio.registry.entries {
                             if filter_dom != "all" && entry.domain != filter_dom {
                                 continue;
@@ -515,6 +529,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 })
                                 .inner_margin(8.0)
                                 .show(ui, |ui| {
+                                    fill_available_width(ui);
                                     ui.horizontal_wrapped(|ui| {
                                         let star = if entry.pinned { "★" } else { "☆" };
                                         if ui

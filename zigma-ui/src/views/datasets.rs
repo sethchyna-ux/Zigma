@@ -1,3 +1,4 @@
+use super::fill_available_width;
 use crate::bridge::{Bridge, BridgeCommand};
 use crate::state::{UiState, View};
 use eframe::egui::{self, Color32, RichText, TextEdit};
@@ -84,6 +85,7 @@ fn preview_dataset_slug(label: &str) -> String {
 }
 
 fn draw_import_panel(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+    fill_available_width(ui);
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
@@ -237,6 +239,7 @@ fn draw_import_panel(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 }
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+    fill_available_width(ui);
     ui.heading("Dataset & Corpus Manager");
     ui.add_space(4.0);
 
@@ -355,10 +358,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         .id_salt("datasets_table_scroll_area")
         .max_height(250.0)
         .show(ui, |ui| {
+            fill_available_width(ui);
+            let table_min_col_width = ((ui.available_width() - 6.0 * 12.0) / 7.0).max(50.0);
             egui::Grid::new("datasets_table_header")
                 .striped(true)
                 .spacing([12.0, 6.0])
-                .min_col_width(50.0)
+                .min_col_width(table_min_col_width)
                 .show(ui, |ui| {
                     ui.strong("Status");
                     ui.strong("File Name");
@@ -452,7 +457,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 } else {
                                     hash.clone()
                                 };
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.monospace(short);
                                     if ui
                                         .small_button("📋")
@@ -466,7 +471,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 ui.label("(not computed)");
                             }
 
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let path_str = d.path.display().to_string();
                                 if ui
                                     .small_button("▶ Train")
@@ -586,12 +591,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
             egui::ScrollArea::vertical()
                 .id_salt("dataset_studio_active_tab_scroll")
-                .show(ui, |ui| match current_tab {
-                    DatasetTab::Overview => draw_overview_tab(ui, state, bridge, &dataset),
-                    DatasetTab::Tokenize => draw_tokenize_tab(ui, state, bridge, &dataset),
-                    DatasetTab::Split => draw_split_tab(ui, state, bridge, &dataset),
-                    DatasetTab::ExtractJsonl => draw_extract_tab(ui, state, bridge, &dataset),
-                    DatasetTab::Validate => draw_validate_tab(ui, state, bridge, &dataset),
+                .show(ui, |ui| {
+                    fill_available_width(ui);
+                    match current_tab {
+                        DatasetTab::Overview => draw_overview_tab(ui, state, bridge, &dataset),
+                        DatasetTab::Tokenize => draw_tokenize_tab(ui, state, bridge, &dataset),
+                        DatasetTab::Split => draw_split_tab(ui, state, bridge, &dataset),
+                        DatasetTab::ExtractJsonl => draw_extract_tab(ui, state, bridge, &dataset),
+                        DatasetTab::Validate => draw_validate_tab(ui, state, bridge, &dataset),
+                    }
                 });
         }
     } else {

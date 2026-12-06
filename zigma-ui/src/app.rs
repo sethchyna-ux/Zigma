@@ -1316,28 +1316,31 @@ impl eframe::App for ZigmaApp {
             }
         });
 
-        egui::CentralPanel::default().show(root_ui, |ui| match self.state.view {
-            View::Agent => views::agent::draw(ui, &mut self.state, &self.bridge),
-            View::Training => views::training::draw(ui, &mut self.state, &self.bridge),
-            View::Checkpoints => views::checkpoints::draw(ui, &mut self.state, &self.bridge),
-            View::ModelExport => views::model_export::draw(ui, &mut self.state, &self.bridge),
-            View::Datasets => views::datasets::draw(ui, &mut self.state, &self.bridge),
-            View::Tokenizers => views::tokenizers::draw(ui, &mut self.state, &self.bridge),
-            View::Inference => views::inference::draw(
-                ui,
-                &mut self.state,
-                &self.bridge,
-                self.inference_image_texture.as_ref(),
-            ),
-            View::ImageStudio => views::image_studio::draw(
-                ui,
-                &mut self.state,
-                &self.bridge,
-                self.studio_preview_texture.as_ref(),
-                self.lora_preview_texture.as_ref(),
-            ),
-            View::Planner => views::planner::draw(ui, &mut self.state, &self.bridge),
-            View::Security => views::security::draw(ui, &mut self.state, &self.bridge),
+        egui::CentralPanel::default().show(root_ui, |ui| {
+            views::fill_available_width(ui);
+            match self.state.view {
+                View::Agent => views::agent::draw(ui, &mut self.state, &self.bridge),
+                View::Training => views::training::draw(ui, &mut self.state, &self.bridge),
+                View::Checkpoints => views::checkpoints::draw(ui, &mut self.state, &self.bridge),
+                View::ModelExport => views::model_export::draw(ui, &mut self.state, &self.bridge),
+                View::Datasets => views::datasets::draw(ui, &mut self.state, &self.bridge),
+                View::Tokenizers => views::tokenizers::draw(ui, &mut self.state, &self.bridge),
+                View::Inference => views::inference::draw(
+                    ui,
+                    &mut self.state,
+                    &self.bridge,
+                    self.inference_image_texture.as_ref(),
+                ),
+                View::ImageStudio => views::image_studio::draw(
+                    ui,
+                    &mut self.state,
+                    &self.bridge,
+                    self.studio_preview_texture.as_ref(),
+                    self.lora_preview_texture.as_ref(),
+                ),
+                View::Planner => views::planner::draw(ui, &mut self.state, &self.bridge),
+                View::Security => views::security::draw(ui, &mut self.state, &self.bridge),
+            }
         });
     }
 }

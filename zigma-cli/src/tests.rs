@@ -560,3 +560,55 @@ fn tiny_synthetic_vlm_cli_smoke_writes_checkpoint_telemetry_and_generates() {
         let _ = std::fs::remove_file(path);
     }
 }
+
+#[test]
+fn growth_cli_verifies_wider_deeper_logit_parity() {
+    use crate::commands::growth::verify_logit_parity;
+    use zigma_core::training::{grow_weights, GrowOptions, TransformerConfig, TransformerLm};
+
+    let source = TransformerConfig::micro_config();
+    let source_weights = TransformerLm::new_seeded(source.clone(), 7).export_weights();
+    let target = TransformerConfig {
+        num_layers: 4,
+        d_model: 96,
+        d_ff: 240,
+        num_heads: 3,
+        num_kv_heads: 3,
+        ..source.clone()
+    };
+    let options = GrowOptions {
+        target_layers: Some(target.num_layers),
+        target_d_model: Some(target.d_model),
+        target_d_ff: Some(target.d_ff),
+        target_heads: Some(target.num_heads),
+        seed: 7,
+        ..Default::default()
+    };
+    let grown = grow_weights(&source_weights, &source, &target, &options).expect("grow");
+    let batches: Vec<(Vec<u32>, Vec<u32>)> = (0..2)
+        .map(|offset| {
+            let tokens: Vec<u32> = (0..16u32)
+                .map(|index| (index * 5 + offset * 3) % source.vocab_size as u32)
+                .collect();
+            (tokens[..15].to_vec(), tokens[1..].to_vec())
+        })
+        .collect();
+    let report = verify_logit_parity(&source, &source_weights, &target, &grown, &batches, 11)
+        .expect("verify parity");
+    assert_eq!(report.batches, 2);
+    assert!(
+        report.max_logit_diff < 1e-4,
+        "max logit diff {}",
+        report.max_logit_diff
+    );
+    assert!((report.source_loss - report.grown_loss).abs() < 1e-4);
+
+    // A corrupted grown tensor must be detected by the parity check.
+    let mut tampered = grown.clone();
+    if let Some(values) = tampered.get_mut("lm_head") {
+        values[0] += 0.5;
+    }
+    let broken = verify_logit_parity(&source, &source_weights, &target, &tampered, &batches, 11)
+        .expect("verify tampered");
+    assert!(broken.max_logit_diff > 1e-4);
+}

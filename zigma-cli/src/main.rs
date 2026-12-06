@@ -51,6 +51,9 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if commands::growth::run(&args, &matches)? {
+        return Ok(());
+    }
     if commands::dataset::run(&args, &matches)? {
         return Ok(());
     }

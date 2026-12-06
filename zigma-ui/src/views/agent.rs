@@ -1,3 +1,4 @@
+use super::fill_available_width;
 use crate::agent_state::{
     default_system_prompt, now_ms, scan_local_agent_models, AgentChatSession, AgentMessage,
     AgentRole,
@@ -9,6 +10,7 @@ use eframe::egui::{self, Color32, RichText, TextEdit};
 use std::path::PathBuf;
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+    fill_available_width(ui);
     if let Some(path) = file_dialog::take("agent_local_model") {
         state.agent.local_model_path = path.display().to_string();
     }
@@ -25,6 +27,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    fill_available_width(ui);
                     ui.horizontal(|ui| {
                         ui.heading("🤖 Zigma Agent");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -354,6 +357,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
     // Main Chat Area
     egui::CentralPanel::default().show(ui, |ui| {
+        fill_available_width(ui);
         // Header Bar
         ui.horizontal(|ui| {
             let title = state
@@ -483,6 +487,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
+                fill_available_width(ui);
                 let messages = state
                     .agent
                     .active_session()
