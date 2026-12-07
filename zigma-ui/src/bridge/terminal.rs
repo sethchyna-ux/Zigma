@@ -294,12 +294,26 @@ pub(super) fn run_terminal_command(
                 thread::Builder::new()
                     .name("term-pty-read".into())
                     .spawn(move || {
+                        let mut vt = super::terminal_vt::VtScreen::new(36, 120);
+                        let mut was_alt = false;
                         let mut buf = [0u8; 4096];
                         loop {
                             match reader.read(&mut buf) {
                                 Ok(0) => break,
                                 Ok(n) => {
                                     let raw = String::from_utf8_lossy(&buf[..n]);
+                                    let _ = vt.feed(&raw);
+                                    if vt.alt_screen {
+                                        was_alt = true;
+                                        let _ = tx_out.send(UiEvent::TerminalAltScreen(Some(
+                                            vt.snapshot_lines(),
+                                        )));
+                                        continue;
+                                    }
+                                    if was_alt {
+                                        was_alt = false;
+                                        let _ = tx_out.send(UiEvent::TerminalAltScreen(None));
+                                    }
                                     let cleaned = sanitize_pty_chunk(&raw);
                                     if cleaned.is_empty() {
                                         continue;
@@ -316,6 +330,9 @@ pub(super) fn run_terminal_command(
                                 }
                                 Err(_) => break,
                             }
+                        }
+                        if was_alt {
+                            let _ = tx_out.send(UiEvent::TerminalAltScreen(None));
                         }
                     })
                     .ok();

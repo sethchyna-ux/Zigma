@@ -9,7 +9,7 @@ use crate::zgeneration::{
     CancelImageLoraRequest, CancelImageLoraResponse, CancelVideoLoraRequest,
     CancelVideoLoraResponse, CommitPipelineGradientsRequest, CommitPipelineGradientsResponse,
     DiscardPipelineGradientsRequest, DiscardPipelineGradientsResponse, EvaluatePipelineRequest,
-    InitDiffusionWorkerRequest, InitDiffusionWorkerResponse, InitSessionRequest,
+    GenerateTextRequest, GenerateTextResponse, InitDiffusionWorkerRequest, InitDiffusionWorkerResponse, InitSessionRequest,
     InitSessionResponse, PipelineStepRequest, PreparePipelineCommitRequest,
     PreparePipelineCommitResponse, ProbeWorkerRequest, ProbeWorkerResponse,
     StepDiffusionUnetRequest, StepDiffusionUnetResponse, StreamCheckpointRequest,
@@ -1124,6 +1124,15 @@ impl DistributedCoordinatorClient {
             .await?
             .into_inner();
         Ok(resp.ok)
+    }
+
+    pub async fn generate_text(
+        &mut self,
+        payload: GenerateTextRequest,
+    ) -> Result<GenerateTextResponse, DistributedError> {
+        let req = self.authorized_request(payload)?;
+        let resp = self.client.generate_text(req).await?.into_inner();
+        Ok(resp)
     }
 
     pub async fn train_image_lora(

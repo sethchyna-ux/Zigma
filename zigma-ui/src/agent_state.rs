@@ -161,6 +161,8 @@ pub struct AgentChatState {
     pub backend_mode: String,
     pub local_model_path: String,
     pub local_tokenizer_path: String,
+    pub remote_node_endpoint: String,
+    pub remote_model_name: String,
     pub api_base_url: String,
     pub api_model: String,
     pub api_key: String,
@@ -189,7 +191,27 @@ impl Default for AgentChatState {
     fn default() -> Self {
         let store = AgentChatStore::load_default();
         let discovered = scan_local_agent_models();
-        let default_model = discovered.first().cloned().unwrap_or_default();
+        // Prefer quantized cora_qwen GGUF (~1.8 GB, fast on 16 GiB M4), then cora_qwen.safetensors,
+        // over Qwen-Image VL encoders.
+        let default_model = discovered
+            .iter()
+            .find(|p| {
+                let low = p.to_ascii_lowercase();
+                low.contains("cora_qwen") && low.ends_with(".gguf")
+            })
+            .or_else(|| {
+                discovered
+                    .iter()
+                    .find(|p| p.to_ascii_lowercase().contains("cora_qwen"))
+            })
+            .or_else(|| {
+                discovered
+                    .iter()
+                    .find(|p| !p.to_ascii_lowercase().contains("qwen-image"))
+            })
+            .or_else(|| discovered.first())
+            .cloned()
+            .unwrap_or_default();
         let default_backend = if default_model.is_empty() {
             "openai_compat".to_string()
         } else {
@@ -203,6 +225,8 @@ impl Default for AgentChatState {
             backend_mode: default_backend,
             local_model_path: default_model,
             local_tokenizer_path: String::new(),
+            remote_node_endpoint: "http://192.168.1.9:50051".into(),
+            remote_model_name: "cora_qwen_q4_k_m.gguf".into(),
             api_base_url: "http://127.0.0.1:11434/v1".into(),
             api_model: "qwen2.5:7b".into(),
             api_key: String::new(),

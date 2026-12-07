@@ -16,6 +16,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 /// Header-level summary parsed from a `.gguf` file without reading tensor payloads.
@@ -124,7 +125,32 @@ impl GgufModelBackend {
             Self::Gemma3(m) => m.forward(xs, index_pos),
         }
     }
+
+    fn supports_kv_reset(&self) -> bool {
+        matches!(self, Self::Qwen2(_))
+    }
+
+    fn clear_kv_cache(&mut self) {
+        if let Self::Qwen2(m) = self {
+            m.clear_kv_cache();
+        }
+    }
 }
+
+struct CachedGgufModel {
+    model_path: PathBuf,
+    modified_ns: u128,
+    device_label: String,
+    arch: String,
+    model_name: String,
+    max_ctx_len: Option<usize>,
+    eos_id: Option<u32>,
+    tokenizer: GgufTokenizer,
+    model: GgufModelBackend,
+    device: Device,
+}
+
+static GGUF_MODEL_CACHE: OnceLock<Mutex<Option<CachedGgufModel>>> = OnceLock::new();
 
 enum GgufTokenizer {
     Hf(Box<tokenizers::Tokenizer>),
@@ -147,10 +173,15 @@ impl GgufTokenizer {
             candidates.push(p.to_path_buf());
         }
         if let Some(parent) = model_path.parent() {
-            candidates.push(parent.join("tokenizer.json"));
             if let Some(stem) = model_path.file_stem().and_then(|s| s.to_str()) {
                 candidates.push(parent.join(format!("{stem}_tokenizer.json")));
+                if stem.to_ascii_lowercase().contains("cora")
+                    || stem.to_ascii_lowercase().contains("qwen")
+                {
+                    candidates.push(parent.join("cora_qwen_tokenizer.json"));
+                }
             }
+            candidates.push(parent.join("tokenizer.json"));
         }
         for cand in candidates {
             if cand.is_file() {
@@ -425,57 +456,102 @@ fn run_gguf_llm_generation_on_device(
     device: Device,
     device_label: &str,
 ) -> Result<SafetensorsLlmOutcome, String> {
-    let file = File::open(&params.model_path)
-        .map_err(|e| format!("Failed opening GGUF {}: {e}", params.model_path.display()))?;
-    let mut reader = BufReader::new(file);
-    let mut content = gguf_file::Content::read(&mut reader)
-        .map_err(|e| format!("Failed reading GGUF header: {e}"))?;
+    let modified_ns = std::fs::metadata(&params.model_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
 
-    let arch = md_str(&content.metadata, "general.architecture")
-        .unwrap_or_else(|| "llama".to_string())
-        .to_ascii_lowercase();
-    ensure_llama_gguf_defaults(&mut content.metadata, &arch);
-    let max_ctx_len = md_u32(&content.metadata, &format!("{arch}.context_length"))
-        .map(|n| n as usize)
-        .filter(|&n| n >= 16);
-    let model_name = md_str(&content.metadata, "general.name").unwrap_or_else(|| {
-        params
-            .model_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("model.gguf")
-            .to_string()
+    let cache_mutex = GGUF_MODEL_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache_mutex
+        .lock()
+        .map_err(|_| "GGUF model cache lock poisoned".to_string())?;
+
+    let needs_reload = guard.as_ref().is_none_or(|c| {
+        c.model_path != params.model_path
+            || c.modified_ns != modified_ns
+            || c.device_label != device_label
+            || !c.model.supports_kv_reset()
     });
 
-    let tokenizer = GgufTokenizer::resolve(
-        &params.model_path,
-        params.tokenizer_path.as_deref(),
-        &content.metadata,
-    )?;
-    let eos_id = tokenizer.eos_token_id(&content.metadata);
+    if needs_reload {
+        *guard = None;
+        let file = File::open(&params.model_path)
+            .map_err(|e| format!("Failed opening GGUF {}: {e}", params.model_path.display()))?;
+        let mut reader = BufReader::new(file);
+        let mut content = gguf_file::Content::read(&mut reader)
+            .map_err(|e| format!("Failed reading GGUF header: {e}"))?;
 
-    let mut model = match arch.as_str() {
-        "qwen2" | "qwen2.5" => GgufModelBackend::Qwen2(
-            quantized_qwen2::ModelWeights::from_gguf(content, &mut reader, &device)
-                .map_err(|e| format!("Failed loading Qwen2 GGUF weights: {e}"))?,
-        ),
-        "qwen3" => GgufModelBackend::Qwen3(
-            quantized_qwen3::ModelWeights::from_gguf(content, &mut reader, &device)
-                .map_err(|e| format!("Failed loading Qwen3 GGUF weights: {e}"))?,
-        ),
-        "phi3" => GgufModelBackend::Phi3(
-            quantized_phi3::ModelWeights::from_gguf(false, content, &mut reader, &device)
-                .map_err(|e| format!("Failed loading Phi-3 GGUF weights: {e}"))?,
-        ),
-        "gemma" | "gemma2" | "gemma3" => GgufModelBackend::Gemma3(
-            quantized_gemma3::ModelWeights::from_gguf(content, &mut reader, &device)
-                .map_err(|e| format!("Failed loading Gemma GGUF weights: {e}"))?,
-        ),
-        _ => GgufModelBackend::Llama(
-            quantized_llama::ModelWeights::from_gguf(content, &mut reader, &device)
-                .map_err(|e| format!("Failed loading Llama-family ({arch}) GGUF weights: {e}"))?,
-        ),
-    };
+        let arch = md_str(&content.metadata, "general.architecture")
+            .unwrap_or_else(|| "llama".to_string())
+            .to_ascii_lowercase();
+        ensure_llama_gguf_defaults(&mut content.metadata, &arch);
+        let max_ctx_len = md_u32(&content.metadata, &format!("{arch}.context_length"))
+            .map(|n| n as usize)
+            .filter(|&n| n >= 16);
+        let model_name = md_str(&content.metadata, "general.name").unwrap_or_else(|| {
+            params
+                .model_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("model.gguf")
+                .to_string()
+        });
+
+        let tokenizer = GgufTokenizer::resolve(
+            &params.model_path,
+            params.tokenizer_path.as_deref(),
+            &content.metadata,
+        )?;
+        let eos_id = tokenizer.eos_token_id(&content.metadata);
+
+        let model = match arch.as_str() {
+            "qwen2" | "qwen2.5" => GgufModelBackend::Qwen2(
+                quantized_qwen2::ModelWeights::from_gguf(content, &mut reader, &device)
+                    .map_err(|e| format!("Failed loading Qwen2 GGUF weights: {e}"))?,
+            ),
+            "qwen3" => GgufModelBackend::Qwen3(
+                quantized_qwen3::ModelWeights::from_gguf(content, &mut reader, &device)
+                    .map_err(|e| format!("Failed loading Qwen3 GGUF weights: {e}"))?,
+            ),
+            "phi3" => GgufModelBackend::Phi3(
+                quantized_phi3::ModelWeights::from_gguf(false, content, &mut reader, &device)
+                    .map_err(|e| format!("Failed loading Phi-3 GGUF weights: {e}"))?,
+            ),
+            "gemma" | "gemma2" | "gemma3" => GgufModelBackend::Gemma3(
+                quantized_gemma3::ModelWeights::from_gguf(content, &mut reader, &device)
+                    .map_err(|e| format!("Failed loading Gemma GGUF weights: {e}"))?,
+            ),
+            _ => GgufModelBackend::Llama(
+                quantized_llama::ModelWeights::from_gguf(content, &mut reader, &device)
+                    .map_err(|e| format!("Failed loading Llama-family ({arch}) GGUF weights: {e}"))?,
+            ),
+        };
+
+        *guard = Some(CachedGgufModel {
+            model_path: params.model_path.clone(),
+            modified_ns,
+            device_label: device_label.to_string(),
+            arch,
+            model_name,
+            max_ctx_len,
+            eos_id,
+            tokenizer,
+            model,
+            device,
+        });
+    }
+
+    let cached = guard.as_mut().ok_or("GGUF cache missing after load")?;
+    cached.model.clear_kv_cache();
+    let arch = cached.arch.clone();
+    let model_name = cached.model_name.clone();
+    let max_ctx_len = cached.max_ctx_len;
+    let eos_id = cached.eos_id;
+    let device = cached.device.clone();
+    let tokenizer = &cached.tokenizer;
+    let model = &mut cached.model;
 
     let full_prompt = match params.system_prompt.as_deref() {
         Some(sys) if !sys.trim().is_empty() => {
@@ -731,5 +807,30 @@ mod tests {
         assert!(summary.quantization_types.iter().any(|t| t == "Q8_0"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn smoke_test_cora_qwen_q4_k_m() {
+        let model_path = PathBuf::from("../models/cora_qwen_q4_k_m.gguf");
+        if !model_path.is_file() {
+            println!("Skipping: {} not found", model_path.display());
+            return;
+        }
+        let params = SafetensorsLlmParams {
+            model_path,
+            tokenizer_path: Some(PathBuf::from("../models/cora_qwen_tokenizer.json")),
+            prompt: "<|im_start|>system\nYou are Cora, a friendly assistant.<|im_end|>\n<|im_start|>user\nSay hello in one sentence.<|im_end|>\n<|im_start|>assistant\n".into(),
+            system_prompt: None,
+            max_new_tokens: 24,
+            temperature: 0.2,
+            top_k: 40,
+            top_p: 0.9,
+            seed: 42,
+            stop_sequence: Some("<|im_end|>".into()),
+        };
+        let out = run_gguf_llm_generation(&params).expect("cora gguf should run");
+        println!("CORA_OUT: {:?}", out.text);
+        println!("TOP5_PREFILL: {:?}", out.samples.first().map(|s| &s.top_candidates));
     }
 }

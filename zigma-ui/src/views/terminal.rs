@@ -168,16 +168,47 @@ fn draw_terminal_surface(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge
             scroll.show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
 
-                for line in &state.terminal_lines {
-                    render_terminal_line(ui, line);
-                }
+                if let Some(ref alt_lines) = state.terminal_alt_screen {
+                    for line in alt_lines {
+                        render_ansi_text(ui, line, Color32::from_rgb(220, 225, 235));
+                    }
+                } else {
+                    for line in &state.terminal_lines {
+                        render_terminal_line(ui, line);
+                    }
 
-                if state.terminal_scroll_to_bottom {
-                    ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
-                    state.terminal_scroll_to_bottom = false;
+                    if state.terminal_scroll_to_bottom {
+                        ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                        state.terminal_scroll_to_bottom = false;
+                    }
                 }
             });
         });
+
+    if state.terminal_alt_screen.is_some() && state.terminal_is_running {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("TUI Keys:")
+                    .small()
+                    .strong()
+                    .color(Color32::from_rgb(130, 215, 255)),
+            );
+            for (lbl, seq) in [
+                ("q (Quit)", "q"),
+                ("Esc", "\x1b"),
+                ("↑", "\x1b[A"),
+                ("↓", "\x1b[B"),
+                ("←", "\x1b[D"),
+                ("→", "\x1b[C"),
+                ("Tab", "\t"),
+                ("Enter", "\r"),
+            ] {
+                if ui.small_button(lbl).clicked() {
+                    bridge.send(BridgeCommand::SendTerminalInput(seq.into()));
+                }
+            }
+        });
+    }
 
     ui.add_space(4.0);
 

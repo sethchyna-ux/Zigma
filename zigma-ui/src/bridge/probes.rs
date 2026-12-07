@@ -299,7 +299,7 @@ pub(super) fn run_kernel_probe(tx: mpsc::Sender<UiEvent>) {
 }
 
 pub(super) fn run_deterministic_suite(tx: mpsc::Sender<UiEvent>) {
-    let mut command = Command::new("cargo");
+    let mut command = super::agent::build_cargo_command();
     command
         .args([
             "test",

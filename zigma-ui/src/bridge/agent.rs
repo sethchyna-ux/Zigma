@@ -19,6 +19,39 @@ use zigma_core::training::{
 
 const MAX_TOOL_ROUNDS: usize = 5;
 
+pub(super) fn build_cargo_command() -> Command {
+    let mut path_entries: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        path_entries.push(home.join(".cargo/bin"));
+    }
+    path_entries.push(PathBuf::from("/opt/homebrew/opt/rustup/bin"));
+    path_entries.push(PathBuf::from("/opt/homebrew/bin"));
+    path_entries.push(PathBuf::from("/usr/local/bin"));
+
+    let cargo_bin = path_entries
+        .iter()
+        .map(|d| d.join("cargo"))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("cargo"));
+
+    let mut cmd = Command::new(cargo_bin);
+    let existing_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut joined: Vec<PathBuf> = path_entries;
+    joined.extend(std::env::split_paths(&existing_path));
+    if let Ok(new_path) = std::env::join_paths(joined) {
+        cmd.env("PATH", new_path);
+    }
+    if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+        cmd.env("CARGO_BUILD_JOBS", "4");
+    }
+    if let Some(ws) = std::env::var_os("ZIGMA_WORKSPACE_DIR") {
+        if !ws.is_empty() {
+            cmd.current_dir(ws);
+        }
+    }
+    cmd
+}
+
 pub(super) fn handle_send_agent_message(
     launch: Box<AgentTurnLaunch>,
     tx: mpsc::Sender<UiEvent>,
@@ -42,7 +75,20 @@ pub(super) fn handle_send_agent_message(
                     return;
                 }
             };
-            rt.block_on(run_agent_turn(*launch, tx, cancel_flag));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                rt.block_on(run_agent_turn(*launch, tx.clone(), cancel_flag));
+            }));
+            if let Err(payload) = res {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic in agent worker".to_string());
+                let _ = tx.send(UiEvent::AgentError {
+                    turn_id,
+                    message: format!("Agent runtime error: {msg}"),
+                });
+            }
         });
 }
 
@@ -109,7 +155,7 @@ pub(super) fn handle_run_approved_action(
                     status: format!("Running `cargo {subcommand}`…"),
                 });
                 let args: Vec<&str> = subcommand.split_whitespace().collect();
-                let out = Command::new("cargo").args(&args).output();
+                let out = build_cargo_command().args(&args).output();
                 match out {
                     Ok(res) => {
                         let combined = format!(
@@ -315,7 +361,8 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
         McpToolDefinition {
             name: "recent_runs".into(),
             description: Some(
-                "Query ZirconDb for recent training runs and Image Studio generations".into(),
+                "Query Zigma telemetry DB for recent training runs and Image Studio generations"
+                    .into(),
             ),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
         },
@@ -501,7 +548,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
         McpToolDefinition {
             name: "watchdog_check".into(),
             description: Some(
-                "Assemble Context Packet from ZirconDb and run early-warning anomaly watchdog"
+                "Assemble Context Packet from Zigma telemetry DB and run early-warning anomaly watchdog"
                     .into(),
             ),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
@@ -701,7 +748,11 @@ async fn run_agent_turn(
         }
     }
     if launch.tools_enabled && !tools.is_empty() {
-        system_full.push_str("\n\nYou have access to these Zigma MCP tools. To call a tool, emit a single block:\n<tool_call>{\"name\": \"tool_name\", \"arguments\": {...}}</tool_call>\nAvailable tools:\n");
+        system_full.push_str(
+            "\n\nTools: Only call a tool when the user asks for live workspace data; otherwise answer directly in natural language.\n\
+             Format: <tool_call>{\"name\": \"list_models\", \"arguments\": {}}</tool_call>\n\
+             Available tools:\n",
+        );
         for t in &tools {
             system_full.push_str(&format!(
                 "- {}: {}\n",
@@ -740,6 +791,8 @@ async fn run_agent_turn(
 
         let reply_res = if launch.backend_mode == "openai_compat" {
             call_openai_compat(&launch, &system_full, &working_history, &tx, &cancel_flag)
+        } else if launch.backend_mode == "remote_node" {
+            call_remote_node_llm(&launch, &system_full, &working_history, &tx).await
         } else {
             call_local_llm(&launch, &system_full, &working_history, &tx, &cancel_flag)
         };
@@ -765,7 +818,8 @@ async fn run_agent_turn(
         };
 
         if launch.tools_enabled {
-            if let Some(call) = parse_tool_call(&reply) {
+            let known_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+            if let Some(call) = parse_tool_call_with_known(&reply, &known_names) {
                 let _ = tx.send(UiEvent::AgentStatus {
                     turn_id,
                     status: format!("Running tool '{}'…", call.name),
@@ -865,33 +919,155 @@ async fn run_agent_turn(
     });
 }
 
+#[cfg(test)]
 fn parse_tool_call(text: &str) -> Option<McpToolCall> {
+    parse_tool_call_with_known(text, &[])
+}
+
+fn parse_tool_call_with_known(text: &str, known_tools: &[&str]) -> Option<McpToolCall> {
     let start_tag = "<tool_call>";
     let end_tag = "</tool_call>";
-    let start = text.find(start_tag)? + start_tag.len();
-    let end = text[start..].find(end_tag)? + start;
-    let json_str = text[start..end].trim();
-    let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
-    let name = val.get("name")?.as_str()?.to_string();
-    let arguments = val
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    Some(McpToolCall { name, arguments })
+    if let Some(s) = text.find(start_tag) {
+        let start = s + start_tag.len();
+        if let Some(rel_end) = text[start..].find(end_tag) {
+            let json_str = text[start..start + rel_end].trim();
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
+                if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
+                    let arguments = val
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    return Some(McpToolCall {
+                        name: name.to_string(),
+                        arguments,
+                    });
+                }
+            }
+        }
+    }
+    // Fallback for smaller 3B models that emit raw JSON or a bare zero-arg tool name
+    let trimmed = text.trim().trim_matches('`').trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
+                if known_tools.is_empty() || known_tools.contains(&name) {
+                    let arguments = val
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    return Some(McpToolCall {
+                        name: name.to_string(),
+                        arguments,
+                    });
+                }
+            }
+        }
+    }
+    if known_tools.contains(&trimmed) {
+        return Some(McpToolCall {
+            name: trimmed.to_string(),
+            arguments: serde_json::json!({}),
+        });
+    }
+    None
 }
 
 fn format_chat_prompt(system: &str, history: &[crate::agent_state::AgentMessage]) -> String {
-    let mut out = format!("<|im_start|>system\n{system}<|im_end|>\n");
-    for msg in history {
+    // Keep a bounded sliding window of recent non-error turns (~6000 chars ≈ 1500 tokens)
+    // so long saved chats or old error messages never stall local 3B prefill on 16 GiB M4.
+    const MAX_HISTORY_CHARS: usize = 6000;
+    const MAX_MSG_CHARS: usize = 1600;
+
+    let mut selected: Vec<(&str, String)> = Vec::new();
+    let mut used_chars = 0usize;
+    for msg in history.iter().rev() {
+        if msg.is_error {
+            continue;
+        }
         let role = match msg.role {
             AgentRole::User => "user",
             AgentRole::Assistant => "assistant",
             AgentRole::Tool => "user",
         };
-        out.push_str(&format!("<|im_start|>{role}\n{}<|im_end|>\n", msg.content));
+        let content = if msg.content.chars().count() > MAX_MSG_CHARS {
+            let truncated: String = msg.content.chars().take(MAX_MSG_CHARS).collect();
+            format!("{truncated}… [truncated]")
+        } else {
+            msg.content.clone()
+        };
+        if !selected.is_empty() && used_chars + content.len() > MAX_HISTORY_CHARS {
+            break;
+        }
+        used_chars += content.len();
+        selected.push((role, content));
+    }
+    selected.reverse();
+
+    let mut out = format!("<|im_start|>system\n{system}<|im_end|>\n");
+    for (role, content) in selected {
+        out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
     }
     out.push_str("<|im_start|>assistant\n");
     out
+}
+
+async fn call_remote_node_llm(
+    launch: &AgentTurnLaunch,
+    system: &str,
+    history: &[crate::agent_state::AgentMessage],
+    tx: &mpsc::Sender<UiEvent>,
+) -> Result<String, String> {
+    let endpoint = launch.remote_node_endpoint.trim();
+    if endpoint.is_empty() {
+        return Err("Remote node endpoint is empty (e.g. http://192.168.1.9:50051)".into());
+    }
+    let model_name = launch.remote_model_name.trim();
+    if model_name.is_empty() {
+        return Err("Remote model filename is empty (e.g. cora_qwen_q4_k_m.gguf)".into());
+    }
+    let _ = tx.send(UiEvent::AgentStatus {
+        turn_id: launch.turn_id,
+        status: format!("Offloading '{model_name}' to {endpoint}…"),
+    });
+    let prompt = format_chat_prompt(system, history);
+    let mut client =
+        zigma_core::training::distributed::DistributedCoordinatorClient::connect(endpoint.to_string())
+            .await
+            .map_err(|e| format!("Failed connecting to remote node {endpoint}: {e}"))?;
+    let resp = client
+        .generate_text(zigma_core::zgeneration::GenerateTextRequest {
+            model_path: model_name.to_string(),
+            tokenizer_path: launch
+                .local_tokenizer_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string(),
+            prompt,
+            system_prompt: String::new(),
+            max_new_tokens: launch.max_tokens.clamp(32, 2048) as u32,
+            temperature: launch.temperature.clamp(0.0, 2.0),
+            top_k: 40,
+            top_p: 0.9,
+            seed: 42,
+            stop_sequence: "<|im_end|>".into(),
+        })
+        .await
+        .map_err(|e| format!("Remote GenerateText on {endpoint} failed: {e}"))?;
+
+    let _ = tx.send(UiEvent::AgentStatus {
+        turn_id: launch.turn_id,
+        status: format!(
+            "Remote node ({}) — {} tok @ {:.1} tok/s",
+            resp.device_label, resp.tokens_generated, resp.tok_per_sec
+        ),
+    });
+    let _ = tx.send(UiEvent::AgentToken {
+        turn_id: launch.turn_id,
+        piece: resp.text.clone(),
+    });
+    Ok(resp.text)
 }
 
 fn call_local_llm(

@@ -202,12 +202,14 @@ impl ZigmaApp {
                     self.state.dataset_busy = false;
                     self.state.dataset_progress = (0, 0);
                     self.state.dataset_status_msg = Some(msg);
+                    self.trigger_completion_signal("Dataset Ready", [90, 200, 250], false);
                 }
                 UiEvent::DatasetOperationError(err) => {
                     self.state.dataset_busy = false;
                     self.state.dataset_progress = (0, 0);
                     self.state.dataset_status_msg = Some(format!("Error: {err}"));
                     self.state.last_error = Some(err);
+                    self.trigger_completion_signal("Dataset Error", [245, 95, 95], true);
                 }
                 UiEvent::Fingerprint { path, hash } => {
                     self.state.dataset_fingerprint = hash.clone();
@@ -264,6 +266,7 @@ impl ZigmaApp {
                 UiEvent::TrainingFinished(value) => {
                     self.state.training_running = false;
                     self.push_training_log(format!("Training process finished: {value}"));
+                    self.trigger_completion_signal("Training Done", [70, 235, 130], false);
                 }
                 UiEvent::TerminalOutput { text, is_stderr } => {
                     self.state
@@ -281,8 +284,12 @@ impl ZigmaApp {
                         self.state.terminal_scroll_to_bottom = true;
                     }
                 }
+                UiEvent::TerminalAltScreen(screen) => {
+                    self.state.terminal_alt_screen = screen;
+                }
                 UiEvent::TerminalProcessFinished { exit_code } => {
                     self.state.terminal_is_running = false;
+                    self.state.terminal_alt_screen = None;
                     let msg = match exit_code {
                         Some(0) => "[Process exited successfully with code 0]".to_string(),
                         Some(code) => format!("[Process exited with error code {code}]"),
@@ -410,6 +417,9 @@ impl ZigmaApp {
                         !self.state.image_studio.video_frames_png.is_empty();
                     self.studio_preview_texture = None;
                     self.state.image_studio.history.insert(0, *row);
+                    if batch_done {
+                        self.trigger_completion_signal("Image Ready", [70, 235, 130], false);
+                    }
                 }
                 UiEvent::ImageHistoryLoaded(rows) => {
                     self.state.image_studio.history = rows;
@@ -455,12 +465,14 @@ impl ZigmaApp {
                     lt.status_line = format!(
                         "Finished {steps_completed} steps on {device_label} ({lora_layers} LoRA layers, final loss {final_loss:.4}) -> {output_path}"
                     );
+                    self.trigger_completion_signal("LoRA Ready", [70, 235, 130], false);
                 }
                 UiEvent::ImageLoraError(err) => {
                     let lt = &mut self.state.image_studio.lora_trainer;
                     lt.is_training = false;
                     lt.status_line = format!("LoRA error: {err}");
                     self.state.last_error = Some(err);
+                    self.trigger_completion_signal("LoRA Error", [245, 95, 95], true);
                 }
                 UiEvent::ImageLoraHistoryLoaded(curve) => {
                     let lt = &mut self.state.image_studio.lora_trainer;
@@ -553,6 +565,7 @@ impl ZigmaApp {
                         .record_success("agent_turn");
                     self.state.agent.escalation_report = None;
                     self.state.agent.store.save_default();
+                    self.trigger_completion_signal("Agent Replied", [90, 200, 250], false);
                 }
                 UiEvent::AgentLearningUpdated { stats, note } => {
                     self.state.agent.learning_stats = stats;
@@ -602,7 +615,9 @@ impl ZigmaApp {
                             episode_id: None,
                             feedback: None,
                         });
+                        sess.updated_at_ms = crate::agent_state::now_ms();
                     }
+                    self.state.agent.store.save_default();
                     self.state.last_error = Some(message);
                 }
                 UiEvent::ModelExportPreview(preview) => {
@@ -719,6 +734,98 @@ impl ZigmaApp {
                 data.step_time_ms,
                 data.gradient_norm
             ));
+        }
+    }
+
+    fn trigger_completion_signal(&mut self, label: &str, rgb: [u8; 3], is_error: bool) {
+        self.state.completion_signal = Some((label.to_string(), rgb, zigma_core::db::now_ms()));
+        if self.state.completion_sound_enabled {
+            #[cfg(target_os = "macos")]
+            {
+                let sound = if is_error {
+                    "/System/Library/Sounds/Basso.aiff"
+                } else {
+                    "/System/Library/Sounds/Glass.aiff"
+                };
+                let _ = std::process::Command::new("afplay").arg(sound).spawn();
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = is_error;
+        }
+    }
+
+    fn draw_completion_beacon(&mut self, ui: &mut egui::Ui) {
+        let is_busy = self.state.training_running
+            || self.state.image_studio.is_generating
+            || self.state.image_studio.lora_trainer.is_training
+            || self.state.dataset_busy
+            || self.state.agent.is_generating;
+
+        let t = ui.input(|i| i.time);
+        let pulse = ((t * 4.0).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
+
+        if let Some((label, rgb, _ts)) = self.state.completion_signal.clone() {
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
+            let center = rect.center();
+            let halo_alpha = (60.0 + pulse * 120.0) as u8;
+            ui.painter().circle_filled(
+                center,
+                6.5,
+                egui::Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], halo_alpha),
+            );
+            ui.painter().circle_filled(
+                center,
+                4.0,
+                egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+            );
+            let pill = ui
+                .small_button(
+                    egui::RichText::new(format!("{label} ✕"))
+                        .strong()
+                        .color(egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])),
+                )
+                .on_hover_text("Click to acknowledge and clear the completion light");
+            if pill.clicked() || resp.clicked() {
+                self.state.completion_signal = None;
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(120));
+        } else if is_busy {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            let center = rect.center();
+            let halo_alpha = (45.0 + pulse * 95.0) as u8;
+            ui.painter().circle_filled(
+                center,
+                6.0,
+                egui::Color32::from_rgba_unmultiplied(250, 185, 60, halo_alpha),
+            );
+            ui.painter()
+                .circle_filled(center, 3.8, egui::Color32::from_rgb(250, 185, 60));
+            ui.small(
+                egui::RichText::new("Working…").color(egui::Color32::from_rgb(250, 195, 90)),
+            );
+        } else {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+            ui.painter()
+                .circle_filled(rect.center(), 3.5, egui::Color32::from_rgb(80, 90, 105));
+        }
+
+        let sound_icon = if self.state.completion_sound_enabled {
+            "🔔"
+        } else {
+            "🔕"
+        };
+        if ui
+            .small_button(sound_icon)
+            .on_hover_text(if self.state.completion_sound_enabled {
+                "Completion chime ON (click to mute)"
+            } else {
+                "Completion chime MUTED (click to unmute)"
+            })
+            .clicked()
+        {
+            self.state.completion_sound_enabled = !self.state.completion_sound_enabled;
         }
     }
 }
@@ -1165,6 +1272,8 @@ impl eframe::App for ZigmaApp {
                 } else {
                     "Repaint: 1000 ms (idle)"
                 });
+                ui.separator();
+                self.draw_completion_beacon(ui);
             });
             ui.separator();
             draw_global_profile_bar(ui, &mut self.state, &self.bridge, &mut self.profile_store);

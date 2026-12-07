@@ -748,6 +748,7 @@ pub struct UiState {
     pub security_output: String,
     pub security_audit_history: Vec<zigma_core::db::SecurityAuditRow>,
     pub terminal_lines: VecDeque<TerminalLine>,
+    pub terminal_alt_screen: Option<Vec<String>>,
     pub terminal_input: String,
     pub terminal_history: Vec<String>,
     pub terminal_history_index: Option<usize>,
@@ -758,6 +759,10 @@ pub struct UiState {
     pub bottom_drawer_tab: BottomDrawerTab,
     pub image_studio: ImageStudioState,
     pub last_error: Option<String>,
+    /// Active completion notification beacon `(label, [r, g, b], triggered_at_ms)`.
+    pub completion_signal: Option<(String, [u8; 3], i64)>,
+    /// Whether to play a non-blocking audible chime when image/training/LoRA tasks finish.
+    pub completion_sound_enabled: bool,
 }
 
 impl Default for UiState {
@@ -922,6 +927,7 @@ impl Default for UiState {
                 });
                 q
             },
+            terminal_alt_screen: None,
             terminal_input: String::new(),
             terminal_history: Vec::new(),
             terminal_history_index: None,
@@ -932,6 +938,8 @@ impl Default for UiState {
             bottom_drawer_tab: BottomDrawerTab::Terminal,
             image_studio: ImageStudioState::default(),
             last_error: None,
+            completion_signal: None,
+            completion_sound_enabled: true,
         }
     }
 }

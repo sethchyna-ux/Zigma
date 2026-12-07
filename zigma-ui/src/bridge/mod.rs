@@ -8,6 +8,7 @@ mod paths;
 mod probes;
 mod security_probes;
 mod terminal;
+mod terminal_vt;
 #[cfg(test)]
 mod tests;
 mod training;
@@ -368,6 +369,8 @@ pub struct AgentTurnLaunch {
     pub backend_mode: String,
     pub local_model_path: String,
     pub local_tokenizer_path: Option<PathBuf>,
+    pub remote_node_endpoint: String,
+    pub remote_model_name: String,
     pub api_base_url: String,
     pub api_model: String,
     pub api_key: String,
@@ -405,6 +408,7 @@ pub enum UiEvent {
         text: String,
         is_stderr: bool,
     },
+    TerminalAltScreen(Option<Vec<String>>),
     TerminalProcessFinished {
         exit_code: Option<i32>,
     },

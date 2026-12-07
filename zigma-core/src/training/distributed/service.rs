@@ -26,7 +26,7 @@ use crate::zgeneration::{
     CancelVideoLoraResponse, CheckpointChunk, CommitPipelineGradientsRequest,
     CommitPipelineGradientsResponse, DiscardPipelineGradientsRequest,
     DiscardPipelineGradientsResponse, EvaluatePipelineRequest, EvaluatePipelineResponse,
-    ImageLoraEventKind, InitDiffusionWorkerRequest, InitDiffusionWorkerResponse,
+    GenerateTextRequest, GenerateTextResponse, ImageLoraEventKind, InitDiffusionWorkerRequest, InitDiffusionWorkerResponse,
     InitSessionRequest, InitSessionResponse, PipelineStepRequest, PipelineStepResponse,
     PreparePipelineCommitRequest, PreparePipelineCommitResponse, ProbeWorkerRequest,
     ProbeWorkerResponse, StepDiffusionUnetRequest, StepDiffusionUnetResponse,
@@ -1048,6 +1048,62 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         .await
     }
 
+    async fn generate_text(
+        &self,
+        request: Request<GenerateTextRequest>,
+    ) -> Result<Response<GenerateTextResponse>, Status> {
+        self.check_auth(&request)?;
+        let service = self.clone();
+        blocking_worker_rpc(async move {
+            let req = request.into_inner();
+            let model_path = resolve_worker_llm_path(&req.model_path, &service.allowed_model_dirs)
+                .ok_or_else(|| {
+                    Status::not_found(format!(
+                        "LLM model '{}' not found in allowed worker model directories ({:?})",
+                        req.model_path, service.allowed_model_dirs
+                    ))
+                })?;
+            let tokenizer_path = if req.tokenizer_path.trim().is_empty() {
+                None
+            } else {
+                resolve_worker_llm_path(&req.tokenizer_path, &service.allowed_model_dirs)
+            };
+            let params = crate::inference::model_loader::SafetensorsLlmParams {
+                model_path,
+                tokenizer_path,
+                prompt: req.prompt,
+                system_prompt: (!req.system_prompt.trim().is_empty()).then_some(req.system_prompt),
+                max_new_tokens: (req.max_new_tokens as usize).clamp(16, 2048),
+                temperature: req.temperature.clamp(0.0, 2.0),
+                top_k: if req.top_k == 0 {
+                    40
+                } else {
+                    req.top_k as usize
+                },
+                top_p: if req.top_p <= 0.0 || req.top_p > 1.0 {
+                    0.9
+                } else {
+                    req.top_p
+                },
+                seed: if req.seed == 0 { 42 } else { req.seed },
+                stop_sequence: (!req.stop_sequence.is_empty()).then_some(req.stop_sequence),
+            };
+            let out =
+                crate::inference::model_loader::run_safetensors_llm_generation(&params, |_| {})
+                    .map_err(Status::internal)?;
+            Ok(Response::new(GenerateTextResponse {
+                text: out.text,
+                tokens_generated: out.token_ids.len() as u32,
+                ttft_ms: out.ttft_ms,
+                tok_per_sec: out.tok_per_sec,
+                device_label: out.device_label,
+                model_label: out.model_label,
+                stop_reason: out.stop_reason.unwrap_or_default(),
+            }))
+        })
+        .await
+    }
+
     async fn train_image_lora(
         &self,
         request: Request<TrainImageLoraRequest>,
@@ -1883,4 +1939,64 @@ pub(super) async fn blocking_worker_rpc<T: Send + 'static>(
     reply_rx
         .await
         .map_err(|_| Status::internal("Dedicated GPU worker task dropped"))?
+}
+
+fn has_allowed_llm_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            e.eq_ignore_ascii_case("gguf")
+                || e.eq_ignore_ascii_case("safetensors")
+                || e.eq_ignore_ascii_case("json")
+        })
+}
+
+fn resolve_worker_llm_path(requested: &str, allowed_model_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw = Path::new(trimmed);
+    if raw
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let allowed_roots: Vec<PathBuf> = allowed_model_dirs
+        .iter()
+        .filter_map(|d| d.canonicalize().ok())
+        .collect();
+    if allowed_roots.is_empty() {
+        return None;
+    }
+    let validate = |cand: &Path| -> Option<PathBuf> {
+        if !cand.is_file() || !has_allowed_llm_extension(cand) {
+            return None;
+        }
+        let canon = cand.canonicalize().ok()?;
+        allowed_roots
+            .iter()
+            .any(|root| canon.starts_with(root))
+            .then_some(canon)
+    };
+    if raw.is_absolute() {
+        return validate(raw);
+    }
+    if let Some(ok) = validate(raw) {
+        return Some(ok);
+    }
+    for root in &allowed_roots {
+        if let Some(ok) = validate(&root.join(raw)) {
+            return Some(ok);
+        }
+    }
+    if let Some(file_name) = raw.file_name() {
+        for root in &allowed_roots {
+            if let Some(ok) = validate(&root.join(file_name)) {
+                return Some(ok);
+            }
+        }
+    }
+    None
 }

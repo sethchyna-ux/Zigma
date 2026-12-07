@@ -95,16 +95,21 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
                     // Backend Selection
                     ui.label(RichText::new("Model Backend").strong().small());
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(
                             &mut state.agent.backend_mode,
                             "local".into(),
-                            "⚡ Local GGUF/LLM",
+                            "⚡ Local",
+                        );
+                        ui.selectable_value(
+                            &mut state.agent.backend_mode,
+                            "remote_node".into(),
+                            "📡 Remote Node",
                         );
                         ui.selectable_value(
                             &mut state.agent.backend_mode,
                             "openai_compat".into(),
-                            "🌐 Ollama / API",
+                            "🌐 API",
                         );
                     });
 
@@ -160,6 +165,35 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 .desired_width(f32::INFINITY)
                                 .hint_text("auto-detected from GGUF or sibling"),
                         );
+                    } else if state.agent.backend_mode == "remote_node" {
+                        ui.label("Cluster Node Endpoint:");
+                        ui.add(
+                            TextEdit::singleline(&mut state.agent.remote_node_endpoint)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("http://192.168.1.9:50051"),
+                        );
+                        if !state.cluster_nodes.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                for node in &state.cluster_nodes {
+                                    let active =
+                                        state.agent.remote_node_endpoint == node.endpoint;
+                                    if ui.selectable_label(active, &node.label).clicked() {
+                                        state.agent.remote_node_endpoint = node.endpoint.clone();
+                                    }
+                                }
+                            });
+                        }
+                        ui.label("Remote Model Filename:");
+                        ui.add(
+                            TextEdit::singleline(&mut state.agent.remote_model_name)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("cora_qwen_q4_k_m.gguf"),
+                        );
+                        ui.label(
+                            RichText::new("Runs on Pixel / Arch via gRPC GenerateText with zero Mac M4 GPU/RAM contention.")
+                                .small()
+                                .weak(),
+                        );
                     } else {
                         ui.label("API Base URL:");
                         ui.add(
@@ -204,7 +238,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     );
                     ui.checkbox(
                         &mut state.agent.attach_active_context,
-                        "Auto-attach Context Packet (ZirconDb + Git)",
+                        "Auto-attach Context Packet (Zigma DB + Git)",
                     );
                     ui.checkbox(
                         &mut state.agent.permission_gate.budget.allow_tier2_auto,
@@ -266,7 +300,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     ui.horizontal(|ui| {
                         if ui
                             .small_button("🛡 Run Watchdog")
-                            .on_hover_text("Assemble Context Packet from ZirconDb + Git and scan for anomalies off the render thread")
+                            .on_hover_text("Assemble Context Packet from Zigma DB + Git and scan for anomalies off the render thread")
                             .clicked()
                         {
                             let request_id = state.agent.next_watchdog_req_id();
@@ -507,7 +541,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         ui.label(
                             RichText::new(
                                 "Chat with a local GGUF / Safetensors LLM or Ollama / OpenAI-compatible API.\n\
-                                 Zigma Agent can inspect your models, tokenizers, datasets, ZirconDb runs, and send prompts straight to Image Studio.",
+                                 Zigma Agent can inspect your models, tokenizers, datasets, Zigma DB runs, and send prompts straight to Image Studio.",
                             )
                             .weak(),
                         );
@@ -662,7 +696,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             for (label, prompt) in [
                 ("📂 List Models", "List all local models and checkpoints in my Zigma workspace."),
                 ("🏷 List Tokenizers", "List my registered labeled tokenizers."),
-                ("📊 Recent Runs", "Show my recent Image Studio generations and runs from ZirconDb."),
+                ("📊 Recent Runs", "Show my recent Image Studio generations and runs from Zigma DB."),
                 ("🎨 Craft Image Prompt", "Craft a cinematic cyberpunk photography prompt and push it into Image Studio for me."),
             ] {
                 if ui.small_button(label).clicked() && !state.agent.is_generating {
@@ -800,6 +834,8 @@ fn submit_user_message(state: &mut UiState, bridge: &Bridge) {
         local_model_path: state.agent.local_model_path.clone(),
         local_tokenizer_path: (!state.agent.local_tokenizer_path.trim().is_empty())
             .then(|| PathBuf::from(state.agent.local_tokenizer_path.trim())),
+        remote_node_endpoint: state.agent.remote_node_endpoint.clone(),
+        remote_model_name: state.agent.remote_model_name.clone(),
         api_base_url: state.agent.api_base_url.clone(),
         api_model: state.agent.api_model.clone(),
         api_key: state.agent.api_key.clone(),

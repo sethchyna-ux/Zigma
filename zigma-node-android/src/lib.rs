@@ -99,8 +99,14 @@ pub fn start_worker_inner(
         worker_threads.max(1)
     );
 
-    let mut worker_service =
-        DistributedTrainingWorkerService::new(&node_id).with_hardware_capability(cap);
+    let mut worker_service = DistributedTrainingWorkerService::new(&node_id)
+        .with_hardware_capability(cap)
+        .with_allowed_model_dirs(vec![
+            std::path::PathBuf::from("/sdcard/Download/zigma-models"),
+            std::path::PathBuf::from("/data/user/0/com.zigma.node/files/models"),
+            std::path::PathBuf::from("/storage/emulated/0/Download/zigma-models"),
+            std::path::PathBuf::from("models"),
+        ]);
     if let Some(tok) = auth_token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         worker_service = worker_service.with_auth_token(&tok);
     }

@@ -30,6 +30,7 @@ service DistributedTrainingService {
   rpc CancelImageLora (CancelImageLoraRequest) returns (CancelImageLoraResponse);
   rpc TrainVideoLora (TrainVideoLoraRequest) returns (stream TrainVideoLoraEvent);
   rpc CancelVideoLora (CancelVideoLoraRequest) returns (CancelVideoLoraResponse);
+  rpc GenerateText (GenerateTextRequest) returns (GenerateTextResponse);
 }
 
 message ProbeWorkerRequest {
@@ -449,5 +450,28 @@ message CancelVideoLoraRequest {
 message CancelVideoLoraResponse {
   bool cancelled = 1;
   string message = 2;
+}
+
+message GenerateTextRequest {
+  string model_path = 1;
+  string tokenizer_path = 2;
+  string prompt = 3;
+  string system_prompt = 4;
+  uint32 max_new_tokens = 5;
+  float temperature = 6;
+  uint32 top_k = 7;
+  float top_p = 8;
+  uint64 seed = 9;
+  string stop_sequence = 10;
+}
+
+message GenerateTextResponse {
+  string text = 1;
+  uint32 tokens_generated = 2;
+  double ttft_ms = 3;
+  double tok_per_sec = 4;
+  string device_label = 5;
+  string model_label = 6;
+  string stop_reason = 7;
 }
 
