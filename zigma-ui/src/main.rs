@@ -1,3 +1,4 @@
+mod agent_skills;
 mod agent_state;
 mod app;
 mod bridge;
@@ -10,6 +11,7 @@ mod state;
 mod theme;
 mod tokenizer_registry;
 mod views;
+mod voice_state;
 
 fn ensure_writable_workspace_cwd() {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));

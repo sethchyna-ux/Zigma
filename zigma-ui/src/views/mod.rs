@@ -10,6 +10,7 @@ pub mod security;
 pub mod terminal;
 pub mod tokenizers;
 pub mod training;
+pub mod voice;
 
 use eframe::egui;
 

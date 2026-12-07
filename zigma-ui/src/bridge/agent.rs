@@ -529,6 +529,349 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
 
     reg.register_tool(
         McpToolDefinition {
+            name: "list_skills".into(),
+            description: Some(
+                "List all discovered SKILL.md procedural skills (progressive disclosure catalog)"
+                    .into(),
+            ),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        },
+        |_| async move {
+            let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let skills = crate::agent_skills::discover_skills(&ws);
+            if skills.is_empty() {
+                return Ok(McpToolResult::success(vec![McpContent::text(
+                    "No SKILL.md skills found in .zigma/skills/ or ~/.zigma/skills/.",
+                )]));
+            }
+            let mut out = String::new();
+            for s in skills {
+                let sc = if s.scripts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [scripts: {}]", s.scripts.join(", "))
+                };
+                out.push_str(&format!("- {} ({}): {}{}\n", s.name, s.source, s.description, sc));
+            }
+            Ok(McpToolResult::success(vec![McpContent::text(out)]))
+        },
+    )
+    .await;
+
+    reg.register_tool(
+        McpToolDefinition {
+            name: "load_skill".into(),
+            description: Some(
+                "Load the full SKILL.md procedure and bundled scripts for a specific skill by name (progressive disclosure)"
+                    .into(),
+            ),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Skill name from <available_skills>" }
+                },
+                "required": ["name"]
+            }),
+        },
+        |args| async move {
+            let req_name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if req_name.is_empty() {
+                return Ok(McpToolResult::error("Missing required argument `name`"));
+            }
+            let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let skills = crate::agent_skills::discover_skills(&ws);
+            let Some(skill) = skills
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(req_name))
+            else {
+                let avail: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+                return Ok(McpToolResult::error(format!(
+                    "Skill '{req_name}' not found. Available: {}",
+                    avail.join(", ")
+                )));
+            };
+            match crate::agent_skills::load_skill_full(skill) {
+                Ok(body) => Ok(McpToolResult::success(vec![McpContent::text(body)])),
+                Err(e) => Ok(McpToolResult::error(e)),
+            }
+        },
+    )
+    .await;
+
+    reg.register_tool(
+        McpToolDefinition {
+            name: "run_skill_script".into(),
+            description: Some(
+                "Execute a bundled script inside a skill's scripts/ directory with optional args"
+                    .into(),
+            ),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "skill": { "type": "string" },
+                    "script": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["skill", "script"]
+            }),
+        },
+        |args| async move {
+            let skill_name = args
+                .get("skill")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let script_name = args
+                .get("script")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if skill_name.is_empty()
+                || script_name.is_empty()
+                || script_name.contains('/')
+                || script_name.contains('\\')
+                || script_name.contains("..")
+            {
+                return Ok(McpToolResult::error(
+                    "Invalid skill or script filename (must be a plain filename inside scripts/)",
+                ));
+            }
+            let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let skills = crate::agent_skills::discover_skills(&ws);
+            let Some(skill) = skills
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(skill_name))
+            else {
+                return Ok(McpToolResult::error(format!("Skill '{skill_name}' not found")));
+            };
+            let script_path = skill.skill_dir.join("scripts").join(script_name);
+            if !script_path.is_file() {
+                return Ok(McpToolResult::error(format!(
+                    "Script '{}' not found in {}",
+                    script_name,
+                    skill.skill_dir.join("scripts").display()
+                )));
+            }
+            let extra_args: Vec<String> = args
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut cmd = if script_name.ends_with(".py") {
+                let mut c = tokio::process::Command::new("python3");
+                c.arg(&script_path);
+                c
+            } else {
+                let mut c = tokio::process::Command::new("/bin/bash");
+                c.arg(&script_path);
+                c
+            };
+            cmd.args(&extra_args);
+            match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await {
+                Ok(Ok(out)) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let text = format!(
+                        "exit={}\nstdout:\n{}\nstderr:\n{}",
+                        out.status,
+                        stdout.chars().take(4000).collect::<String>(),
+                        stderr.chars().take(2000).collect::<String>()
+                    );
+                    Ok(McpToolResult::success(vec![McpContent::text(text)]))
+                }
+                Ok(Err(e)) => Ok(McpToolResult::error(format!("Failed running script: {e}"))),
+                Err(_) => Ok(McpToolResult::error("Skill script timed out after 30s")),
+            }
+        },
+    )
+    .await;
+
+    reg.register_tool(
+        McpToolDefinition {
+            name: "training_status".into(),
+            description: Some(
+                "Inspect active Zigma training runs, latest step, loss, val_loss, and tok/s from .zigma/runs/*.metrics.jsonl"
+                    .into(),
+            ),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        },
+        |_| async move {
+            let runs_dir = PathBuf::from(".zigma/runs");
+            let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+            if let Ok(entries) = std::fs::read_dir(&runs_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().is_some_and(|e| e == "jsonl") {
+                        if let Ok(m) = entry.metadata().and_then(|md| md.modified()) {
+                            if newest.as_ref().is_none_or(|(t, _)| m > *t) {
+                                newest = Some((m, p));
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((_, path)) = newest else {
+                return Ok(McpToolResult::success(vec![McpContent::text(
+                    "No .zigma/runs/*.metrics.jsonl telemetry files found.",
+                )]));
+            };
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            let tail: Vec<&str> = content
+                .lines()
+                .rev()
+                .filter(|l| !l.trim().is_empty())
+                .take(5)
+                .collect();
+            let mut out = format!("Latest telemetry file: {}\n", path.display());
+            for line in tail.into_iter().rev() {
+                out.push_str(line);
+                out.push('\n');
+            }
+            Ok(McpToolResult::success(vec![McpContent::text(out)]))
+        },
+    )
+    .await;
+
+    reg.register_tool(
+        McpToolDefinition {
+            name: "probe_cluster_nodes".into(),
+            description: Some(
+                "Probe all configured Zigma cluster nodes (Arch CUDA, Pixel 10 Pro, Pixel 8a) and report live status, backend, step, and RTT"
+                    .into(),
+            ),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        },
+        |_| async move {
+            let mut endpoints: Vec<(String, String)> = Vec::new();
+            if let Ok(raw) = std::fs::read_to_string(".zigma/zigma_ui_state.json") {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(arr) = v.get("cluster_nodes").and_then(|c| c.as_array()) {
+                        for item in arr {
+                            let label = item
+                                .get("label")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("Node")
+                                .to_string();
+                            let ep = item
+                                .get("endpoint")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if !ep.is_empty() {
+                                endpoints.push((label, ep));
+                            }
+                        }
+                    }
+                }
+            }
+            if endpoints.is_empty() {
+                endpoints.push(("Arch Linux GTX 1070".into(), "http://10.77.0.2:50051".into()));
+            }
+            let auth_token = std::env::var("ZIGMA_RPC_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var("HOME")
+                        .ok()
+                        .and_then(|h| {
+                            std::fs::read_to_string(PathBuf::from(h).join(".zigma/rpc_token")).ok()
+                        })
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
+            let mut report = String::new();
+            for (label, ep) in endpoints {
+                let start = std::time::Instant::now();
+                let res = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    let mut client =
+                        zigma_core::training::distributed::DistributedCoordinatorClient::connect_with_token(
+                            ep.clone(),
+                            auth_token.clone(),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    client.probe_worker().await.map_err(|e| e.to_string())
+                })
+                .await;
+                let rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
+                match res {
+                    Ok(Ok(p)) => {
+                        report.push_str(&format!(
+                            "- ONLINE  | {label} ({ep}) | node_id={} | backend={} | active={} | step={} | {:.1} ms\n",
+                            p.node_id, p.backend, p.session_active, p.step, rtt_ms
+                        ));
+                    }
+                    Ok(Err(e)) => {
+                        report.push_str(&format!("- OFFLINE | {label} ({ep}) | {e}\n"));
+                    }
+                    Err(_) => {
+                        report.push_str(&format!("- TIMEOUT | {label} ({ep}) | >2000ms\n"));
+                    }
+                }
+            }
+            Ok(McpToolResult::success(vec![McpContent::text(report)]))
+        },
+    )
+    .await;
+
+    reg.register_tool(
+        McpToolDefinition {
+            name: "list_checkpoints".into(),
+            description: Some(
+                "List saved Zigma training checkpoint directories and their latest step folders"
+                    .into(),
+            ),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        },
+        |_| async move {
+            let root = PathBuf::from("checkpoints");
+            let mut lines = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let name = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("?")
+                            .to_string();
+                        let mut steps: Vec<String> = std::fs::read_dir(&p)
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .filter_map(|e| e.file_name().into_string().ok())
+                            .filter(|n| n.starts_with("step_"))
+                            .collect();
+                        steps.sort();
+                        let latest = steps.last().cloned().unwrap_or_else(|| "(no step_* dirs)".into());
+                        lines.push(format!("- checkpoints/{name} -> latest: {latest} ({} saved)", steps.len()));
+                    }
+                }
+            }
+            lines.sort();
+            let text = if lines.is_empty() {
+                "No checkpoint directories found under checkpoints/.".into()
+            } else {
+                lines.join("\n")
+            };
+            Ok(McpToolResult::success(vec![McpContent::text(text)]))
+        },
+    )
+    .await;
+
+    reg.register_tool(
+        McpToolDefinition {
             name: "git_status".into(),
             description: Some(
                 "Inspect current git branch, dirty files, diff stat, and recent commits".into(),

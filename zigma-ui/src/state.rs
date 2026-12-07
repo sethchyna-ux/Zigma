@@ -6,6 +6,7 @@ use zigma_core::compute::MultiGpuExecutionPlan;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Agent,
+    Voice,
     Training,
     Nodes,
     Checkpoints,
@@ -22,6 +23,7 @@ impl View {
     pub fn label(self) -> &'static str {
         match self {
             Self::Agent => "Agent Chat",
+            Self::Voice => "Voice Studio",
             Self::Training => "Training",
             Self::Nodes => "Nodes",
             Self::Checkpoints => "Checkpoints",
@@ -673,6 +675,7 @@ pub struct UiState {
     pub tokenizer_studio: TokenizerStudioState,
     pub model_export: ModelExportState,
     pub agent: crate::agent_state::AgentChatState,
+    pub voice: crate::voice_state::VoiceStudioState,
     pub dataset_split_ratio: String,
     pub dataset_bin_output_path: String,
     pub dataset_split_train_path: String,
@@ -734,6 +737,7 @@ pub struct UiState {
     pub planner_output: String,
     pub planner_plan: Option<MultiGpuExecutionPlan>,
     pub planner_applied_status: Option<String>,
+    pub planner_error: Option<String>,
     pub apply_loaded_plan_to_training: bool,
     pub security_input: String,
     pub security_audit_payload: String,
@@ -838,6 +842,7 @@ impl Default for UiState {
             tokenizer_studio: TokenizerStudioState::default(),
             model_export: ModelExportState::default(),
             agent: crate::agent_state::AgentChatState::default(),
+            voice: crate::voice_state::VoiceStudioState::default(),
             dataset_split_ratio: "0.95".into(),
             dataset_bin_output_path: String::new(),
             dataset_split_train_path: String::new(),
@@ -899,6 +904,7 @@ impl Default for UiState {
             planner_output: String::new(),
             planner_plan: None,
             planner_applied_status: None,
+            planner_error: None,
             apply_loaded_plan_to_training: false,
             security_input: String::new(),
             security_audit_payload: String::new(),

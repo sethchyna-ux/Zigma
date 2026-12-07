@@ -33,6 +33,8 @@ service DistributedTrainingService {
   rpc GenerateText (GenerateTextRequest) returns (GenerateTextResponse);
   rpc GenerateTextStream (GenerateTextRequest) returns (stream GenerateTextEvent);
   rpc TokenizeBatch (TokenizeBatchRequest) returns (TokenizeBatchResponse);
+  rpc SynthesizeSpeech (SynthesizeSpeechRequest) returns (SynthesizeSpeechResponse);
+  rpc TranscribeAudio (TranscribeAudioRequest) returns (TranscribeAudioResponse);
 }
 
 message ProbeWorkerRequest {
@@ -504,5 +506,35 @@ message TokenizeBatchResponse {
   double elapsed_ms = 5;
   bool cache_hit = 6;
   string device_label = 7;
+}
+
+message SynthesizeSpeechRequest {
+  string text = 1;
+  string engine = 2;
+  string voice = 3;
+  float speed = 4;
+  bytes reference_wav = 5;
+  string reference_text = 6;
+}
+
+message SynthesizeSpeechResponse {
+  bytes wav_bytes = 1;
+  uint32 sample_rate = 2;
+  double duration_secs = 3;
+  double elapsed_ms = 4;
+  string engine_used = 5;
+  string device_label = 6;
+}
+
+message TranscribeAudioRequest {
+  bytes wav_bytes = 1;
+  string model_path = 2;
+  string language = 3;
+}
+
+message TranscribeAudioResponse {
+  string text = 1;
+  double elapsed_ms = 2;
+  string device_label = 3;
 }
 

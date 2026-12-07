@@ -346,11 +346,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         ui.ctx(),
                         "planner.open_plan",
                         Some("Choose execution plan JSON"),
-                        &[],
+                        &[("Execution Plan JSON", &["json"])],
                     );
                 }
                 if let Some(path) = crate::file_dialog::take("planner.open_plan") {
                     state.planner_applied_status = None;
+                    state.planner_error = None;
                     state.planner_plan_path = path.display().to_string();
                     state.to_persisted().save();
                     bridge.send(BridgeCommand::LoadPlan(path));
@@ -360,11 +361,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         ui.ctx(),
                         "planner.save_plan",
                         Some("Save execution plan JSON"),
-                        &[],
+                        &[("Execution Plan JSON", &["json"])],
                     );
                 }
                 if let Some(path) = crate::file_dialog::take("planner.save_plan") {
                     state.planner_applied_status = None;
+                    state.planner_error = None;
                     state.planner_plan_path = path.display().to_string();
                     state.to_persisted().save();
                     if let Some(ref existing_plan) = state.planner_plan {
@@ -384,8 +386,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("▶ Run live planner & save").clicked() {
-                    state.planner_applied_status = None;
-                    if state.planner_plan_path.trim().is_empty() {
+                    state.planner_error = None;
+                    let current_trimmed = state.planner_plan_path.trim();
+                    let is_json_path = current_trimmed
+                        .to_ascii_lowercase()
+                        .ends_with(".json");
+                    if current_trimmed.is_empty() || !is_json_path {
                         let slug = state
                             .planner_model
                             .trim()
@@ -401,6 +407,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         let slug = if slug.is_empty() { "model" } else { slug.as_str() };
                         state.planner_plan_path = format!("plans/{slug}_plan.json");
                     }
+                    state.planner_applied_status = Some("Computing execution plan…".into());
                     state.to_persisted().save();
                     let out_path =
                         std::path::PathBuf::from(state.planner_plan_path.trim());
@@ -411,17 +418,21 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 }
                 if ui.button("📂 Load plan JSON").clicked() {
                     state.planner_applied_status = None;
-                    if state.planner_plan_path.trim().is_empty() {
+                    state.planner_error = None;
+                    let trimmed = state.planner_plan_path.trim();
+                    let candidate = std::path::PathBuf::from(trimmed);
+                    let exists_and_json = !trimmed.is_empty()
+                        && trimmed.to_ascii_lowercase().ends_with(".json")
+                        && candidate.is_file();
+                    if !exists_and_json {
                         crate::file_dialog::pick_file(
                             ui.ctx(),
                             "planner.open_plan",
                             Some("Choose execution plan JSON"),
-                            &[],
+                            &[("Execution Plan JSON", &["json"])],
                         );
                     } else {
-                        bridge.send(BridgeCommand::LoadPlan(std::path::PathBuf::from(
-                            state.planner_plan_path.trim(),
-                        )));
+                        bridge.send(BridgeCommand::LoadPlan(candidate));
                     }
                 }
                 if ui
@@ -435,6 +446,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 }
             });
 
+            if let Some(ref err) = state.planner_error {
+                ui.add_space(4.0);
+                ui.colored_label(Color32::from_rgb(240, 95, 95), format!("⚠️ {err}"));
+            }
             if let Some(ref applied) = state.planner_applied_status {
                 ui.add_space(4.0);
                 ui.colored_label(Color32::from_rgb(80, 200, 120), applied);

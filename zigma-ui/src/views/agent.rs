@@ -386,6 +386,120 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             state.agent.store.save_default();
                         }
                     }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+
+                    // Progressive Disclosure Skills Panel (SKILL.md)
+                    let enabled_count = state.agent.skills.iter().filter(|s| s.enabled).count();
+                    let total_skills = state.agent.skills.len();
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!(
+                            "📚 Skills ({enabled_count}/{total_skills})"
+                        ))
+                        .strong()
+                        .small(),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.small(
+                                RichText::new("Progressive disclosure (SKILL.md)")
+                                    .weak(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("🔄 Rescan").clicked() {
+                                        let ws = std::env::current_dir()
+                                            .unwrap_or_else(|_| PathBuf::from("."));
+                                        state.agent.skills =
+                                            crate::agent_skills::discover_skills(&ws);
+                                        state.agent.skills_status = Some(format!(
+                                            "Found {} skill(s)",
+                                            state.agent.skills.len()
+                                        ));
+                                    }
+                                },
+                            );
+                        });
+
+                        let mut trigger_skill: Option<String> = None;
+                        for skill in &mut state.agent.skills {
+                            ui.horizontal(|ui| {
+                                let hover = if skill.scripts.is_empty() {
+                                    format!("{} ({})", skill.description, skill.source)
+                                } else {
+                                    format!(
+                                        "{} ({}) · scripts: {}",
+                                        skill.description,
+                                        skill.source,
+                                        skill.scripts.join(", ")
+                                    )
+                                };
+                                ui.checkbox(&mut skill.enabled, &skill.name)
+                                    .on_hover_text(hover);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button("▶")
+                                            .on_hover_text(format!(
+                                                "Trigger /skill {} in composer",
+                                                skill.name
+                                            ))
+                                            .clicked()
+                                        {
+                                            trigger_skill = Some(skill.name.clone());
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                        if let Some(sname) = trigger_skill {
+                            state.agent.composer_input = format!("/skill {sname} ");
+                        }
+
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new(RichText::new("➕ New SKILL.md").small())
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    TextEdit::singleline(&mut state.agent.new_skill_name)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("skill-slug (e.g. lora-recipe)"),
+                                );
+                                ui.add(
+                                    TextEdit::singleline(&mut state.agent.new_skill_desc)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("Short 1-line description"),
+                                );
+                                if ui.small_button("Create .zigma/skills/…").clicked() {
+                                    let ws = std::env::current_dir()
+                                        .unwrap_or_else(|_| PathBuf::from("."));
+                                    match crate::agent_skills::scaffold_new_skill(
+                                        &ws,
+                                        &state.agent.new_skill_name,
+                                        &state.agent.new_skill_desc,
+                                    ) {
+                                        Ok(path) => {
+                                            state.agent.new_skill_name.clear();
+                                            state.agent.new_skill_desc.clear();
+                                            state.agent.skills =
+                                                crate::agent_skills::discover_skills(&ws);
+                                            state.agent.skills_status =
+                                                Some(format!("Created {}", path.display()));
+                                        }
+                                        Err(e) => {
+                                            state.agent.skills_status = Some(format!("⚠️ {e}"));
+                                        }
+                                    }
+                                }
+                            });
+                        if let Some(ref st) = state.agent.skills_status {
+                            ui.small(RichText::new(st).color(Color32::from_rgb(130, 210, 170)));
+                        }
+                    });
                 });
         });
 
@@ -593,6 +707,29 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                             ui.ctx().copy_text(msg.content.clone());
                                         }
                                         if msg.role == AgentRole::Assistant {
+                                            if ui
+                                                .small_button("🔊 Speak")
+                                                .on_hover_text("Speak this reply using Voice Studio's active TTS engine")
+                                                .clicked()
+                                            {
+                                                let ref_wav = (!state.voice.reference_wav_path.trim().is_empty())
+                                                    .then(|| PathBuf::from(state.voice.reference_wav_path.trim()));
+                                                bridge.send(BridgeCommand::VoiceSpeakOnly {
+                                                    text: msg.content.clone(),
+                                                    tts_backend: state.voice.tts_backend,
+                                                    tts_worker_endpoint: state.voice.tts_worker_endpoint.clone(),
+                                                    voice: if state.voice.tts_backend == crate::voice_state::VoiceTtsBackend::CandleKokoro {
+                                                        state.voice.clone_kokoro_voice.clone()
+                                                    } else {
+                                                        state.voice.selected_voice.clone()
+                                                    },
+                                                    rate_wpm: state.voice.speech_rate_wpm,
+                                                    speed: state.voice.clone_speed,
+                                                    reference_wav: ref_wav,
+                                                    reference_text: state.voice.reference_text.clone(),
+                                                    export_path: None,
+                                                });
+                                            }
                                             if let Some(ref ep_id) = msg.episode_id {
                                                 let down_lbl = if msg.feedback == Some(-1) {
                                                     "👎 Noted"
@@ -640,11 +777,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                     );
                                 });
                             } else {
-                                ui.add(
-                                    egui::Label::new(RichText::new(&msg.content))
-                                        .wrap()
-                                        .selectable(true),
-                                );
+                                render_message_with_code_blocks(ui, &msg.content);
                             }
                         });
                     ui.add_space(6.0);
@@ -694,9 +827,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         // Quick Action Prompt Chips
         ui.horizontal_wrapped(|ui| {
             for (label, prompt) in [
-                ("📂 List Models", "List all local models and checkpoints in my Zigma workspace."),
-                ("🏷 List Tokenizers", "List my registered labeled tokenizers."),
-                ("📊 Recent Runs", "Show my recent Image Studio generations and runs from Zigma DB."),
+                ("📊 Training Status", "Check my active training status and latest loss/tok/s."),
+                ("🖥 Cluster Health", "Probe all my Zigma cluster nodes and report status & latency."),
+                ("📦 Checkpoints", "List my saved training checkpoints."),
+                ("📂 Models", "List all local models in my Zigma workspace."),
+                ("🏷 Tokenizers", "List my registered labeled tokenizers."),
                 ("🎨 Craft Image Prompt", "Craft a cinematic cyberpunk photography prompt and push it into Image Studio for me."),
             ] {
                 if ui.small_button(label).clicked() && !state.agent.is_generating {
@@ -758,10 +893,50 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 }
 
 fn submit_user_message(state: &mut UiState, bridge: &Bridge) {
-    let text = state.agent.composer_input.trim().to_string();
-    if text.is_empty() {
+    let raw = state.agent.composer_input.trim().to_string();
+    if raw.is_empty() || state.agent.is_generating {
         return;
     }
+    if raw.eq_ignore_ascii_case("/clear") {
+        state.agent.composer_input.clear();
+        if let Some(sess) = state.agent.active_session_mut() {
+            sess.messages.clear();
+        }
+        state.agent.store.save_default();
+        return;
+    }
+    let mut explicit_skill_body = String::new();
+    let text = if let Some(rest) = raw
+        .strip_prefix("/skill ")
+        .or_else(|| raw.strip_prefix("/SKILL "))
+    {
+        let mut parts = rest.trim().splitn(2, char::is_whitespace);
+        let skill_name = parts.next().unwrap_or("").trim();
+        let task = parts.next().unwrap_or("").trim();
+        if let Some(skill) = state
+            .agent
+            .skills
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(skill_name))
+        {
+            if let Ok(full) = crate::agent_skills::load_skill_full(skill) {
+                explicit_skill_body = format!("\n\n<active_skill name=\"{}\">\n{}\n</active_skill>\n", skill.name, full);
+            }
+        }
+        if task.is_empty() {
+            format!("Apply the `{skill_name}` skill.")
+        } else {
+            task.to_string()
+        }
+    } else {
+        match raw.to_ascii_lowercase().as_str() {
+            "/status" => "Check my active training status and latest loss/tok/s.".to_string(),
+            "/nodes" => "Probe all my Zigma cluster nodes and report status & latency.".to_string(),
+            "/models" => "List all local models in my Zigma workspace.".to_string(),
+            "/checkpoints" => "List my saved training checkpoints.".to_string(),
+            _ => raw,
+        }
+    };
     state.agent.composer_input.clear();
 
     if state.agent.store.sessions.is_empty() {
@@ -816,7 +991,7 @@ fn submit_user_message(state: &mut UiState, bridge: &Bridge) {
         .unwrap_or(512)
         .clamp(32, 4096);
 
-    let effective_system_prompt = if state.agent.attach_active_context
+    let mut effective_system_prompt = if state.agent.attach_active_context
         && !state.agent.attached_context_markdown.trim().is_empty()
     {
         format!(
@@ -826,6 +1001,15 @@ fn submit_user_message(state: &mut UiState, bridge: &Bridge) {
     } else {
         system_prompt
     };
+    if state.agent.tools_enabled {
+        let catalog = crate::agent_skills::format_progressive_disclosure_catalog(&state.agent.skills);
+        if !catalog.is_empty() {
+            effective_system_prompt.push_str(&catalog);
+        }
+    }
+    if !explicit_skill_body.is_empty() {
+        effective_system_prompt.push_str(&explicit_skill_body);
+    }
 
     let turn_id = state.agent.next_turn_id();
     bridge.send(BridgeCommand::SendAgentMessage(Box::new(AgentTurnLaunch {
@@ -846,4 +1030,90 @@ fn submit_user_message(state: &mut UiState, bridge: &Bridge) {
         temperature,
         max_tokens,
     })));
+}
+
+fn render_message_with_code_blocks(ui: &mut egui::Ui, content: &str) {
+    let mut in_code = false;
+    let mut code_lang = String::new();
+    let mut buffer = String::new();
+
+    let flush_prose = |ui: &mut egui::Ui, text: &str| {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            ui.add(
+                egui::Label::new(RichText::new(trimmed))
+                    .wrap()
+                    .selectable(true),
+            );
+        }
+    };
+
+    let flush_code = |ui: &mut egui::Ui, lang: &str, code: &str| {
+        let code_owned = code.trim_end().to_string();
+        if code_owned.is_empty() {
+            return;
+        }
+        ui.add_space(3.0);
+        egui::Frame::new()
+            .fill(Color32::from_rgb(16, 19, 26))
+            .stroke(egui::Stroke::new(1.0, Color32::from_rgb(48, 58, 76)))
+            .corner_radius(egui::CornerRadius::same(5))
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let badge = if lang.is_empty() { "code" } else { lang };
+                    ui.small(
+                        RichText::new(badge)
+                            .monospace()
+                            .color(Color32::from_rgb(125, 190, 245)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("📋 Copy Code").clicked() {
+                            ui.ctx().copy_text(code_owned.clone());
+                        }
+                    });
+                });
+                ui.separator();
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&code_owned)
+                            .monospace()
+                            .size(12.0)
+                            .color(Color32::from_rgb(215, 228, 245)),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
+            });
+        ui.add_space(3.0);
+    };
+
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            if !in_code {
+                flush_prose(ui, &buffer);
+                buffer.clear();
+                code_lang = rest.trim().to_string();
+                in_code = true;
+            } else {
+                flush_code(ui, &code_lang, &buffer);
+                buffer.clear();
+                code_lang.clear();
+                in_code = false;
+            }
+        } else {
+            if !buffer.is_empty() {
+                buffer.push('\n');
+            }
+            buffer.push_str(line);
+        }
+    }
+
+    if in_code {
+        flush_code(ui, &code_lang, &buffer);
+    } else {
+        flush_prose(ui, &buffer);
+    }
 }

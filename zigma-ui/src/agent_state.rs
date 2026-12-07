@@ -185,6 +185,10 @@ pub struct AgentChatState {
     pub auto_learn_enabled: bool,
     pub learning_stats: zigma_core::agent::ContinuousLearningStats,
     pub last_sft_export_note: String,
+    pub skills: Vec<crate::agent_skills::AgentSkillSummary>,
+    pub new_skill_name: String,
+    pub new_skill_desc: String,
+    pub skills_status: Option<String>,
 }
 
 impl Default for AgentChatState {
@@ -243,6 +247,12 @@ impl Default for AgentChatState {
             discovered_models: discovered,
             attached_context_markdown: String::new(),
             attach_active_context: true,
+            skills: crate::agent_skills::discover_skills(
+                &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            ),
+            new_skill_name: String::new(),
+            new_skill_desc: String::new(),
+            skills_status: None,
             watchdog_alerts: Vec::new(),
             escalation_report: None,
             failure_detector: zigma_core::agent::RepeatedFailureDetector::new(2),

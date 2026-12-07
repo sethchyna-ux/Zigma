@@ -341,6 +341,7 @@ impl ZigmaApp {
                     plan,
                     source_path,
                 } => {
+                    self.state.planner_error = None;
                     self.state.planner_output = report;
                     if let Some(ref loaded) = *plan {
                         self.state
@@ -350,6 +351,10 @@ impl ZigmaApp {
                             self.state.apply_loaded_plan_to_training = false;
                             views::planner::apply_plan_to_training_studio(&mut self.state);
                         } else {
+                            self.state.planner_applied_status = Some(match source_path.as_deref() {
+                                Some(p) => format!("Plan ready ({}) — click '⚡ Apply Plan to Training Studio' to apply.", p.display()),
+                                None => "Plan ready — click '⚡ Apply Plan to Training Studio' to apply.".into(),
+                            });
                             self.state.to_persisted().save();
                         }
                     } else {
@@ -647,8 +652,186 @@ impl ZigmaApp {
                     self.state.model_export.status_line = format!("Export error: {err}");
                     self.state.last_error = Some(err);
                 }
+                UiEvent::VoiceEnvProbed {
+                    ffmpeg_available,
+                    whisper_available,
+                    mic_devices,
+                    voices,
+                    detected_whisper_model,
+                } => {
+                    self.state.voice.ffmpeg_available = ffmpeg_available;
+                    self.state.voice.whisper_available = whisper_available;
+                    if !mic_devices.is_empty() {
+                        // Prefer built-in / non-virtual microphone by default.
+                        let preferred_idx = mic_devices
+                            .iter()
+                            .find(|d| !d.name.to_ascii_lowercase().contains("virtual"))
+                            .map(|d| d.index)
+                            .unwrap_or(mic_devices[0].index);
+                        if !mic_devices
+                            .iter()
+                            .any(|d| d.index == self.state.voice.selected_mic_index)
+                            || self.state.voice.mic_devices.is_empty()
+                        {
+                            self.state.voice.selected_mic_index = preferred_idx;
+                        }
+                        self.state.voice.mic_devices = mic_devices;
+                    }
+                    if !voices.is_empty() {
+                        if !voices.contains(&self.state.voice.selected_voice) {
+                            self.state.voice.selected_voice = voices[0].clone();
+                        }
+                        self.state.voice.available_voices = voices;
+                    }
+                    if let Some(model_path) = detected_whisper_model {
+                        self.state.voice.whisper_model_path = model_path.display().to_string();
+                    }
+                    self.state.voice.status_line = format!(
+                        "Audio ready ({} mics, {} voices)",
+                        self.state.voice.mic_devices.len(),
+                        self.state.voice.available_voices.len()
+                    );
+                }
+                UiEvent::VoiceWhisperDownloaded(path) => {
+                    self.state.voice.downloading_whisper = false;
+                    self.state.voice.whisper_model_path = path.display().to_string();
+                    self.state.voice.status_line =
+                        format!("Whisper model ready: {}", path.display());
+                    self.state.voice.error_line = None;
+                }
+                UiEvent::VoiceRecordingStarted(wav_path) => {
+                    self.state.voice.is_recording = true;
+                    self.state.voice.active_recording_path = Some(wav_path);
+                    self.state.voice.status_line =
+                        "🔴 Recording… speak now, then click Stop & Send to Cora".into();
+                }
+                UiEvent::VoiceUserTurn {
+                    text,
+                    audio_path,
+                    waveform,
+                    duration_secs,
+                    stt_ms,
+                } => {
+                    if !waveform.is_empty() {
+                        self.state.voice.last_waveform = waveform.clone();
+                    }
+                    let meta = if stt_ms > 0.0 {
+                        format!("Whisper STT {:.0}ms", stt_ms)
+                    } else {
+                        "Typed".into()
+                    };
+                    self.state.voice.turns.push(crate::voice_state::VoiceTurn {
+                        is_user: true,
+                        text,
+                        audio_path,
+                        waveform,
+                        duration_secs,
+                        meta,
+                    });
+                }
+                UiEvent::VoiceLlmToken(tok) => {
+                    self.state.voice.streaming_reply.push_str(&tok);
+                }
+                UiEvent::VoiceAssistantTurn {
+                    text,
+                    audio_path,
+                    waveform,
+                    duration_secs,
+                    meta,
+                } => {
+                    self.state.voice.is_processing = false;
+                    self.state.voice.streaming_reply.clear();
+                    if !waveform.is_empty() {
+                        self.state.voice.last_waveform = waveform.clone();
+                    }
+                    self.state.voice.turns.push(crate::voice_state::VoiceTurn {
+                        is_user: false,
+                        text,
+                        audio_path,
+                        waveform,
+                        duration_secs,
+                        meta: meta.clone(),
+                    });
+                    self.state.voice.status_line = format!("Cora replied ({meta})");
+                }
+                UiEvent::VoiceTtsReady {
+                    text,
+                    audio_path,
+                    waveform,
+                    duration_secs,
+                    tts_ms,
+                } => {
+                    if !waveform.is_empty() {
+                        self.state.voice.last_waveform = waveform.clone();
+                    }
+                    self.state.voice.turns.push(crate::voice_state::VoiceTurn {
+                        is_user: false,
+                        text,
+                        audio_path: Some(audio_path.clone()),
+                        waveform,
+                        duration_secs,
+                        meta: format!("TTS {:.0}ms · {}", tts_ms, audio_path.display()),
+                    });
+                    self.state.voice.status_line =
+                        format!("Synthesized ({:.1}s) -> {}", duration_secs, audio_path.display());
+                }
+                UiEvent::VoiceReferenceReady {
+                    wav_path,
+                    waveform,
+                    duration_secs,
+                } => {
+                    self.state.voice.is_recording = false;
+                    self.state.voice.is_recording_reference = false;
+                    self.state.voice.reference_wav_path = wav_path.display().to_string();
+                    if !waveform.is_empty() {
+                        self.state.voice.last_waveform = waveform;
+                    }
+                    self.state.voice.status_line = format!(
+                        "Reference voice clip captured ({:.1}s) -> {}",
+                        duration_secs,
+                        wav_path.display()
+                    );
+                }
+                UiEvent::VoiceTranscribeFinished {
+                    output_path,
+                    segments,
+                    preview,
+                } => {
+                    self.state.voice.transcribe_busy = false;
+                    self.state.voice.transcribe_preview = preview;
+                    self.state.voice.status_line = format!(
+                        "Transcribed {segments} segment(s) -> {}",
+                        output_path.display()
+                    );
+                }
+                UiEvent::VoicePlaybackStarted => {
+                    self.state.voice.is_speaking = true;
+                }
+                UiEvent::VoicePlaybackFinished => {
+                    self.state.voice.is_speaking = false;
+                }
+                UiEvent::VoiceStatus(msg) => {
+                    self.state.voice.status_line = msg;
+                }
+                UiEvent::VoiceError(err) => {
+                    self.state.voice.is_recording = false;
+                    self.state.voice.is_recording_reference = false;
+                    self.state.voice.is_processing = false;
+                    self.state.voice.is_speaking = false;
+                    self.state.voice.transcribe_busy = false;
+                    self.state.voice.downloading_whisper = false;
+                    self.state.voice.streaming_reply.clear();
+                    self.state.voice.error_line = Some(err.clone());
+                    self.state.voice.status_line = "Voice error".into();
+                }
                 UiEvent::Error(value) => {
                     self.state.agent.invalidate_pending_approval(None);
+                    let lower = value.to_ascii_lowercase();
+                    if lower.contains("planner") || lower.contains("plan json") || lower.contains("compute plan") {
+                        self.state.planner_error = Some(value.clone());
+                        self.state.planner_applied_status = None;
+                        self.state.apply_loaded_plan_to_training = false;
+                    }
                     if self.state.image_studio.is_generating {
                         self.state.image_studio.is_generating = false;
                         self.state.image_studio.active_execution_node = None;
@@ -1293,6 +1476,8 @@ impl eframe::App for ZigmaApp {
                 ui.heading("Surfaces");
                 ui.selectable_value(&mut self.state.view, View::Agent, "🤖 Agent Chat")
                     .on_hover_text("Chat with Zigma Agent (local GGUF/LLM or Ollama/API) with built-in Zigma MCP tools");
+                ui.selectable_value(&mut self.state.view, View::Voice, "🎙 Voice Studio")
+                    .on_hover_text("Push-to-Talk voice chat with Cora (Whisper STT + Local/Remote Cora + TTS & WAV export)");
                 ui.selectable_value(&mut self.state.view, View::Training, "Training studio")
                     .on_hover_text("Configure and run local or distributed Transformer training");
                 ui.selectable_value(&mut self.state.view, View::Nodes, "🖥 Nodes")
@@ -1452,6 +1637,7 @@ impl eframe::App for ZigmaApp {
             views::fill_available_width(ui);
             match self.state.view {
                 View::Agent => views::agent::draw(ui, &mut self.state, &self.bridge),
+                View::Voice => views::voice::draw(ui, &mut self.state, &self.bridge),
                 View::Training => views::training::draw(ui, &mut self.state, &self.bridge),
                 View::Nodes => views::nodes::draw(ui, &mut self.state, &self.bridge),
                 View::Checkpoints => views::checkpoints::draw(ui, &mut self.state, &self.bridge),

@@ -13,10 +13,11 @@ use crate::zgeneration::{
     InitSessionResponse, PipelineStepRequest, PreparePipelineCommitRequest,
     PreparePipelineCommitResponse, ProbeWorkerRequest, ProbeWorkerResponse,
     StepDiffusionUnetRequest, StepDiffusionUnetResponse, StreamCheckpointRequest,
-    TensorParallelMatmulRequest, TensorWireDtype, TerminateDiffusionWorkerRequest,
-    TerminateSessionRequest, TokenizeBatchRequest, TokenizeBatchResponse, TrainImageLoraEvent,
-    TrainImageLoraRequest, TrainVideoLoraEvent,
-    TrainVideoLoraRequest, WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
+    SynthesizeSpeechRequest, SynthesizeSpeechResponse, TensorParallelMatmulRequest,
+    TensorWireDtype, TerminateDiffusionWorkerRequest, TerminateSessionRequest,
+    TokenizeBatchRequest, TokenizeBatchResponse, TrainImageLoraEvent, TrainImageLoraRequest,
+    TrainVideoLoraEvent, TrainVideoLoraRequest, TranscribeAudioRequest, TranscribeAudioResponse,
+    WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -1151,6 +1152,24 @@ impl DistributedCoordinatorClient {
     ) -> Result<TokenizeBatchResponse, DistributedError> {
         let req = self.authorized_request(payload)?;
         let resp = self.client.tokenize_batch(req).await?.into_inner();
+        Ok(resp)
+    }
+
+    pub async fn synthesize_speech(
+        &mut self,
+        payload: SynthesizeSpeechRequest,
+    ) -> Result<SynthesizeSpeechResponse, DistributedError> {
+        let req = self.authorized_request(payload)?;
+        let resp = self.client.synthesize_speech(req).await?.into_inner();
+        Ok(resp)
+    }
+
+    pub async fn transcribe_audio(
+        &mut self,
+        payload: TranscribeAudioRequest,
+    ) -> Result<TranscribeAudioResponse, DistributedError> {
+        let req = self.authorized_request(payload)?;
+        let resp = self.client.transcribe_audio(req).await?.into_inner();
         Ok(resp)
     }
 

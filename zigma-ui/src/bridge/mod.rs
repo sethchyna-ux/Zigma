@@ -12,9 +12,11 @@ mod terminal_vt;
 #[cfg(test)]
 mod tests;
 mod training;
+mod voice;
 
 #[allow(unused_imports)]
 pub use probes::format_adapter_summary;
+pub use voice::{VoiceTranscribeFileRequest, VoiceTurnRequest};
 
 use crate::state::{
     checkpoint_dir_signature, ArenaComparisonReport, AttachedProcess, CheckpointInfo,
@@ -320,6 +322,27 @@ pub enum BridgeCommand {
     LoadLatestDbRun {
         preset: String,
     },
+    ProbeVoiceEnv,
+    DownloadWhisperModel(PathBuf),
+    VoiceStartRecording {
+        mic_index: usize,
+    },
+    VoiceSubmitTurn(Box<VoiceTurnRequest>),
+    VoiceSpeakOnly {
+        text: String,
+        tts_backend: crate::voice_state::VoiceTtsBackend,
+        tts_worker_endpoint: String,
+        voice: String,
+        rate_wpm: u32,
+        speed: f32,
+        reference_wav: Option<PathBuf>,
+        reference_text: String,
+        export_path: Option<PathBuf>,
+    },
+    VoiceStopReferenceRecording(PathBuf),
+    VoiceTranscribeFile(Box<VoiceTranscribeFileRequest>),
+    VoicePlayAudio(PathBuf),
+    VoiceStopAudio,
 }
 
 #[derive(Debug, Clone)]
@@ -517,6 +540,51 @@ pub enum UiEvent {
     ModelExportPreview(Box<zigma_core::inference::model_exporter::CheckpointExportPreview>),
     ModelExportFinished(Box<zigma_core::inference::model_exporter::ModelExportSummary>),
     ModelExportError(String),
+    VoiceEnvProbed {
+        ffmpeg_available: bool,
+        whisper_available: bool,
+        mic_devices: Vec<crate::voice_state::AudioInputDevice>,
+        voices: Vec<String>,
+        detected_whisper_model: Option<PathBuf>,
+    },
+    VoiceWhisperDownloaded(PathBuf),
+    VoiceRecordingStarted(PathBuf),
+    VoiceUserTurn {
+        text: String,
+        audio_path: Option<PathBuf>,
+        waveform: Vec<f32>,
+        duration_secs: f32,
+        stt_ms: f64,
+    },
+    VoiceLlmToken(String),
+    VoiceAssistantTurn {
+        text: String,
+        audio_path: Option<PathBuf>,
+        waveform: Vec<f32>,
+        duration_secs: f32,
+        meta: String,
+    },
+    VoiceTtsReady {
+        text: String,
+        audio_path: PathBuf,
+        waveform: Vec<f32>,
+        duration_secs: f32,
+        tts_ms: f64,
+    },
+    VoiceReferenceReady {
+        wav_path: PathBuf,
+        waveform: Vec<f32>,
+        duration_secs: f32,
+    },
+    VoiceTranscribeFinished {
+        output_path: PathBuf,
+        segments: usize,
+        preview: String,
+    },
+    VoicePlaybackStarted,
+    VoicePlaybackFinished,
+    VoiceStatus(String),
+    VoiceError(String),
     Error(String),
 }
 
@@ -535,6 +603,8 @@ struct BridgeContext {
     image_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     lora_cancel: Arc<AtomicBool>,
     agent_cancel: Arc<AtomicBool>,
+    voice_record_slot: Arc<Mutex<Option<Child>>>,
+    voice_play_slot: Arc<Mutex<Option<Child>>>,
 }
 
 pub struct Bridge {
@@ -556,6 +626,8 @@ impl Bridge {
         let image_cancel = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         let lora_cancel = Arc::new(AtomicBool::new(false));
         let agent_cancel = Arc::new(AtomicBool::new(false));
+        let voice_record_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let voice_play_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
 
         let watcher_tx = event_tx.clone();
         let watcher_attached = Arc::clone(&attached);
@@ -575,6 +647,8 @@ impl Bridge {
         let cancel_clone = Arc::clone(&image_cancel);
         let lora_cancel_clone = Arc::clone(&lora_cancel);
         let agent_cancel_clone = Arc::clone(&agent_cancel);
+        let voice_rec_clone = Arc::clone(&voice_record_slot);
+        let voice_play_clone = Arc::clone(&voice_play_slot);
         if let Err(err) = thread::Builder::new()
             .name("zircon-bridge".into())
             .spawn(move || {
@@ -588,6 +662,8 @@ impl Bridge {
                         image_cancel: Arc::clone(&cancel_clone),
                         lora_cancel: Arc::clone(&lora_cancel_clone),
                         agent_cancel: Arc::clone(&agent_cancel_clone),
+                        voice_record_slot: Arc::clone(&voice_rec_clone),
+                        voice_play_slot: Arc::clone(&voice_play_clone),
                     };
                     thread::spawn(move || handle_command(command, ctx));
                 }
@@ -979,6 +1055,55 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         }
         BridgeCommand::LoadLatestDbRun { preset } => {
             training::handle_load_latest_db_run(preset, &tx);
+        }
+        BridgeCommand::ProbeVoiceEnv => {
+            voice::handle_probe_voice_env(tx);
+        }
+        BridgeCommand::DownloadWhisperModel(dest) => {
+            voice::handle_download_whisper_model(dest, tx);
+        }
+        BridgeCommand::VoiceStartRecording { mic_index } => {
+            voice::handle_start_recording(mic_index, ctx.voice_record_slot, tx);
+        }
+        BridgeCommand::VoiceSubmitTurn(req) => {
+            voice::handle_voice_turn(*req, ctx.voice_record_slot, ctx.voice_play_slot, tx);
+        }
+        BridgeCommand::VoiceSpeakOnly {
+            text,
+            tts_backend,
+            tts_worker_endpoint,
+            voice,
+            rate_wpm,
+            speed,
+            reference_wav,
+            reference_text,
+            export_path,
+        } => {
+            voice::handle_speak_only(
+                text,
+                tts_backend,
+                tts_worker_endpoint,
+                voice,
+                rate_wpm,
+                speed,
+                reference_wav,
+                reference_text,
+                export_path,
+                ctx.voice_play_slot,
+                tx,
+            );
+        }
+        BridgeCommand::VoiceStopReferenceRecording(wav_path) => {
+            voice::handle_stop_reference_recording(wav_path, ctx.voice_record_slot, tx);
+        }
+        BridgeCommand::VoiceTranscribeFile(req) => {
+            voice::handle_transcribe_file(*req, tx);
+        }
+        BridgeCommand::VoicePlayAudio(wav_path) => {
+            voice::handle_play_audio(wav_path, ctx.voice_play_slot, tx);
+        }
+        BridgeCommand::VoiceStopAudio => {
+            voice::handle_stop_audio(&ctx.voice_play_slot, &tx);
         }
     }
 }
