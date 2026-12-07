@@ -253,6 +253,7 @@ pub enum BridgeCommand {
         output: PathBuf,
         tokenizer_path: Option<PathBuf>,
         vocab_size: usize,
+        worker_endpoint: Option<String>,
     },
     TrainTokenizer {
         input: PathBuf,
@@ -831,7 +832,15 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
             output,
             tokenizer_path,
             vocab_size,
-        } => datasets::handle_tokenize_dataset(input, output, tokenizer_path, vocab_size, tx),
+            worker_endpoint,
+        } => datasets::handle_tokenize_dataset(
+            input,
+            output,
+            tokenizer_path,
+            vocab_size,
+            worker_endpoint,
+            tx,
+        ),
         BridgeCommand::TrainTokenizer {
             input,
             output,

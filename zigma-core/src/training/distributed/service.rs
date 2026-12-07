@@ -26,13 +26,14 @@ use crate::zgeneration::{
     CancelVideoLoraResponse, CheckpointChunk, CommitPipelineGradientsRequest,
     CommitPipelineGradientsResponse, DiscardPipelineGradientsRequest,
     DiscardPipelineGradientsResponse, EvaluatePipelineRequest, EvaluatePipelineResponse,
-    GenerateTextRequest, GenerateTextResponse, ImageLoraEventKind, InitDiffusionWorkerRequest, InitDiffusionWorkerResponse,
+    GenerateTextEvent, GenerateTextRequest, GenerateTextResponse, ImageLoraEventKind, InitDiffusionWorkerRequest, InitDiffusionWorkerResponse,
     InitSessionRequest, InitSessionResponse, PipelineStepRequest, PipelineStepResponse,
     PreparePipelineCommitRequest, PreparePipelineCommitResponse, ProbeWorkerRequest,
     ProbeWorkerResponse, StepDiffusionUnetRequest, StepDiffusionUnetResponse,
     StreamCheckpointRequest, TensorParallelMatmulRequest, TensorParallelMatmulResponse,
     TensorWireDtype, TerminateDiffusionWorkerRequest, TerminateDiffusionWorkerResponse,
-    TerminateSessionRequest, TerminateSessionResponse, TrainImageLoraEvent, TrainImageLoraRequest,
+    TerminateSessionRequest, TerminateSessionResponse, TokenizeBatchRequest,
+    TokenizeBatchResponse, TrainImageLoraEvent, TrainImageLoraRequest,
     TrainVideoLoraEvent, TrainVideoLoraRequest, VideoLoraEventKind, WorkerSaveCheckpointRequest,
     WorkerSaveCheckpointResponse,
 };
@@ -150,6 +151,8 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         Pin<Box<dyn Stream<Item = Result<TrainImageLoraEvent, Status>> + Send + 'static>>;
     type TrainVideoLoraStream =
         Pin<Box<dyn Stream<Item = Result<TrainVideoLoraEvent, Status>> + Send + 'static>>;
+    type GenerateTextStreamStream =
+        Pin<Box<dyn Stream<Item = Result<GenerateTextEvent, Status>> + Send + 'static>>;
 
     async fn probe_worker(
         &self,
@@ -1104,6 +1107,248 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         .await
     }
 
+    async fn generate_text_stream(
+        &self,
+        request: Request<GenerateTextRequest>,
+    ) -> Result<Response<Self::GenerateTextStreamStream>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        let model_path = resolve_worker_llm_path(&req.model_path, &self.allowed_model_dirs)
+            .ok_or_else(|| {
+                Status::not_found(format!(
+                    "LLM model '{}' not found in allowed worker model directories ({:?})",
+                    req.model_path, self.allowed_model_dirs
+                ))
+            })?;
+        let tokenizer_path = if req.tokenizer_path.trim().is_empty() {
+            None
+        } else {
+            resolve_worker_llm_path(&req.tokenizer_path, &self.allowed_model_dirs)
+        };
+        let params = crate::inference::model_loader::SafetensorsLlmParams {
+            model_path,
+            tokenizer_path,
+            prompt: req.prompt,
+            system_prompt: (!req.system_prompt.trim().is_empty()).then_some(req.system_prompt),
+            max_new_tokens: (req.max_new_tokens as usize).clamp(16, 2048),
+            temperature: req.temperature.clamp(0.0, 2.0),
+            top_k: if req.top_k == 0 {
+                40
+            } else {
+                req.top_k as usize
+            },
+            top_p: if req.top_p <= 0.0 || req.top_p > 1.0 {
+                0.9
+            } else {
+                req.top_p
+            },
+            seed: if req.seed == 0 { 42 } else { req.seed },
+            stop_sequence: (!req.stop_sequence.is_empty()).then_some(req.stop_sequence),
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<GenerateTextEvent, Status>>(64);
+        tokio::task::spawn_blocking(move || {
+            let res = if crate::inference::gguf_loader::is_gguf_file(&params.model_path) {
+                crate::inference::gguf_loader::run_gguf_llm_generation_streaming(
+                    &params,
+                    |piece| {
+                        tx.blocking_send(Ok(GenerateTextEvent {
+                            token: piece.to_string(),
+                            done: false,
+                            tokens_generated: 0,
+                            ttft_ms: 0.0,
+                            tok_per_sec: 0.0,
+                            device_label: String::new(),
+                            model_label: String::new(),
+                            stop_reason: String::new(),
+                        }))
+                        .is_ok()
+                    },
+                )
+            } else {
+                crate::inference::model_loader::run_safetensors_llm_generation(&params, |piece| {
+                    let _ = tx.blocking_send(Ok(GenerateTextEvent {
+                        token: piece.to_string(),
+                        done: false,
+                        tokens_generated: 0,
+                        ttft_ms: 0.0,
+                        tok_per_sec: 0.0,
+                        device_label: String::new(),
+                        model_label: String::new(),
+                        stop_reason: String::new(),
+                    }));
+                })
+            };
+            match res {
+                Ok(out) => {
+                    let _ = tx.blocking_send(Ok(GenerateTextEvent {
+                        token: String::new(),
+                        done: true,
+                        tokens_generated: out.token_ids.len() as u32,
+                        ttft_ms: out.ttft_ms,
+                        tok_per_sec: out.tok_per_sec,
+                        device_label: out.device_label,
+                        model_label: out.model_label,
+                        stop_reason: out.stop_reason.unwrap_or_default(),
+                    }));
+                }
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(Status::internal(e)));
+                }
+            }
+        });
+
+        let stream = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn tokenize_batch(
+        &self,
+        request: Request<TokenizeBatchRequest>,
+    ) -> Result<Response<TokenizeBatchResponse>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        let node_id = self.node_id.clone();
+        let allowed_dirs = self.allowed_model_dirs.clone();
+
+        let resp = tokio::task::spawn_blocking(move || -> Result<TokenizeBatchResponse, Status> {
+            let started = std::time::Instant::now();
+            let cache = remote_tokenizer_cache();
+            let cache_key = if !req.tokenizer_id.trim().is_empty() {
+                req.tokenizer_id.trim().to_string()
+            } else if !req.tokenizer_path.trim().is_empty() {
+                format!("path:{}", req.tokenizer_path.trim())
+            } else if !req.strategy.trim().is_empty() {
+                format!("strategy:{}", req.strategy.trim().to_ascii_lowercase())
+            } else {
+                String::new()
+            };
+
+            let mut cache_hit = false;
+            let cached_tok = if !cache_key.is_empty() {
+                cache
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.get(&cache_key).cloned())
+            } else {
+                None
+            };
+
+            let tokenizer: Arc<dyn crate::training::Tokenizer> = if let Some(tok) = cached_tok {
+                cache_hit = true;
+                tok
+            } else {
+                let loaded: Arc<dyn crate::training::Tokenizer> = if !req.tokenizer_json.is_empty()
+                {
+                    let hf = crate::training::HfTokenizer::from_bytes(&req.tokenizer_json)
+                        .map_err(|e| {
+                            Status::invalid_argument(format!(
+                                "Failed to parse inline tokenizer_json: {e}"
+                            ))
+                        })?;
+                    Arc::new(hf)
+                } else if !req.tokenizer_path.trim().is_empty() {
+                    let resolved = resolve_worker_llm_path(&req.tokenizer_path, &allowed_dirs)
+                        .ok_or_else(|| {
+                            Status::not_found(format!(
+                                "Tokenizer file '{}' not found in allowed worker directories",
+                                req.tokenizer_path
+                            ))
+                        })?;
+                    crate::training::resolve_converter_tokenizer(Some(&resolved), None, None)
+                        .map_err(|e| Status::invalid_argument(format!("Tokenizer load failed: {e}")))?
+                } else if !req.strategy.trim().is_empty() {
+                    crate::training::resolve_converter_tokenizer(
+                        None,
+                        Some(req.strategy.trim()),
+                        None,
+                    )
+                    .map_err(|e| Status::invalid_argument(format!("Tokenizer strategy failed: {e}")))?
+                } else {
+                    return Err(Status::failed_precondition("TOKENIZER_CACHE_MISS"));
+                };
+
+                if !cache_key.is_empty() {
+                    if let Ok(mut guard) = cache.lock() {
+                        if guard.len() >= 8 {
+                            guard.clear();
+                        }
+                        guard.insert(cache_key, Arc::clone(&loaded));
+                    }
+                }
+                loaded
+            };
+
+            let texts = req.texts;
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8);
+
+            let per_text: Vec<Vec<u32>> = if texts.len() >= 16 && n_threads > 1 {
+                let chunk_size = texts.len().div_ceil(n_threads);
+                let mut results: Vec<Result<Vec<Vec<u32>>, String>> = Vec::with_capacity(n_threads);
+                std::thread::scope(|s| {
+                    let mut handles = Vec::new();
+                    for slice in texts.chunks(chunk_size) {
+                        let tok = Arc::clone(&tokenizer);
+                        handles.push(s.spawn(move || -> Result<Vec<Vec<u32>>, String> {
+                            let mut out = Vec::with_capacity(slice.len());
+                            for text in slice {
+                                out.push(tok.encode_checked(text)?);
+                            }
+                            Ok(out)
+                        }));
+                    }
+                    for handle in handles {
+                        match handle.join() {
+                            Ok(r) => results.push(r),
+                            Err(_) => {
+                                results.push(Err("Worker tokenizer thread panicked".to_string()))
+                            }
+                        }
+                    }
+                });
+                let mut merged = Vec::with_capacity(texts.len());
+                for chunk_res in results {
+                    let chunk_vecs = chunk_res.map_err(Status::internal)?;
+                    merged.extend(chunk_vecs);
+                }
+                merged
+            } else {
+                let mut out = Vec::with_capacity(texts.len());
+                for text in &texts {
+                    out.push(tokenizer.encode_checked(text).map_err(Status::internal)?);
+                }
+                out
+            };
+
+            let total_tokens: usize = per_text.iter().map(|v| v.len()).sum();
+            let mut token_ids = Vec::with_capacity(total_tokens);
+            let mut lengths = Vec::with_capacity(per_text.len());
+            for toks in per_text {
+                lengths.push(toks.len() as u32);
+                token_ids.extend_from_slice(&toks);
+            }
+
+            Ok(TokenizeBatchResponse {
+                token_ids,
+                lengths,
+                vocab_size: tokenizer.vocab_size() as u32,
+                tokenizer_identity: tokenizer.identity(),
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                cache_hit,
+                device_label: format!("{node_id} ({n_threads}T CPU)"),
+            })
+        })
+        .await
+        .map_err(|e| Status::internal(format!("TokenizeBatch worker task failed: {e}")))??;
+
+        Ok(Response::new(resp))
+    }
+
     async fn train_image_lora(
         &self,
         request: Request<TrainImageLoraRequest>,
@@ -1999,4 +2244,12 @@ fn resolve_worker_llm_path(requested: &str, allowed_model_dirs: &[PathBuf]) -> O
         }
     }
     None
+}
+
+fn remote_tokenizer_cache(
+) -> &'static std::sync::Mutex<HashMap<String, Arc<dyn crate::training::Tokenizer>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, Arc<dyn crate::training::Tokenizer>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }

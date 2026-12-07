@@ -792,7 +792,7 @@ async fn run_agent_turn(
         let reply_res = if launch.backend_mode == "openai_compat" {
             call_openai_compat(&launch, &system_full, &working_history, &tx, &cancel_flag)
         } else if launch.backend_mode == "remote_node" {
-            call_remote_node_llm(&launch, &system_full, &working_history, &tx).await
+            call_remote_node_llm(&launch, &system_full, &working_history, &tx, &cancel_flag).await
         } else {
             call_local_llm(&launch, &system_full, &working_history, &tx, &cancel_flag)
         };
@@ -1016,10 +1016,11 @@ async fn call_remote_node_llm(
     system: &str,
     history: &[crate::agent_state::AgentMessage],
     tx: &mpsc::Sender<UiEvent>,
+    cancel_flag: &Arc<AtomicBool>,
 ) -> Result<String, String> {
     let endpoint = launch.remote_node_endpoint.trim();
     if endpoint.is_empty() {
-        return Err("Remote node endpoint is empty (e.g. http://192.168.1.9:50051)".into());
+        return Err("Remote node endpoint is empty (e.g. http://127.0.0.1:50052)".into());
     }
     let model_name = launch.remote_model_name.trim();
     if model_name.is_empty() {
@@ -1027,47 +1028,83 @@ async fn call_remote_node_llm(
     }
     let _ = tx.send(UiEvent::AgentStatus {
         turn_id: launch.turn_id,
-        status: format!("Offloading '{model_name}' to {endpoint}…"),
+        status: format!("Streaming '{model_name}' from {endpoint}…"),
     });
     let prompt = format_chat_prompt(system, history);
     let mut client =
         zigma_core::training::distributed::DistributedCoordinatorClient::connect(endpoint.to_string())
             .await
             .map_err(|e| format!("Failed connecting to remote node {endpoint}: {e}"))?;
-    let resp = client
-        .generate_text(zigma_core::zgeneration::GenerateTextRequest {
-            model_path: model_name.to_string(),
-            tokenizer_path: launch
-                .local_tokenizer_path
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_string(),
-            prompt,
-            system_prompt: String::new(),
-            max_new_tokens: launch.max_tokens.clamp(32, 2048) as u32,
-            temperature: launch.temperature.clamp(0.0, 2.0),
-            top_k: 40,
-            top_p: 0.9,
-            seed: 42,
-            stop_sequence: "<|im_end|>".into(),
-        })
-        .await
-        .map_err(|e| format!("Remote GenerateText on {endpoint} failed: {e}"))?;
+    let payload = zigma_core::zgeneration::GenerateTextRequest {
+        model_path: model_name.to_string(),
+        tokenizer_path: launch
+            .local_tokenizer_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string(),
+        prompt,
+        system_prompt: String::new(),
+        max_new_tokens: launch.max_tokens.clamp(32, 2048) as u32,
+        temperature: launch.temperature.clamp(0.0, 2.0),
+        top_k: 40,
+        top_p: 0.9,
+        seed: 42,
+        stop_sequence: "<|im_end|>".into(),
+    };
 
-    let _ = tx.send(UiEvent::AgentStatus {
-        turn_id: launch.turn_id,
-        status: format!(
-            "Remote node ({}) — {} tok @ {:.1} tok/s",
-            resp.device_label, resp.tokens_generated, resp.tok_per_sec
-        ),
-    });
-    let _ = tx.send(UiEvent::AgentToken {
-        turn_id: launch.turn_id,
-        piece: resp.text.clone(),
-    });
-    Ok(resp.text)
+    match client.generate_text_stream(payload.clone()).await {
+        Ok(mut stream) => {
+            let mut full = String::new();
+            while let Some(ev) = stream
+                .message()
+                .await
+                .map_err(|e| format!("Remote stream error on {endpoint}: {e}"))?
+            {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                if !ev.token.is_empty() {
+                    full.push_str(&ev.token);
+                    let _ = tx.send(UiEvent::AgentToken {
+                        turn_id: launch.turn_id,
+                        piece: ev.token,
+                    });
+                }
+                if ev.done {
+                    let _ = tx.send(UiEvent::AgentStatus {
+                        turn_id: launch.turn_id,
+                        status: format!(
+                            "Remote node ({}) — {} tok @ {:.1} tok/s",
+                            ev.device_label, ev.tokens_generated, ev.tok_per_sec
+                        ),
+                    });
+                    break;
+                }
+            }
+            Ok(full)
+        }
+        Err(_) => {
+            // Backward-compatible fallback for older workers without GenerateTextStream
+            let resp = client
+                .generate_text(payload)
+                .await
+                .map_err(|e| format!("Remote GenerateText on {endpoint} failed: {e}"))?;
+            let _ = tx.send(UiEvent::AgentStatus {
+                turn_id: launch.turn_id,
+                status: format!(
+                    "Remote node ({}) — {} tok @ {:.1} tok/s",
+                    resp.device_label, resp.tokens_generated, resp.tok_per_sec
+                ),
+            });
+            let _ = tx.send(UiEvent::AgentToken {
+                turn_id: launch.turn_id,
+                piece: resp.text.clone(),
+            });
+            Ok(resp.text)
+        }
+    }
 }
 
 fn call_local_llm(

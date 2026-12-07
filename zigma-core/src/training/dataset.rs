@@ -1704,6 +1704,338 @@ impl DatasetManager {
         })
     }
 
+    /// Pre-tokenizes a raw text or JSONL dataset into a little-endian `u16` binary dataset (`.bin`)
+    /// by offloading batch BPE/HF tokenization to a remote Zigma worker node over gRPC (`TokenizeBatch`).
+    /// The tokenizer JSON is uploaded once (or on cache miss) and cached in memory on the worker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tokenize_to_bin_remote<P1: AsRef<Path>, P2: AsRef<Path>, F>(
+        input_path: P1,
+        output_bin_path: P2,
+        worker_endpoint: &str,
+        auth_token: Option<&str>,
+        tokenizer_path: Option<&Path>,
+        strategy: Option<&str>,
+        vocab_size_hint: Option<usize>,
+        mut progress: F,
+    ) -> Result<(TokenizeStats, String), std::io::Error>
+    where
+        F: FnMut(usize, usize),
+    {
+        let start = Instant::now();
+        let in_ref = input_path.as_ref();
+        let out_ref = output_bin_path.as_ref();
+
+        if in_ref == out_ref {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Source input dataset and destination binary output paths must be distinct",
+            ));
+        }
+
+        let (tokenizer_id, tokenizer_json, remote_strategy, tokenizer_kind) =
+            if let Some(tok_path) = tokenizer_path {
+                let bytes = std::fs::read(tok_path)?;
+                let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+                (digest, bytes, String::new(), "hf".to_string())
+            } else {
+                let strat = match (strategy, vocab_size_hint) {
+                    (Some(s), _) if !s.trim().is_empty() => s.trim().to_ascii_lowercase(),
+                    (_, Some(256)) => "byte".to_string(),
+                    (_, None | Some(50257)) => "gpt2".to_string(),
+                    (_, Some(other)) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "Cannot remotely pre-tokenize for vocab_size={other} without a tokenizer.json path"
+                            ),
+                        ));
+                    }
+                };
+                (
+                    format!("strategy:{strat}"),
+                    Vec::new(),
+                    strat.clone(),
+                    strat,
+                )
+            };
+
+        let is_jsonl = in_ref
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+
+        let in_file = std::fs::File::open(in_ref)?;
+        let total_bytes = in_file.metadata()?.len() as usize;
+        if total_bytes == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Input dataset {} is empty (0 bytes); refusing to create empty binary dataset",
+                    in_ref.display()
+                ),
+            ));
+        }
+        let mut reader = BufReader::with_capacity(128 * 1024, in_file);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let endpoint = worker_endpoint.trim().to_string();
+        let token_opt = auth_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let mut client = rt
+            .block_on(
+                crate::training::distributed::DistributedCoordinatorClient::connect_with_token(
+                    endpoint.clone(),
+                    token_opt,
+                ),
+            )
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    format!("Failed to connect to remote tokenizer node {endpoint}: {e}"),
+                )
+            })?;
+
+        let out_parent = out_ref
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(out_parent)?;
+        let out_name = out_ref
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("dataset.bin");
+        let temp_path = out_parent.join(format!(".{out_name}.{}.tmp", uuid::Uuid::new_v4()));
+
+        const BATCH_TARGET_BYTES: usize = 256 * 1024;
+        const BATCH_MAX_LINES: usize = 512;
+
+        let write_result: Result<(usize, usize, usize, String, usize, String, String), std::io::Error> =
+            (|| {
+                let out_file = std::fs::File::create(&temp_path)?;
+                let mut writer = BufWriter::with_capacity(512 * 1024, out_file);
+                let mut bin_hasher = Sha256::new();
+
+                let mut line = String::new();
+                let mut batch: Vec<String> = Vec::with_capacity(BATCH_MAX_LINES);
+                let mut batch_bytes = 0usize;
+                let mut bytes_read = 0usize;
+                let mut line_number = 0usize;
+                let mut total_tokens = 0usize;
+                let mut skipped_lines = 0usize;
+                let mut sent_json_once = false;
+                let mut reported_vocab = 0usize;
+                let mut reported_identity = String::new();
+                let mut device_label = endpoint.clone();
+
+                let mut flush_batch = |texts: &mut Vec<String>| -> Result<(), std::io::Error> {
+                    if texts.is_empty() {
+                        return Ok(());
+                    }
+                    let payload_texts = std::mem::take(texts);
+                    let first_send = !sent_json_once && !tokenizer_json.is_empty();
+                    let make_req = |include_json: bool, texts_vec: Vec<String>| {
+                        crate::zgeneration::TokenizeBatchRequest {
+                            tokenizer_id: tokenizer_id.clone(),
+                            tokenizer_json: if include_json {
+                                tokenizer_json.clone()
+                            } else {
+                                Vec::new()
+                            },
+                            tokenizer_path: String::new(),
+                            strategy: remote_strategy.clone(),
+                            texts: texts_vec,
+                        }
+                    };
+
+                    let resp = match rt.block_on(client.tokenize_batch(make_req(
+                        first_send,
+                        payload_texts.clone(),
+                    ))) {
+                        Ok(r) => {
+                            if first_send {
+                                sent_json_once = true;
+                            }
+                            r
+                        }
+                        Err(err)
+                            if !tokenizer_json.is_empty()
+                                && err.to_string().contains("TOKENIZER_CACHE_MISS") =>
+                        {
+                            let r = rt
+                                .block_on(client.tokenize_batch(make_req(true, payload_texts)))
+                                .map_err(|e| {
+                                    std::io::Error::other(format!(
+                                        "Remote TokenizeBatch retry failed on {endpoint}: {e}"
+                                    ))
+                                })?;
+                            sent_json_once = true;
+                            r
+                        }
+                        Err(err) => {
+                            return Err(std::io::Error::other(format!(
+                                "Remote TokenizeBatch failed on {endpoint}: {err}"
+                            )));
+                        }
+                    };
+
+                    if reported_vocab == 0 && resp.vocab_size > 0 {
+                        reported_vocab = resp.vocab_size as usize;
+                    }
+                    if reported_identity.is_empty() && !resp.tokenizer_identity.is_empty() {
+                        reported_identity = resp.tokenizer_identity;
+                    }
+                    if !resp.device_label.is_empty() {
+                        device_label = resp.device_label;
+                    }
+
+                    for tok in resp.token_ids {
+                        if tok > 65535 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "Token ID {tok} exceeds u16 range (max 65535) for binary stream"
+                                ),
+                            ));
+                        }
+                        let bytes = (tok as u16).to_le_bytes();
+                        writer.write_all(&bytes)?;
+                        bin_hasher.update(bytes);
+                        total_tokens += 1;
+                    }
+                    Ok(())
+                };
+
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line)?;
+                    if n == 0 {
+                        break;
+                    }
+                    bytes_read += n;
+                    line_number += 1;
+
+                    let text_to_encode = if is_jsonl {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        let value: serde_json::Value =
+                            serde_json::from_str(&line).map_err(|err| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!(
+                                        "Malformed JSONL record at line {} in {}: {err}",
+                                        line_number,
+                                        in_ref.display()
+                                    ),
+                                )
+                            })?;
+                        match extract_text_from_json_value(&value) {
+                            Some(clean) => format!("{clean}\n\n"),
+                            None => {
+                                skipped_lines += 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        line.clone()
+                    };
+
+                    batch_bytes += text_to_encode.len();
+                    batch.push(text_to_encode);
+
+                    if batch_bytes >= BATCH_TARGET_BYTES || batch.len() >= BATCH_MAX_LINES {
+                        flush_batch(&mut batch)?;
+                        batch_bytes = 0;
+                        progress(bytes_read, total_bytes);
+                    }
+                }
+
+                flush_batch(&mut batch)?;
+
+                if total_tokens == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "Remote tokenization produced zero tokens from {} (skipped_lines={skipped_lines}); refusing to create empty binary dataset",
+                            in_ref.display()
+                        ),
+                    ));
+                }
+
+                writer.flush()?;
+                let handle = writer
+                    .into_inner()
+                    .map_err(std::io::IntoInnerError::into_error)?;
+                handle.sync_all()?;
+                progress(total_bytes, total_bytes);
+                Ok((
+                    total_tokens,
+                    bytes_read,
+                    skipped_lines,
+                    format!("sha256:{:x}", bin_hasher.finalize()),
+                    reported_vocab,
+                    reported_identity,
+                    device_label,
+                ))
+            })();
+
+        let (
+            total_tokens,
+            bytes_read,
+            skipped_lines,
+            bin_sha256,
+            reported_vocab,
+            reported_identity,
+            device_label,
+        ) = match write_result {
+            Ok(ok) => ok,
+            Err(err) => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = std::fs::rename(&temp_path, out_ref) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        if let Ok(dir) = std::fs::File::open(out_parent) {
+            let _ = dir.sync_all();
+        }
+        let meta = BinaryDatasetMeta {
+            version: 1,
+            vocab_size: reported_vocab,
+            tokenizer_id: if reported_identity.is_empty() {
+                tokenizer_id
+            } else {
+                reported_identity
+            },
+            tokenizer_kind,
+            token_count: total_tokens as u64,
+            bin_sha256,
+        };
+        BinaryDatasetMeta::write_atomic(out_ref, &meta)?;
+
+        let elapsed = start.elapsed();
+        let duration_ms = elapsed.as_millis().max(1) as u64;
+        let tok_per_sec = (total_tokens as f64) / (elapsed.as_secs_f64().max(0.001));
+
+        Ok((
+            TokenizeStats {
+                total_tokens,
+                total_bytes_read: bytes_read as u64,
+                output_bytes: (total_tokens * 2) as u64,
+                duration_ms,
+                tok_per_sec,
+                skipped_lines,
+            },
+            device_label,
+        ))
+    }
+
     /// Splits a text or JSONL dataset into disjoint, deduplicated train and validation sets.
     pub fn split_corpus<P1: AsRef<Path>, P2: AsRef<Path>, P3: AsRef<Path>>(
         input_path: P1,

@@ -68,9 +68,63 @@ pub(super) fn handle_tokenize_dataset(
     output: PathBuf,
     tokenizer_path: Option<PathBuf>,
     vocab_size: usize,
+    worker_endpoint: Option<String>,
     tx: mpsc::Sender<UiEvent>,
 ) {
     let outcome = (|| -> Result<String, String> {
+        if let Some(endpoint) = worker_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let auth_token = std::env::var("ZIGMA_RPC_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var("HOME")
+                        .ok()
+                        .and_then(|h| {
+                            std::fs::read_to_string(PathBuf::from(h).join(".zigma/rpc_token")).ok()
+                        })
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
+            let tx_prog = tx.clone();
+            let ep_label = endpoint.to_string();
+            let (stats, device_label) =
+                zigma_core::training::dataset::DatasetManager::tokenize_to_bin_remote(
+                    &input,
+                    &output,
+                    endpoint,
+                    auth_token.as_deref(),
+                    tokenizer_path.as_deref(),
+                    None,
+                    Some(vocab_size),
+                    move |curr, tot| {
+                        let _ = tx_prog.send(UiEvent::DatasetOperationProgress {
+                            task: format!("Remote tokenizing via {ep_label}"),
+                            current: curr,
+                            total: tot,
+                        });
+                    },
+                )
+                .map_err(|err| err.to_string())?;
+            let skipped_note = if stats.skipped_lines > 0 {
+                format!(", skipped {} lines", stats.skipped_lines)
+            } else {
+                String::new()
+            };
+            return Ok(format!(
+                "Remote tokenized {} tokens on {} ({:.2}s, {:.0} tok/s{skipped_note}) -> {}",
+                stats.total_tokens,
+                device_label,
+                stats.duration_ms as f64 / 1000.0,
+                stats.tok_per_sec,
+                output.display()
+            ));
+        }
+
         let tokenizer =
             resolve_converter_tokenizer(tokenizer_path.as_deref(), None, Some(vocab_size))?;
         if vocab_size < tokenizer.vocab_size() {

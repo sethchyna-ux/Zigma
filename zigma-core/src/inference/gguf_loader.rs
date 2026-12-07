@@ -425,6 +425,19 @@ fn ensure_llama_gguf_defaults(metadata: &mut HashMap<String, gguf_file::Value>, 
 pub fn run_gguf_llm_generation(
     params: &SafetensorsLlmParams,
 ) -> Result<SafetensorsLlmOutcome, String> {
+    run_gguf_llm_generation_streaming(params, |_| true)
+}
+
+/// Runs autoregressive LLM generation directly from a quantized `.gguf` checkpoint,
+/// invoking `on_chunk(piece)` live for every decoded token. Returning `false` from
+/// `on_chunk` cancels generation immediately.
+pub fn run_gguf_llm_generation_streaming<F>(
+    params: &SafetensorsLlmParams,
+    mut on_chunk: F,
+) -> Result<SafetensorsLlmOutcome, String>
+where
+    F: FnMut(&str) -> bool,
+{
     if !params.model_path.is_file() {
         return Err(format!(
             "GGUF model file not found: {}",
@@ -433,11 +446,16 @@ pub fn run_gguf_llm_generation(
     }
 
     let (device, _dtype, device_label) = select_candle_device();
-    match run_gguf_llm_generation_on_device(params, device.clone(), device_label) {
+    match run_gguf_llm_generation_on_device(params, device.clone(), device_label, &mut on_chunk) {
         Ok(outcome) => Ok(outcome),
         Err(err) if !device.is_cpu() && is_gpu_oom_error(&err) => {
             eprintln!("[ZIGMA GGUF] GPU OOM ({err}); retrying cleanly on CPU…");
-            run_gguf_llm_generation_on_device(params, Device::Cpu, "CPU (Metal OOM fallback)")
+            run_gguf_llm_generation_on_device(
+                params,
+                Device::Cpu,
+                "CPU (Metal OOM fallback)",
+                &mut on_chunk,
+            )
         }
         Err(err) => Err(err),
     }
@@ -451,11 +469,15 @@ fn is_gpu_oom_error(err: &str) -> bool {
         || lower.contains("kiogpucommandbuffercallbackerroroutofmemory")
 }
 
-fn run_gguf_llm_generation_on_device(
+fn run_gguf_llm_generation_on_device<F>(
     params: &SafetensorsLlmParams,
     device: Device,
     device_label: &str,
-) -> Result<SafetensorsLlmOutcome, String> {
+    on_chunk: &mut F,
+) -> Result<SafetensorsLlmOutcome, String>
+where
+    F: FnMut(&str) -> bool,
+{
     let modified_ns = std::fs::metadata(&params.model_path)
         .and_then(|m| m.modified())
         .ok()
@@ -635,6 +657,15 @@ fn run_gguf_llm_generation_on_device(
         let piece = tokenizer.decode_token(next_id);
         generated_ids.push(next_id);
         generated_text.push_str(&piece);
+        let hit_stop = params
+            .stop_sequence
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .is_some_and(|stop| generated_text.contains(stop));
+        if !hit_stop && !piece.is_empty() && !on_chunk(&piece) {
+            stop_reason = Some("cancelled".into());
+            break;
+        }
         samples.push(LlmTokenSample {
             token_id: next_id,
             text: piece,
@@ -646,14 +677,14 @@ fn run_gguf_llm_generation_on_device(
                 .collect(),
         });
 
-        if let Some(ref stop) = params.stop_sequence {
-            if !stop.is_empty() && generated_text.contains(stop.as_str()) {
+        if hit_stop {
+            if let Some(ref stop) = params.stop_sequence {
                 if let Some(idx) = generated_text.find(stop.as_str()) {
                     generated_text.truncate(idx);
                 }
                 stop_reason = Some(format!("stop_sequence:{stop}"));
-                break;
             }
+            break;
         }
 
         let next_input = Tensor::new(&[next_id], &device)

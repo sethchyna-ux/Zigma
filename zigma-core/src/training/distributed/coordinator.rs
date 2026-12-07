@@ -9,12 +9,13 @@ use crate::zgeneration::{
     CancelImageLoraRequest, CancelImageLoraResponse, CancelVideoLoraRequest,
     CancelVideoLoraResponse, CommitPipelineGradientsRequest, CommitPipelineGradientsResponse,
     DiscardPipelineGradientsRequest, DiscardPipelineGradientsResponse, EvaluatePipelineRequest,
-    GenerateTextRequest, GenerateTextResponse, InitDiffusionWorkerRequest, InitDiffusionWorkerResponse, InitSessionRequest,
+    GenerateTextEvent, GenerateTextRequest, GenerateTextResponse, InitDiffusionWorkerRequest, InitDiffusionWorkerResponse, InitSessionRequest,
     InitSessionResponse, PipelineStepRequest, PreparePipelineCommitRequest,
     PreparePipelineCommitResponse, ProbeWorkerRequest, ProbeWorkerResponse,
     StepDiffusionUnetRequest, StepDiffusionUnetResponse, StreamCheckpointRequest,
     TensorParallelMatmulRequest, TensorWireDtype, TerminateDiffusionWorkerRequest,
-    TerminateSessionRequest, TrainImageLoraEvent, TrainImageLoraRequest, TrainVideoLoraEvent,
+    TerminateSessionRequest, TokenizeBatchRequest, TokenizeBatchResponse, TrainImageLoraEvent,
+    TrainImageLoraRequest, TrainVideoLoraEvent,
     TrainVideoLoraRequest, WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
 };
 use std::collections::HashMap;
@@ -1132,6 +1133,24 @@ impl DistributedCoordinatorClient {
     ) -> Result<GenerateTextResponse, DistributedError> {
         let req = self.authorized_request(payload)?;
         let resp = self.client.generate_text(req).await?.into_inner();
+        Ok(resp)
+    }
+
+    pub async fn generate_text_stream(
+        &mut self,
+        payload: GenerateTextRequest,
+    ) -> Result<tonic::Streaming<GenerateTextEvent>, DistributedError> {
+        let req = self.authorized_request(payload)?;
+        let stream = self.client.generate_text_stream(req).await?.into_inner();
+        Ok(stream)
+    }
+
+    pub async fn tokenize_batch(
+        &mut self,
+        payload: TokenizeBatchRequest,
+    ) -> Result<TokenizeBatchResponse, DistributedError> {
+        let req = self.authorized_request(payload)?;
+        let resp = self.client.tokenize_batch(req).await?.into_inner();
         Ok(resp)
     }
 

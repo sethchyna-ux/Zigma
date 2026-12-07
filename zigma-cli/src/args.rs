@@ -123,6 +123,10 @@ pub(crate) struct Args {
     #[arg(long, value_name = "FILE")]
     pub(crate) tokenize_output: Option<PathBuf>,
 
+    /// Offload --tokenize-dataset to a remote Zigma worker node over gRPC (e.g. http://127.0.0.1:50052)
+    #[arg(long, value_name = "URL")]
+    pub(crate) tokenizer_worker: Option<String>,
+
     /// Split a dataset into train and validation sets (e.g. --split-dataset data/corpus.txt --split-ratio 0.95)
     #[arg(long, value_name = "FILE")]
     pub(crate) split_dataset: Option<PathBuf>,

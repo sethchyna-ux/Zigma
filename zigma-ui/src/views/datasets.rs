@@ -774,6 +774,46 @@ fn draw_tokenize_tab(
                 }
             });
             ui.end_row();
+
+            ui.label("Tokenizer Node:");
+            ui.horizontal(|ui| {
+                let selected_label = if state.dataset_tokenizer_worker.trim().is_empty() {
+                    "Local Mac CPU".to_string()
+                } else {
+                    state
+                        .cluster_nodes
+                        .iter()
+                        .find(|n| n.endpoint.trim() == state.dataset_tokenizer_worker.trim())
+                        .map(|n| format!("📡 {} ({})", n.label, n.endpoint))
+                        .unwrap_or_else(|| format!("📡 {}", state.dataset_tokenizer_worker.trim()))
+                };
+                egui::ComboBox::from_id_salt("dataset_tokenizer_node_combo")
+                    .selected_text(selected_label)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.dataset_tokenizer_worker,
+                            String::new(),
+                            "Local Mac CPU",
+                        );
+                        let nodes: Vec<(String, String)> = state
+                            .cluster_nodes
+                            .iter()
+                            .filter(|n| !n.endpoint.trim().is_empty())
+                            .map(|n| (n.label.clone(), n.endpoint.trim().to_string()))
+                            .collect();
+                        for (name, ep) in nodes {
+                            let label = format!("📡 {name} ({ep})");
+                            ui.selectable_value(&mut state.dataset_tokenizer_worker, ep, label);
+                        }
+                    });
+                ui.add(
+                    TextEdit::singleline(&mut state.dataset_tokenizer_worker)
+                        .desired_width(190.0)
+                        .hint_text("Empty = Local CPU"),
+                );
+            });
+            ui.end_row();
         });
 
     ui.add_space(6.0);
@@ -853,20 +893,38 @@ fn draw_tokenize_tab(
                 .parse::<usize>()
                 .unwrap_or(8192);
 
+            let worker_endpoint = {
+                let trimmed = state.dataset_tokenizer_worker.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            };
+
             state.dataset_busy = true;
             state.dataset_progress = (0, 0);
-            state.dataset_status_msg = Some(format!(
-                "Tokenizing '{}' to '{}' (vocab {})...",
-                dataset.file_name,
-                output.display(),
-                vocab_size
-            ));
+            state.dataset_status_msg = Some(match worker_endpoint.as_deref() {
+                Some(ep) => format!(
+                    "Remote tokenizing '{}' on {} -> '{}'...",
+                    dataset.file_name,
+                    ep,
+                    output.display()
+                ),
+                None => format!(
+                    "Tokenizing '{}' to '{}' (vocab {})...",
+                    dataset.file_name,
+                    output.display(),
+                    vocab_size
+                ),
+            });
 
             bridge.send(BridgeCommand::TokenizeDataset {
                 input,
                 output,
                 tokenizer_path,
                 vocab_size,
+                worker_endpoint,
             });
         }
 
