@@ -1777,26 +1777,80 @@ impl DatasetManager {
         }
         let mut reader = BufReader::with_capacity(128 * 1024, in_file);
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
         let endpoint = worker_endpoint.trim().to_string();
         let token_opt = auth_token
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
-        let mut client = rt
-            .block_on(
+
+        // Run the gRPC client on a dedicated OS thread with its own single-threaded Tokio runtime
+        // so this function is safe whether called from a plain sync thread (zigma-ui) or from
+        // inside an existing #[tokio::main] runtime (zigma-cli).
+        let (req_tx, req_rx) =
+            std::sync::mpsc::sync_channel::<crate::zgeneration::TokenizeBatchRequest>(1);
+        let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel::<
+            Result<crate::zgeneration::TokenizeBatchResponse, String>,
+        >(1);
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let endpoint_bg = endpoint.clone();
+        let grpc_thread = std::thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = init_tx.send(Err(format!("Failed to build Tokio runtime: {e}")));
+                    return;
+                }
+            };
+            let mut client = match rt.block_on(
                 crate::training::distributed::DistributedCoordinatorClient::connect_with_token(
-                    endpoint.clone(),
+                    endpoint_bg.clone(),
                     token_opt,
                 ),
-            )
-            .map_err(|e| {
-                std::io::Error::new(
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = init_tx.send(Err(format!(
+                        "Failed to connect to remote tokenizer node {endpoint_bg}: {e}"
+                    )));
+                    return;
+                }
+            };
+            let _ = init_tx.send(Ok(()));
+            while let Ok(req) = req_rx.recv() {
+                let res = rt
+                    .block_on(client.tokenize_batch(req))
+                    .map_err(|e| e.to_string());
+                if resp_tx.send(res).is_err() {
+                    break;
+                }
+            }
+        });
+
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => {
+                let _ = grpc_thread.join();
+                return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, msg));
+            }
+            Err(_) => {
+                let _ = grpc_thread.join();
+                return Err(std::io::Error::new(
                     std::io::ErrorKind::NotConnected,
-                    format!("Failed to connect to remote tokenizer node {endpoint}: {e}"),
-                )
-            })?;
+                    format!("Remote tokenizer client thread terminated while connecting to {endpoint}"),
+                ));
+            }
+        }
+
+        let send_rpc = |req: crate::zgeneration::TokenizeBatchRequest| -> Result<crate::zgeneration::TokenizeBatchResponse, String> {
+            req_tx
+                .send(req)
+                .map_err(|_| format!("Remote tokenizer channel closed for {endpoint}"))?;
+            resp_rx
+                .recv()
+                .map_err(|_| format!("Remote tokenizer response channel closed for {endpoint}"))?
+        };
 
         let out_parent = out_ref
             .parent()
@@ -1850,10 +1904,7 @@ impl DatasetManager {
                         }
                     };
 
-                    let resp = match rt.block_on(client.tokenize_batch(make_req(
-                        first_send,
-                        payload_texts.clone(),
-                    ))) {
+                    let resp = match send_rpc(make_req(first_send, payload_texts.clone())) {
                         Ok(r) => {
                             if first_send {
                                 sent_json_once = true;
@@ -1862,15 +1913,13 @@ impl DatasetManager {
                         }
                         Err(err)
                             if !tokenizer_json.is_empty()
-                                && err.to_string().contains("TOKENIZER_CACHE_MISS") =>
+                                && err.contains("TOKENIZER_CACHE_MISS") =>
                         {
-                            let r = rt
-                                .block_on(client.tokenize_batch(make_req(true, payload_texts)))
-                                .map_err(|e| {
-                                    std::io::Error::other(format!(
-                                        "Remote TokenizeBatch retry failed on {endpoint}: {e}"
-                                    ))
-                                })?;
+                            let r = send_rpc(make_req(true, payload_texts)).map_err(|e| {
+                                std::io::Error::other(format!(
+                                    "Remote TokenizeBatch retry failed on {endpoint}: {e}"
+                                ))
+                            })?;
                             sent_json_once = true;
                             r
                         }
@@ -1981,6 +2030,9 @@ impl DatasetManager {
                     device_label,
                 ))
             })();
+
+        drop(req_tx);
+        let _ = grpc_thread.join();
 
         let (
             total_tokens,
