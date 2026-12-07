@@ -564,7 +564,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     current_tab = DatasetTab::Split;
                 }
                 if ui
-                    .selectable_label(current_tab == DatasetTab::ExtractJsonl, "📜 JSONL Extractor")
+                    .selectable_label(
+                        current_tab == DatasetTab::ExtractJsonl,
+                        "📜 JSON / JSONL Extractor",
+                    )
                     .on_hover_text("Extract prompt/response or text fields from JSON Lines into clean corpus text")
                     .clicked()
                 {
@@ -1253,38 +1256,56 @@ fn draw_extract_tab(
     dataset: &DatasetMetadata,
 ) {
     ui.add_space(4.0);
-    ui.label(RichText::new("JSONL Instruction & Prompt Extractor").strong());
-    ui.label("Extracts text from JSON Lines (instruction/output, prompt/chosen, text) into clean normalized corpus text.");
+    ui.label(RichText::new("JSON / JSONL Instruction & Prompt Extractor").strong());
+    ui.label("Extracts text from JSON arrays (.json), wrapped JSON objects, or JSON Lines (.jsonl / .ndjson) into clean normalized corpus text.");
 
     ui.add_space(4.0);
     egui::Grid::new("dataset_extract_grid")
         .num_columns(2)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
-            ui.label("JSONL Source:");
+            ui.label("JSON / JSONL Source:");
             ui.monospace(dataset.path.display().to_string());
             ui.end_row();
 
             ui.label("Clean Text Output:");
-            ui.add(TextEdit::singleline(&mut state.dataset_jsonl_output_path).desired_width(320.0));
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut state.dataset_jsonl_output_path).desired_width(320.0),
+                );
+                if ui.button("Browse…").clicked() {
+                    crate::file_dialog::save_file(
+                        ui.ctx(),
+                        "datasets.jsonl_output",
+                        Some("Save extracted clean text"),
+                        &[],
+                    );
+                }
+                if let Some(path) = crate::file_dialog::take("datasets.jsonl_output") {
+                    state.dataset_jsonl_output_path = path.display().to_string();
+                }
+            });
             ui.end_row();
         });
 
     ui.add_space(6.0);
-    let is_jsonl = dataset.format == DatasetFormat::JsonLines
-        || dataset
-            .path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+    let is_json_source = matches!(
+        dataset.format,
+        DatasetFormat::JsonLines | DatasetFormat::JsonCorpus
+    ) || dataset.path.extension().is_some_and(|e| {
+        e.eq_ignore_ascii_case("jsonl")
+            || e.eq_ignore_ascii_case("json")
+            || e.eq_ignore_ascii_case("ndjson")
+    });
     let is_empty = dataset.size_bytes == 0;
     let out_path = PathBuf::from(state.dataset_jsonl_output_path.trim());
     let is_self_conflict =
         !state.dataset_jsonl_output_path.trim().is_empty() && out_path == dataset.path;
 
-    if !is_jsonl {
+    if !is_json_source {
         ui.colored_label(
             Color32::from_rgb(220, 160, 40),
-            "⚠️ Selected file is not a JSONL dataset. Extracting on raw text or binary will fail.",
+            "⚠️ Selected file is not a JSON or JSONL dataset (.json, .jsonl, .ndjson).",
         );
     } else if is_empty {
         ui.colored_label(
@@ -1294,12 +1315,12 @@ fn draw_extract_tab(
     } else if is_self_conflict {
         ui.colored_label(
             Color32::from_rgb(230, 80, 80),
-            "⚠️ Output clean text path cannot overwrite the input JSONL file.",
+            "⚠️ Output clean text path cannot overwrite the input JSON/JSONL file.",
         );
     }
 
     let can_extract = !state.dataset_busy
-        && is_jsonl
+        && is_json_source
         && !is_empty
         && !is_self_conflict
         && !state.dataset_jsonl_output_path.trim().is_empty();
@@ -1311,6 +1332,7 @@ fn draw_extract_tab(
         let output = PathBuf::from(state.dataset_jsonl_output_path.trim());
 
         state.dataset_busy = true;
+        state.dataset_progress = (0, 0);
         state.dataset_status_msg = Some(format!(
             "Extracting clean text from '{}'...",
             dataset.file_name

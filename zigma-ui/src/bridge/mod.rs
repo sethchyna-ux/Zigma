@@ -858,7 +858,7 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
             val_fraction,
         } => datasets::handle_split_paragraphs(input, destination, val_fraction, &tx),
         BridgeCommand::ExtractJsonl { input, output } => {
-            datasets::handle_extract_jsonl(input, output, &tx)
+            datasets::handle_extract_jsonl(input, output, tx)
         }
         BridgeCommand::ValidateDataset { path, vocab_size } => {
             datasets::handle_validate_dataset(path, vocab_size, &tx)

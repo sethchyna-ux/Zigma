@@ -2482,27 +2482,41 @@ impl DatasetManager {
         })
     }
 
-    /// Extracts clean training text from a JSONL corpus (e.g. instruction/response, chat, prompt/chosen).
+    /// Extracts clean training text from a JSONL or JSON corpus (arrays, wrapped objects,
+    /// instruction/response, chat, prompt/chosen, etc.).
     pub fn extract_jsonl_to_text<P1: AsRef<Path>, P2: AsRef<Path>>(
         jsonl_path: P1,
         txt_path: P2,
     ) -> Result<ExtractStats, std::io::Error> {
+        Self::extract_jsonl_to_text_with_progress(jsonl_path, txt_path, |_, _| {})
+    }
+
+    /// Extracts clean training text from a JSONL or JSON corpus with progress reporting.
+    pub fn extract_jsonl_to_text_with_progress<P1: AsRef<Path>, P2: AsRef<Path>, F>(
+        jsonl_path: P1,
+        txt_path: P2,
+        mut progress: F,
+    ) -> Result<ExtractStats, std::io::Error>
+    where
+        F: FnMut(usize, usize),
+    {
         let in_ref = jsonl_path.as_ref();
         let out_ref = txt_path.as_ref();
 
         if in_ref == out_ref {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "Source JSONL path and destination text path must be distinct",
+                "Source JSON/JSONL path and destination text path must be distinct",
             ));
         }
 
         let in_file = std::fs::File::open(in_ref)?;
-        if in_file.metadata()?.len() == 0 {
+        let total_bytes = in_file.metadata()?.len() as usize;
+        if total_bytes == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
-                    "Input JSONL file {} is empty (0 bytes); cannot extract text",
+                    "Input JSON/JSONL file {} is empty (0 bytes); cannot extract text",
                     in_ref.display()
                 ),
             ));
@@ -2519,55 +2533,158 @@ impl DatasetManager {
             .unwrap_or("extracted.txt");
         let temp_path = out_parent.join(format!(".{out_name}.{}.tmp", uuid::Uuid::new_v4()));
 
+        let is_json_ext = in_ref
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+
         let extract_res: Result<ExtractStats, std::io::Error> = (|| {
             let mut reader = BufReader::with_capacity(128 * 1024, in_file);
             let out_file = std::fs::File::create(&temp_path)?;
             let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
 
-            let mut line = String::new();
-            let mut line_number = 0usize;
             let mut records_extracted = 0usize;
             let mut lines_skipped = 0usize;
             let mut output_bytes = 0u64;
 
-            loop {
-                line.clear();
-                let n = reader.read_line(&mut line)?;
-                if n == 0 {
-                    break;
-                }
-                line_number += 1;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "Malformed JSONL record at line {line_number} in {}: {err}",
-                            in_ref.display()
-                        ),
-                    )
-                })?;
-                if let Some(clean_text) = extract_text_from_json_value(&value) {
-                    if clean_text.len() >= 10 {
+            let mut emit_value = |value: &serde_json::Value| -> Result<(), std::io::Error> {
+                if let Some(clean_text) = extract_text_from_json_value(value) {
+                    if clean_text.trim().len() >= 2 {
                         let formatted = format!("{}\n\n", clean_text);
                         let bytes = formatted.as_bytes();
                         writer.write_all(bytes)?;
                         output_bytes += bytes.len() as u64;
                         records_extracted += 1;
-                        continue;
+                        return Ok(());
                     }
                 }
                 lines_skipped += 1;
+                Ok(())
+            };
+
+            // Peek first non-empty line to detect JSON arrays (`[...]`) or multi-line `.json` documents.
+            let mut first_line = String::new();
+            let mut first_line_number = 0usize;
+            let mut bytes_read = 0usize;
+            loop {
+                first_line.clear();
+                let n = reader.read_line(&mut first_line)?;
+                if n == 0 {
+                    break;
+                }
+                bytes_read += n;
+                first_line_number += 1;
+                let trimmed = first_line.trim_start_matches('\u{feff}').trim();
+                if !trimmed.is_empty() {
+                    break;
+                }
+            }
+
+            let first_trimmed = first_line.trim_start_matches('\u{feff}').trim();
+            let parse_whole_json_doc = first_trimmed.starts_with('[')
+                || (first_trimmed.starts_with('{')
+                    && (is_json_ext || serde_json::from_str::<serde_json::Value>(first_trimmed).is_err()));
+
+            if parse_whole_json_doc {
+                // Reconstruct full JSON document from first line + remainder.
+                let mut full_json = String::with_capacity(total_bytes);
+                full_json.push_str(first_line.trim_start_matches('\u{feff}'));
+                use std::io::Read;
+                reader.read_to_string(&mut full_json)?;
+                let root: serde_json::Value = serde_json::from_str(full_json.trim()).map_err(|err| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("Failed to parse JSON document {}: {err}", in_ref.display()),
+                    )
+                })?;
+
+                let items_opt: Option<&[serde_json::Value]> = if let Some(arr) = root.as_array() {
+                    Some(arr.as_slice())
+                } else if let Some(obj) = root.as_object() {
+                    [
+                        "data",
+                        "records",
+                        "examples",
+                        "items",
+                        "rows",
+                        "samples",
+                        "train",
+                        "dataset",
+                    ]
+                    .iter()
+                    .find_map(|key| obj.get(*key).and_then(|v| v.as_array()).map(Vec::as_slice))
+                } else {
+                    None
+                };
+
+                if let Some(items) = items_opt {
+                    let total_items = items.len().max(1);
+                    for (idx, item) in items.iter().enumerate() {
+                        emit_value(item)?;
+                        if idx % 256 == 0 {
+                            progress(idx + 1, total_items);
+                        }
+                    }
+                    progress(total_items, total_items);
+                } else {
+                    emit_value(&root)?;
+                    progress(total_bytes, total_bytes);
+                }
+            } else {
+                // Standard line-delimited JSONL mode.
+                let mut last_reported = 0usize;
+                if !first_trimmed.is_empty() {
+                    let value: serde_json::Value =
+                        serde_json::from_str(first_trimmed).map_err(|err| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "Malformed JSONL record at line {first_line_number} in {}: {err}",
+                                    in_ref.display()
+                                ),
+                            )
+                        })?;
+                    emit_value(&value)?;
+                }
+
+                let mut line = String::new();
+                let mut line_number = first_line_number;
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line)?;
+                    if n == 0 {
+                        break;
+                    }
+                    bytes_read += n;
+                    line_number += 1;
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "Malformed JSONL record at line {line_number} in {}: {err}",
+                                in_ref.display()
+                            ),
+                        )
+                    })?;
+                    emit_value(&value)?;
+
+                    if bytes_read.saturating_sub(last_reported) >= 512 * 1024 {
+                        progress(bytes_read, total_bytes);
+                        last_reported = bytes_read;
+                    }
+                }
+                progress(total_bytes, total_bytes);
             }
 
             if records_extracted == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
-                        "JSONL extraction produced zero valid records from {} ({lines_skipped} skipped lines); refusing to write empty document",
+                        "JSON/JSONL extraction produced zero valid records from {} ({lines_skipped} skipped records); refusing to write empty document",
                         in_ref.display()
                     ),
                 ));
@@ -2750,19 +2867,50 @@ fn extract_text_from_json_value(val: &serde_json::Value) -> Option<String> {
                 }
             }
         }
-        // Prompt + Completion (standard OpenAI fine-tuning)
-        if let (Some(p), Some(c)) = (obj.get("prompt"), obj.get("completion")) {
-            if let (Some(ps), Some(cs)) = (p.as_str(), c.as_str()) {
-                let (pt, ct) = (ps.trim(), cs.trim());
+        // Prompt + Completion / Response / Output
+        if let Some(p) = obj.get("prompt").and_then(|v| v.as_str()) {
+            let c = obj
+                .get("completion")
+                .or_else(|| obj.get("response"))
+                .or_else(|| obj.get("output"))
+                .and_then(|v| v.as_str());
+            if let Some(cs) = c {
+                let (pt, ct) = (p.trim(), cs.trim());
                 if !pt.is_empty() && !ct.is_empty() {
                     return Some(format!("Prompt: {}\nCompletion: {}", pt, ct));
                 }
             }
         }
-        // Question + Answer
-        if let (Some(q), Some(a)) = (obj.get("question"), obj.get("answer")) {
-            if let (Some(qs), Some(as_)) = (q.as_str(), a.as_str()) {
-                let (qt, at) = (qs.trim(), as_.trim());
+        // User / Human + Assistant (with optional System)
+        if let (Some(u), Some(a)) = (
+            obj.get("user")
+                .or_else(|| obj.get("human"))
+                .and_then(|v| v.as_str()),
+            obj.get("assistant").and_then(|v| v.as_str()),
+        ) {
+            let (ut, at) = (u.trim(), a.trim());
+            if !ut.is_empty() && !at.is_empty() {
+                if let Some(sys) = obj.get("system").and_then(|v| v.as_str()) {
+                    let st = sys.trim();
+                    if !st.is_empty() {
+                        return Some(format!("System: {}\nUser: {}\nAssistant: {}", st, ut, at));
+                    }
+                }
+                return Some(format!("User: {}\nAssistant: {}", ut, at));
+            }
+        }
+        // Question / Query + Answer / Response
+        if let Some(q) = obj
+            .get("question")
+            .or_else(|| obj.get("query"))
+            .and_then(|v| v.as_str())
+        {
+            let a = obj
+                .get("answer")
+                .or_else(|| obj.get("response"))
+                .and_then(|v| v.as_str());
+            if let Some(as_) = a {
+                let (qt, at) = (q.trim(), as_.trim());
                 if !qt.is_empty() && !at.is_empty() {
                     return Some(format!("Question: {}\nAnswer: {}", qt, at));
                 }
@@ -2777,18 +2925,32 @@ fn extract_text_from_json_value(val: &serde_json::Value) -> Option<String> {
                 }
             }
         }
-        // ChatML / OpenAI Messages array: [{"role": "...", "content": "..."}]
+        // ChatML / OpenAI Messages array: [{"role": "...", "content": "..." | [{"type":"text","text":"..."}]}]
         if let Some(messages) = obj.get("messages").and_then(|v| v.as_array()) {
             let mut formatted = Vec::new();
             for m in messages {
-                if let (Some(role), Some(content)) = (
-                    m.get("role").and_then(|v| v.as_str()),
-                    m.get("content").and_then(|v| v.as_str()),
-                ) {
-                    let c_trim = content.trim();
-                    if !c_trim.is_empty() {
-                        formatted.push(format!("{}: {}", role.trim(), c_trim));
-                    }
+                let Some(role) = m.get("role").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let content_str = if let Some(s) = m.get("content").and_then(|v| v.as_str()) {
+                    s.trim().to_string()
+                } else if let Some(parts) = m.get("content").and_then(|v| v.as_array()) {
+                    parts
+                        .iter()
+                        .filter_map(|p| {
+                            p.get("text")
+                                .and_then(|t| t.as_str())
+                                .or_else(|| p.as_str())
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    String::new()
+                };
+                if !content_str.is_empty() {
+                    formatted.push(format!("{}: {}", role.trim(), content_str));
                 }
             }
             if !formatted.is_empty() {
@@ -3479,6 +3641,42 @@ mod tests {
         assert!(content.contains("The stars shine bright"));
         assert!(content.contains("Paris"));
         assert!(content.contains("Simple document entry"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn extract_json_array_wrapped_object_and_multimodal_messages() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_extract_json_arr_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        // 1. Pretty-printed JSON array (.json)
+        let arr_file = temp_dir.join("alpaca.json");
+        let arr_json = r#"[
+            {"instruction": "Summarize Rust", "output": "Memory-safe systems language"},
+            {"user": "Hi", "assistant": "Hello there!"},
+            {"messages": [{"role": "user", "content": [{"type": "text", "text": "What is 2+2?"}]}, {"role": "assistant", "content": "Four."}]}
+        ]"#;
+        std::fs::write(&arr_file, arr_json).unwrap();
+        let arr_out = temp_dir.join("alpaca_clean.txt");
+        let stats = DatasetManager::extract_jsonl_to_text(&arr_file, &arr_out).unwrap();
+        assert_eq!(stats.records_extracted, 3);
+        let text = std::fs::read_to_string(&arr_out).unwrap();
+        assert!(text.contains("Memory-safe systems language"));
+        assert!(text.contains("Hello there!"));
+        assert!(text.contains("What is 2+2?"));
+
+        // 2. Wrapped object {"data": [...]}
+        let wrapped_file = temp_dir.join("wrapped.json");
+        let wrapped_json = r#"{"version": 1, "data": [{"query": "Sky color", "response": "Blue"}, {"prompt": "Ping", "response": "Pong"}]}"#;
+        std::fs::write(&wrapped_file, wrapped_json).unwrap();
+        let wrapped_out = temp_dir.join("wrapped_clean.txt");
+        let stats2 = DatasetManager::extract_jsonl_to_text(&wrapped_file, &wrapped_out).unwrap();
+        assert_eq!(stats2.records_extracted, 2);
+        let text2 = std::fs::read_to_string(&wrapped_out).unwrap();
+        assert!(text2.contains("Sky color"));
+        assert!(text2.contains("Pong"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

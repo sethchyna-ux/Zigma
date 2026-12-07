@@ -320,29 +320,42 @@ pub(super) fn handle_split_paragraphs(
     }
 }
 
-pub(super) fn handle_extract_jsonl(input: PathBuf, output: PathBuf, tx: &mpsc::Sender<UiEvent>) {
-    match zigma_core::training::dataset::DatasetManager::extract_jsonl_to_text(&input, &output) {
-        Ok(stats) => {
-            let msg = format!(
-                "Extracted {} records ({:.1} KB clean text, {} skipped) -> {}",
-                stats.records_extracted,
-                stats.output_bytes as f64 / 1024.0,
-                stats.lines_skipped,
-                output.display()
-            );
-            let _ = tx.send(UiEvent::DatasetOperationFinished(msg));
-            if let Some(parent) = output.parent() {
-                let datasets =
-                    zigma_core::training::dataset::DatasetManager::scan_directory(parent);
-                let _ = tx.send(UiEvent::Datasets(datasets));
+pub(super) fn handle_extract_jsonl(input: PathBuf, output: PathBuf, tx: mpsc::Sender<UiEvent>) {
+    std::thread::spawn(move || {
+        let tx_prog = tx.clone();
+        match zigma_core::training::dataset::DatasetManager::extract_jsonl_to_text_with_progress(
+            &input,
+            &output,
+            move |curr, tot| {
+                let _ = tx_prog.send(UiEvent::DatasetOperationProgress {
+                    task: "Extracting JSON/JSONL".into(),
+                    current: curr,
+                    total: tot,
+                });
+            },
+        ) {
+            Ok(stats) => {
+                let msg = format!(
+                    "Extracted {} records ({:.1} KB clean text, {} skipped) -> {}",
+                    stats.records_extracted,
+                    stats.output_bytes as f64 / 1024.0,
+                    stats.lines_skipped,
+                    output.display()
+                );
+                let _ = tx.send(UiEvent::DatasetOperationFinished(msg));
+                if let Some(parent) = output.parent() {
+                    let datasets =
+                        zigma_core::training::dataset::DatasetManager::scan_directory(parent);
+                    let _ = tx.send(UiEvent::Datasets(datasets));
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(UiEvent::DatasetOperationError(format!(
+                    "Extract failed: {err}"
+                )));
             }
         }
-        Err(err) => {
-            let _ = tx.send(UiEvent::DatasetOperationError(format!(
-                "Extract failed: {err}"
-            )));
-        }
-    }
+    });
 }
 
 pub(super) fn handle_validate_dataset(
