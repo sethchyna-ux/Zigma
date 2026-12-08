@@ -129,7 +129,7 @@ impl Default for VoiceStudioState {
             ],
             selected_voice: "Samantha".into(),
             speech_rate_wpm: 195,
-            tts_backend: VoiceTtsBackend::MacOsNative,
+            tts_backend: VoiceTtsBackend::CandleKokoro,
             whisper_model_path: "models/whisper/ggml-base.en.bin".into(),
             downloading_whisper: false,
 
@@ -155,11 +155,11 @@ impl Default for VoiceStudioState {
             error_line: None,
 
             tts_worker_endpoint: "http://10.77.0.2:50051".into(),
-            reference_wav_path: String::new(),
+            reference_wav_path: "models/voice/refs/cora_irish_aussie_sultry_ref.wav".into(),
             reference_text: String::new(),
-            clone_script_text: "Hello! This is Cora speaking with a cloned neural voice from our Zigma cluster.".into(),
-            clone_speed: 1.0,
-            clone_kokoro_voice: "af_heart".into(),
+            clone_script_text: "Hello! This is Cora speaking with my custom Celtic neural voice on Zigma.".into(),
+            clone_speed: 0.96,
+            clone_kokoro_voice: "cora_celtic_2".into(),
             is_recording_reference: false,
 
             transcribe_input_path: String::new(),

@@ -369,6 +369,62 @@ fn resolve_rpc_token() -> Option<String> {
         })
 }
 
+fn synthesize_local_kokoro_wav(
+    text: &str,
+    voice: &str,
+    speed: f32,
+    out_wav: &Path,
+) -> Result<(f64, String), String> {
+    let py = resolve_workspace_path(Path::new(".zigma/voice-venv/bin/python"));
+    let script = resolve_workspace_path(Path::new("scripts/tts_worker.py"));
+    if !py.is_file() || !script.is_file() {
+        return Err(
+            "Local Kokoro-82M runtime not found (.zigma/voice-venv/bin/python or scripts/tts_worker.py)"
+                .into(),
+        );
+    }
+    let started = Instant::now();
+    let cleaned = text
+        .replace("**", "")
+        .replace('`', "")
+        .replace('#', "")
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        return Err("Nothing to speak".into());
+    }
+    let out = Command::new(&py)
+        .arg(&script)
+        .arg("--engine")
+        .arg("kokoro")
+        .arg("--voice")
+        .arg(if voice.trim().is_empty() {
+            "cora_warm"
+        } else {
+            voice.trim()
+        })
+        .arg("--speed")
+        .arg(format!("{:.2}", speed.clamp(0.6, 1.6)))
+        .arg("--text")
+        .arg(&cleaned)
+        .arg("--out")
+        .arg(out_wav)
+        .output()
+        .map_err(|e| format!("Failed launching local Kokoro-82M: {e}"))?;
+    if !out.status.success() || !out_wav.is_file() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("Local Kokoro-82M failed: {}", stderr.trim()));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let label = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("ENGINE:"))
+        .map(str::trim)
+        .unwrap_or("kokoro-onnx")
+        .to_string();
+    Ok((started.elapsed().as_secs_f64() * 1000.0, label))
+}
+
 fn synthesize_remote_wav(
     endpoint: &str,
     text: &str,
@@ -450,16 +506,22 @@ pub(super) fn handle_speak_only(
         let synth_res: Result<(f64, String), String> = match tts_backend {
             VoiceTtsBackend::MacOsNative => synthesize_macos_wav(&text, &voice, rate_wpm, &out_wav)
                 .map(|ms| (ms, format!("macOS {voice}"))),
-            VoiceTtsBackend::CandleKokoro => synthesize_remote_wav(
-                &tts_worker_endpoint,
-                &text,
-                "kokoro",
-                &voice,
-                speed,
-                None,
-                "",
-                &out_wav,
-            ),
+            VoiceTtsBackend::CandleKokoro => {
+                if resolve_workspace_path(Path::new(".zigma/voice-venv/bin/python")).is_file() {
+                    synthesize_local_kokoro_wav(&text, &voice, speed, &out_wav)
+                } else {
+                    synthesize_remote_wav(
+                        &tts_worker_endpoint,
+                        &text,
+                        "kokoro",
+                        &voice,
+                        speed,
+                        None,
+                        "",
+                        &out_wav,
+                    )
+                }
+            }
             VoiceTtsBackend::RemoteClusterNode => synthesize_remote_wav(
                 &tts_worker_endpoint,
                 &text,
@@ -962,17 +1024,25 @@ pub(super) fn handle_voice_turn(
                 VoiceTtsBackend::MacOsNative => {
                     synthesize_macos_wav(&reply_text, &req.voice_name, req.speech_rate_wpm, &out_wav)
                 }
-                VoiceTtsBackend::CandleKokoro => synthesize_remote_wav(
-                    &req.tts_worker_endpoint,
-                    &reply_text,
-                    "kokoro",
-                    &req.voice_name,
-                    (req.speech_rate_wpm as f32 / 195.0).clamp(0.6, 1.6),
-                    None,
-                    "",
-                    &out_wav,
-                )
-                .map(|(ms, _)| ms),
+                VoiceTtsBackend::CandleKokoro => {
+                    let spd = (req.speech_rate_wpm as f32 / 195.0).clamp(0.6, 1.6);
+                    if resolve_workspace_path(Path::new(".zigma/voice-venv/bin/python")).is_file() {
+                        synthesize_local_kokoro_wav(&reply_text, &req.voice_name, spd, &out_wav)
+                            .map(|(ms, _)| ms)
+                    } else {
+                        synthesize_remote_wav(
+                            &req.tts_worker_endpoint,
+                            &reply_text,
+                            "kokoro",
+                            &req.voice_name,
+                            spd,
+                            None,
+                            "",
+                            &out_wav,
+                        )
+                        .map(|(ms, _)| ms)
+                    }
+                }
                 VoiceTtsBackend::RemoteClusterNode => synthesize_remote_wav(
                     &req.tts_worker_endpoint,
                     &reply_text,

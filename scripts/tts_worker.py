@@ -19,33 +19,90 @@ import subprocess
 import sys
 
 
-def try_chatterbox(text: str, out_wav: str, ref_wav: str | None) -> bool:
+def try_chatterbox(text: str, out_wav: str, ref_wav: str | None, speed: float = 1.0) -> bool:
     try:
+        import perth
         import torch
         import torchaudio
         from chatterbox.tts import ChatterboxTTS
     except ImportError:
         return False
 
+    if getattr(perth, "PerthImplicitWatermarker", None) is None:
+        perth.PerthImplicitWatermarker = perth.DummyWatermarker
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = ChatterboxTTS.from_pretrained(device=device)
     if ref_wav and os.path.isfile(ref_wav):
-        wav = model.generate(text, audio_prompt_path=ref_wav)
+        wav = model.generate(
+            text,
+            audio_prompt_path=ref_wav,
+            exaggeration=0.62,
+            cfg_weight=0.32,
+        )
     else:
-        wav = model.generate(text)
-    torchaudio.save(out_wav, wav.cpu(), model.sr)
+        wav = model.generate(text, exaggeration=0.62, cfg_weight=0.32)
+    if abs(speed - 1.0) > 0.03 and shutil.which("ffmpeg"):
+        raw_tmp = out_wav + ".raw.wav"
+        torchaudio.save(raw_tmp, wav.cpu(), model.sr)
+        tempo = max(0.7, min(1.5, speed))
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_tmp, "-filter:a", f"atempo={tempo:.2f}", out_wav],
+            check=True,
+        )
+        os.remove(raw_tmp)
+    else:
+        torchaudio.save(out_wav, wav.cpu(), model.sr)
     print(f"ENGINE:chatterbox-{device}", flush=True)
     return True
 
 
 def try_kokoro(text: str, out_wav: str, voice: str, speed: float) -> bool:
+    # 1. Prefer lightweight kokoro-onnx (runs ~4x realtime on M4 CPU / Linux CPU with zero PyTorch bloat)
     try:
+        import numpy as np
+        import soundfile as sf
+        from kokoro_onnx import Kokoro
+
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        ws_root = os.path.dirname(script_dir)
+        model_path = os.path.join(ws_root, "models", "voice", "kokoro-v1.0.onnx")
+        voices_path = os.path.join(ws_root, "models", "voice", "voices-v1.0.bin")
+        if os.path.isfile(model_path) and os.path.isfile(voices_path):
+            kokoro = Kokoro(model_path, voices_path)
+            selected = voice.strip() if voice.strip() else "cora_warm"
+            custom_npy = os.path.join(ws_root, "models", "voice", f"{selected}.npy")
+            if os.path.isfile(custom_npy):
+                voice_arg = np.load(custom_npy).astype(np.float32)
+                voice_label = selected
+            elif os.path.isfile(selected) and selected.endswith(".npy"):
+                voice_arg = np.load(selected).astype(np.float32)
+                voice_label = os.path.basename(selected)
+            else:
+                voice_arg = selected
+                voice_label = selected
+            lower_sel = selected.lower()
+            lang = (
+                "en-gb"
+                if (lower_sel.startswith("b") or "celtic" in lower_sel or "velvet" in lower_sel)
+                else "en-us"
+            )
+            samples, sr = kokoro.create(text, voice=voice_arg, speed=speed, lang=lang)
+            sf.write(out_wav, samples, sr)
+            print(f"ENGINE:kokoro-onnx ({voice_label})", flush=True)
+            return True
+    except ImportError:
+        pass
+    except Exception as exc:
+        print(f"kokoro-onnx failed: {exc}", file=sys.stderr)
+
+    # 2. Fallback to PyTorch `kokoro` package if installed
+    try:
+        import numpy as np
         import soundfile as sf
         from kokoro import KPipeline
     except ImportError:
         return False
-
-    import numpy as np
 
     selected_voice = voice if voice else "af_heart"
     lang_code = selected_voice[0] if len(selected_voice) >= 2 and selected_voice[1] == "_" else "a"
@@ -98,7 +155,7 @@ def main() -> int:
     ref_wav = args.reference_wav.strip() or None
 
     if engine == "voice_clone" or ref_wav:
-        if try_chatterbox(args.text, args.out, ref_wav):
+        if try_chatterbox(args.text, args.out, ref_wav, args.speed):
             return 0
         if engine == "voice_clone":
             print(

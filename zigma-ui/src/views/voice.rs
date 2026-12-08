@@ -295,15 +295,34 @@ fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     ui.end_row();
 
                     ui.label("Voice:");
-                    egui::ComboBox::from_id_salt("voice_name_combo")
-                        .selected_text(&state.voice.selected_voice)
-                        .width(240.0)
-                        .show_ui(ui, |ui| {
-                            let voices = state.voice.available_voices.clone();
-                            for v in voices {
-                                ui.selectable_value(&mut state.voice.selected_voice, v.clone(), v);
+                    if state.voice.tts_backend == VoiceTtsBackend::CandleKokoro {
+                        ui.horizontal_wrapped(|ui| {
+                            for preset in [
+                                "cora_celtic_1",
+                                "cora_celtic_2",
+                                "cora_celtic_3",
+                                "cora_sultry",
+                                "cora_velvet",
+                                "cora_warm",
+                            ] {
+                                ui.selectable_value(
+                                    &mut state.voice.clone_kokoro_voice,
+                                    preset.into(),
+                                    preset,
+                                );
                             }
                         });
+                    } else {
+                        egui::ComboBox::from_id_salt("voice_name_combo")
+                            .selected_text(&state.voice.selected_voice)
+                            .width(240.0)
+                            .show_ui(ui, |ui| {
+                                let voices = state.voice.available_voices.clone();
+                                for v in voices {
+                                    ui.selectable_value(&mut state.voice.selected_voice, v.clone(), v);
+                                }
+                            });
+                    }
                     ui.end_row();
 
                     ui.label("Rate (WPM):");
@@ -675,13 +694,21 @@ fn draw_voice_cloning(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     });
                 ui.end_row();
 
-                ui.label("Kokoro Voice ID:");
-                ui.horizontal(|ui| {
+                ui.label("Kokoro / Cora Voice:");
+                ui.horizontal_wrapped(|ui| {
                     ui.add(
                         TextEdit::singleline(&mut state.voice.clone_kokoro_voice)
-                            .desired_width(140.0),
+                            .desired_width(130.0),
                     );
-                    for preset in ["af_heart", "af_bella", "af_nova", "am_adam", "bf_emma"] {
+                    for preset in [
+                        "cora_celtic_1",
+                        "cora_celtic_2",
+                        "cora_celtic_3",
+                        "cora_sultry",
+                        "cora_velvet",
+                        "cora_warm",
+                        "cora_bright",
+                    ] {
                         if ui.small_button(preset).clicked() {
                             state.voice.clone_kokoro_voice = preset.into();
                         }

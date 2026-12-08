@@ -38,7 +38,22 @@ impl DistributedCoordinatorClient {
         let auth_token = std::env::var("ZIGMA_RPC_TOKEN")
             .ok()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+                if let Some(home) = std::env::var_os("HOME") {
+                    let h = std::path::PathBuf::from(home);
+                    candidates.push(h.join(".zigma/rpc_token"));
+                    candidates.push(h.join(".config/zigma/rpc_token"));
+                }
+                candidates.push(std::path::PathBuf::from(".zigma/rpc_token"));
+                candidates.into_iter().find_map(|p| {
+                    std::fs::read_to_string(p)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+            });
         Self::connect_with_token(addr, auth_token).await
     }
 

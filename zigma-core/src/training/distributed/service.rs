@@ -1401,7 +1401,14 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             let mut engine_used = String::new();
             let synth_res: Result<(), String> = if wants_neural {
                 if let Some(script) = script_path {
-                    let mut cmd = std::process::Command::new("python3");
+                    let python_bin = [
+                        PathBuf::from(".zigma/chatterbox-venv/bin/python"),
+                        PathBuf::from(".zigma/voice-venv/bin/python"),
+                    ]
+                    .into_iter()
+                    .find(|p| p.is_file())
+                    .unwrap_or_else(|| PathBuf::from("python3"));
+                    let mut cmd = std::process::Command::new(python_bin);
                     cmd.arg(&script)
                         .arg("--text")
                         .arg(&text)
