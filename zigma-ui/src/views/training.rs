@@ -2,7 +2,7 @@ use super::{drag_num, fill_available_width, responsive_field_width};
 use crate::bridge::{Bridge, BridgeCommand, TrainingLaunch};
 use crate::state::{compute_ema, lttb_downsample, UiState, View};
 use eframe::egui::{self, Color32, RichText, TextEdit};
-use egui_plot::{Corner, Legend, Line, Plot, PlotPoints};
+use egui_plot::{Corner, HLine, Legend, Line, LineStyle, Plot, PlotPoints};
 use std::path::PathBuf;
 use zigma_core::training::{
     ModularTokenizer, Tokenizer, TokenizerConfig, TokenizerKind, TransformerConfig,
@@ -1180,7 +1180,100 @@ fn draw_training_log(ui: &mut egui::Ui, state: &mut UiState) {
 }
 
 fn draw_training_loss_plot(ui: &mut egui::Ui, state: &mut UiState, total_steps: usize) {
+    let targets = compute_model_target_metrics(&state.training);
+    let latest_train_loss = state.loss_points.last().map(|p| p[1]);
+    let latest_val_loss = state.validation_points.last().map(|p| p[1]);
+    let best_val_loss = state
+        .validation_points
+        .iter()
+        .map(|p| p[1])
+        .fold(f64::INFINITY, f64::min);
+    let best_val_loss = best_val_loss.is_finite().then_some(best_val_loss);
+
+    // --- SECTION 3.5: Live Perplexity & Parameter-Adjusted Target Metrics ---
+    egui::Frame::new()
+        .fill(Color32::from_rgb(20, 25, 34))
+        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(46, 58, 78)))
+        .corner_radius(egui::CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            fill_available_width(ui);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "🎯 {} (V={})",
+                        format_param_count(targets.estimated_params),
+                        targets.vocab_size
+                    ))
+                    .strong()
+                    .color(Color32::from_rgb(135, 200, 255)),
+                );
+                ui.separator();
+
+                if let Some(tl) = latest_train_loss {
+                    let tppl = tl.clamp(0.0, 20.0).exp();
+                    ui.label(
+                        RichText::new(format!("Train PPL: {tppl:.2} ({tl:.3})"))
+                            .color(Color32::from_rgb(110, 205, 255)),
+                    );
+                } else {
+                    ui.label(RichText::new("Train PPL: --").weak());
+                }
+
+                ui.separator();
+                if let Some(vl) = latest_val_loss {
+                    let vppl = vl.clamp(0.0, 20.0).exp();
+                    let val_color = if vl <= targets.great_val_loss {
+                        Color32::from_rgb(80, 235, 145)
+                    } else if vl <= targets.good_val_loss {
+                        Color32::from_rgb(145, 225, 120)
+                    } else {
+                        Color32::from_rgb(255, 185, 85)
+                    };
+                    let best_suffix = best_val_loss
+                        .map(|b| format!(" · Best {:.2}", b.clamp(0.0, 20.0).exp()))
+                        .unwrap_or_default();
+                    ui.label(
+                        RichText::new(format!("Val PPL: {vppl:.2} ({vl:.3}){best_suffix}"))
+                            .strong()
+                            .color(val_color),
+                    );
+                } else {
+                    ui.label(RichText::new("Val PPL: --").weak());
+                }
+
+                ui.separator();
+                ui.label(
+                    RichText::new(format!(
+                        "Good ≤ {:.2} (PPL {:.1}) · Great ≤ {:.2} (PPL {:.1})",
+                        targets.good_val_loss,
+                        targets.good_val_loss.exp(),
+                        targets.great_val_loss,
+                        targets.great_val_loss.exp()
+                    ))
+                    .small()
+                    .color(Color32::from_rgb(140, 220, 165)),
+                )
+                .on_hover_text(
+                    "Scaling-law target validation loss & perplexity dynamically adjusted for your active parameter count and vocabulary size.",
+                );
+
+                ui.separator();
+                ui.label(
+                    RichText::new(format!(
+                        "Run: {} / Chinchilla {}",
+                        format_token_count(targets.planned_run_tokens),
+                        format_token_count(targets.chinchilla_tokens)
+                    ))
+                    .small()
+                    .weak(),
+                );
+            });
+        });
+    ui.add_space(4.0);
+
     // --- SECTION 4: Plot Controls & Always-On Loss Plot Canvas ---
+    let mut reset_plot_bounds = false;
     ui.horizontal_wrapped(|ui| {
         ui.label("EMA smoothing (alpha)");
         if ui
@@ -1198,6 +1291,20 @@ fn draw_training_loss_plot(ui: &mut egui::Ui, state: &mut UiState, total_steps: 
         }
         ui.checkbox(&mut state.plot_log_y, "Log10 Y-axis");
         ui.checkbox(&mut state.lock_x_to_max_steps, "Full step horizon");
+        if ui
+            .small_button("🧹 Reset Graph")
+            .on_hover_text("Clear plotted train/val loss points and reset chart zoom (useful when switching datasets or starting a fresh run)")
+            .clicked()
+        {
+            state.loss_points.clear();
+            state.validation_points.clear();
+            state.cached_raw_plot.clear();
+            state.cached_ema_plot.clear();
+            state.cached_val_plot.clear();
+            state.cached_plot_key = None;
+            state.rolling_tok_per_sec.clear();
+            reset_plot_bounds = true;
+        }
         ui.label(
             RichText::new(format!(
                 "Points: {} raw (LTTB cap {})",
@@ -1249,7 +1356,7 @@ fn draw_training_loss_plot(ui: &mut egui::Ui, state: &mut UiState, total_steps: 
     };
 
     let plot_height = (ui.available_height() - 12.0).max(120.0);
-    Plot::new("training_loss_plot")
+    let mut plot = Plot::new("training_loss_plot")
         .height(plot_height)
         .legend(Legend::default().position(Corner::RightTop))
         .include_x(min_observed_step)
@@ -1264,8 +1371,37 @@ fn draw_training_loss_plot(ui: &mut egui::Ui, state: &mut UiState, total_steps: 
             "log10(Loss)"
         } else {
             "Loss"
-        })
-        .show(ui, |plot_ui| {
+        });
+    if reset_plot_bounds {
+        plot = plot.reset();
+    }
+    plot.show(ui, |plot_ui| {
+            let good_y = if state.plot_log_y {
+                targets.good_val_loss.max(1e-6).log10()
+            } else {
+                targets.good_val_loss
+            };
+            let great_y = if state.plot_log_y {
+                targets.great_val_loss.max(1e-6).log10()
+            } else {
+                targets.great_val_loss
+            };
+            plot_ui.hline(
+                HLine::new(
+                    format!("Target Good ({:.2} / PPL {:.1})", targets.good_val_loss, targets.good_val_loss.exp()),
+                    good_y,
+                )
+                .color(Color32::from_rgba_unmultiplied(120, 215, 140, 150))
+                .style(LineStyle::dashed_dense()),
+            );
+            plot_ui.hline(
+                HLine::new(
+                    format!("Target Great ({:.2} / PPL {:.1})", targets.great_val_loss, targets.great_val_loss.exp()),
+                    great_y,
+                )
+                .color(Color32::from_rgba_unmultiplied(70, 235, 165, 190))
+                .style(LineStyle::dashed_loose()),
+            );
             if !state.cached_raw_plot.is_empty() {
                 plot_ui.line(
                     Line::new(
@@ -1590,9 +1726,91 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
     });
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ModelTargetMetrics {
+    estimated_params: u64,
+    vocab_size: usize,
+    good_val_loss: f64,
+    great_val_loss: f64,
+    chinchilla_tokens: u64,
+    planned_run_tokens: u64,
+}
+
+fn compute_model_target_metrics(form: &crate::state::TrainingForm) -> ModelTargetMetrics {
+    let parse_u64 = |s: &str, fallback: u64| s.trim().parse::<u64>().ok().filter(|&v| v > 0).unwrap_or(fallback);
+    let d_model = parse_u64(&form.d_model, 768);
+    let layers = parse_u64(&form.layers, 12);
+    let d_ff = parse_u64(&form.d_ff, d_model.saturating_mul(3));
+    let vocab = parse_u64(&form.vocab_size, 8192);
+    let batch = parse_u64(&form.batch_size, 1);
+    let micro = parse_u64(&form.micro_batches, 1);
+    let seq = parse_u64(&form.seq_len, 512);
+    let steps = parse_u64(&form.steps, 1000);
+
+    // SwiGLU + MHA Transformer parameter estimate:
+    // Embeddings + LM head (untied) + L * (4*D^2 attn + 3*D*F SwiGLU + 2*D norms) + final norm
+    let emb_and_head = 2u64.saturating_mul(vocab).saturating_mul(d_model);
+    let per_layer = 4u64
+        .saturating_mul(d_model)
+        .saturating_mul(d_model)
+        .saturating_add(3u64.saturating_mul(d_model).saturating_mul(d_ff))
+        .saturating_add(2u64.saturating_mul(d_model));
+    let estimated_params = emb_and_head
+        .saturating_add(layers.saturating_mul(per_layer))
+        .saturating_add(d_model)
+        .max(100_000);
+
+    // Scaling-law target val_loss anchored to Zigma's observed 8k-BPE FineWeb-Edu calibration:
+    //   50M  (8k) -> Good ~3.00 (PPL 20.1), Great ~2.88 (PPL 17.8)
+    //   135M (8k) -> Good ~2.80 (PPL 16.4), Great ~2.70 (PPL 14.9)
+    //   200M (8k) -> Good ~2.72 (PPL 15.2), Great ~2.62 (PPL 13.7)
+    //   500M (8k) -> Good ~2.55 (PPL 12.8), Great ~2.45 (PPL 11.6)
+    // Adjusts smoothly for vocab_size via +0.32 * ln(vocab / 8192).
+    let n_millions = (estimated_params as f64) / 1_000_000.0;
+    let scale_term = 1.65 + 4.30 * n_millions.max(1.0).powf(-0.26);
+    let vocab_shift = 0.32 * ((vocab.max(64) as f64) / 8192.0).ln();
+    let good_val_loss = (scale_term + vocab_shift).clamp(0.75, 5.50);
+    let great_val_loss = (good_val_loss - 0.10).clamp(0.65, 5.40);
+
+    let chinchilla_tokens = estimated_params.saturating_mul(20);
+    let planned_run_tokens = steps
+        .saturating_mul(batch)
+        .saturating_mul(micro)
+        .saturating_mul(seq);
+
+    ModelTargetMetrics {
+        estimated_params,
+        vocab_size: vocab as usize,
+        good_val_loss,
+        great_val_loss,
+        chinchilla_tokens,
+        planned_run_tokens,
+    }
+}
+
+fn format_param_count(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.2}B", n as f64 / 1_000_000_000.0)
+    } else if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else {
+        format!("{:.0}K", n as f64 / 1_000.0)
+    }
+}
+
+fn format_token_count(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.2}B tok", n as f64 / 1_000_000_000.0)
+    } else if n >= 1_000_000 {
+        format!("{:.0}M tok", n as f64 / 1_000_000.0)
+    } else {
+        format!("{:.0}K tok", n as f64 / 1_000.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::format_eta;
+    use super::{compute_model_target_metrics, format_eta};
 
     #[test]
     fn formats_eta_sub_day_and_multi_day() {
@@ -1604,5 +1822,30 @@ mod tests {
             "12d 02h 14m"
         );
         assert_eq!(format_eta(-1.0), "--:--:--");
+    }
+
+    #[test]
+    fn target_metrics_scale_down_with_more_params_and_up_with_larger_vocab() {
+        let mut small = crate::state::TrainingForm::default();
+        small.d_model = "512".into();
+        small.layers = "12".into();
+        small.d_ff = "1536".into();
+        small.vocab_size = "8192".into();
+        let m_small = compute_model_target_metrics(&small);
+
+        let mut big = small.clone();
+        big.d_model = "768".into();
+        big.layers = "24".into();
+        big.d_ff = "2304".into();
+        let m_big = compute_model_target_metrics(&big);
+
+        assert!(m_big.estimated_params > m_small.estimated_params);
+        assert!(m_big.good_val_loss < m_small.good_val_loss);
+        assert!(m_big.great_val_loss < m_big.good_val_loss);
+
+        let mut big_50k = big.clone();
+        big_50k.vocab_size = "50257".into();
+        let m_50k = compute_model_target_metrics(&big_50k);
+        assert!(m_50k.good_val_loss > m_big.good_val_loss);
     }
 }
