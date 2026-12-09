@@ -567,6 +567,7 @@ mod phase4_tests {
             vision_heads: 2,
             llm_d_model: llm_cfg.d_model,
             rms_norm_eps: 1e-5,
+            pretrained_clip_path: None,
         };
         let trainer_cfg = TrainerConfig {
             learning_rate: 1e-2,

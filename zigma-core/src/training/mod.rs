@@ -92,9 +92,9 @@ pub use vision::{
     load_and_patchify_image, load_vision_checkpoint, load_vision_checkpoint_state,
     patchify_rgb_bytes, save_vision_checkpoint, save_vision_checkpoint_state, select_vision_device,
     vision_eval_loss, vision_eval_loss_masked, vision_train_step, vision_train_step_accumulated,
-    DeviceResidentVisionEncoder, VisionCaptionDataset, VisionCaptionRequest, VisionCheckpointState,
-    VisionConfig, VisionEncoderModel, VisionSample, VlmAccumulatedStepConfig, VlmMicroBatch,
-    VlmTrainState, VlmTrainStepInput,
+    DeviceResidentVisionEncoder, PretrainedClipVisionTower, VisionCaptionDataset,
+    VisionCaptionRequest, VisionCheckpointState, VisionConfig, VisionEncoderModel, VisionSample,
+    VlmAccumulatedStepConfig, VlmMicroBatch, VlmTrainState, VlmTrainStepInput,
 };
 
 /// Stages a temporary file inside `target`'s parent directory, flushes + `sync_all`s it,

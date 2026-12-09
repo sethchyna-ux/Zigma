@@ -455,6 +455,10 @@ pub(crate) struct Args {
     #[arg(long, value_name = "DIR")]
     pub(crate) vision_checkpoint: Option<PathBuf>,
 
+    /// Path to a pretrained OpenAI CLIP vision safetensors file (e.g. ViT-B/16) for frozen vision tower + trainable 2-layer GELU projector
+    #[arg(long, value_name = "SAFETENSORS")]
+    pub(crate) clip_vision_model: Option<PathBuf>,
+
     /// Optional image path for multimodal --generate captioning/answering
     #[arg(long, value_name = "IMAGE")]
     pub(crate) image: Option<PathBuf>,

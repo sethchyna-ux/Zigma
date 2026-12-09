@@ -16,10 +16,10 @@ use zigma_core::training::{
     parse_boundary_dtype, resolve_training_tokenizer, save_vision_checkpoint_state,
     select_vision_device, vision_eval_loss, vision_train_step_accumulated, CheckpointManager,
     ChunkedBlobAssembler, DeviceResidentStage, DeviceResidentVisionEncoder, DifferentiableModel,
-    DistributedCoordinatorClient, DistributedVlmStepConfig, ResumeOverridePolicy, Tokenizer,
-    Trainer, TrainerConfig, TransformerConfig, TransformerLm, VisionCaptionDataset,
-    VisionCheckpointState, VisionConfig, VisionEncoderModel, VlmAccumulatedStepConfig,
-    VlmMicroBatch, VlmTrainState, Weights,
+    DistributedCoordinatorClient, DistributedVlmStepConfig, PretrainedClipVisionTower,
+    ResumeOverridePolicy, Tokenizer, Trainer, TrainerConfig, TransformerConfig, TransformerLm,
+    VisionCaptionDataset, VisionCheckpointState, VisionConfig, VisionEncoderModel,
+    VlmAccumulatedStepConfig, VlmMicroBatch, VlmTrainState, Weights,
 };
 use zigma_core::zgeneration::TensorWireDtype;
 
@@ -39,6 +39,7 @@ type PrefetchedBatch = (Vec<(Vec<f32>, Vec<u32>)>, usize, usize);
 fn spawn_vlm_prefetch_queue(
     mut dataset: VisionCaptionDataset,
     v_cfg: VisionConfig,
+    clip_tower: Option<Arc<PretrainedClipVisionTower>>,
     tokenizer: Arc<dyn Tokenizer>,
     max_text_len: usize,
     micro_batches: usize,
@@ -54,7 +55,12 @@ fn spawn_vlm_prefetch_queue(
 
             for _ in 0..micro_batches {
                 let sample = dataset.next_sample().clone();
-                let patches = match load_and_patchify_image(&sample.image_path, &v_cfg) {
+                let patches_res = if let Some(ref tower) = clip_tower {
+                    tower.encode_image_path(&sample.image_path)
+                } else {
+                    load_and_patchify_image(&sample.image_path, &v_cfg)
+                };
+                let patches = match patches_res {
                     Ok(p) => p,
                     Err(e) => {
                         let _ = tx.send(Err(e));
@@ -152,16 +158,39 @@ fn build_llm_config(args: &Args, vocab_size: usize) -> TransformerConfig {
     cfg
 }
 
-fn build_vision_config(args: &Args, llm_d_model: usize, rms_norm_eps: f32) -> VisionConfig {
-    VisionConfig {
-        image_size: args.vision_image_size,
-        patch_size: args.vision_patch_size,
-        in_channels: 3,
-        vision_dim: args.vision_dim,
-        vision_layers: args.vision_layers,
-        vision_heads: args.vision_heads,
-        llm_d_model,
-        rms_norm_eps,
+fn build_vision_config(
+    args: &Args,
+    llm_d_model: usize,
+    rms_norm_eps: f32,
+    clip_tower: Option<&PretrainedClipVisionTower>,
+) -> VisionConfig {
+    if let Some(tower) = clip_tower {
+        VisionConfig {
+            image_size: tower.image_size(),
+            patch_size: tower.patch_size(),
+            in_channels: 3,
+            vision_dim: tower.embed_dim(),
+            vision_layers: 1,
+            vision_heads: tower.num_heads(),
+            llm_d_model,
+            rms_norm_eps,
+            pretrained_clip_path: args
+                .clip_vision_model
+                .as_ref()
+                .map(|p| p.display().to_string()),
+        }
+    } else {
+        VisionConfig {
+            image_size: args.vision_image_size,
+            patch_size: args.vision_patch_size,
+            in_channels: 3,
+            vision_dim: args.vision_dim,
+            vision_layers: args.vision_layers,
+            vision_heads: args.vision_heads,
+            llm_d_model,
+            rms_norm_eps,
+            pretrained_clip_path: None,
+        }
     }
 }
 
@@ -189,6 +218,7 @@ fn resolve_existing_vision_dir(
 fn evaluate_vlm_validation(
     val_ds: &VisionCaptionDataset,
     vision_model: &VisionEncoderModel,
+    clip_tower: Option<&PretrainedClipVisionTower>,
     llm_graph: &DifferentiableModel,
     tokenizer: &dyn Tokenizer,
     eval_steps: usize,
@@ -199,8 +229,14 @@ fn evaluate_vlm_validation(
         let sample = val_ds
             .sample_at(idx)
             .ok_or_else(|| anyhow::anyhow!("Missing validation sample at index {idx}"))?;
-        let patches = load_and_patchify_image(&sample.image_path, &vision_model.config)
-            .map_err(anyhow::Error::msg)?;
+        let patches = if let Some(tower) = clip_tower {
+            tower
+                .encode_image_path(&sample.image_path)
+                .map_err(anyhow::Error::msg)?
+        } else {
+            load_and_patchify_image(&sample.image_path, &vision_model.config)
+                .map_err(anyhow::Error::msg)?
+        };
         let tokens = tokenizer
             .encode_checked(&sample.caption)
             .map_err(anyhow::Error::msg)?;
@@ -219,6 +255,7 @@ struct PreparedVlmRun {
     tokenizer: Arc<dyn Tokenizer>,
     trainer: Trainer,
     v_cfg: VisionConfig,
+    clip_tower: Option<Arc<PretrainedClipVisionTower>>,
     v_weights: Weights,
     vm: Weights,
     vv: Weights,
@@ -397,7 +434,7 @@ fn prepare_vlm_run(args: &Args, matches: &ArgMatches) -> anyhow::Result<Prepared
         &ckpt_dir,
         args.resume.as_deref().or(args.warm_start.as_deref()),
     );
-    let (v_cfg, v_weights, vm, vv) = match existing_vision_dir {
+    let (v_cfg, v_weights, vm, vv, preloaded_clip_tower) = match existing_vision_dir {
         Some(ref dir) if dir.join("vision_meta.json").is_file() => {
             let loaded_v = load_vision_checkpoint_state(dir).map_err(anyhow::Error::msg)?;
             anyhow::ensure!(
@@ -475,6 +512,7 @@ fn prepare_vlm_run(args: &Args, matches: &ArgMatches) -> anyhow::Result<Prepared
                     loaded_v.weights,
                     loaded_v.optimizer_m,
                     loaded_v.optimizer_v,
+                    None,
                 )
             } else {
                 println!(
@@ -488,6 +526,7 @@ fn prepare_vlm_run(args: &Args, matches: &ArgMatches) -> anyhow::Result<Prepared
                     loaded_v.weights,
                     Weights::new(),
                     Weights::new(),
+                    None,
                 )
             }
         }
@@ -498,16 +537,32 @@ fn prepare_vlm_run(args: &Args, matches: &ArgMatches) -> anyhow::Result<Prepared
             );
         }
         _ => {
+            let cli_clip_tower = args
+                .clip_vision_model
+                .as_deref()
+                .map(|p| PretrainedClipVisionTower::load(p).map(Arc::new))
+                .transpose()
+                .map_err(anyhow::Error::msg)?;
             let cfg = build_vision_config(
                 args,
                 trainer.model.config.d_model,
                 trainer.model.config.rms_norm_eps,
+                cli_clip_tower.as_deref(),
             );
             let weights = init_vision_weights(&cfg, args.seed).map_err(anyhow::Error::msg)?;
-            (cfg, weights, Weights::new(), Weights::new())
+            (cfg, weights, Weights::new(), Weights::new(), cli_clip_tower)
         }
     };
     v_cfg.validate().map_err(anyhow::Error::msg)?;
+    let clip_tower = match preloaded_clip_tower {
+        Some(tower) => Some(tower),
+        None => match v_cfg.pretrained_clip_path.as_deref() {
+            Some(path) => Some(Arc::new(
+                PretrainedClipVisionTower::load(Path::new(path)).map_err(anyhow::Error::msg)?,
+            )),
+            None => None,
+        },
+    };
     anyhow::ensure!(
         trainer.model.config.max_seq_len >= v_cfg.num_patches() + 2,
         "LLM max_seq_len ({}) must exceed visual patch count ({}) + 2; pass a larger --seq-len",
@@ -533,6 +588,7 @@ fn prepare_vlm_run(args: &Args, matches: &ArgMatches) -> anyhow::Result<Prepared
         tokenizer,
         trainer,
         v_cfg,
+        clip_tower,
         v_weights,
         vm,
         vv,
@@ -558,6 +614,7 @@ pub(crate) fn execute_vlm_training(
         tokenizer,
         mut trainer,
         v_cfg,
+        clip_tower,
         mut v_weights,
         mut vm,
         mut vv,
@@ -566,11 +623,35 @@ pub(crate) fn execute_vlm_training(
     } = prepare_vlm_run(args, matches)?;
 
     let device = select_vision_device(&args.training_backend).map_err(anyhow::Error::msg)?;
-    let mut vision_model = VisionEncoderModel::new(&v_cfg, &v_weights, device.clone(), true)
-        .map_err(anyhow::Error::msg)?;
+    let local_checkpointing = match args.gradient_checkpointing.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => zigma_core::training::should_enable_gradient_checkpointing(
+            &trainer.model.config,
+            trainer.model.config.num_layers,
+            false,
+            None,
+        ),
+    };
+    let mut vision_model = VisionEncoderModel::new_with_checkpointing(
+        &v_cfg,
+        &v_weights,
+        device.clone(),
+        true,
+        local_checkpointing,
+    )
+    .map_err(anyhow::Error::msg)?;
     let mut l_weights = trainer.model.export_weights();
-    let mut llm_graph = DifferentiableModel::new(&trainer.model.config, &l_weights, device)
-        .map_err(anyhow::Error::msg)?;
+    let mut llm_graph = DifferentiableModel::new_for_stage_with_checkpointing(
+        &trainer.model.config,
+        &l_weights,
+        device,
+        0..trainer.model.config.num_layers,
+        true,
+        true,
+        local_checkpointing,
+    )
+    .map_err(anyhow::Error::msg)?;
     let mut lm = std::mem::take(&mut trainer.optimizer_m);
     let mut lv = std::mem::take(&mut trainer.optimizer_v);
 
@@ -639,6 +720,7 @@ pub(crate) fn execute_vlm_training(
     let prefetch_rx = spawn_vlm_prefetch_queue(
         dataset,
         v_cfg.clone(),
+        clip_tower.clone(),
         Arc::clone(&tokenizer),
         max_text_len,
         micro_batches,
@@ -742,6 +824,7 @@ pub(crate) fn execute_vlm_training(
                 let eval = evaluate_vlm_validation(
                     val_ds,
                     &vision_model,
+                    clip_tower.as_deref(),
                     &llm_graph,
                     tokenizer.as_ref(),
                     args.eval_steps,
@@ -855,6 +938,7 @@ pub(crate) async fn execute_vlm_training_distributed(
         tokenizer,
         mut trainer,
         v_cfg,
+        clip_tower,
         v_weights,
         vm,
         vv,
@@ -918,10 +1002,6 @@ pub(crate) async fn execute_vlm_training_distributed(
     );
 
     let device = select_vision_device(&args.training_backend).map_err(anyhow::Error::msg)?;
-    let mut vision_stage =
-        DeviceResidentVisionEncoder::new(&v_cfg, &v_weights, &vm, &vv, device.clone())
-            .map_err(anyhow::Error::msg)?;
-    let l_weights = trainer.model.export_weights();
     let stage1_checkpointing = match args.gradient_checkpointing.as_str() {
         "on" => true,
         "off" => false,
@@ -932,6 +1012,16 @@ pub(crate) async fn execute_vlm_training_distributed(
             None,
         ),
     };
+    let mut vision_stage = DeviceResidentVisionEncoder::new_with_checkpointing(
+        &v_cfg,
+        &v_weights,
+        &vm,
+        &vv,
+        device.clone(),
+        stage1_checkpointing,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let l_weights = trainer.model.export_weights();
     let mut llm_stage1 = DeviceResidentStage::new_for_stage_with_checkpointing(
         &trainer.model.config,
         &l_weights,
@@ -988,6 +1078,7 @@ pub(crate) async fn execute_vlm_training_distributed(
     let prefetch_rx = spawn_vlm_prefetch_queue(
         dataset,
         v_cfg.clone(),
+        clip_tower.clone(),
         Arc::clone(&tokenizer),
         max_text_len,
         micro_batches,
@@ -1090,8 +1181,14 @@ pub(crate) async fn execute_vlm_training_distributed(
                     let sample = val_ds
                         .sample_at(idx)
                         .ok_or_else(|| anyhow::anyhow!("Missing validation sample at {idx}"))?;
-                    let patches = load_and_patchify_image(&sample.image_path, &v_cfg)
-                        .map_err(anyhow::Error::msg)?;
+                    let patches = if let Some(ref tower) = clip_tower {
+                        tower
+                            .encode_image_path(&sample.image_path)
+                            .map_err(anyhow::Error::msg)?
+                    } else {
+                        load_and_patchify_image(&sample.image_path, &v_cfg)
+                            .map_err(anyhow::Error::msg)?
+                    };
                     let tokens = tokenizer
                         .encode_checked(&sample.caption)
                         .map_err(anyhow::Error::msg)?;

@@ -23,7 +23,8 @@ Rust workspace (`Cargo.toml` members):
 ## 2. Hardware & Build Constraints
 
 ### macOS Coordinator (Apple M4, 16 GiB Unified Memory)
-- **Always cap Cargo parallelism:** set `CARGO_BUILD_JOBS=6` on all `cargo check`, `cargo build`, and `cargo test` commands to avoid memory pressure/OOM during release LTO.
+- **Always cap Cargo parallelism:** set `CARGO_BUILD_JOBS=6` on all `cargo check`, `cargo build`, and `cargo test` commands (and `CARGO_BUILD_JOBS=2` while training is active) to avoid memory pressure/OOM during release LTO.
+- **Never run Metal inference / VLM sampling (`--generate` with `--training-backend metal` or `--image`) while Metal training is active:** On 16 GiB unified memory, allocating a second full Burn/Metal compute graph alongside active Metal training causes macOS unified-memory exhaustion / WindowServer crash. Either pause training first or run text-only sampling with `--kernel-backend cpu` (never VLM `--image` sampling while training is running).
 - **Native Metal stage** is compiled automatically by `zigma-core/build.rs` on macOS (unless `ZIGMA_DISABLE_NATIVE_METAL=1`).
 - **macOS App Bundle:** rebuild and package `Zigma.app` via:
   ```bash
