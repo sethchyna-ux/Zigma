@@ -18,14 +18,26 @@ pub struct NodeGpuMetrics {
 
 impl Default for NodeGpuMetrics {
     fn default() -> Self {
-        Self {
-            name: "NVIDIA GeForce GTX 1070".into(),
-            temperature_c: 30,
-            utilization_pct: 37,
-            memory_used_mb: 681,
-            memory_total_mb: 8192,
-            power_w: 84.5,
-            backend_type: "Vulkan / CUDA (CubeCL PTX)".into(),
+        if cfg!(target_os = "macos") {
+            Self {
+                name: "Apple Silicon Metal GPU".into(),
+                temperature_c: 0,
+                utilization_pct: 0,
+                memory_used_mb: 0,
+                memory_total_mb: 12288,
+                power_w: 0.0,
+                backend_type: "Native Metal (MPS + FA2)".into(),
+            }
+        } else {
+            Self {
+                name: "NVIDIA GeForce GTX 1070".into(),
+                temperature_c: 30,
+                utilization_pct: 37,
+                memory_used_mb: 681,
+                memory_total_mb: 8192,
+                power_w: 84.5,
+                backend_type: "Native CUDA (cuBLAS + FA2)".into(),
+            }
         }
     }
 }
@@ -57,12 +69,21 @@ pub struct ZigmaNodeGuiApp {
 
 impl Default for ZigmaNodeGuiApp {
     fn default() -> Self {
+        let is_mac = cfg!(target_os = "macos");
         let mut app = Self {
-            node_id: "arch-worker-nvidia".into(),
+            node_id: if is_mac {
+                "mac-worker-metal".into()
+            } else {
+                "arch-worker-nvidia".into()
+            },
             listen_addr: "0.0.0.0:50051".into(),
-            coordinator_addr: "192.168.1.134:en4 (Apple M4)".into(),
+            coordinator_addr: if is_mac {
+                "10.77.0.2 (Arch Linux GTX 1070)".into()
+            } else {
+                "10.77.0.3 (Apple Silicon M4)".into()
+            },
             is_service_running: true,
-            max_vram_gb: 6.0,
+            max_vram_gb: if is_mac { 12.0 } else { 6.0 },
 
             gpu: NodeGpuMetrics::default(),
             last_telemetry_poll: Instant::now() - Duration::from_secs(5),

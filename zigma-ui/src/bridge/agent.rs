@@ -774,7 +774,11 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 }
             }
             if endpoints.is_empty() {
-                endpoints.push(("Arch Linux GTX 1070".into(), "http://10.77.0.2:50051".into()));
+                if cfg!(target_os = "macos") {
+                    endpoints.push(("Arch Linux GTX 1070".into(), "http://10.77.0.2:50051".into()));
+                } else {
+                    endpoints.push(("Mac M4 Metal Worker".into(), "http://10.77.0.3:50051".into()));
+                }
             }
             let auth_token = std::env::var("ZIGMA_RPC_TOKEN")
                 .ok()

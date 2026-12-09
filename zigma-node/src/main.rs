@@ -7,6 +7,14 @@ use zigma_core::training::{
     DistributedTrainingServiceServer, DistributedTrainingWorkerService, MAX_GRPC_MESSAGE_BYTES,
 };
 
+const fn default_node_id() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "mac-worker-metal"
+    } else {
+        "arch-worker-nvidia"
+    }
+}
+
 #[derive(Parser)]
 #[command(
     author,
@@ -22,8 +30,8 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:50051")]
     listen: String,
 
-    /// Unique node identifier (e.g. arch-worker-nvidia).
-    #[arg(long, default_value = "arch-worker-nvidia")]
+    /// Unique node identifier (defaults to mac-worker-metal on macOS, arch-worker-nvidia on Linux).
+    #[arg(long, default_value = default_node_id())]
     node_id: String,
 
     /// Path to PEM server certificate for gRPC TLS (or ZIGMA_TLS_CERT env var).
@@ -199,6 +207,11 @@ mod tests {
         let default_args = Args::try_parse_from(["zigma-node"]).expect("parse default args");
         assert!(!default_args.worker);
         assert_eq!(default_args.listen, "127.0.0.1:50051");
+        if cfg!(target_os = "macos") {
+            assert_eq!(default_args.node_id, "mac-worker-metal");
+        } else {
+            assert_eq!(default_args.node_id, "arch-worker-nvidia");
+        }
 
         let compat_args =
             Args::try_parse_from(["zigma-node", "--worker", "--listen", "127.0.0.1:50051"])

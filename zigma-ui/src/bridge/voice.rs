@@ -56,7 +56,42 @@ fn find_tool(name: &str) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
     None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn list_linux_pulse_sources() -> Vec<(String, String)> {
+    let mut sources = Vec::new();
+    if let Some(pactl) = find_tool("pactl") {
+        if let Ok(out) = Command::new(pactl)
+            .args(["list", "short", "sources"])
+            .output()
+        {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let cols: Vec<&str> = line.split('\t').collect();
+                    if cols.len() >= 2 {
+                        let name = cols[1].trim();
+                        if !name.is_empty() && !name.ends_with(".monitor") {
+                            sources.push((name.to_string(), name.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if sources.is_empty() {
+        sources.push(("default".into(), "Default PipeWire/PulseAudio Input".into()));
+    }
+    sources
 }
 
 pub(super) fn handle_probe_voice_env(tx: mpsc::Sender<UiEvent>) {
@@ -65,15 +100,27 @@ pub(super) fn handle_probe_voice_env(tx: mpsc::Sender<UiEvent>) {
         let whisper = find_tool("whisper-cli");
 
         let mic_devices = if let Some(ref ff) = ffmpeg {
-            let output = Command::new(ff)
-                .args(["-f", "avfoundation", "-list_devices", "true", "-i", ""])
-                .output();
-            match output {
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    parse_avfoundation_audio_devices(&stderr)
+            #[cfg(target_os = "macos")]
+            {
+                let output = Command::new(ff)
+                    .args(["-f", "avfoundation", "-list_devices", "true", "-i", ""])
+                    .output();
+                match output {
+                    Ok(out) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        parse_avfoundation_audio_devices(&stderr)
+                    }
+                    Err(_) => Vec::new(),
                 }
-                Err(_) => Vec::new(),
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = ff;
+                list_linux_pulse_sources()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (_id, label))| AudioInputDevice { index, name: label })
+                    .collect()
             }
         } else {
             Vec::new()
@@ -84,6 +131,8 @@ pub(super) fn handle_probe_voice_env(tx: mpsc::Sender<UiEvent>) {
                 Ok(out) => parse_macos_voices(&String::from_utf8_lossy(&out.stdout)),
                 Err(_) => Vec::new(),
             }
+        } else if find_tool("espeak-ng").is_some() {
+            vec!["en".into(), "en-gb".into(), "en-us".into()]
         } else {
             Vec::new()
         };
@@ -128,7 +177,8 @@ pub(super) fn handle_download_whisper_model(dest: PathBuf, tx: mpsc::Sender<UiEv
         ));
         let url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin";
         let tmp = resolved.with_extension("bin.part");
-        let status = Command::new("/usr/bin/curl")
+        let curl_bin = find_tool("curl").unwrap_or_else(|| PathBuf::from("curl"));
+        let status = Command::new(curl_bin)
             .args(["-fSL", "--retry", "2", "-o"])
             .arg(&tmp)
             .arg(url)
@@ -167,7 +217,7 @@ pub(super) fn handle_start_recording(
 ) {
     let Some(ffmpeg) = find_tool("ffmpeg") else {
         let _ = tx.send(UiEvent::VoiceError(
-            "ffmpeg not found (expected /opt/homebrew/bin/ffmpeg)".into(),
+            "ffmpeg not found in PATH or standard binary directories".into(),
         ));
         return;
     };
@@ -179,7 +229,6 @@ pub(super) fn handle_start_recording(
         return;
     }
     let wav_path = voice_dir.join(format!("mic_{}.wav", unique_stamp()));
-    let input_spec = format!(":{mic_index}");
 
     // Kill any leftover recording process first.
     if let Ok(mut guard) = record_slot.lock() {
@@ -189,13 +238,24 @@ pub(super) fn handle_start_recording(
         }
     }
 
-    match Command::new(ffmpeg)
+    let mut cmd = Command::new(ffmpeg);
+    #[cfg(target_os = "macos")]
+    {
+        let input_spec = format!(":{mic_index}");
+        cmd.args(["-y", "-f", "avfoundation", "-i", &input_spec]);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let sources = list_linux_pulse_sources();
+        let source_id = sources
+            .get(mic_index)
+            .map(|(id, _)| id.as_str())
+            .unwrap_or("default");
+        cmd.args(["-y", "-f", "pulse", "-i", source_id]);
+    }
+
+    match cmd
         .args([
-            "-y",
-            "-f",
-            "avfoundation",
-            "-i",
-            &input_spec,
             "-ar",
             "16000",
             "-ac",
@@ -274,8 +334,26 @@ fn play_wav_file(
     play_slot: &Arc<Mutex<Option<Child>>>,
     tx: &mpsc::Sender<UiEvent>,
 ) {
-    let Some(afplay) = find_tool("afplay") else {
-        let _ = tx.send(UiEvent::VoiceError("afplay not found on macOS".into()));
+    let player_cmd: Option<(PathBuf, Vec<&'static str>)> = if cfg!(target_os = "macos") {
+        find_tool("afplay").map(|p| (p, Vec::new()))
+    } else {
+        find_tool("pw-play")
+            .map(|p| (p, Vec::new()))
+            .or_else(|| find_tool("paplay").map(|p| (p, Vec::new())))
+            .or_else(|| find_tool("aplay").map(|p| (p, vec!["-q"])))
+            .or_else(|| {
+                find_tool("ffplay").map(|p| (p, vec!["-nodisp", "-autoexit", "-loglevel", "quiet"]))
+            })
+    };
+    let Some((player_bin, extra_args)) = player_cmd else {
+        let _ = tx.send(UiEvent::VoiceError(
+            if cfg!(target_os = "macos") {
+                "afplay not found on macOS"
+            } else {
+                "No Linux audio player found (install pipewire/pw-play, paplay, aplay, or ffplay)"
+            }
+            .into(),
+        ));
         return;
     };
     if let Ok(mut guard) = play_slot.lock() {
@@ -285,7 +363,8 @@ fn play_wav_file(
         }
     }
     let _ = tx.send(UiEvent::VoicePlaybackStarted);
-    match Command::new(afplay)
+    match Command::new(&player_bin)
+        .args(&extra_args)
         .arg(wav_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -316,7 +395,8 @@ fn play_wav_file(
         }
         Err(e) => {
             let _ = tx.send(UiEvent::VoiceError(format!(
-                "Failed to play audio with afplay: {e}"
+                "Failed to play audio with {}: {e}",
+                player_bin.display()
             )));
         }
     }
@@ -324,7 +404,6 @@ fn play_wav_file(
 }
 
 fn synthesize_macos_wav(text: &str, voice: &str, rate_wpm: u32, out_wav: &Path) -> Result<f64, String> {
-    let say = find_tool("say").ok_or_else(|| "macOS `say` command not found".to_string())?;
     let started = Instant::now();
     let cleaned = text
         .replace("**", "")
@@ -335,24 +414,46 @@ fn synthesize_macos_wav(text: &str, voice: &str, rate_wpm: u32, out_wav: &Path) 
     if cleaned.is_empty() {
         return Err("Nothing to speak".into());
     }
-    let mut cmd = Command::new(say);
-    if !voice.trim().is_empty() {
-        cmd.arg("-v").arg(voice.trim());
+    if let Some(say) = find_tool("say") {
+        let mut cmd = Command::new(say);
+        if !voice.trim().is_empty() {
+            cmd.arg("-v").arg(voice.trim());
+        }
+        cmd.arg("-r")
+            .arg(rate_wpm.clamp(90, 360).to_string())
+            .arg("-o")
+            .arg(out_wav)
+            .arg("--data-format=LEI16@24000")
+            .arg(&cleaned);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed launching macOS say: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("macOS say failed: {}", stderr.trim()));
+        }
+        return Ok(started.elapsed().as_secs_f64() * 1000.0);
     }
-    cmd.arg("-r")
-        .arg(rate_wpm.clamp(90, 360).to_string())
-        .arg("-o")
-        .arg(out_wav)
-        .arg("--data-format=LEI16@24000")
-        .arg(&cleaned);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed launching macOS say: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("macOS say failed: {}", stderr.trim()));
+    if let Some(espeak) = find_tool("espeak-ng") {
+        let mut cmd = Command::new(espeak);
+        if !voice.trim().is_empty() && !matches!(voice.trim(), "Samantha" | "Daniel" | "Karen" | "Moira" | "Alex") {
+            cmd.arg("-v").arg(voice.trim());
+        }
+        cmd.arg("-s")
+            .arg(rate_wpm.clamp(80, 320).to_string())
+            .arg("-w")
+            .arg(out_wav)
+            .arg(&cleaned);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed launching espeak-ng: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("espeak-ng failed: {}", stderr.trim()));
+        }
+        return Ok(started.elapsed().as_secs_f64() * 1000.0);
     }
-    Ok(started.elapsed().as_secs_f64() * 1000.0)
+    Err("No system TTS binary (`say` on macOS or `espeak-ng` on Linux) found".into())
 }
 
 fn resolve_rpc_token() -> Option<String> {

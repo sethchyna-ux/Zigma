@@ -287,10 +287,27 @@ pub fn detect_local_worker_capability() -> WorkerHardwareCapability {
 
     #[cfg(target_os = "macos")]
     {
+        let detected_vram = env_vram.unwrap_or_else(|| {
+            use objc2_metal::MTLDevice as _;
+            objc2_metal::MTLCreateSystemDefaultDevice()
+                .map(|dev| dev.recommendedMaxWorkingSetSize())
+                .filter(|&bytes| bytes > 0)
+                .unwrap_or_else(|| {
+                    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                    let total_pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+                    if page_size > 0 && total_pages > 0 {
+                        let total = (page_size as u64).saturating_mul(total_pages as u64);
+                        // Apple Silicon Metal working-set budget is ~75% of unified memory.
+                        total.saturating_mul(3) / 4
+                    } else {
+                        0
+                    }
+                })
+        });
         return WorkerHardwareCapability {
             gpu_arch: "metal".into(),
             supports_native_bf16: true,
-            vram_bytes: env_vram.unwrap_or(0),
+            vram_bytes: detected_vram,
         };
     }
 

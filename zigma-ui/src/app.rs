@@ -932,7 +932,20 @@ impl ZigmaApp {
                 };
                 let _ = std::process::Command::new("afplay").arg(sound).spawn();
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
+            {
+                let sound = if is_error {
+                    "/usr/share/sounds/freedesktop/stereo/dialog-error.oga"
+                } else {
+                    "/usr/share/sounds/freedesktop/stereo/complete.oga"
+                };
+                if std::path::Path::new(sound).is_file() {
+                    if std::process::Command::new("pw-play").arg(sound).spawn().is_err() {
+                        let _ = std::process::Command::new("paplay").arg(sound).spawn();
+                    }
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let _ = is_error;
         }
     }
@@ -1277,8 +1290,11 @@ impl eframe::App for ZigmaApp {
                         egui::TextEdit::singleline(&mut self.state.worker_endpoint)
                             .desired_width(185.0),
                     )
-                    .on_hover_text("Remote gRPC worker endpoint (e.g. http://10.77.0.2:50051)")
-                    .on_hover_text("Remote gRPC worker endpoint (e.g. http://127.0.0.1:50051)")
+                    .on_hover_text(if cfg!(target_os = "macos") {
+                        "Remote gRPC worker endpoint (e.g. http://10.77.0.2:50051)"
+                    } else {
+                        "Remote gRPC worker endpoint (e.g. http://10.77.0.3:50051)"
+                    })
                     .changed()
                 {
                     self.state.to_persisted().save();

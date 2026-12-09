@@ -1386,6 +1386,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 None
             };
 
+            let workspace_root = std::env::var_os("ZIGMA_WORKSPACE_DIR").map(PathBuf::from);
             let script_path = std::env::var("ZIGMA_TTS_SCRIPT")
                 .ok()
                 .map(PathBuf::from)
@@ -1393,6 +1394,12 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 .or_else(|| {
                     let cand = PathBuf::from("scripts/tts_worker.py");
                     cand.is_file().then_some(cand)
+                })
+                .or_else(|| {
+                    workspace_root
+                        .as_ref()
+                        .map(|ws| ws.join("scripts/tts_worker.py"))
+                        .filter(|p| p.is_file())
                 });
 
             let wants_neural = matches!(engine.as_str(), "kokoro" | "voice_clone" | "neural")
@@ -1401,13 +1408,28 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             let mut engine_used = String::new();
             let synth_res: Result<(), String> = if wants_neural {
                 if let Some(script) = script_path {
-                    let python_bin = [
-                        PathBuf::from(".zigma/chatterbox-venv/bin/python"),
-                        PathBuf::from(".zigma/voice-venv/bin/python"),
-                    ]
-                    .into_iter()
-                    .find(|p| p.is_file())
-                    .unwrap_or_else(|| PathBuf::from("python3"));
+                    let mut py_candidates = Vec::new();
+                    let rel_venvs: [&str; 2] = if cfg!(target_os = "macos") {
+                        [
+                            ".zigma/voice-venv/bin/python",
+                            ".zigma/chatterbox-venv/bin/python",
+                        ]
+                    } else {
+                        [
+                            ".zigma/chatterbox-venv/bin/python",
+                            ".zigma/voice-venv/bin/python",
+                        ]
+                    };
+                    for rel in rel_venvs {
+                        py_candidates.push(PathBuf::from(rel));
+                        if let Some(ref ws) = workspace_root {
+                            py_candidates.push(ws.join(rel));
+                        }
+                    }
+                    let python_bin = py_candidates
+                        .into_iter()
+                        .find(|p| p.is_file())
+                        .unwrap_or_else(|| PathBuf::from("python3"));
                     let mut cmd = std::process::Command::new(python_bin);
                     cmd.arg(&script)
                         .arg("--text")
@@ -1537,25 +1559,46 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             if req.wav_bytes.is_empty() {
                 return Err(Status::invalid_argument("TranscribeAudio wav_bytes is empty"));
             }
-            let whisper_bin = ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli", "/usr/bin/whisper-cli"]
-                .iter()
-                .map(PathBuf::from)
-                .find(|p| p.is_file())
-                .ok_or_else(|| Status::failed_precondition("whisper-cli not installed on worker"))?;
+            let whisper_bin = [
+                "/opt/homebrew/bin/whisper-cli",
+                "/usr/local/bin/whisper-cli",
+                "/usr/bin/whisper-cli",
+            ]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+            .or_else(|| {
+                std::env::var_os("PATH").and_then(|paths| {
+                    std::env::split_paths(&paths)
+                        .map(|d| d.join("whisper-cli"))
+                        .find(|p| p.is_file())
+                })
+            })
+            .ok_or_else(|| Status::failed_precondition("whisper-cli not installed on worker"))?;
 
+            let workspace_root = std::env::var_os("ZIGMA_WORKSPACE_DIR").map(PathBuf::from);
             let model_path = if !req.model_path.trim().is_empty() {
                 resolve_worker_llm_path(&req.model_path, &allowed_dirs)
                     .or_else(|| {
                         let p = PathBuf::from(req.model_path.trim());
                         p.is_file().then_some(p)
                     })
+                    .or_else(|| {
+                        workspace_root
+                            .as_ref()
+                            .map(|ws| ws.join(req.model_path.trim()))
+                            .filter(|p| p.is_file())
+                    })
             } else {
-                [
+                let mut candidates = vec![
                     PathBuf::from("models/whisper/ggml-base.en.bin"),
                     PathBuf::from("models/ggml-base.en.bin"),
-                ]
-                .into_iter()
-                .find(|p| p.is_file())
+                ];
+                if let Some(ref ws) = workspace_root {
+                    candidates.push(ws.join("models/whisper/ggml-base.en.bin"));
+                    candidates.push(ws.join("models/ggml-base.en.bin"));
+                }
+                candidates.into_iter().find(|p| p.is_file())
             }
             .ok_or_else(|| {
                 Status::not_found("Whisper GGML model not found on worker (models/whisper/ggml-base.en.bin)")
