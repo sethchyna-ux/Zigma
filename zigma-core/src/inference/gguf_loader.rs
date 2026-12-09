@@ -575,11 +575,34 @@ where
     let tokenizer = &cached.tokenizer;
     let model = &mut cached.model;
 
-    let full_prompt = match params.system_prompt.as_deref() {
-        Some(sys) if !sys.trim().is_empty() => {
-            format!("{}\n\nUser: {}\nAssistant:", sys.trim(), params.prompt)
+    let full_prompt = if params.prompt.contains("<|im_start|>") {
+        match params.system_prompt.as_deref() {
+            Some(sys)
+                if !sys.trim().is_empty() && !params.prompt.contains("<|im_start|>system") =>
+            {
+                format!("<|im_start|>system\n{}<|im_end|>\n{}", sys.trim(), params.prompt)
+            }
+            _ => params.prompt.clone(),
         }
-        _ => params.prompt.clone(),
+    } else if arch.starts_with("qwen") {
+        match params.system_prompt.as_deref() {
+            Some(sys) if !sys.trim().is_empty() => format!(
+                "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+                sys.trim(),
+                params.prompt.trim()
+            ),
+            _ => format!(
+                "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+                params.prompt.trim()
+            ),
+        }
+    } else {
+        match params.system_prompt.as_deref() {
+            Some(sys) if !sys.trim().is_empty() => {
+                format!("{}\n\nUser: {}\nAssistant:", sys.trim(), params.prompt)
+            }
+            _ => params.prompt.clone(),
+        }
     };
     let mut prompt_ids = tokenizer.encode(&full_prompt)?;
     if prompt_ids.is_empty() {
@@ -657,11 +680,19 @@ where
         let piece = tokenizer.decode_token(next_id);
         generated_ids.push(next_id);
         generated_text.push_str(&piece);
-        let hit_stop = params
+        let mut matched_stop: Option<&str> = params
             .stop_sequence
             .as_deref()
-            .filter(|s| !s.is_empty())
-            .is_some_and(|stop| generated_text.contains(stop));
+            .filter(|s| !s.is_empty() && generated_text.contains(*s));
+        if matched_stop.is_none() {
+            for builtin_stop in ["<|im_end|>", "<|endoftext|>", "\nUser:", "\nHuman:"] {
+                if generated_text.contains(builtin_stop) {
+                    matched_stop = Some(builtin_stop);
+                    break;
+                }
+            }
+        }
+        let hit_stop = matched_stop.is_some();
         if !hit_stop && !piece.is_empty() && !on_chunk(&piece) {
             stop_reason = Some("cancelled".into());
             break;
@@ -677,13 +708,11 @@ where
                 .collect(),
         });
 
-        if hit_stop {
-            if let Some(ref stop) = params.stop_sequence {
-                if let Some(idx) = generated_text.find(stop.as_str()) {
-                    generated_text.truncate(idx);
-                }
-                stop_reason = Some(format!("stop_sequence:{stop}"));
+        if let Some(stop) = matched_stop {
+            if let Some(idx) = generated_text.find(stop) {
+                generated_text.truncate(idx);
             }
+            stop_reason = Some(format!("stop_sequence:{stop}"));
             break;
         }
 

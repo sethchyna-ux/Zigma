@@ -870,20 +870,27 @@ pub(super) fn handle_voice_turn(
             stt_ms,
         });
 
-        // Format ChatML prompt for Cora.
+        // Format complete ChatML prompt for Cora.
         let mut prompt = String::new();
+        if !req.system_prompt.trim().is_empty() {
+            prompt.push_str("<|im_start|>system\n");
+            prompt.push_str(req.system_prompt.trim());
+            prompt.push_str("<|im_end|>\n");
+        }
         for (is_user, msg) in req.history.iter().rev().take(8).rev() {
             if *is_user {
                 prompt.push_str("<|im_start|>user\n");
-                prompt.push_str(msg);
+                prompt.push_str(msg.trim());
                 prompt.push_str("<|im_end|>\n");
             } else {
                 prompt.push_str("<|im_start|>assistant\n");
-                prompt.push_str(msg);
+                prompt.push_str(msg.trim());
                 prompt.push_str("<|im_end|>\n");
             }
         }
-        prompt.push_str(&user_text);
+        prompt.push_str("<|im_start|>user\n");
+        prompt.push_str(user_text.trim());
+        prompt.push_str("<|im_end|>\n<|im_start|>assistant\n");
 
         let llm_start = Instant::now();
         let _ = tx.send(UiEvent::VoiceStatus("Cora is thinking…".into()));
@@ -895,7 +902,7 @@ pub(super) fn handle_voice_turn(
                     model_path,
                     tokenizer_path: None,
                     prompt,
-                    system_prompt: Some(req.system_prompt.clone()),
+                    system_prompt: None,
                     max_new_tokens: req.max_tokens.clamp(32, 1024),
                     temperature: req.temperature.clamp(0.0, 2.0),
                     top_k: 40,
@@ -959,7 +966,7 @@ pub(super) fn handle_voice_turn(
                         model_path: model_name,
                         tokenizer_path: String::new(),
                         prompt,
-                        system_prompt: req.system_prompt.clone(),
+                        system_prompt: String::new(),
                         max_new_tokens: req.max_tokens.clamp(32, 1024) as u32,
                         temperature: req.temperature.clamp(0.0, 2.0),
                         top_k: 40,
