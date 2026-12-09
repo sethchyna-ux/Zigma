@@ -32,5 +32,7 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Zigma uses the local network to connect to configured training and inference workers.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Zigma uses your microphone for Voice Studio speech-to-text recording and voice chat.</string>
 </dict>
 </plist>

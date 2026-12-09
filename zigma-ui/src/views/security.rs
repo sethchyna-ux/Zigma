@@ -139,11 +139,20 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     TextEdit::singleline(&mut state.security_audit_signature).desired_width(180.0),
                 );
                 if ui.button("Verify").clicked() {
-                    bridge.send(BridgeCommand::VerifyAuditSignature {
-                        payload: state.security_audit_payload.clone(),
-                        key: state.security_audit_key.clone(),
-                        signature: state.security_audit_signature.clone(),
-                    });
+                    if state.security_audit_key.trim().is_empty()
+                        || state.security_audit_signature.trim().is_empty()
+                    {
+                        state.last_error = Some(
+                            "Enter both a Key and an HMAC signature before verifying.".into(),
+                        );
+                    } else {
+                        state.last_error = None;
+                        bridge.send(BridgeCommand::VerifyAuditSignature {
+                            payload: state.security_audit_payload.clone(),
+                            key: state.security_audit_key.clone(),
+                            signature: state.security_audit_signature.clone(),
+                        });
+                    }
                 }
             });
         });

@@ -257,7 +257,7 @@ pub(super) fn run_cubecl_probe(tx: mpsc::Sender<UiEvent>) {
             record_security_audit_and_emit(
                 &tx,
                 SecurityAuditEvent {
-                    tenant: "zircon-ui",
+                    tenant: "zigma-ui",
                     action_type: "cubecl_probe",
                     target_ref: "wgpu",
                     verdict: if output.status.success() {
@@ -326,7 +326,7 @@ pub(super) fn run_deterministic_suite(tx: mpsc::Sender<UiEvent>) {
             record_security_audit_and_emit(
                 &tx,
                 SecurityAuditEvent {
-                    tenant: "zircon-ui",
+                    tenant: "zigma-ui",
                     action_type: "det_suite",
                     target_ref: "correct_training+pausable_training_test",
                     verdict: if output.status.success() {

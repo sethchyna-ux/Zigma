@@ -193,7 +193,7 @@ pub(super) fn run_preflight_security_gate(
             record_security_audit_and_emit(
                 tx,
                 SecurityAuditEvent {
-                    tenant: "zircon-ui",
+                    tenant: "zigma-ui",
                     action_type: "preflight_gate",
                     target_ref: &data_path.display().to_string(),
                     verdict: "VIOLATION",
@@ -235,7 +235,7 @@ pub(super) fn run_preflight_security_gate(
                 record_security_audit_and_emit(
                     tx,
                     SecurityAuditEvent {
-                        tenant: "zircon-ui",
+                        tenant: "zigma-ui",
                         action_type: "preflight_gate",
                         target_ref: &data_path.display().to_string(),
                         verdict: "VIOLATION",
@@ -270,7 +270,7 @@ pub(super) fn run_preflight_security_gate(
         record_security_audit_and_emit(
             tx,
             SecurityAuditEvent {
-                tenant: "zircon-ui",
+                tenant: "zigma-ui",
                 action_type: "preflight_gate",
                 target_ref: &data_path.display().to_string(),
                 verdict: "PASS",
@@ -334,7 +334,7 @@ pub(super) fn run_preflight_security_gate(
         record_security_audit_and_emit(
             tx,
             SecurityAuditEvent {
-                tenant: "zircon-ui",
+                tenant: "zigma-ui",
                 action_type: "preflight_gate",
                 target_ref: &data_path.display().to_string(),
                 verdict: "PASS",
@@ -369,7 +369,7 @@ pub(super) fn run_preflight_security_gate(
         record_security_audit_and_emit(
             tx,
             SecurityAuditEvent {
-                tenant: "zircon-ui",
+                tenant: "zigma-ui",
                 action_type: "preflight_gate",
                 target_ref: &data_path.display().to_string(),
                 verdict: "VIOLATION",
@@ -412,7 +412,7 @@ pub(super) fn scan_secret_text(text: String, tx: mpsc::Sender<UiEvent>) {
     record_security_audit_and_emit(
         &tx,
         SecurityAuditEvent {
-            tenant: "zircon-ui",
+            tenant: "zigma-ui",
             action_type: "secret_scan",
             target_ref: &target_hash,
             verdict,
@@ -449,7 +449,7 @@ pub(super) fn redact_pii_text(text: String, tenant_id: String, tx: mpsc::Sender<
         &tx,
         SecurityAuditEvent {
             tenant: if tenant_id.trim().is_empty() {
-                "zircon-ui"
+                "zigma-ui"
             } else {
                 tenant_id.trim()
             },
