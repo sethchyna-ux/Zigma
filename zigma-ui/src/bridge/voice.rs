@@ -862,6 +862,7 @@ pub(super) fn handle_voice_turn(
                 return;
             };
 
+        let user_wav_for_log = user_wav.clone();
         let _ = tx.send(UiEvent::VoiceUserTurn {
             text: user_text.clone(),
             audio_path: user_wav,
@@ -1082,6 +1083,13 @@ pub(super) fn handle_voice_turn(
             format!("{llm_meta} · LLM {:.0}ms", llm_ms)
         };
 
+        append_voice_turn_to_alm_dataset(
+            user_wav_for_log.as_deref(),
+            &user_text,
+            reply_wav.as_deref(),
+            &reply_text,
+        );
+
         let _ = tx.send(UiEvent::VoiceAssistantTurn {
             text: reply_text,
             audio_path: reply_wav.clone(),
@@ -1094,6 +1102,52 @@ pub(super) fn handle_voice_turn(
             play_wav_file(&wav, &play_slot, &tx);
         }
     });
+}
+
+/// Appends Voice Studio `(audio, text)` turns to `data/cora_voice_turns.jsonl` so Cora's
+/// Audio-Language Model (`zigma-cli --train-audio --audio-data data/cora_voice_turns.jsonl`)
+/// can learn directly from Voice Studio generations and spoken conversations.
+fn append_voice_turn_to_alm_dataset(
+    user_wav: Option<&Path>,
+    user_text: &str,
+    cora_wav: Option<&Path>,
+    cora_text: &str,
+) {
+    use std::io::Write;
+    let out_path = resolve_workspace_path(Path::new("data/cora_voice_turns.jsonl"));
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&out_path)
+    else {
+        return;
+    };
+    if let Some(wav) = user_wav {
+        if !user_text.trim().is_empty() && !cora_text.trim().is_empty() {
+            let line = serde_json::json!({
+                "audio": wav.display().to_string(),
+                "text": format!("User: {}\nCora: {}", user_text.trim(), cora_text.trim()),
+                "speaker": "user",
+                "transcript": user_text.trim(),
+                "reply": cora_text.trim(),
+            });
+            let _ = writeln!(file, "{line}");
+        }
+    }
+    if let Some(wav) = cora_wav {
+        if !cora_text.trim().is_empty() {
+            let line = serde_json::json!({
+                "audio": wav.display().to_string(),
+                "text": cora_text.trim(),
+                "speaker": "cora",
+                "prompt": user_text.trim(),
+            });
+            let _ = writeln!(file, "{line}");
+        }
+    }
 }
 
 pub fn parse_avfoundation_audio_devices(stderr: &str) -> Vec<AudioInputDevice> {

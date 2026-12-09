@@ -70,6 +70,9 @@ async fn main() -> anyhow::Result<()> {
     if commands::train_vision::run(&args, &matches).await? {
         return Ok(());
     }
+    if commands::train_audio::run(&args, &matches).await? {
+        return Ok(());
+    }
     if commands::train_image::run(&args).await? {
         return Ok(());
     }

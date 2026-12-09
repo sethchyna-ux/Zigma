@@ -463,6 +463,38 @@ pub(crate) struct Args {
     #[arg(long, value_name = "IMAGE")]
     pub(crate) image: Option<PathBuf>,
 
+    /// Train a native Audio-Language Model (frozen Whisper encoder + 2-layer GELU audio projector + Zigma LLM)
+    #[arg(long)]
+    pub(crate) train_audio: bool,
+
+    /// Audio-text training dataset (directory of <audio>+<stem>.txt or manifest .jsonl)
+    #[arg(long, value_name = "PATH")]
+    pub(crate) audio_data: Option<PathBuf>,
+
+    /// Optional held-out validation audio dataset for --train-audio
+    #[arg(long, value_name = "PATH")]
+    pub(crate) val_audio_data: Option<PathBuf>,
+
+    /// Path to pretrained OpenAI Whisper safetensors file (defaults to models/whisper/whisper-base.en/model.safetensors)
+    #[arg(long, value_name = "SAFETENSORS")]
+    pub(crate) whisper_audio_model: Option<PathBuf>,
+
+    /// Directory of a saved ALM audio projector checkpoint (audio_meta.json + audio_weights.zbin)
+    #[arg(long, value_name = "DIR")]
+    pub(crate) audio_checkpoint: Option<PathBuf>,
+
+    /// Optional learning rate override for audio projector parameters during --train-audio
+    #[arg(long)]
+    pub(crate) audio_lr: Option<f64>,
+
+    /// Temporal average-pooling stride over 50 Hz Whisper encoder frames (default: 8 -> ~6.25 audio tokens/sec)
+    #[arg(long, default_value_t = 8)]
+    pub(crate) audio_stride: usize,
+
+    /// Optional audio clip path (.wav/.mp3/.m4a) for multimodal --generate audio answering
+    #[arg(long, value_name = "AUDIO")]
+    pub(crate) audio: Option<PathBuf>,
+
     /// Train an SD 1.5 Kohya-compatible Diffusion LoRA adapter
     #[arg(long)]
     pub(crate) train_image_lora: bool,
@@ -638,6 +670,7 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
     let active_modes: Vec<&'static str> = [
         (args.train, "--train"),
         (args.train_vision, "--train-vision"),
+        (args.train_audio, "--train-audio"),
         (args.train_image_lora, "--train-image-lora"),
         (args.train_video_lora, "--train-video-lora"),
         (args.generate_video, "--generate-video"),
@@ -688,6 +721,27 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
 
     if args.image.is_some() {
         anyhow::ensure!(args.generate, "--image is only supported with --generate");
+    }
+    if args.audio.is_some() {
+        anyhow::ensure!(args.generate, "--audio is only supported with --generate");
+        anyhow::ensure!(
+            args.image.is_none(),
+            "Choose either --image or --audio with --generate"
+        );
+    }
+    if args.train_audio {
+        anyhow::ensure!(
+            args.audio_data.is_some(),
+            "--train-audio requires --audio-data PATH"
+        );
+        anyhow::ensure!(args.steps > 0, "--steps must be positive");
+        anyhow::ensure!(args.audio_stride > 0, "--audio-stride must be positive");
+        if let Some(lr) = args.audio_lr {
+            anyhow::ensure!(
+                lr.is_finite() && lr > 0.0,
+                "--audio-lr must be finite and positive"
+            );
+        }
     }
 
     if args.train_vision {

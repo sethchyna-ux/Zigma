@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod autodiff;
 pub mod checkpoint;
 pub mod corpus_bpe;
@@ -17,6 +18,14 @@ pub mod video_dataset;
 pub mod video_lora;
 pub mod vision;
 
+pub use audio::{
+    audio_eval_loss, audio_train_step_accumulated, build_alm_masked_targets,
+    compute_slaney_mel_filters, generate_audio_response, init_audio_weights,
+    load_audio_checkpoint_state, load_audio_mono_16khz, save_audio_checkpoint_state,
+    AlmAccumulatedStepConfig, AlmMicroBatch, AlmTrainState, AudioCaptionDataset,
+    AudioCheckpointState, AudioConfig, AudioEncoderModel, AudioGenerateRequest, AudioSample,
+    PretrainedWhisperAudioTower,
+};
 pub use autodiff::{
     should_enable_gradient_checkpointing, DeviceResidentStage, DifferentiableModel, Weights,
     IGNORE_INDEX,
