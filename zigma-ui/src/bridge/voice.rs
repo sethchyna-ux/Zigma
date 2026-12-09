@@ -1251,6 +1251,7 @@ fn append_voice_turn_to_alm_dataset(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_avfoundation_audio_devices(stderr: &str) -> Vec<AudioInputDevice> {
     let mut devices = Vec::new();
     let mut in_audio = false;
