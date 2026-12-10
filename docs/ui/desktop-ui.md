@@ -87,6 +87,11 @@ layout settings.
   ZIGMA_ALLOWED_MODEL_DIRS roots on the Arch host.
 - Remote LoRA dataset samples are staged inline when available, and streamed
   artifacts are written back to the coordinator's selected output path.
+- In **Nodes**, the desktop can host the same gRPC worker service used by
+  `zigma-node`. It binds to loopback by default. To accept another machine,
+  configure the same `ZIGMA_RPC_TOKEN` on both hosts and bind to the desktop's
+  LAN address (or `0.0.0.0:50051`). Run the coordinator UI on whichever host is
+  currently coordinating and set its worker endpoint to the other host.
 
 ## macOS menus and zoom
 

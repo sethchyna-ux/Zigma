@@ -20,7 +20,8 @@ libc = "0.2"
 rfd = "0.18"
 memchr = "2"
 image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg", "webp"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "net", "time"] }
+tonic = { version = "0.14", features = ["transport", "tls-ring"] }
 zigma-core = { path = "../zigma-core" }
 
 [target.'cfg(target_os = "macos")'.dependencies]

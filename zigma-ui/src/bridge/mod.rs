@@ -13,6 +13,7 @@ mod terminal_vt;
 mod tests;
 mod training;
 mod voice;
+mod worker_host;
 
 #[allow(unused_imports)]
 pub use probes::format_adapter_summary;
@@ -183,6 +184,8 @@ pub enum BridgeCommand {
         index: usize,
         endpoint: String,
     },
+    StartWorkerHost { listen: String },
+    StopWorkerHost,
     ScanExternalRuns,
     AttachExternalRun(DiscoveredRun),
     DetachExternalRun,
@@ -466,6 +469,7 @@ pub enum UiEvent {
         rtt_ms: Option<f64>,
         detail: String,
     },
+    WorkerHostStatus(String),
     ImageNodeProgress {
         node_id: Option<usize>,
         step: usize,
@@ -768,6 +772,8 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         BridgeCommand::ProbeClusterNode { index, endpoint } => {
             probes::handle_probe_cluster_node(index, endpoint, tx)
         }
+        BridgeCommand::StartWorkerHost { listen } => worker_host::start(listen, tx),
+        BridgeCommand::StopWorkerHost => worker_host::stop(tx),
         BridgeCommand::ScanExternalRuns => {
             let db = ZirconDb::open_default().ok();
             let _ = tx.send(UiEvent::ExternalRunsUpdated(

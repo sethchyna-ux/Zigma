@@ -227,6 +227,30 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
     ui.add_space(6.0);
 
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        fill_available_width(ui);
+        ui.label(RichText::new("Make this Mac or Linux desktop a compute worker").strong());
+        ui.label(RichText::new("A coordinator on another machine can connect here. Set the same ZIGMA_RPC_TOKEN on both machines before binding to the network.").small().weak());
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Listen:");
+            ui.add(TextEdit::singleline(&mut state.worker_host_listen).desired_width(180.0));
+            if state.worker_host_status.starts_with("Starting")
+                || state.worker_host_status.starts_with("Worker service is running")
+            {
+                if ui.button("Stop worker service").clicked() {
+                    bridge.send(BridgeCommand::StopWorkerHost);
+                }
+            } else if ui.button("Start worker service").clicked() {
+                bridge.send(BridgeCommand::StartWorkerHost {
+                    listen: state.worker_host_listen.clone(),
+                });
+            }
+            ui.label(RichText::new(&state.worker_host_status).small());
+        });
+    });
+
+    ui.add_space(6.0);
+
     // --- ADD NODE BAR ---
     egui::Frame::group(ui.style()).show(ui, |ui| {
         fill_available_width(ui);

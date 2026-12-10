@@ -98,6 +98,9 @@ impl ZigmaApp {
                     }
                 }
                 UiEvent::ProbeFinished => self.state.probe_in_flight = false,
+                UiEvent::WorkerHostStatus(status) => {
+                    self.state.worker_host_status = status;
+                }
                 UiEvent::ExternalRunsUpdated(runs) => {
                     self.state.discovered_cli_runs = runs;
                     if self.selected_discovered_run_idx >= self.state.discovered_cli_runs.len() {
