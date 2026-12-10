@@ -1045,6 +1045,16 @@ pub fn sdxl_unet_config(
     }
 }
 
+/// Uses Candle's automatic attention slicing for SDXL inference.
+///
+/// SDXL's attention activations grow quickly with image area.  Passing `0`
+/// lets Candle choose half a head per slice, which keeps the peak activation
+/// allocation bounded on 16 GiB unified-memory Macs and smaller worker GPUs.
+fn sdxl_inference_unet_config(
+) -> candle_transformers::models::stable_diffusion::unet_2d::UNet2DConditionModelConfig {
+    sdxl_unet_config(Some(0))
+}
+
 pub(crate) fn remap_sdxl_unet_key(ldm_key: &str) -> String {
     let k = ldm_key
         .strip_prefix("model.diffusion_model.")
@@ -1250,7 +1260,7 @@ pub fn load_unet_from_safetensors(
     }
     let vs_unet = VarBuilder::from_tensors(unet_map, dtype, device);
     let cfg = if is_sdxl {
-        sdxl_unet_config(None)
+        sdxl_inference_unet_config()
     } else {
         sd15_unet_config()
     };
@@ -1323,7 +1333,7 @@ pub fn load_sdxl_unet_from_safetensors(
     let has_add_embedding = unet_map.contains_key("add_embedding.linear_1.weight");
     let vs_unet = VarBuilder::from_tensors(unet_map, dtype, device);
     let cfg = if is_sdxl {
-        sdxl_unet_config(None)
+        sdxl_inference_unet_config()
     } else {
         sd15_unet_config()
     };
@@ -2498,7 +2508,7 @@ where
         let has_add_embedding = is_sdxl && unet_map.contains_key("add_embedding.linear_1.weight");
         let vs_unet = VarBuilder::from_tensors(unet_map, dtype, &device);
         let unet_cfg = if is_sdxl {
-            sdxl_unet_config(None)
+            sdxl_inference_unet_config()
         } else {
             sd15_unet_config()
         };
@@ -3510,7 +3520,7 @@ where
             4,
             false,
             has_add_embedding,
-            sdxl_unet_config(None),
+            sdxl_inference_unet_config(),
         )
         .map_err(|e| format!("Failed to build SDXL UNet2D: {e}"))?;
         stage_timings.unet_load_ms = t_unet.elapsed().as_secs_f64() * 1000.0;
@@ -3918,6 +3928,10 @@ mod tests {
             "up_blocks.1.upsamplers.0.conv.bias"
         );
         assert_eq!(sdxl_unet_config(None).sliced_attention_size, None);
+        assert_eq!(
+            sdxl_inference_unet_config().sliced_attention_size,
+            Some(0)
+        );
         assert_eq!(
             kohya_base_to_unet_weight_key_for_arch(
                 "lora_unet_input_blocks_4_1_transformer_blocks_0_attn1_to_q",

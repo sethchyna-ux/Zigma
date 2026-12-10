@@ -1042,6 +1042,15 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     "diffusion worker session_id must not be empty",
                 ));
             }
+
+            // Evict the previous session before loading its replacement.  The
+            // coordinator reuses deterministic session ids for repeatable
+            // seeds; inserting after initialization would briefly keep both
+            // full UNets resident and commonly OOM an 8 GiB worker.
+            {
+                let mut lock = service.diffusion_workers.lock().await;
+                lock.remove(&req.session_id);
+            }
             let (session, resp) = init_diffusion_worker_session(req, &service.allowed_model_dirs)?;
             let mut lock = service.diffusion_workers.lock().await;
             lock.insert(session.session_id.clone(), session);
