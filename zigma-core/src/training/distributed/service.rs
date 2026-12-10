@@ -20,13 +20,20 @@ use crate::training::model::TransformerConfig;
 use crate::training::video_lora::{
     train_video_lora as run_video_lora_training, VideoLoraConfig, VideoLoraEvent, VideoTrainTarget,
 };
+use crate::inference::ltx_pipeline::LtxGenerationParams;
+use crate::inference::dit_gguf_pipeline::DitGgufParams;
 use crate::zgeneration::distributed_training_service_server::DistributedTrainingService;
 use crate::zgeneration::{
-    CancelImageLoraRequest, CancelImageLoraResponse, CancelVideoLoraRequest,
-    CancelVideoLoraResponse, CheckpointChunk, CommitPipelineGradientsRequest,
-    CommitPipelineGradientsResponse, DiscardPipelineGradientsRequest,
+    CancelDitImageRequest, CancelDitImageResponse, CancelImageLoraRequest, CancelImageLoraResponse,
+    CancelLtxVideoRequest,
+    CancelLtxVideoResponse, CancelVideoLoraRequest, CancelVideoLoraResponse, CheckpointChunk,
+    CancelMotionVideoRequest, CancelMotionVideoResponse,
+    CommitPipelineGradientsRequest, CommitPipelineGradientsResponse, DiscardPipelineGradientsRequest,
     DiscardPipelineGradientsResponse, EvaluatePipelineRequest, EvaluatePipelineResponse,
-    GenerateTextEvent, GenerateTextRequest, GenerateTextResponse, ImageLoraEventKind, InitDiffusionWorkerRequest, InitDiffusionWorkerResponse,
+    GenerateDitImageEvent, GenerateDitImageRequest, GenerateLtxVideoEvent, GenerateLtxVideoRequest,
+    GenerateMotionVideoEvent, GenerateMotionVideoRequest,
+    GenerateTextEvent, GenerateTextRequest, GenerateTextResponse, ImageLoraEventKind,
+    InitDiffusionWorkerRequest, InitDiffusionWorkerResponse,
     InitSessionRequest, InitSessionResponse, PipelineStepRequest, PipelineStepResponse,
     PreparePipelineCommitRequest, PreparePipelineCommitResponse, ProbeWorkerRequest,
     ProbeWorkerResponse, StepDiffusionUnetRequest, StepDiffusionUnetResponse,
@@ -35,7 +42,9 @@ use crate::zgeneration::{
     TerminateDiffusionWorkerRequest, TerminateDiffusionWorkerResponse, TerminateSessionRequest,
     TerminateSessionResponse, TokenizeBatchRequest, TokenizeBatchResponse, TrainImageLoraEvent,
     TrainImageLoraRequest, TrainVideoLoraEvent, TrainVideoLoraRequest, TranscribeAudioRequest,
-    TranscribeAudioResponse, VideoLoraEventKind, WorkerSaveCheckpointRequest,
+    TranscribeAudioResponse, DitImageEventKind, LtxVideoEventKind, MotionVideoEventKind,
+    VideoLoraEventKind,
+    WorkerSaveCheckpointRequest,
     WorkerSaveCheckpointResponse,
 };
 use futures::Stream;
@@ -63,11 +72,15 @@ pub struct DistributedTrainingWorkerService {
     pub node_id: String,
     pub worker: Arc<tokio::sync::Mutex<Option<DistributedStageWorker>>>,
     pub gpu: Option<Arc<crate::compute::WgpuEngine>>,
-    pub diffusion_worker: Arc<tokio::sync::Mutex<Option<DiffusionWorkerSession>>>,
+    pub diffusion_workers:
+        Arc<tokio::sync::Mutex<HashMap<String, DiffusionWorkerSession>>>,
     allowed_model_dirs: Vec<std::path::PathBuf>,
     hardware_capability: WorkerHardwareCapability,
     active_image_lora_jobs: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
     active_video_lora_jobs: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    active_ltx_video_jobs: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    active_dit_image_jobs: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    active_motion_video_jobs: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
     image_lora_runner: Option<ImageLoraRunner>,
     auth_token: Option<String>,
 }
@@ -78,11 +91,14 @@ impl DistributedTrainingWorkerService {
             node_id: node_id.into(),
             worker: Arc::new(tokio::sync::Mutex::new(None)),
             gpu: None,
-            diffusion_worker: Arc::new(tokio::sync::Mutex::new(None)),
+            diffusion_workers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             allowed_model_dirs: default_allowed_model_dirs(),
             hardware_capability: detect_local_worker_capability(),
             active_image_lora_jobs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             active_video_lora_jobs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            active_ltx_video_jobs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            active_dit_image_jobs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            active_motion_video_jobs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             image_lora_runner: None,
             auth_token: None,
         }
@@ -154,6 +170,12 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         Pin<Box<dyn Stream<Item = Result<TrainVideoLoraEvent, Status>> + Send + 'static>>;
     type GenerateTextStreamStream =
         Pin<Box<dyn Stream<Item = Result<GenerateTextEvent, Status>> + Send + 'static>>;
+    type GenerateLtxVideoStream =
+        Pin<Box<dyn Stream<Item = Result<GenerateLtxVideoEvent, Status>> + Send + 'static>>;
+    type GenerateDitImageStream =
+        Pin<Box<dyn Stream<Item = Result<GenerateDitImageEvent, Status>> + Send + 'static>>;
+    type GenerateMotionVideoStream =
+        Pin<Box<dyn Stream<Item = Result<GenerateMotionVideoEvent, Status>> + Send + 'static>>;
 
     async fn probe_worker(
         &self,
@@ -165,6 +187,13 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             .as_ref()
             .map(|worker| (worker.training_backend.clone(), true, worker.step as u64))
             .unwrap_or_else(|| ("idle".into(), false, 0));
+        drop(lock);
+        let diffusion_active = !self.diffusion_workers.lock().await.is_empty();
+        let (backend, session_active) = if diffusion_active && !session_active {
+            ("diffusion".into(), true)
+        } else {
+            (backend, session_active || diffusion_active)
+        };
         Ok(Response::new(ProbeWorkerResponse {
             node_id: self.node_id.clone(),
             backend,
@@ -174,6 +203,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             gpu_arch: self.hardware_capability.gpu_arch.clone(),
             supports_native_bf16: self.hardware_capability.supports_native_bf16,
             vram_bytes: self.hardware_capability.vram_bytes,
+            supported_image_routes: vec!["sd15".into(), "sdxl".into(), "ltx_video".into(), "dit_gguf".into(), "motion_video".into()],
         }))
     }
 
@@ -356,8 +386,8 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             // 1. Evict any loaded Diffusion UNet / VAE session and drop old training worker FIRST
             // so memory is reclaimed before allocating the new stage_worker.
             {
-                let mut diff_lock = service.diffusion_worker.lock().await;
-                *diff_lock = None;
+                let mut diff_lock = service.diffusion_workers.lock().await;
+                diff_lock.clear();
             }
             {
                 let mut lock = service.worker.lock().await;
@@ -1007,9 +1037,14 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
+            if req.session_id.trim().is_empty() {
+                return Err(Status::invalid_argument(
+                    "diffusion worker session_id must not be empty",
+                ));
+            }
             let (session, resp) = init_diffusion_worker_session(req, &service.allowed_model_dirs)?;
-            let mut lock = service.diffusion_worker.lock().await;
-            *lock = Some(session);
+            let mut lock = service.diffusion_workers.lock().await;
+            lock.insert(session.session_id.clone(), session);
             Ok(Response::new(resp))
         })
         .await
@@ -1023,9 +1058,9 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         let service = self.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
-            let mut lock = service.diffusion_worker.lock().await;
+            let mut lock = service.diffusion_workers.lock().await;
             let session = lock
-                .as_mut()
+                .get_mut(&req.session_id)
                 .ok_or_else(|| Status::failed_precondition("No active diffusion worker session"))?;
             let resp = step_diffusion_unet_session(session, req)?;
             Ok(Response::new(resp))
@@ -1040,16 +1075,598 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         self.check_auth(&request)?;
         let service = self.clone();
         blocking_worker_rpc(async move {
-            let mut lock = service.diffusion_worker.lock().await;
-            if lock
-                .as_ref()
-                .is_some_and(|s| s.session_id == request.into_inner().session_id)
-            {
-                *lock = None;
-            }
+            let session_id = request.into_inner().session_id;
+            let mut lock = service.diffusion_workers.lock().await;
+            lock.remove(&session_id);
             Ok(Response::new(TerminateDiffusionWorkerResponse { ok: true }))
         })
         .await
+    }
+
+    async fn generate_ltx_video(
+        &self,
+        request: Request<GenerateLtxVideoRequest>,
+    ) -> Result<Response<Self::GenerateLtxVideoStream>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        let job_id = if req.job_id.trim().is_empty() {
+            format!("ltx-{}", uuid::Uuid::new_v4())
+        } else {
+            req.job_id.trim().to_string()
+        };
+        if req.steps == 0 || req.width == 0 || req.height == 0 || req.num_frames == 0 {
+            return Err(Status::invalid_argument(
+                "LTX generation requires non-zero width, height, num_frames, and steps",
+            ));
+        }
+        if !req.cfg_scale.is_finite() || !req.stg_scale.is_finite() {
+            return Err(Status::invalid_argument(
+                "LTX cfg_scale and stg_scale must be finite",
+            ));
+        }
+
+        let model_path = resolve_worker_llm_path(&req.model_path, &self.allowed_model_dirs)
+            .ok_or_else(|| {
+                Status::not_found(format!(
+                    "LTX model '{}' not found in allowed worker model directories",
+                    req.model_path
+                ))
+            })?;
+        let resolve_optional = |raw: &str, label: &str| -> Result<Option<PathBuf>, Status> {
+            if raw.trim().is_empty() {
+                Ok(None)
+            } else {
+                resolve_worker_llm_path(raw, &self.allowed_model_dirs)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        Status::not_found(format!(
+                            "LTX {label} '{}' not found in allowed worker model directories",
+                            raw
+                        ))
+                    })
+            }
+        };
+        let vae_path = resolve_optional(&req.vae_path, "VAE")?;
+        let t5_path = resolve_optional(&req.t5_path, "T5 encoder")?;
+        let t5_tokenizer_path = resolve_optional(&req.t5_tokenizer_path, "T5 tokenizer")?;
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<GenerateLtxVideoEvent, Status>>(32);
+        let jobs = Arc::clone(&self.active_ltx_video_jobs);
+        {
+            let mut active = jobs.lock().await;
+            if active.contains_key(&job_id) {
+                return Err(Status::already_exists(format!(
+                    "LTX generation job '{}' is already active",
+                    job_id
+                )));
+            }
+            active.insert(job_id.clone(), Arc::new(AtomicBool::new(false)));
+        }
+        let cancel_flag = {
+            let active = jobs.lock().await;
+            active
+                .get(&job_id)
+                .cloned()
+                .ok_or_else(|| Status::internal("LTX job registration disappeared"))?
+        };
+        let inline_image = req.inline_i2v_image;
+        let inline_filename = req.inline_i2v_filename;
+        let job_id_task = job_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let job_dir = std::env::temp_dir().join(format!("zigma_worker_ltx_{}", uuid::Uuid::new_v4()));
+            let _ = std::fs::create_dir_all(&job_dir);
+            let _cleanup = TempJobDirGuard(Some(job_dir.clone()));
+            let i2v_source_image = if inline_image.is_empty() {
+                None
+            } else {
+                let extension = Path::new(&inline_filename)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .filter(|ext| ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+                    .unwrap_or("png");
+                let path = job_dir.join(format!("source.{extension}"));
+                match std::fs::write(&path, &inline_image) {
+                    Ok(()) => Some(path),
+                    Err(error) => {
+                        let _ = tx.blocking_send(Ok(GenerateLtxVideoEvent {
+                            job_id: job_id_task.clone(),
+                            kind: LtxVideoEventKind::LtxVideoEventError as i32,
+                            status: format!("Failed staging inline I2V image: {error}"),
+                            ..Default::default()
+                        }));
+                        cleanup_active_job(&jobs, &job_id_task);
+                        return;
+                    }
+                }
+            };
+            let emit = |event: GenerateLtxVideoEvent| {
+                let _ = tx.blocking_send(Ok(event));
+            };
+            let params = LtxGenerationParams {
+                model_path,
+                vae_path,
+                t5_path,
+                t5_tokenizer_path,
+                i2v_source_image,
+                prompt: req.prompt,
+                negative_prompt: req.negative_prompt,
+                width: req.width as usize,
+                height: req.height as usize,
+                num_frames: req.num_frames as usize,
+                fps: req.fps.max(1),
+                steps: req.steps as usize,
+                cfg_scale: req.cfg_scale,
+                stg_scale: req.stg_scale,
+                seed: req.seed,
+                cancel_flag: Some(Arc::clone(&cancel_flag)),
+            };
+            let result = crate::inference::ltx_pipeline::run_ltx_video_pipeline_with_events(
+                &params,
+                |event| match event {
+                    crate::inference::sd_pipeline::SdPipelineEvent::StageStarted { status, .. } => {
+                        emit(GenerateLtxVideoEvent {
+                            job_id: job_id_task.clone(),
+                            kind: LtxVideoEventKind::LtxVideoEventStage as i32,
+                            status,
+                            ..Default::default()
+                        });
+                    }
+                    crate::inference::sd_pipeline::SdPipelineEvent::DenoiseStep {
+                        step,
+                        total_steps,
+                        step_ms,
+                        ..
+                    } => {
+                        emit(GenerateLtxVideoEvent {
+                            job_id: job_id_task.clone(),
+                            kind: LtxVideoEventKind::LtxVideoEventStep as i32,
+                            step: step as u32,
+                            total_steps: total_steps as u32,
+                            step_ms,
+                            ..Default::default()
+                        });
+                    }
+                    _ => {}
+                },
+            );
+            match result {
+                Ok(output) => {
+                    let total_frames = output.frames_png.len() as u32;
+                    let device_label = output.device_label.clone();
+                    let architecture = output.architecture.clone();
+                    for (frame_index, frame_png) in output.frames_png.into_iter().enumerate() {
+                        emit(GenerateLtxVideoEvent {
+                            job_id: job_id_task.clone(),
+                            kind: LtxVideoEventKind::LtxVideoEventFrame as i32,
+                            frame_index: frame_index as u32,
+                            total_frames,
+                            frame_png,
+                            device_label: device_label.clone(),
+                            architecture: architecture.clone(),
+                            ..Default::default()
+                        });
+                    }
+                    emit(GenerateLtxVideoEvent {
+                        job_id: job_id_task.clone(),
+                        kind: LtxVideoEventKind::LtxVideoEventCompleted as i32,
+                        total_frames,
+                        device_label,
+                        architecture,
+                        status: "completed".into(),
+                        ..Default::default()
+                    });
+                }
+                Err(error) => emit(GenerateLtxVideoEvent {
+                    job_id: job_id_task.clone(),
+                    kind: LtxVideoEventKind::LtxVideoEventError as i32,
+                    status: error,
+                    ..Default::default()
+                }),
+            }
+            cleanup_active_job(&jobs, &job_id_task);
+        });
+
+        let stream = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn cancel_ltx_video(
+        &self,
+        request: Request<CancelLtxVideoRequest>,
+    ) -> Result<Response<CancelLtxVideoResponse>, Status> {
+        self.check_auth(&request)?;
+        let job_id = request.into_inner().job_id;
+        let active = self.active_ltx_video_jobs.lock().await;
+        if let Some(flag) = active.get(job_id.trim()) {
+            flag.store(true, Ordering::SeqCst);
+            Ok(Response::new(CancelLtxVideoResponse {
+                cancelled: true,
+                message: format!("Cancellation signalled for LTX job '{}'", job_id),
+            }))
+        } else {
+            Ok(Response::new(CancelLtxVideoResponse {
+                cancelled: false,
+                message: format!("No active LTX job '{}'", job_id),
+            }))
+        }
+    }
+
+    async fn generate_dit_image(
+        &self,
+        request: Request<GenerateDitImageRequest>,
+    ) -> Result<Response<Self::GenerateDitImageStream>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        let job_id = if req.job_id.trim().is_empty() {
+            format!("dit-{}", uuid::Uuid::new_v4())
+        } else {
+            req.job_id.trim().to_string()
+        };
+        if req.steps == 0 || req.width == 0 || req.height == 0 {
+            return Err(Status::invalid_argument(
+                "DiT generation requires non-zero width, height, and steps",
+            ));
+        }
+        if !req.cfg_scale.is_finite() {
+            return Err(Status::invalid_argument("DiT cfg_scale must be finite"));
+        }
+        let model_path = resolve_worker_llm_path(&req.model_path, &self.allowed_model_dirs)
+            .ok_or_else(|| {
+                Status::not_found(format!(
+                    "DiT GGUF '{}' not found in allowed worker model directories",
+                    req.model_path
+                ))
+            })?;
+        let resolve_optional = |raw: &str, label: &str| -> Result<Option<PathBuf>, Status> {
+            if raw.trim().is_empty() {
+                Ok(None)
+            } else {
+                resolve_worker_llm_path(raw, &self.allowed_model_dirs)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        Status::not_found(format!(
+                            "DiT {label} '{}' not found in allowed worker model directories",
+                            raw
+                        ))
+                    })
+            }
+        };
+        let text_encoder_path = resolve_optional(&req.text_encoder_path, "text encoder")?;
+        let vae_path = resolve_optional(&req.vae_path, "VAE")?;
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<GenerateDitImageEvent, Status>>(32);
+        let jobs = Arc::clone(&self.active_dit_image_jobs);
+        {
+            let mut active = jobs.lock().await;
+            if active.contains_key(&job_id) {
+                return Err(Status::already_exists(format!(
+                    "DiT generation job '{}' is already active",
+                    job_id
+                )));
+            }
+            active.insert(job_id.clone(), Arc::new(AtomicBool::new(false)));
+        }
+        let cancel_flag = {
+            let active = jobs.lock().await;
+            active
+                .get(&job_id)
+                .cloned()
+                .ok_or_else(|| Status::internal("DiT job registration disappeared"))?
+        };
+        let job_id_task = job_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let emit = |event: GenerateDitImageEvent| {
+                let _ = tx.blocking_send(Ok(event));
+            };
+            let params = DitGgufParams {
+                model_path,
+                text_encoder_path,
+                vae_path,
+                prompt: req.prompt,
+                negative_prompt: req.negative_prompt,
+                width: req.width as usize,
+                height: req.height as usize,
+                steps: req.steps as usize,
+                cfg_scale: req.cfg_scale,
+                seed: req.seed,
+                cancel_flag: Some(Arc::clone(&cancel_flag)),
+            };
+            let result = crate::inference::dit_gguf_pipeline::run_dit_gguf_pipeline(
+                &params,
+                |event| match event {
+                    crate::inference::sd_pipeline::SdPipelineEvent::StageStarted { status, .. } => {
+                        emit(GenerateDitImageEvent {
+                            job_id: job_id_task.clone(),
+                            kind: DitImageEventKind::DitImageEventStage as i32,
+                            status,
+                            ..Default::default()
+                        });
+                    }
+                    crate::inference::sd_pipeline::SdPipelineEvent::DenoiseStep {
+                        step,
+                        total_steps,
+                        step_ms,
+                        ..
+                    } => {
+                        emit(GenerateDitImageEvent {
+                            job_id: job_id_task.clone(),
+                            kind: DitImageEventKind::DitImageEventStep as i32,
+                            step: step as u32,
+                            total_steps: total_steps as u32,
+                            step_ms,
+                            ..Default::default()
+                        });
+                    }
+                    _ => {}
+                },
+            );
+            match result {
+                Ok(output) => {
+                    let mut image_png = Vec::new();
+                    let encoder = image::codecs::png::PngEncoder::new(&mut image_png);
+                    let encoded = image::ImageEncoder::write_image(
+                        encoder,
+                        &output.image.rgba,
+                        output.image.width,
+                        output.image.height,
+                        image::ExtendedColorType::Rgba8,
+                    );
+                    match encoded {
+                        Ok(()) => emit(GenerateDitImageEvent {
+                            job_id: job_id_task.clone(),
+                            kind: DitImageEventKind::DitImageEventCompleted as i32,
+                            status: "completed".into(),
+                            image_png,
+                            device_label: output.device_label,
+                            architecture: output.architecture,
+                            ..Default::default()
+                        }),
+                        Err(error) => emit(GenerateDitImageEvent {
+                            job_id: job_id_task.clone(),
+                            kind: DitImageEventKind::DitImageEventError as i32,
+                            status: format!("Failed encoding DiT image: {error}"),
+                            ..Default::default()
+                        }),
+                    }
+                }
+                Err(error) => emit(GenerateDitImageEvent {
+                    job_id: job_id_task.clone(),
+                    kind: DitImageEventKind::DitImageEventError as i32,
+                    status: error,
+                    ..Default::default()
+                }),
+            }
+            cleanup_active_job(&jobs, &job_id_task);
+        });
+        let stream = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn cancel_dit_image(
+        &self,
+        request: Request<CancelDitImageRequest>,
+    ) -> Result<Response<CancelDitImageResponse>, Status> {
+        self.check_auth(&request)?;
+        let job_id = request.into_inner().job_id;
+        let active = self.active_dit_image_jobs.lock().await;
+        if let Some(flag) = active.get(job_id.trim()) {
+            flag.store(true, Ordering::SeqCst);
+            Ok(Response::new(CancelDitImageResponse {
+                cancelled: true,
+                message: format!("Cancellation signalled for DiT job '{}'", job_id),
+            }))
+        } else {
+            Ok(Response::new(CancelDitImageResponse {
+                cancelled: false,
+                message: format!("No active DiT job '{}'", job_id),
+            }))
+        }
+    }
+
+    async fn generate_motion_video(
+        &self,
+        request: Request<GenerateMotionVideoRequest>,
+    ) -> Result<Response<Self::GenerateMotionVideoStream>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        let job_id = if req.job_id.trim().is_empty() {
+            format!("motion-{}", uuid::Uuid::new_v4())
+        } else {
+            req.job_id.trim().to_string()
+        };
+        if req.steps == 0 || req.width == 0 || req.height == 0 || req.num_frames < 2 {
+            return Err(Status::invalid_argument(
+                "Motion video requires non-zero width, height, steps, and at least two frames",
+            ));
+        }
+        if !req.cfg_scale.is_finite() || !req.temporal_noise_alpha.is_finite() {
+            return Err(Status::invalid_argument(
+                "Motion video cfg_scale and temporal_noise_alpha must be finite",
+            ));
+        }
+        let resolve_required = |raw: &str, label: &str| -> Result<PathBuf, Status> {
+            resolve_worker_safetensors_path(raw, &self.allowed_model_dirs).ok_or_else(|| {
+                Status::not_found(format!(
+                    "Motion video {label} '{}' not found in allowed worker directories",
+                    raw
+                ))
+            })
+        };
+        let model_path = resolve_required(&req.model_path, "model")?;
+        let motion_module_path = resolve_required(&req.motion_module_path, "motion module")?;
+        let lora_path = if req.lora_path.trim().is_empty() {
+            None
+        } else {
+            Some(resolve_required(&req.lora_path, "LoRA")?)
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<GenerateMotionVideoEvent, Status>>(32);
+        let jobs = Arc::clone(&self.active_motion_video_jobs);
+        {
+            let mut active = jobs.lock().await;
+            if active.contains_key(&job_id) {
+                return Err(Status::already_exists(format!(
+                    "Motion video job '{}' is already active",
+                    job_id
+                )));
+            }
+            active.insert(job_id.clone(), Arc::new(AtomicBool::new(false)));
+        }
+        let cancel_flag = {
+            let active = jobs.lock().await;
+            active
+                .get(&job_id)
+                .cloned()
+                .ok_or_else(|| Status::internal("Motion video job registration disappeared"))?
+        };
+        let inline_image = req.inline_i2v_image;
+        let inline_filename = req.inline_i2v_filename;
+        let job_id_task = job_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let job_dir = std::env::temp_dir()
+                .join(format!("zigma_worker_motion_{}", uuid::Uuid::new_v4()));
+            let _ = std::fs::create_dir_all(&job_dir);
+            let _cleanup = TempJobDirGuard(Some(job_dir.clone()));
+            let i2v_source_image = if inline_image.is_empty() {
+                None
+            } else {
+                let extension = Path::new(&inline_filename)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .filter(|ext| ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+                    .unwrap_or("png");
+                let path = job_dir.join(format!("source.{extension}"));
+                match std::fs::write(&path, &inline_image) {
+                    Ok(()) => Some(path),
+                    Err(error) => {
+                        let _ = tx.blocking_send(Ok(GenerateMotionVideoEvent {
+                            job_id: job_id_task.clone(),
+                            kind: MotionVideoEventKind::MotionVideoEventError as i32,
+                            status: format!("Failed staging inline I2V image: {error}"),
+                            ..Default::default()
+                        }));
+                        cleanup_active_job(&jobs, &job_id_task);
+                        return;
+                    }
+                }
+            };
+            let emit = |event: GenerateMotionVideoEvent| {
+                let _ = tx.blocking_send(Ok(event));
+            };
+            let params = crate::inference::video_pipeline::VideoGenerationParams {
+                model_path,
+                motion_module_path: Some(motion_module_path),
+                lora_path,
+                lora_scale: req.lora_scale,
+                i2v_source_image,
+                i2v_noise_aug: req.i2v_noise_aug,
+                prompt: req.prompt,
+                negative_prompt: req.negative_prompt,
+                width: req.width as usize,
+                height: req.height as usize,
+                num_frames: req.num_frames as usize,
+                fps: req.fps.clamp(1, 60),
+                motion_scale: req.motion_scale,
+                temporal_noise_alpha: req.temporal_noise_alpha,
+                steps: req.steps as usize,
+                cfg_scale: req.cfg_scale,
+                sampler: req.sampler,
+                scheduler: req.scheduler,
+                seed: req.seed,
+                cancel_flag: Some(Arc::clone(&cancel_flag)),
+            };
+            let result = crate::inference::video_pipeline::run_safetensors_video_pipeline_with_events(
+                &params,
+                |event| match event {
+                    crate::inference::sd_pipeline::SdPipelineEvent::StageStarted { status, .. } => {
+                        emit(GenerateMotionVideoEvent {
+                            job_id: job_id_task.clone(),
+                            kind: MotionVideoEventKind::MotionVideoEventStage as i32,
+                            status,
+                            ..Default::default()
+                        });
+                    }
+                    crate::inference::sd_pipeline::SdPipelineEvent::DenoiseStep {
+                        step,
+                        total_steps,
+                        step_ms,
+                        ..
+                    } => {
+                        emit(GenerateMotionVideoEvent {
+                            job_id: job_id_task.clone(),
+                            kind: MotionVideoEventKind::MotionVideoEventStep as i32,
+                            step: step as u32,
+                            total_steps: total_steps as u32,
+                            step_ms,
+                            ..Default::default()
+                        });
+                    }
+                    _ => {}
+                },
+            );
+            match result {
+                Ok(output) => {
+                    let total_frames = output.frames_png.len() as u32;
+                    let device_label = output.device_label.clone();
+                    let architecture = output.architecture.clone();
+                    for (frame_index, frame_png) in output.frames_png.into_iter().enumerate() {
+                        emit(GenerateMotionVideoEvent {
+                            job_id: job_id_task.clone(),
+                            kind: MotionVideoEventKind::MotionVideoEventFrame as i32,
+                            frame_index: frame_index as u32,
+                            total_frames,
+                            frame_png,
+                            device_label: device_label.clone(),
+                            architecture: architecture.clone(),
+                            ..Default::default()
+                        });
+                    }
+                    emit(GenerateMotionVideoEvent {
+                        job_id: job_id_task.clone(),
+                        kind: MotionVideoEventKind::MotionVideoEventCompleted as i32,
+                        status: "completed".into(),
+                        total_frames,
+                        device_label,
+                        architecture,
+                        ..Default::default()
+                    });
+                }
+                Err(error) => emit(GenerateMotionVideoEvent {
+                    job_id: job_id_task.clone(),
+                    kind: MotionVideoEventKind::MotionVideoEventError as i32,
+                    status: error,
+                    ..Default::default()
+                }),
+            }
+            cleanup_active_job(&jobs, &job_id_task);
+        });
+        let stream = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn cancel_motion_video(
+        &self,
+        request: Request<CancelMotionVideoRequest>,
+    ) -> Result<Response<CancelMotionVideoResponse>, Status> {
+        self.check_auth(&request)?;
+        let job_id = request.into_inner().job_id;
+        let active = self.active_motion_video_jobs.lock().await;
+        if let Some(flag) = active.get(job_id.trim()) {
+            flag.store(true, Ordering::SeqCst);
+            Ok(Response::new(CancelMotionVideoResponse {
+                cancelled: true,
+                message: format!("Cancellation signalled for motion video job '{}'", job_id),
+            }))
+        } else {
+            Ok(Response::new(CancelMotionVideoResponse {
+                cancelled: false,
+                message: format!("No active motion video job '{}'", job_id),
+            }))
+        }
     }
 
     async fn generate_text(

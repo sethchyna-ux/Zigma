@@ -8,8 +8,577 @@ use std::time::Instant;
 use zigma_core::db::ZirconDb;
 use zigma_core::security::SecretGuardrail;
 use zigma_core::training::{
-    resolve_inference_tokenizer, CheckpointManager, InferenceTokenizerSpec, TransformerLm,
+    resolve_inference_tokenizer, CheckpointManager, DistributedCoordinatorClient,
+    InferenceTokenizerSpec, TransformerLm,
 };
+
+fn is_explicit_remote_target(target: &str) -> bool {
+    matches!(
+        target.trim().to_ascii_lowercase().as_str(),
+        "remote" | "remote-full" | "remote-split" | "worker-gtx1070"
+    )
+}
+
+fn supports_current_remote_image_route(launch: &ImageWorkflowLaunch) -> bool {
+    let is_ltx = launch.workflow_mode.eq_ignore_ascii_case("ltx");
+    if is_ltx {
+        return launch.compiled.motion_module_node_id.is_none();
+    }
+    if launch.compiled.motion_module_node_id.is_some() {
+        return true;
+    }
+    launch.compiled.motion_module_node_id.is_none() && !launch.compiled.i2v_anchor_mode
+}
+
+fn classify_remote_preflight_error(error: &str) -> &'static str {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("unauthenticated")
+        || lower.contains("missing authorization")
+        || lower.contains("permissiondenied")
+        || lower.contains("token")
+    {
+        "authentication"
+    } else if lower.contains("certificate") || lower.contains("tls") {
+        "tls"
+    } else if lower.contains("not found")
+        || lower.contains("allowlist")
+        || lower.contains("checkpoint")
+        || lower.contains("model")
+    {
+        "asset"
+    } else if lower.contains("connect")
+        || lower.contains("transport")
+        || lower.contains("timed out")
+        || lower.contains("dns")
+    {
+        "connectivity"
+    } else {
+        "worker"
+    }
+}
+
+fn preflight_remote_worker(endpoint: &str) -> Result<String, String> {
+    let endpoint = endpoint.trim();
+    let endpoint = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+        endpoint.to_string()
+    } else {
+        format!("http://{endpoint}")
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("failed creating probe runtime: {error}"))?;
+    runtime.block_on(async {
+        let mut client = DistributedCoordinatorClient::connect(endpoint.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        let info = client
+            .probe_worker()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(format!(
+            "{} / {} / gpu={} / vram={:.1} GiB / image routes={}",
+            info.node_id,
+            info.backend,
+            if info.gpu_arch.trim().is_empty() {
+                "unknown"
+            } else {
+                info.gpu_arch.as_str()
+            },
+            info.vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            if info.supported_image_routes.is_empty() {
+                "unknown".into()
+            } else {
+                info.supported_image_routes.join(",")
+            }
+        ))
+    })
+}
+
+fn run_remote_ltx_video(
+    launch: &ImageWorkflowLaunch,
+    model_path: &Path,
+    prompt: &str,
+    worker_endpoint: &str,
+    tx: &mpsc::Sender<UiEvent>,
+    cancel_flag: &Arc<AtomicBool>,
+    total_steps: usize,
+) -> Result<zigma_core::inference::video_pipeline::VideoGenerationOutput, String> {
+    let endpoint = if worker_endpoint.starts_with("http://")
+        || worker_endpoint.starts_with("https://")
+    {
+        worker_endpoint.to_string()
+    } else {
+        format!("http://{worker_endpoint}")
+    };
+    let inline_i2v_image = if let Some(path) = launch.i2v_source_image_path.as_ref() {
+        if !path.is_file() {
+            return Err(format!("I2V source image not found: {}", path.display()));
+        }
+        Some(
+            std::fs::read(path)
+                .map_err(|error| format!("Failed reading I2V source image {}: {error}", path.display()))?,
+        )
+    } else {
+        None
+    };
+    let i2v_filename = launch
+        .i2v_source_image_path
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("source.png")
+        .to_string();
+    let job_id = format!("ui-ltx-{}-{}", zigma_core::db::now_ms(), launch.seed);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("failed creating remote LTX runtime: {error}"))?;
+    let tx = tx.clone();
+    let cancel_flag = Arc::clone(cancel_flag);
+    runtime.block_on(async move {
+        let mut client = DistributedCoordinatorClient::connect(endpoint.clone())
+            .await
+            .map_err(|error| format!("Failed connecting to LTX worker {endpoint}: {error}"))?;
+        let mut cancel_client = client.clone();
+        let cancel_job_id = job_id.clone();
+        let cancel_watch = Arc::clone(&cancel_flag);
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let done_watch = Arc::clone(&done_flag);
+        tokio::spawn(async move {
+            while !done_watch.load(Ordering::Relaxed) {
+                if cancel_watch.load(Ordering::SeqCst) {
+                    let _ = cancel_client.cancel_ltx_video(&cancel_job_id).await;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        });
+
+        let mut stream = client
+            .generate_ltx_video(zigma_core::zgeneration::GenerateLtxVideoRequest {
+                job_id: job_id.clone(),
+                model_path: zigma_core::training::logical_worker_asset_reference(model_path),
+                vae_path: launch
+                    .ltx_vae_path
+                    .as_ref()
+                    .map(|path| zigma_core::training::logical_worker_asset_reference(path))
+                    .unwrap_or_default(),
+                t5_path: launch
+                    .ltx_t5_path
+                    .as_ref()
+                    .map(|path| zigma_core::training::logical_worker_asset_reference(path))
+                    .unwrap_or_default(),
+                t5_tokenizer_path: String::new(),
+                prompt: prompt.to_string(),
+                negative_prompt: launch.negative_prompt.clone(),
+                width: launch.width,
+                height: launch.height,
+                num_frames: (launch.num_frames as usize).clamp(9, 65) as u32,
+                fps: launch.fps.clamp(1, 60),
+                steps: total_steps as u32,
+                cfg_scale: f64::from(launch.cfg_scale),
+                stg_scale: launch.ltx_stg_scale.max(0.0),
+                seed: launch.seed,
+                inline_i2v_image: inline_i2v_image.unwrap_or_default(),
+                inline_i2v_filename: i2v_filename,
+            })
+            .await
+            .map_err(|error| format!("Failed starting remote LTX generation: {error}"))?;
+
+        let mut frames = Vec::new();
+        let mut frames_png = Vec::new();
+        let mut device_label = String::new();
+        let mut architecture = "LTX-Video 2B (remote worker)".to_string();
+        while let Some(event) = stream
+            .message()
+            .await
+            .map_err(|error| format!("Remote LTX stream failed: {error}"))?
+        {
+            let kind = event.kind;
+            if kind == zigma_core::zgeneration::LtxVideoEventKind::LtxVideoEventStage as i32 {
+                let _ = tx.send(UiEvent::ImageNodeProgress {
+                    node_id: None,
+                    step: 0,
+                    total_steps,
+                    ms_per_step: 0.0,
+                    status: format!("Remote LTX: {}", event.status),
+                    expanded_prompt: None,
+                    preview_png: None,
+                });
+            } else if kind
+                == zigma_core::zgeneration::LtxVideoEventKind::LtxVideoEventStep as i32
+            {
+                let _ = tx.send(UiEvent::ImageNodeProgress {
+                    node_id: None,
+                    step: event.step as usize,
+                    total_steps: event.total_steps.max(total_steps as u32) as usize,
+                    ms_per_step: event.step_ms,
+                    status: format!(
+                        "Remote LTX-Video step {}/{} ({:.1} ms/step)",
+                        event.step, event.total_steps, event.step_ms
+                    ),
+                    expanded_prompt: None,
+                    preview_png: None,
+                });
+            } else if kind
+                == zigma_core::zgeneration::LtxVideoEventKind::LtxVideoEventFrame as i32
+            {
+                let image = image::load_from_memory(&event.frame_png)
+                    .map_err(|error| format!("Remote LTX frame decode failed: {error}"))?
+                    .to_rgba8();
+                frames.push(zigma_core::inference::sd_pipeline::SdImageBuffer {
+                    width: image.width(),
+                    height: image.height(),
+                    rgba: image.into_raw(),
+                });
+                frames_png.push(event.frame_png);
+                if !event.device_label.is_empty() {
+                    device_label = event.device_label;
+                }
+                if !event.architecture.is_empty() {
+                    architecture = event.architecture;
+                }
+            } else if kind
+                == zigma_core::zgeneration::LtxVideoEventKind::LtxVideoEventCompleted as i32
+            {
+                if !event.device_label.is_empty() {
+                    device_label = event.device_label;
+                }
+                if !event.architecture.is_empty() {
+                    architecture = event.architecture;
+                }
+            } else if kind
+                == zigma_core::zgeneration::LtxVideoEventKind::LtxVideoEventError as i32
+            {
+                return Err(event.status);
+            }
+        }
+        done_flag.store(true, Ordering::Relaxed);
+        if frames.is_empty() {
+            return Err("Remote LTX worker returned no frames".into());
+        }
+        Ok(zigma_core::inference::video_pipeline::VideoGenerationOutput {
+            frames,
+            frames_png,
+            device_label,
+            architecture,
+            stage_timings: zigma_core::inference::sd_pipeline::SdStageTimings::default(),
+        })
+    })
+}
+
+fn run_remote_dit_image(
+    launch: &ImageWorkflowLaunch,
+    model_path: &Path,
+    prompt: &str,
+    worker_endpoint: &str,
+    tx: &mpsc::Sender<UiEvent>,
+    cancel_flag: &Arc<AtomicBool>,
+    total_steps: usize,
+) -> Result<zigma_core::inference::sd_pipeline::SdGenerationOutput, String> {
+    let endpoint = if worker_endpoint.starts_with("http://")
+        || worker_endpoint.starts_with("https://")
+    {
+        worker_endpoint.to_string()
+    } else {
+        format!("http://{worker_endpoint}")
+    };
+    let job_id = format!("ui-dit-{}-{}", zigma_core::db::now_ms(), launch.seed);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("failed creating remote DiT runtime: {error}"))?;
+    let tx = tx.clone();
+    let cancel_flag = Arc::clone(cancel_flag);
+    runtime.block_on(async move {
+        let mut client = DistributedCoordinatorClient::connect(endpoint.clone())
+            .await
+            .map_err(|error| format!("Failed connecting to DiT worker {endpoint}: {error}"))?;
+        let mut cancel_client = client.clone();
+        let cancel_job_id = job_id.clone();
+        let cancel_watch = Arc::clone(&cancel_flag);
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let done_watch = Arc::clone(&done_flag);
+        tokio::spawn(async move {
+            while !done_watch.load(Ordering::Relaxed) {
+                if cancel_watch.load(Ordering::SeqCst) {
+                    let _ = cancel_client.cancel_dit_image(&cancel_job_id).await;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        });
+        let mut stream = client
+            .generate_dit_image(zigma_core::zgeneration::GenerateDitImageRequest {
+                job_id: job_id.clone(),
+                model_path: zigma_core::training::logical_worker_asset_reference(model_path),
+                text_encoder_path: launch
+                    .ltx_t5_path
+                    .as_ref()
+                    .map(|path| zigma_core::training::logical_worker_asset_reference(path))
+                    .unwrap_or_default(),
+                vae_path: launch
+                    .ltx_vae_path
+                    .as_ref()
+                    .map(|path| zigma_core::training::logical_worker_asset_reference(path))
+                    .unwrap_or_default(),
+                prompt: prompt.to_string(),
+                negative_prompt: launch.negative_prompt.clone(),
+                width: launch.width,
+                height: launch.height,
+                steps: total_steps as u32,
+                cfg_scale: f64::from(launch.cfg_scale),
+                seed: launch.seed,
+            })
+            .await
+            .map_err(|error| format!("Failed starting remote DiT generation: {error}"))?;
+        let mut image = None;
+        let mut device_label = String::new();
+        let mut architecture = "DiT GGUF (remote worker)".to_string();
+        while let Some(event) = stream
+            .message()
+            .await
+            .map_err(|error| format!("Remote DiT stream failed: {error}"))?
+        {
+            let kind = event.kind;
+            if kind == zigma_core::zgeneration::DitImageEventKind::DitImageEventStage as i32 {
+                let _ = tx.send(UiEvent::ImageNodeProgress {
+                    node_id: None,
+                    step: 0,
+                    total_steps,
+                    ms_per_step: 0.0,
+                    status: format!("Remote DiT: {}", event.status),
+                    expanded_prompt: None,
+                    preview_png: None,
+                });
+            } else if kind
+                == zigma_core::zgeneration::DitImageEventKind::DitImageEventStep as i32
+            {
+                let _ = tx.send(UiEvent::ImageNodeProgress {
+                    node_id: None,
+                    step: event.step as usize,
+                    total_steps: event.total_steps.max(total_steps as u32) as usize,
+                    ms_per_step: event.step_ms,
+                    status: format!(
+                        "Remote DiT step {}/{} ({:.1} ms/step)",
+                        event.step, event.total_steps, event.step_ms
+                    ),
+                    expanded_prompt: None,
+                    preview_png: None,
+                });
+            } else if kind
+                == zigma_core::zgeneration::DitImageEventKind::DitImageEventCompleted as i32
+            {
+                let decoded = image::load_from_memory(&event.image_png)
+                    .map_err(|error| format!("Remote DiT image decode failed: {error}"))?
+                    .to_rgba8();
+                image = Some(zigma_core::inference::sd_pipeline::SdImageBuffer {
+                    width: decoded.width(),
+                    height: decoded.height(),
+                    rgba: decoded.into_raw(),
+                });
+                if !event.device_label.is_empty() {
+                    device_label = event.device_label;
+                }
+                if !event.architecture.is_empty() {
+                    architecture = event.architecture;
+                }
+            } else if kind
+                == zigma_core::zgeneration::DitImageEventKind::DitImageEventError as i32
+            {
+                return Err(event.status);
+            }
+        }
+        done_flag.store(true, Ordering::Relaxed);
+        let image = image.ok_or_else(|| "Remote DiT worker returned no image".to_string())?;
+        Ok(zigma_core::inference::sd_pipeline::SdGenerationOutput {
+            image,
+            device_label,
+            architecture,
+            stage_timings: zigma_core::inference::sd_pipeline::SdStageTimings::default(),
+            fallback_events: Vec::new(),
+        })
+    })
+}
+
+fn run_remote_motion_video(
+    launch: &ImageWorkflowLaunch,
+    model_path: &Path,
+    motion_module_path: &Path,
+    prompt: &str,
+    worker_endpoint: &str,
+    tx: &mpsc::Sender<UiEvent>,
+    cancel_flag: &Arc<AtomicBool>,
+    total_steps: usize,
+) -> Result<zigma_core::inference::video_pipeline::VideoGenerationOutput, String> {
+    let endpoint = if worker_endpoint.starts_with("http://")
+        || worker_endpoint.starts_with("https://")
+    {
+        worker_endpoint.to_string()
+    } else {
+        format!("http://{worker_endpoint}")
+    };
+    let inline_i2v_image = if launch.compiled.i2v_anchor_mode {
+        if let Some(path) = launch.i2v_source_image_path.as_ref() {
+            if !path.is_file() {
+                return Err(format!("I2V source image not found: {}", path.display()));
+            }
+            Some(std::fs::read(path).map_err(|error| {
+                format!("Failed reading I2V source image {}: {error}", path.display())
+            })?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let inline_i2v_filename = launch
+        .i2v_source_image_path
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("source.png")
+        .to_string();
+    let job_id = format!("ui-motion-{}-{}", zigma_core::db::now_ms(), launch.seed);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("failed creating remote motion-video runtime: {error}"))?;
+    let tx = tx.clone();
+    let cancel_flag = Arc::clone(cancel_flag);
+    runtime.block_on(async move {
+        let mut client = DistributedCoordinatorClient::connect(endpoint.clone())
+            .await
+            .map_err(|error| format!("Failed connecting to motion-video worker {endpoint}: {error}"))?;
+        let mut cancel_client = client.clone();
+        let cancel_job_id = job_id.clone();
+        let cancel_watch = Arc::clone(&cancel_flag);
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let done_watch = Arc::clone(&done_flag);
+        tokio::spawn(async move {
+            while !done_watch.load(Ordering::Relaxed) {
+                if cancel_watch.load(Ordering::SeqCst) {
+                    let _ = cancel_client.cancel_motion_video(&cancel_job_id).await;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        });
+        let mut stream = client
+            .generate_motion_video(zigma_core::zgeneration::GenerateMotionVideoRequest {
+                job_id: job_id.clone(),
+                model_path: zigma_core::training::logical_worker_asset_reference(model_path),
+                motion_module_path:
+                    zigma_core::training::logical_worker_asset_reference(motion_module_path),
+                lora_path: launch
+                    .lora_path
+                    .as_ref()
+                    .map(|path| {
+                        zigma_core::training::logical_worker_asset_reference(Path::new(path))
+                    })
+                    .unwrap_or_default(),
+                lora_scale: launch.lora_scale,
+                prompt: prompt.to_string(),
+                negative_prompt: launch.negative_prompt.clone(),
+                width: launch.width,
+                height: launch.height,
+                num_frames: (launch.num_frames as usize).clamp(2, 64) as u32,
+                fps: launch.fps.clamp(1, 30),
+                steps: total_steps as u32,
+                cfg_scale: f64::from(launch.cfg_scale),
+                motion_scale: launch.motion_scale,
+                temporal_noise_alpha: 0.1,
+                seed: launch.seed,
+                i2v_noise_aug: launch.i2v_noise_aug,
+                sampler: launch.sampler.clone(),
+                scheduler: launch.scheduler.clone(),
+                inline_i2v_image: inline_i2v_image.unwrap_or_default(),
+                inline_i2v_filename,
+            })
+            .await
+            .map_err(|error| format!("Failed starting remote motion-video generation: {error}"))?;
+        let mut frames = Vec::new();
+        let mut frames_png = Vec::new();
+        let mut device_label = String::new();
+        let mut architecture = "MotionModule video (remote worker)".to_string();
+        while let Some(event) = stream
+            .message()
+            .await
+            .map_err(|error| format!("Remote motion-video stream failed: {error}"))?
+        {
+            let kind = event.kind;
+            if kind == zigma_core::zgeneration::MotionVideoEventKind::MotionVideoEventStage as i32 {
+                let _ = tx.send(UiEvent::ImageNodeProgress {
+                    node_id: None,
+                    step: 0,
+                    total_steps,
+                    ms_per_step: 0.0,
+                    status: format!("Remote MotionModule: {}", event.status),
+                    expanded_prompt: None,
+                    preview_png: None,
+                });
+            } else if kind
+                == zigma_core::zgeneration::MotionVideoEventKind::MotionVideoEventStep as i32
+            {
+                let _ = tx.send(UiEvent::ImageNodeProgress {
+                    node_id: None,
+                    step: event.step as usize,
+                    total_steps: event.total_steps.max(total_steps as u32) as usize,
+                    ms_per_step: event.step_ms,
+                    status: format!(
+                        "Remote MotionModule step {}/{} ({:.1} ms/step)",
+                        event.step, event.total_steps, event.step_ms
+                    ),
+                    expanded_prompt: None,
+                    preview_png: None,
+                });
+            } else if kind
+                == zigma_core::zgeneration::MotionVideoEventKind::MotionVideoEventFrame as i32
+            {
+                let decoded = image::load_from_memory(&event.frame_png)
+                    .map_err(|error| format!("Remote motion-video frame decode failed: {error}"))?
+                    .to_rgba8();
+                frames.push(zigma_core::inference::sd_pipeline::SdImageBuffer {
+                    width: decoded.width(),
+                    height: decoded.height(),
+                    rgba: decoded.into_raw(),
+                });
+                frames_png.push(event.frame_png);
+                if !event.device_label.is_empty() {
+                    device_label = event.device_label;
+                }
+                if !event.architecture.is_empty() {
+                    architecture = event.architecture;
+                }
+            } else if kind
+                == zigma_core::zgeneration::MotionVideoEventKind::MotionVideoEventCompleted as i32
+            {
+                if !event.device_label.is_empty() {
+                    device_label = event.device_label;
+                }
+                if !event.architecture.is_empty() {
+                    architecture = event.architecture;
+                }
+            } else if kind
+                == zigma_core::zgeneration::MotionVideoEventKind::MotionVideoEventError as i32
+            {
+                return Err(event.status);
+            }
+        }
+        done_flag.store(true, Ordering::Relaxed);
+        if frames.is_empty() {
+            return Err("Remote MotionModule worker returned no frames".into());
+        }
+        Ok(zigma_core::inference::video_pipeline::VideoGenerationOutput {
+            frames,
+            frames_png,
+            device_label,
+            architecture,
+            stage_timings: zigma_core::inference::sd_pipeline::SdStageTimings::default(),
+        })
+    })
+}
 
 pub(super) fn handle_queue_image_workflow(
     launch: Box<ImageWorkflowLaunch>,
@@ -43,7 +612,7 @@ pub(super) fn handle_queue_image_workflow(
 }
 
 pub(super) fn run_image_workflow(
-    launch: ImageWorkflowLaunch,
+    mut launch: ImageWorkflowLaunch,
     tx: mpsc::Sender<UiEvent>,
     cancel_flag: Arc<AtomicBool>,
     batch_done: bool,
@@ -69,6 +638,73 @@ pub(super) fn run_image_workflow(
 
     if cancel_flag.load(Ordering::SeqCst) {
         return false;
+    }
+
+    let explicit_remote = is_explicit_remote_target(&launch.backend);
+    if explicit_remote && launch.worker_endpoint.is_none() {
+        let _ = tx.send(UiEvent::Error(
+            "Remote image generation was selected, but no worker endpoint is configured."
+                .into(),
+        ));
+        return false;
+    }
+    if explicit_remote && !supports_current_remote_image_route(&launch) {
+        let _ = tx.send(UiEvent::Error(
+            "Remote image generation supports safetensors SD/SDXL, standalone DiT/Flux GGUF, LTX-Video, and MotionModule video routes; anchor-only non-LTX I2V still requires local execution. Select Auto or Local for that workflow.".into(),
+        ));
+        return false;
+    }
+    if let Some(endpoint) = launch
+        .worker_endpoint
+        .clone()
+        .filter(|_| explicit_remote || supports_current_remote_image_route(&launch))
+    {
+        let _ = tx.send(UiEvent::ImageNodeProgress {
+            node_id: None,
+            step: 0,
+            total_steps: launch.steps,
+            ms_per_step: 0.0,
+            status: format!("Checking remote worker {endpoint} before generation…"),
+            expanded_prompt: None,
+            preview_png: None,
+        });
+        match preflight_remote_worker(&endpoint) {
+            Ok(worker) => {
+                let _ = tx.send(UiEvent::ImageNodeProgress {
+                    node_id: None,
+                    step: 0,
+                    total_steps: launch.steps,
+                    ms_per_step: 0.0,
+                    status: format!("Remote worker ready: {worker}"),
+                    expanded_prompt: None,
+                    preview_png: None,
+                });
+            }
+            Err(error) => {
+                let category = classify_remote_preflight_error(&error);
+                let detail = format!(
+                    "Remote worker preflight failed ({category}) for {endpoint}: {error}"
+                );
+                if explicit_remote {
+                    let _ = tx.send(UiEvent::Error(format!(
+                        "{detail}. Remote target was selected, so local fallback is disabled."
+                    )));
+                    return false;
+                }
+                let _ = tx.send(UiEvent::ImageNodeProgress {
+                    node_id: None,
+                    step: 0,
+                    total_steps: launch.steps,
+                    ms_per_step: 0.0,
+                    status: format!(
+                        "{detail}; Auto mode will continue locally."
+                    ),
+                    expanded_prompt: None,
+                    preview_png: None,
+                });
+                launch.worker_endpoint = None;
+            }
+        }
     }
 
     // Optional Zigma / Cora LLM Prompt Expander node (only when wired & active in graph)
@@ -183,7 +819,7 @@ pub(super) fn run_image_workflow(
     let mut neural_video_rgba_frames: Option<
         Vec<zigma_core::inference::sd_pipeline::SdImageBuffer>,
     > = None;
-    let (base_rgba, sampler_ms, device_label) = if launch.workflow_mode == "ltx" {
+    let (base_rgba, sampler_ms, device_label) = if launch.workflow_mode.eq_ignore_ascii_case("ltx") {
         let model_file = PathBuf::from(launch.model_path.trim());
         if !model_file.is_file() {
             let _ = tx.send(UiEvent::Error(format!(
@@ -192,68 +828,86 @@ pub(super) fn run_image_workflow(
             )));
             return false;
         }
-        let ltx_params = zigma_core::inference::ltx_pipeline::LtxGenerationParams {
-            model_path: model_file,
-            vae_path: launch.ltx_vae_path.clone(),
-            t5_path: launch.ltx_t5_path.clone(),
-            t5_tokenizer_path: None,
-            i2v_source_image: launch.i2v_source_image_path.clone(),
-            prompt: final_prompt.clone(),
-            negative_prompt: launch.negative_prompt.clone(),
-            width: launch.width as usize,
-            height: launch.height as usize,
-            num_frames: (launch.num_frames as usize).clamp(9, 65),
-            fps: launch.fps.clamp(1, 60),
-            steps: total_steps,
-            cfg_scale: f64::from(launch.cfg_scale),
-            stg_scale: launch.ltx_stg_scale.max(0.0),
-            seed: launch.seed,
-            cancel_flag: Some(Arc::clone(&cancel_flag)),
-        };
         let mut step_times = Vec::new();
-        let ltx_out = match zigma_core::inference::ltx_pipeline::run_ltx_video_pipeline_with_events(
-            &ltx_params,
-            |event| {
-                use zigma_core::inference::sd_pipeline::SdPipelineEvent;
-                match event {
-                    SdPipelineEvent::StageStarted { status, .. } => {
-                        let _ = tx.send(UiEvent::ImageNodeProgress {
-                            node_id: Some(compiled.sampler_node_id),
-                            step: 0,
-                            total_steps,
-                            ms_per_step: 0.0,
-                            status,
-                            expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
-                            preview_png: None,
-                        });
-                    }
-                    SdPipelineEvent::DenoiseStep {
-                        step,
-                        total_steps: tot,
-                        step_ms,
-                        ..
-                    } => {
-                        step_times.push(step_ms);
-                        let _ = tx.send(UiEvent::ImageNodeProgress {
-                            node_id: Some(compiled.sampler_node_id),
+        let ltx_out = if let Some(endpoint) = launch.worker_endpoint.as_deref() {
+            match run_remote_ltx_video(
+                &launch,
+                &model_file,
+                &final_prompt,
+                endpoint,
+                &tx,
+                &cancel_flag,
+                total_steps,
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    let _ = tx.send(UiEvent::Error(err));
+                    return false;
+                }
+            }
+        } else {
+            let ltx_params = zigma_core::inference::ltx_pipeline::LtxGenerationParams {
+                model_path: model_file,
+                vae_path: launch.ltx_vae_path.clone(),
+                t5_path: launch.ltx_t5_path.clone(),
+                t5_tokenizer_path: None,
+                i2v_source_image: launch.i2v_source_image_path.clone(),
+                prompt: final_prompt.clone(),
+                negative_prompt: launch.negative_prompt.clone(),
+                width: launch.width as usize,
+                height: launch.height as usize,
+                num_frames: (launch.num_frames as usize).clamp(9, 65),
+                fps: launch.fps.clamp(1, 60),
+                steps: total_steps,
+                cfg_scale: f64::from(launch.cfg_scale),
+                stg_scale: launch.ltx_stg_scale.max(0.0),
+                seed: launch.seed,
+                cancel_flag: Some(Arc::clone(&cancel_flag)),
+            };
+            match zigma_core::inference::ltx_pipeline::run_ltx_video_pipeline_with_events(
+                &ltx_params,
+                |event| {
+                    use zigma_core::inference::sd_pipeline::SdPipelineEvent;
+                    match event {
+                        SdPipelineEvent::StageStarted { status, .. } => {
+                            let _ = tx.send(UiEvent::ImageNodeProgress {
+                                node_id: Some(compiled.sampler_node_id),
+                                step: 0,
+                                total_steps,
+                                ms_per_step: 0.0,
+                                status,
+                                expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
+                                preview_png: None,
+                            });
+                        }
+                        SdPipelineEvent::DenoiseStep {
                             step,
                             total_steps: tot,
-                            ms_per_step: step_ms,
-                            status: format!(
-                                "LTX-Video 2B FlowMatch step {step}/{tot} ({step_ms:.1} ms/step)"
-                            ),
-                            expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
-                            preview_png: None,
-                        });
+                            step_ms,
+                            ..
+                        } => {
+                            step_times.push(step_ms);
+                            let _ = tx.send(UiEvent::ImageNodeProgress {
+                                node_id: Some(compiled.sampler_node_id),
+                                step,
+                                total_steps: tot,
+                                ms_per_step: step_ms,
+                                status: format!(
+                                    "LTX-Video 2B FlowMatch step {step}/{tot} ({step_ms:.1} ms/step)"
+                                ),
+                                expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
+                                preview_png: None,
+                            });
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                },
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    let _ = tx.send(UiEvent::Error(err));
+                    return false;
                 }
-            },
-        ) {
-            Ok(out) => out,
-            Err(err) => {
-                let _ = tx.send(UiEvent::Error(err));
-                return false;
             }
         };
         let first_frame = match ltx_out.frames.first() {
@@ -305,6 +959,31 @@ pub(super) fn run_image_workflow(
             .as_ref()
             .filter(|p| p.is_file())
             .cloned();
+        let mut step_times = Vec::new();
+        let vid_out = if let Some(endpoint) = launch.worker_endpoint.as_deref() {
+            let Some(motion_module_path) = motion_module_path.as_ref() else {
+                let _ = tx.send(UiEvent::Error(
+                    "Remote MotionModule generation requires a valid motion module checkpoint. Use Browse… to select one.".into(),
+                ));
+                return false;
+            };
+            match run_remote_motion_video(
+                &launch,
+                &model_file,
+                motion_module_path,
+                &final_prompt,
+                endpoint,
+                &tx,
+                &cancel_flag,
+                total_steps,
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    let _ = tx.send(UiEvent::Error(err));
+                    return false;
+                }
+            }
+        } else {
         let vid_params = zigma_core::inference::video_pipeline::VideoGenerationParams {
             model_path: model_file,
             motion_module_path,
@@ -333,8 +1012,7 @@ pub(super) fn run_image_workflow(
             seed: launch.seed,
             cancel_flag: Some(Arc::clone(&cancel_flag)),
         };
-        let mut step_times = Vec::new();
-        let vid_out =
+        let local_vid_out =
             match zigma_core::inference::video_pipeline::run_safetensors_video_pipeline_with_events(
                 &vid_params,
                 |event| {
@@ -416,6 +1094,8 @@ pub(super) fn run_image_workflow(
                     return false;
                 }
             };
+        local_vid_out
+        };
         let first = match vid_out.frames.first() {
             Some(f) => match image::RgbaImage::from_raw(f.width, f.height, f.rgba.clone()) {
                 Some(img) => img,
@@ -662,6 +1342,17 @@ pub(super) fn run_image_workflow(
         };
 
         let pipeline_result = if is_gguf_model {
+            if let Some(endpoint) = launch.worker_endpoint.as_deref() {
+                run_remote_dit_image(
+                    &launch,
+                    &sd_params.model_path,
+                    &sd_params.prompt,
+                    endpoint,
+                    &tx,
+                    &cancel_flag,
+                    total_steps,
+                )
+            } else {
             let dit_params = zigma_core::inference::dit_gguf_pipeline::DitGgufParams {
                 model_path: sd_params.model_path.clone(),
                 text_encoder_path: launch.ltx_t5_path.clone(),
@@ -679,6 +1370,7 @@ pub(super) fn run_image_workflow(
                 &dit_params,
                 &mut dispatch_event,
             )
+            }
         } else {
             zigma_core::inference::sd_pipeline::run_safetensors_sd_pipeline_with_events(
                 &sd_params,
@@ -691,12 +1383,20 @@ pub(super) fn run_image_workflow(
                 Err(err) => {
                     if !cancel_flag.load(Ordering::SeqCst) {
                         let _ = tx.send(UiEvent::Error(format!(
-                            "Stable Diffusion pipeline error: {err}"
+                            "Image generation pipeline error: {err}"
                         )));
                     }
                     return false;
                 }
             };
+
+        if explicit_remote && !sd_out.fallback_events.is_empty() {
+            let details = sd_out.fallback_events.join("; ");
+            let _ = tx.send(UiEvent::Error(format!(
+                "Remote image generation could not complete on the worker: {details}. Remote target was selected, so the local fallback result was discarded."
+            )));
+            return false;
+        }
 
         let ms = if step_times.is_empty() {
             t_sampler.elapsed().as_secs_f64() * 1000.0

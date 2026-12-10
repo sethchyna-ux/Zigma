@@ -117,7 +117,7 @@ pub fn draw(
 
         if ui
             .add_enabled(can_queue, queue_btn)
-            .on_hover_text("Execute the active node graph (runs batch items sequentially on Metal / GTX 1070)")
+            .on_hover_text("Execute the active node graph using the selected local or remote execution target")
             .clicked()
         {
             queue_active_graph(state, bridge);
@@ -384,30 +384,32 @@ pub fn draw(
         ui.label("Target:");
         egui::ComboBox::from_id_salt("img-studio-target")
             .selected_text(match state.image_studio.execution_target.as_str() {
-                "local-m4" => "Apple M4 (Unified Metal)",
-                "worker-gtx1070" => "Remote Worker (GTX 1070)",
-                _ => "Auto-Fit Split (M4 + GTX 1070)",
+                "local-m4" => "Local device",
+                "worker-gtx1070" | "remote" | "remote-full" | "remote-split" => {
+                    "Remote worker (explicit)"
+                }
+                _ => "Auto (capability-selected)",
             })
             .show_ui(ui, |ui| {
                 ui.selectable_value(
                     &mut state.image_studio.execution_target,
                     "split-auto-fit".into(),
-                    "Auto-Fit Split (M4 + GTX 1070)",
+                    "Auto (capability-selected)",
                 );
                 ui.selectable_value(
                     &mut state.image_studio.execution_target,
                     "local-m4".into(),
-                    "Apple M4 (Unified Metal)",
+                    "Local device",
                 );
                 ui.selectable_value(
                     &mut state.image_studio.execution_target,
                     "worker-gtx1070".into(),
-                    "Remote Worker (GTX 1070)",
+                    "Remote worker (explicit)",
                 );
             });
 
         ui.checkbox(&mut state.image_studio.auto_fit_enabled, "Auto-Fit")
-            .on_hover_text("Automatically tier weights across Apple M4 Unified RAM and GTX 1070 VRAM");
+            .on_hover_text("Choose the best compatible local or remote route from the worker capability probe");
         if ui
             .checkbox(
                 &mut state.image_studio.use_llm_expander,

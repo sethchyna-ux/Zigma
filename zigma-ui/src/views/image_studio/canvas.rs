@@ -67,7 +67,7 @@ pub fn spawn_studio_node(state: &mut UiState, kind: StudioNodeKind, world_pos: [
                 name: "STRING".into(),
                 port_type: PortType::PromptText,
             }],
-            "Apple M4 (16x16 WGSL)",
+            "Prompt expansion (local or remote)",
         ),
         StudioNodeKind::ClipTextEncodePos => (
             "CLIP Text Encode (+)",
@@ -86,7 +86,7 @@ pub fn spawn_studio_node(state: &mut UiState, kind: StudioNodeKind, world_pos: [
                 name: "CONDITIONING".into(),
                 port_type: PortType::Conditioning,
             }],
-            "Apple M4 Metal",
+            "Conditioning stage (planned by target)",
         ),
         StudioNodeKind::ClipTextEncodeNeg => (
             "CLIP Text Encode (-)",
@@ -99,7 +99,7 @@ pub fn spawn_studio_node(state: &mut UiState, kind: StudioNodeKind, world_pos: [
                 name: "CONDITIONING".into(),
                 port_type: PortType::Conditioning,
             }],
-            "Apple M4 Metal",
+            "Conditioning stage (planned by target)",
         ),
         StudioNodeKind::EmptyLatentImage => (
             "Empty Latent Image",
@@ -138,7 +138,7 @@ pub fn spawn_studio_node(state: &mut UiState, kind: StudioNodeKind, world_pos: [
                     port_type: PortType::MotionCtrl,
                 },
             ],
-            "1D Temporal Attn (M4+1070)",
+            "Temporal stage (capability-dependent)",
         ),
         StudioNodeKind::KSampler => (
             "KSampler (CubeCL/WGPU)",
@@ -165,7 +165,7 @@ pub fn spawn_studio_node(state: &mut UiState, kind: StudioNodeKind, world_pos: [
                 name: "LATENT".into(),
                 port_type: PortType::Latent,
             }],
-            "Auto-Fit Split (M4 + GTX 1070)",
+            "Auto-fit execution stage",
         ),
         StudioNodeKind::VaeDecode => (
             "VAE Decode (Tiled FP32)",
@@ -184,7 +184,7 @@ pub fn spawn_studio_node(state: &mut UiState, kind: StudioNodeKind, world_pos: [
                 name: "IMAGE".into(),
                 port_type: PortType::Image,
             }],
-            "Apple M4 Unified RAM",
+            "Tiled decode (planned by target)",
         ),
         StudioNodeKind::SavePreviewImage => (
             "Preview & SQLite Save",

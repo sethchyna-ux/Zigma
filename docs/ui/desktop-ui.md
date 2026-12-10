@@ -34,7 +34,7 @@ still adapts down to the minimum size; controls reflow rather than clipping.
 | Checkpoints | Inspect run metadata, dataset/tokenizer identity, validation results, and resume information. |
 | Datasets & Corpus | Scan datasets, import verified sources, train a custom BPE artifact, tokenize, and validate binary sidecars. |
 | Inference / WGSL | Generate text, stream CPU tokens, inspect token telemetry, and compare custom kernels with the CPU reference. |
-| Image Studio | Build and inspect image/video graphs and launch supported diffusion workflows. Motion-module execution is currently rejected by the graph validator. |
+| Image Studio | Build and inspect image/video graphs and launch local or supported remote diffusion workflows. |
 | Compute planner | Model layer or row/tensor placement, link budgets, offload assumptions, and executable plan artifacts. |
 | Security center | Run local security probes and inspect policy/audit information exposed by the workspace. |
 
@@ -68,6 +68,25 @@ retain readable minimum widths. Grids and tables reflow at smaller sizes, and
 only genuinely wide tables or canvases use horizontal scrolling. Resizing the
 window therefore updates every tab consistently without requiring per-tab
 layout settings.
+
+### Image Studio coordinator and worker compatibility
+
+- **Auto (capability-selected)** probes the configured worker before using the
+  remote SD/SDXL path. If the probe fails, the status reports whether the
+  problem is connectivity, authentication, TLS, worker health, or an asset
+  allowlist issue, then continues locally.
+- **Remote worker (explicit)** requires a configured, reachable worker and does
+  not silently accept a local fallback result. It supports safetensors SD/SDXL
+  image routes, standalone DiT/Flux GGUF image generation, MotionModule video,
+  and the full LTX-Video route, including streamed frames and inline I2V
+  anchors. Anchor-only non-LTX I2V remains local until its remote pipeline is
+  available.
+- Coordinator-local absolute paths below models/, checkpoints/, or data/
+  are sent as logical worker-relative references. Start the worker from its
+  workspace root or configure matching --allowed-model-dir /
+  ZIGMA_ALLOWED_MODEL_DIRS roots on the Arch host.
+- Remote LoRA dataset samples are staged inline when available, and streamed
+  artifacts are written back to the coordinator's selected output path.
 
 ## macOS menus and zoom
 

@@ -280,6 +280,8 @@ pub struct PersistedWorkspaceState {
     pub boundary_dtype: String,
     #[serde(default = "default_learning_rate")]
     pub learning_rate: String,
+    #[serde(default = "default_grad_clip")]
+    pub grad_clip: String,
     pub split_mode: String,
     #[serde(default = "default_stage_split_layer")]
     pub stage_split_layer: String,
@@ -334,6 +336,20 @@ fn default_learning_rate() -> String {
     "3e-4".into()
 }
 
+fn default_grad_clip() -> String {
+    "1.0".into()
+}
+
+pub fn format_grad_clip(clip: f64) -> String {
+    if !clip.is_finite() || clip < 0.0 {
+        return default_grad_clip();
+    }
+    if clip == 0.0 {
+        return "0".into();
+    }
+    format!("{clip}")
+}
+
 pub fn format_learning_rate(lr: f64) -> String {
     if !lr.is_finite() || lr <= 0.0 {
         return default_learning_rate();
@@ -367,6 +383,7 @@ impl Default for PersistedWorkspaceState {
             backend: "cpu".into(),
             boundary_dtype: default_boundary_dtype(),
             learning_rate: default_learning_rate(),
+            grad_clip: default_grad_clip(),
             split_mode: "layer".into(),
             stage_split_layer: "1".into(),
             tensor_split: "1,1".into(),
@@ -461,6 +478,8 @@ pub struct TrainingForm {
     pub backend: String,
     pub boundary_dtype: String,
     pub learning_rate: String,
+    #[serde(default = "default_grad_clip")]
+    pub grad_clip: String,
     pub tokenizer: String,
     pub tokenizer_path: String,
     pub distributed: bool,
@@ -527,6 +546,7 @@ impl Default for TrainingForm {
             backend: "cpu".into(),
             boundary_dtype: default_boundary_dtype(),
             learning_rate: default_learning_rate(),
+            grad_clip: default_grad_clip(),
             tokenizer: "byte".into(),
             tokenizer_path: String::new(),
             distributed: false,
@@ -984,6 +1004,9 @@ impl UiState {
         if !persisted.learning_rate.trim().is_empty() {
             self.training.learning_rate = persisted.learning_rate;
         }
+        if !persisted.grad_clip.trim().is_empty() {
+            self.training.grad_clip = persisted.grad_clip;
+        }
         if !persisted.split_mode.trim().is_empty() {
             self.training.split_mode = persisted.split_mode;
         }
@@ -1018,6 +1041,7 @@ impl UiState {
             backend: self.training.backend.clone(),
             boundary_dtype: self.training.boundary_dtype.clone(),
             learning_rate: self.training.learning_rate.clone(),
+            grad_clip: self.training.grad_clip.clone(),
             split_mode: self.training.split_mode.clone(),
             stage_split_layer: self.training.stage_split_layer.clone(),
             tensor_split: self.training.tensor_split.clone(),
@@ -1133,6 +1157,7 @@ impl UiState {
                 self.training.backend = trainer.backend;
             }
             self.training.learning_rate = format_learning_rate(trainer.learning_rate);
+            self.training.grad_clip = format_grad_clip(trainer.grad_clip_norm);
             self.training.seq_len = if trainer.seq_len > 0 {
                 trainer.seq_len
             } else {
@@ -1386,6 +1411,11 @@ impl UiState {
                 "--learning-rate" | "--lr" => {
                     let value = take_val(&mut index)?;
                     self.training.learning_rate = value;
+                    applied_flags += 1;
+                }
+                "--grad-clip" => {
+                    let value = take_val(&mut index)?;
+                    self.training.grad_clip = value;
                     applied_flags += 1;
                 }
                 "--boundary-dtype" => {
@@ -2072,7 +2102,7 @@ impl Default for ImageStudioState {
             current_step: 0,
             total_steps: 20,
             ms_per_step: 0.0,
-            status_line: "Graph ready — 9 nodes linked (Apple M4 Metal)".into(),
+            status_line: "Graph ready — 9 nodes linked (execution target is capability-selected)".into(),
             latest_png_bytes: None,
             latest_output_path: None,
             history: Vec::new(),
@@ -2169,7 +2199,7 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             kind: StudioNodeKind::ZigmaLlmExpander,
             pos: [20.0, 175.0],
             size: [228.0, 108.0],
-            placement_badge: "Apple M4 (16x16 WGSL)".into(),
+            placement_badge: "Prompt expansion (local or remote)".into(),
             inputs: vec![],
             outputs: vec![GraphPort {
                 name: "STRING".into(),
@@ -2183,7 +2213,7 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             kind: StudioNodeKind::ClipTextEncodePos,
             pos: [285.0, 152.0],
             size: [215.0, 105.0],
-            placement_badge: "Apple M4 Metal".into(),
+            placement_badge: "Conditioning stage (planned by target)".into(),
             inputs: vec![
                 GraphPort {
                     name: "clip".into(),
@@ -2206,7 +2236,7 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             kind: StudioNodeKind::ClipTextEncodeNeg,
             pos: [285.0, 276.0],
             size: [215.0, 96.0],
-            placement_badge: "Apple M4 Metal".into(),
+            placement_badge: "Conditioning stage (planned by target)".into(),
             inputs: vec![GraphPort {
                 name: "clip".into(),
                 port_type: PortType::Clip,
@@ -2237,7 +2267,7 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             kind: StudioNodeKind::KSampler,
             pos: [540.0, 125.0],
             size: [230.0, 175.0],
-            placement_badge: "GTX 1070 + M4 Split".into(),
+            placement_badge: "Auto-fit execution stage".into(),
             inputs: vec![
                 GraphPort {
                     name: "model".into(),
@@ -2268,7 +2298,7 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             kind: StudioNodeKind::VaeDecode,
             pos: [805.0, 135.0],
             size: [205.0, 105.0],
-            placement_badge: "Apple M4 Unified RAM".into(),
+            placement_badge: "Tiled decode (planned by target)".into(),
             inputs: vec![
                 GraphPort {
                     name: "samples".into(),
@@ -2691,12 +2721,13 @@ mod tests {
     #[test]
     fn hydrates_training_state_from_cli_command_string() {
         let mut state = UiState::default();
-        let cmd = r#"cargo run -p zigma-cli -- --train --training-backend wgpu --boundary-dtype f32 --learning-rate 1e-4 --model-size 50m --tokenizer-path ./tok.json --seq-len 128 --batch-size 8 --steps 10000 --checkpoint-dir "/tmp/zigma/checkpoints/run 1" --arch-worker http://127.0.0.1:50051"#;
+        let cmd = r#"cargo run -p zigma-cli -- --train --training-backend wgpu --boundary-dtype f32 --learning-rate 1e-4 --grad-clip 0.5 --model-size 50m --tokenizer-path ./tok.json --seq-len 128 --batch-size 8 --steps 10000 --checkpoint-dir "/tmp/zigma/checkpoints/run 1" --arch-worker http://127.0.0.1:50051"#;
         let parsed = state.hydrate_from_command_str(cmd).expect("parse cmd");
-        assert!(parsed >= 9);
+        assert!(parsed >= 10);
         assert_eq!(state.training.backend, "wgpu");
         assert_eq!(state.training.boundary_dtype, "f32");
         assert_eq!(state.training.learning_rate, "1e-4");
+        assert_eq!(state.training.grad_clip, "0.5");
         assert_eq!(state.training.model_size, "50m");
         assert_eq!(state.training.tokenizer_path, "./tok.json");
         assert_eq!(state.inference_tokenizer_path, "./tok.json");

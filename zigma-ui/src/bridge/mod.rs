@@ -39,6 +39,7 @@ pub struct TrainingLaunch {
     pub backend: String,
     pub boundary_dtype: String,
     pub learning_rate: f64,
+    pub grad_clip: f64,
     pub allow_resume_overrides: bool,
     pub tokenizer: String,
     pub tokenizer_path: Option<PathBuf>,

@@ -43,9 +43,23 @@ fn default_control_mode() -> String {
 fn default_control_strength() -> String {
     "0.65".into()
 }
+fn default_upscale_factor() -> String {
+    "2.0".into()
+}
+fn default_ltx_stg_scale() -> String {
+    "1.0".into()
+}
+fn default_inpaint_mask_size() -> (u32, u32) {
+    (128, 128)
+}
+fn default_profile_schema_version() -> u32 {
+    2
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageStudioProfile {
+    #[serde(default = "default_profile_schema_version")]
+    pub schema_version: u32,
     pub name: String,
     pub is_favorite: bool,
     pub pipeline_preset: String,
@@ -76,6 +90,16 @@ pub struct ImageStudioProfile {
     pub canvas_pan: [f32; 2],
     #[serde(default = "default_workflow_mode")]
     pub workflow_mode: String,
+    #[serde(default)]
+    pub init_image_path: String,
+    #[serde(default = "default_upscale_factor")]
+    pub upscale_factor: String,
+    #[serde(default)]
+    pub ltx_t5_path: String,
+    #[serde(default)]
+    pub ltx_vae_path: String,
+    #[serde(default = "default_ltx_stg_scale")]
+    pub ltx_stg_scale: String,
     #[serde(default = "default_motion_module_path")]
     pub motion_module_path: String,
     #[serde(default)]
@@ -100,6 +124,12 @@ pub struct ImageStudioProfile {
     pub control_mode: String,
     #[serde(default = "default_control_strength")]
     pub control_strength: String,
+    #[serde(default)]
+    pub inpaint_mode: bool,
+    #[serde(default = "default_inpaint_mask_size")]
+    pub inpaint_mask_size: (u32, u32),
+    #[serde(default)]
+    pub inpaint_mask: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +158,7 @@ impl Default for ProfileStore {
             last_used: None,
             profiles: vec![
                 ImageStudioProfile {
+                    schema_version: default_profile_schema_version(),
                     name: "⭐ SD 1.5 Fast Photoreal (512x512)".into(),
                     is_favorite: true,
                     pipeline_preset: "Fast 512x512".into(),
@@ -158,6 +189,11 @@ impl Default for ProfileStore {
                     edges: default_comfy_graph_edges(),
                     canvas_pan: [0.0, 0.0],
                     workflow_mode: "t2i".into(),
+                    init_image_path: String::new(),
+                    upscale_factor: default_upscale_factor(),
+                    ltx_t5_path: String::new(),
+                    ltx_vae_path: String::new(),
+                    ltx_stg_scale: default_ltx_stg_scale(),
                     motion_module_path: default_motion_module_path(),
                     i2v_source_image_path: String::new(),
                     num_frames: default_num_frames(),
@@ -170,8 +206,12 @@ impl Default for ProfileStore {
                     control_image_path: String::new(),
                     control_mode: default_control_mode(),
                     control_strength: default_control_strength(),
+                    inpaint_mode: false,
+                    inpaint_mask_size: default_inpaint_mask_size(),
+                    inpaint_mask: Vec::new(),
                 },
                 ImageStudioProfile {
+                    schema_version: default_profile_schema_version(),
                     name: "⭐ Lustify v8 Apex SDXL (832x1216)".into(),
                     is_favorite: true,
                     pipeline_preset: "SDXL Portrait 832x1216".into(),
@@ -199,6 +239,11 @@ impl Default for ProfileStore {
                     edges: default_comfy_graph_edges(),
                     canvas_pan: [0.0, 0.0],
                     workflow_mode: "t2i".into(),
+                    init_image_path: String::new(),
+                    upscale_factor: default_upscale_factor(),
+                    ltx_t5_path: String::new(),
+                    ltx_vae_path: String::new(),
+                    ltx_stg_scale: default_ltx_stg_scale(),
                     motion_module_path: default_motion_module_path(),
                     i2v_source_image_path: String::new(),
                     num_frames: default_num_frames(),
@@ -211,8 +256,12 @@ impl Default for ProfileStore {
                     control_image_path: String::new(),
                     control_mode: default_control_mode(),
                     control_strength: default_control_strength(),
+                    inpaint_mode: false,
+                    inpaint_mask_size: default_inpaint_mask_size(),
+                    inpaint_mask: Vec::new(),
                 },
                 ImageStudioProfile {
+                    schema_version: default_profile_schema_version(),
                     name: "⭐ SDXL Cinema Widescreen (1024x576)".into(),
                     is_favorite: true,
                     pipeline_preset: "Cinema 1024x576".into(),
@@ -242,6 +291,11 @@ impl Default for ProfileStore {
                     edges: default_comfy_graph_edges(),
                     canvas_pan: [0.0, 0.0],
                     workflow_mode: "t2i".into(),
+                    init_image_path: String::new(),
+                    upscale_factor: default_upscale_factor(),
+                    ltx_t5_path: String::new(),
+                    ltx_vae_path: String::new(),
+                    ltx_stg_scale: default_ltx_stg_scale(),
                     motion_module_path: default_motion_module_path(),
                     i2v_source_image_path: String::new(),
                     num_frames: default_num_frames(),
@@ -254,6 +308,9 @@ impl Default for ProfileStore {
                     control_image_path: String::new(),
                     control_mode: default_control_mode(),
                     control_strength: default_control_strength(),
+                    inpaint_mode: false,
+                    inpaint_mask_size: default_inpaint_mask_size(),
+                    inpaint_mask: Vec::new(),
                 },
             ],
             discovered_models: Vec::new(),
@@ -295,6 +352,7 @@ pub fn capture_profile_from_state(
 ) -> ImageStudioProfile {
     let s = &state.image_studio;
     ImageStudioProfile {
+        schema_version: default_profile_schema_version(),
         name: name.into(),
         is_favorite,
         pipeline_preset: s.pipeline_preset.clone(),
@@ -322,6 +380,11 @@ pub fn capture_profile_from_state(
         edges: s.edges.clone(),
         canvas_pan: s.canvas_pan,
         workflow_mode: s.workflow_mode.clone(),
+        init_image_path: s.init_image_path.clone(),
+        upscale_factor: s.upscale_factor.clone(),
+        ltx_t5_path: s.ltx_t5_path.clone(),
+        ltx_vae_path: s.ltx_vae_path.clone(),
+        ltx_stg_scale: s.ltx_stg_scale.clone(),
         motion_module_path: s.motion_module_path.clone(),
         i2v_source_image_path: s.i2v_source_image_path.clone(),
         num_frames: s.num_frames.clone(),
@@ -334,6 +397,9 @@ pub fn capture_profile_from_state(
         control_image_path: s.control_image_path.clone(),
         control_mode: s.control_mode.clone(),
         control_strength: s.control_strength.clone(),
+        inpaint_mode: s.inpaint_mode,
+        inpaint_mask_size: s.inpaint_mask_size,
+        inpaint_mask: s.inpaint_mask.clone(),
     }
 }
 
@@ -361,6 +427,11 @@ pub fn apply_profile_to_state(state: &mut UiState, p: &ImageStudioProfile) {
     s.prompt = p.prompt.clone();
     s.negative_prompt = p.negative_prompt.clone();
     s.workflow_mode = p.workflow_mode.clone();
+    s.init_image_path = p.init_image_path.clone();
+    s.upscale_factor = p.upscale_factor.clone();
+    s.ltx_t5_path = p.ltx_t5_path.clone();
+    s.ltx_vae_path = p.ltx_vae_path.clone();
+    s.ltx_stg_scale = p.ltx_stg_scale.clone();
     s.motion_module_path = p.motion_module_path.clone();
     s.i2v_source_image_path = p.i2v_source_image_path.clone();
     s.num_frames = p.num_frames.clone();
@@ -373,6 +444,9 @@ pub fn apply_profile_to_state(state: &mut UiState, p: &ImageStudioProfile) {
     s.control_image_path = p.control_image_path.clone();
     s.control_mode = p.control_mode.clone();
     s.control_strength = p.control_strength.clone();
+    s.inpaint_mode = p.inpaint_mode;
+    s.inpaint_mask_size = p.inpaint_mask_size;
+    s.inpaint_mask = p.inpaint_mask.clone();
     if !p.nodes.is_empty() {
         s.nodes = p.nodes.clone();
         s.edges = p.edges.clone();

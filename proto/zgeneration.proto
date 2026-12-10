@@ -26,6 +26,12 @@ service DistributedTrainingService {
   rpc InitDiffusionWorker (InitDiffusionWorkerRequest) returns (InitDiffusionWorkerResponse);
   rpc StepDiffusionUnet (StepDiffusionUnetRequest) returns (StepDiffusionUnetResponse);
   rpc TerminateDiffusionWorker (TerminateDiffusionWorkerRequest) returns (TerminateDiffusionWorkerResponse);
+  rpc GenerateLtxVideo (GenerateLtxVideoRequest) returns (stream GenerateLtxVideoEvent);
+  rpc CancelLtxVideo (CancelLtxVideoRequest) returns (CancelLtxVideoResponse);
+  rpc GenerateDitImage (GenerateDitImageRequest) returns (stream GenerateDitImageEvent);
+  rpc CancelDitImage (CancelDitImageRequest) returns (CancelDitImageResponse);
+  rpc GenerateMotionVideo (GenerateMotionVideoRequest) returns (stream GenerateMotionVideoEvent);
+  rpc CancelMotionVideo (CancelMotionVideoRequest) returns (CancelMotionVideoResponse);
   rpc TrainImageLora (TrainImageLoraRequest) returns (stream TrainImageLoraEvent);
   rpc CancelImageLora (CancelImageLoraRequest) returns (CancelImageLoraResponse);
   rpc TrainVideoLora (TrainVideoLoraRequest) returns (stream TrainVideoLoraEvent);
@@ -52,6 +58,8 @@ message ProbeWorkerResponse {
   string gpu_arch = 6;
   bool supports_native_bf16 = 7;
   uint64 vram_bytes = 8;
+  // Image routes currently implemented by the worker-side diffusion service.
+  repeated string supported_image_routes = 9;
 }
 
 message GenerateRequest {
@@ -301,6 +309,154 @@ message TerminateDiffusionWorkerRequest {
 
 message TerminateDiffusionWorkerResponse {
   bool ok = 1;
+}
+
+message GenerateLtxVideoRequest {
+  string job_id = 1;
+  string model_path = 2;
+  string vae_path = 3;
+  string t5_path = 4;
+  string t5_tokenizer_path = 5;
+  string prompt = 6;
+  string negative_prompt = 7;
+  uint32 width = 8;
+  uint32 height = 9;
+  uint32 num_frames = 10;
+  uint32 fps = 11;
+  uint32 steps = 12;
+  double cfg_scale = 13;
+  double stg_scale = 14;
+  uint64 seed = 15;
+  bytes inline_i2v_image = 16;
+  string inline_i2v_filename = 17;
+}
+
+enum LtxVideoEventKind {
+  LTX_VIDEO_EVENT_STAGE = 0;
+  LTX_VIDEO_EVENT_STEP = 1;
+  LTX_VIDEO_EVENT_FRAME = 2;
+  LTX_VIDEO_EVENT_COMPLETED = 3;
+  LTX_VIDEO_EVENT_ERROR = 4;
+}
+
+message GenerateLtxVideoEvent {
+  string job_id = 1;
+  LtxVideoEventKind kind = 2;
+  string status = 3;
+  uint32 step = 4;
+  uint32 total_steps = 5;
+  double step_ms = 6;
+  uint32 frame_index = 7;
+  uint32 total_frames = 8;
+  bytes frame_png = 9;
+  string device_label = 10;
+  string architecture = 11;
+}
+
+message CancelLtxVideoRequest {
+  string job_id = 1;
+}
+
+message CancelLtxVideoResponse {
+  bool cancelled = 1;
+  string message = 2;
+}
+
+message GenerateDitImageRequest {
+  string job_id = 1;
+  string model_path = 2;
+  string text_encoder_path = 3;
+  string vae_path = 4;
+  string prompt = 5;
+  string negative_prompt = 6;
+  uint32 width = 7;
+  uint32 height = 8;
+  uint32 steps = 9;
+  double cfg_scale = 10;
+  uint64 seed = 11;
+}
+
+enum DitImageEventKind {
+  DIT_IMAGE_EVENT_STAGE = 0;
+  DIT_IMAGE_EVENT_STEP = 1;
+  DIT_IMAGE_EVENT_COMPLETED = 2;
+  DIT_IMAGE_EVENT_ERROR = 3;
+}
+
+message GenerateDitImageEvent {
+  string job_id = 1;
+  DitImageEventKind kind = 2;
+  string status = 3;
+  uint32 step = 4;
+  uint32 total_steps = 5;
+  double step_ms = 6;
+  bytes image_png = 7;
+  string device_label = 8;
+  string architecture = 9;
+}
+
+message CancelDitImageRequest {
+  string job_id = 1;
+}
+
+message CancelDitImageResponse {
+  bool cancelled = 1;
+  string message = 2;
+}
+
+message GenerateMotionVideoRequest {
+  string job_id = 1;
+  string model_path = 2;
+  string motion_module_path = 3;
+  string lora_path = 4;
+  float lora_scale = 5;
+  string prompt = 6;
+  string negative_prompt = 7;
+  uint32 width = 8;
+  uint32 height = 9;
+  uint32 num_frames = 10;
+  uint32 fps = 11;
+  uint32 steps = 12;
+  double cfg_scale = 13;
+  float motion_scale = 14;
+  double temporal_noise_alpha = 15;
+  uint64 seed = 16;
+  float i2v_noise_aug = 17;
+  string sampler = 18;
+  string scheduler = 19;
+  bytes inline_i2v_image = 20;
+  string inline_i2v_filename = 21;
+}
+
+enum MotionVideoEventKind {
+  MOTION_VIDEO_EVENT_STAGE = 0;
+  MOTION_VIDEO_EVENT_STEP = 1;
+  MOTION_VIDEO_EVENT_FRAME = 2;
+  MOTION_VIDEO_EVENT_COMPLETED = 3;
+  MOTION_VIDEO_EVENT_ERROR = 4;
+}
+
+message GenerateMotionVideoEvent {
+  string job_id = 1;
+  MotionVideoEventKind kind = 2;
+  string status = 3;
+  uint32 step = 4;
+  uint32 total_steps = 5;
+  double step_ms = 6;
+  uint32 frame_index = 7;
+  uint32 total_frames = 8;
+  bytes frame_png = 9;
+  string device_label = 10;
+  string architecture = 11;
+}
+
+message CancelMotionVideoRequest {
+  string job_id = 1;
+}
+
+message CancelMotionVideoResponse {
+  bool cancelled = 1;
+  string message = 2;
 }
 
 message ImageLoraDatasetEntry {

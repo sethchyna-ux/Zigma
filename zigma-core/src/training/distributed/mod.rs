@@ -28,6 +28,7 @@ pub use vlm::{
 };
 
 use serde::{Deserialize, Serialize};
+use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 use tonic::Status;
 
@@ -51,6 +52,40 @@ pub enum DistributedError {
 
     #[error("Non-finite worker training state: {0}")]
     NonFinite(String),
+}
+
+/// Converts a coordinator-local model path into a portable worker asset
+/// reference when it lives below a conventional workspace directory.
+///
+/// Remote workers must never be asked to open an arbitrary path from the
+/// coordinator host. Keeping the logical `models/...`, `checkpoints/...`, or
+/// `data/...` suffix lets the worker resolve the asset inside its own
+/// allowlisted roots. Unknown paths are left unchanged so the worker can
+/// return a precise allowlist error rather than silently selecting another
+/// file.
+pub fn logical_worker_asset_reference(path: &Path) -> String {
+    if !path.is_absolute() {
+        return path.display().to_string();
+    }
+
+    let components: Vec<Component<'_>> = path.components().collect();
+    for marker in ["models", "checkpoints", "data"] {
+        if let Some(index) = components.iter().position(|component| {
+            matches!(component, Component::Normal(value) if value.to_str() == Some(marker))
+        }) {
+            let mut logical = PathBuf::from(marker);
+            for component in components.iter().skip(index + 1) {
+                if let Component::Normal(value) = component {
+                    logical.push(value);
+                }
+            }
+            if logical != PathBuf::from(marker) {
+                return logical.display().to_string();
+            }
+        }
+    }
+
+    path.display().to_string()
 }
 
 /// Recognized hardware compute backend acceleration types.

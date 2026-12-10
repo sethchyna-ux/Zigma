@@ -1766,13 +1766,18 @@ fn command_line(state: &UiState) -> String {
     } else {
         t.learning_rate.trim()
     };
+    let grad_clip = if t.grad_clip.trim().is_empty() {
+        "0"
+    } else {
+        t.grad_clip.trim()
+    };
     let mode_flag = if t.training_mode == "vlm" {
         "--train-vision"
     } else {
         "--train"
     };
     let mut command = format!(
-        "cargo run -p zigma-cli -- {mode_flag} --training-backend {} --model-size {} --tokenizer {} --vocab-size {} --split-mode {} --seq-len {} --batch-size {} --micro-batches {} --learning-rate {} --steps {} --checkpoint-interval {} --keep-checkpoints {} --eval-interval {} --eval-steps {} --checkpoint-dir {}",
+        "cargo run -p zigma-cli -- {mode_flag} --training-backend {} --model-size {} --tokenizer {} --vocab-size {} --split-mode {} --seq-len {} --batch-size {} --micro-batches {} --learning-rate {} --grad-clip {} --steps {} --checkpoint-interval {} --keep-checkpoints {} --eval-interval {} --eval-steps {} --checkpoint-dir {}",
         t.backend,
         t.model_size,
         t.tokenizer,
@@ -1782,6 +1787,7 @@ fn command_line(state: &UiState) -> String {
         t.batch_size,
         t.micro_batches,
         lr,
+        grad_clip,
         t.steps,
         t.interval,
         t.keep,
@@ -1929,6 +1935,7 @@ mod tests {
         assert!(command_line(&state).contains("--arch-worker http://127.0.0.1:50051"));
         assert!(command_line(&state).contains("--boundary-dtype bf16"));
         assert!(command_line(&state).contains("--learning-rate 3e-4"));
+        assert!(command_line(&state).contains("--grad-clip 1.0"));
 
         state.training.split_mode = "layer".into();
         state.training.stage_split_layer = "3".into();

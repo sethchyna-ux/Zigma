@@ -2751,11 +2751,13 @@ where
             let neg_bytes = tensor_to_f32_le_bytes(&neg_emb)?;
             let (_, neg_seq, neg_dim) = neg_emb.dims3().unwrap_or((1, 77, 768));
             let sid = format!("diff_{}", params.seed);
-            let model_str = params.model_path.to_string_lossy().to_string();
+            let model_str = crate::training::distributed::logical_worker_asset_reference(
+                &params.model_path,
+            );
             let lora_str = params
                 .lora_path
                 .as_ref()
-                .map(|p| p.to_string_lossy().to_string())
+                .map(|p| crate::training::distributed::logical_worker_asset_reference(p))
                 .unwrap_or_default();
             let res: Result<_, String> = runtime.block_on(async {
                 let mut client =
@@ -3538,11 +3540,13 @@ where
             let neg_pooled_bytes = tensor_to_f32_le_bytes(&neg_pooled)?;
             let time_ids_bytes = tensor_to_f32_le_bytes(&time_ids)?;
             let sid = format!("sdxl_diff_{}", params.seed);
-            let model_str = params.model_path.to_string_lossy().to_string();
+            let model_str = crate::training::distributed::logical_worker_asset_reference(
+                &params.model_path,
+            );
             let lora_str = params
                 .lora_path
                 .as_ref()
-                .map(|p| p.to_string_lossy().to_string())
+                .map(|p| crate::training::distributed::logical_worker_asset_reference(p))
                 .unwrap_or_default();
             let res: Result<_, String> = runtime.block_on(async {
                 let mut client =

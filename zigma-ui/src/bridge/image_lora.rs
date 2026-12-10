@@ -9,8 +9,8 @@ use zigma_core::db::{now_ms, MetricPoint, RunRow, ZirconDb};
 use zigma_core::training::video_dataset::collect_video_samples;
 use zigma_core::training::{
     collect_image_samples, train_sd15_image_lora, train_video_lora, ChunkedBlobAssembler,
-    DistributedCoordinatorClient, ImageLoraConfig, ImageLoraEvent, VideoLoraConfig, VideoLoraEvent,
-    VideoTrainTarget,
+    logical_worker_asset_reference, DistributedCoordinatorClient, ImageLoraConfig, ImageLoraEvent,
+    VideoLoraConfig, VideoLoraEvent, VideoTrainTarget,
 };
 use zigma_core::zgeneration::{
     ImageLoraDatasetEntry, ImageLoraEventKind, TrainImageLoraRequest, TrainVideoLoraRequest,
@@ -510,9 +510,9 @@ async fn run_remote_lora(
     let mut stream = client
         .train_image_lora(TrainImageLoraRequest {
             job_id,
-            model_path: model_path.display().to_string(),
-            image_dir: image_dir.display().to_string(),
-            output_path: output_path.display().to_string(),
+            model_path: logical_worker_asset_reference(model_path),
+            image_dir: logical_worker_asset_reference(image_dir),
+            output_path: logical_worker_asset_reference(output_path),
             default_caption: launch.default_caption.clone(),
             resolution: launch.resolution as u32,
             micro_batches: launch.micro_batches.max(1) as u32,
@@ -744,14 +744,14 @@ async fn run_remote_video_lora(
     let mut stream = client
         .train_video_lora(TrainVideoLoraRequest {
             job_id: job_id.clone(),
-            model_path: model_path.display().to_string(),
+            model_path: logical_worker_asset_reference(model_path),
             motion_module_path: launch
                 .motion_module_path
                 .as_ref()
-                .map(|p| p.display().to_string())
+                .map(|path| logical_worker_asset_reference(path))
                 .unwrap_or_default(),
-            video_dir: video_dir.display().to_string(),
-            output_path: output_path.display().to_string(),
+            video_dir: logical_worker_asset_reference(video_dir),
+            output_path: logical_worker_asset_reference(output_path),
             train_target: launch.video_train_target.clone(),
             default_caption: launch.default_caption.clone(),
             resolution: launch.resolution as u32,

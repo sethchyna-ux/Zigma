@@ -6,10 +6,16 @@ use super::{configured_grpc_max_message_bytes, DistributedError};
 use crate::training::model::TransformerConfig;
 use crate::zgeneration::distributed_training_service_client::DistributedTrainingServiceClient;
 use crate::zgeneration::{
-    CancelImageLoraRequest, CancelImageLoraResponse, CancelVideoLoraRequest,
-    CancelVideoLoraResponse, CommitPipelineGradientsRequest, CommitPipelineGradientsResponse,
+    CancelDitImageRequest, CancelDitImageResponse, CancelImageLoraRequest,
+    CancelImageLoraResponse, CancelLtxVideoRequest, CancelLtxVideoResponse,
+    CancelMotionVideoRequest, CancelMotionVideoResponse, CancelVideoLoraRequest,
+    CancelVideoLoraResponse,
+    CommitPipelineGradientsRequest, CommitPipelineGradientsResponse,
     DiscardPipelineGradientsRequest, DiscardPipelineGradientsResponse, EvaluatePipelineRequest,
-    GenerateTextEvent, GenerateTextRequest, GenerateTextResponse, InitDiffusionWorkerRequest, InitDiffusionWorkerResponse, InitSessionRequest,
+    GenerateDitImageEvent, GenerateDitImageRequest, GenerateLtxVideoEvent, GenerateLtxVideoRequest,
+    GenerateMotionVideoEvent, GenerateMotionVideoRequest,
+    GenerateTextEvent, GenerateTextRequest,
+    GenerateTextResponse, InitDiffusionWorkerRequest, InitDiffusionWorkerResponse, InitSessionRequest,
     InitSessionResponse, PipelineStepRequest, PreparePipelineCommitRequest,
     PreparePipelineCommitResponse, ProbeWorkerRequest, ProbeWorkerResponse,
     StepDiffusionUnetRequest, StepDiffusionUnetResponse, StreamCheckpointRequest,
@@ -1141,6 +1147,60 @@ impl DistributedCoordinatorClient {
             .await?
             .into_inner();
         Ok(resp.ok)
+    }
+
+    pub async fn generate_ltx_video(
+        &mut self,
+        request: GenerateLtxVideoRequest,
+    ) -> Result<tonic::Streaming<GenerateLtxVideoEvent>, DistributedError> {
+        let req = self.authorized_request(request)?;
+        Ok(self.client.generate_ltx_video(req).await?.into_inner())
+    }
+
+    pub async fn cancel_ltx_video(
+        &mut self,
+        job_id: &str,
+    ) -> Result<CancelLtxVideoResponse, DistributedError> {
+        let req = self.authorized_request(CancelLtxVideoRequest {
+            job_id: job_id.to_string(),
+        })?;
+        Ok(self.client.cancel_ltx_video(req).await?.into_inner())
+    }
+
+    pub async fn generate_dit_image(
+        &mut self,
+        request: GenerateDitImageRequest,
+    ) -> Result<tonic::Streaming<GenerateDitImageEvent>, DistributedError> {
+        let req = self.authorized_request(request)?;
+        Ok(self.client.generate_dit_image(req).await?.into_inner())
+    }
+
+    pub async fn cancel_dit_image(
+        &mut self,
+        job_id: &str,
+    ) -> Result<CancelDitImageResponse, DistributedError> {
+        let req = self.authorized_request(CancelDitImageRequest {
+            job_id: job_id.to_string(),
+        })?;
+        Ok(self.client.cancel_dit_image(req).await?.into_inner())
+    }
+
+    pub async fn generate_motion_video(
+        &mut self,
+        request: GenerateMotionVideoRequest,
+    ) -> Result<tonic::Streaming<GenerateMotionVideoEvent>, DistributedError> {
+        let req = self.authorized_request(request)?;
+        Ok(self.client.generate_motion_video(req).await?.into_inner())
+    }
+
+    pub async fn cancel_motion_video(
+        &mut self,
+        job_id: &str,
+    ) -> Result<CancelMotionVideoResponse, DistributedError> {
+        let req = self.authorized_request(CancelMotionVideoRequest {
+            job_id: job_id.to_string(),
+        })?;
+        Ok(self.client.cancel_motion_video(req).await?.into_inner())
     }
 
     pub async fn generate_text(

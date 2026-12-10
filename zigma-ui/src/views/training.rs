@@ -999,8 +999,28 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                     }
                 }
             });
-            ui.label("");
-            ui.label("");
+            ui.label("Grad clip");
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.training.grad_clip)
+                            .desired_width(52.0)
+                            .hint_text("1.0"),
+                    )
+                    .on_hover_text(
+                        "Global gradient L2 norm clipping threshold (--grad-clip). Set 0 to disable.",
+                    )
+                    .changed()
+                {
+                    state.to_persisted().save();
+                }
+                for preset in ["0", "0.5", "1.0"] {
+                    if ui.small_button(preset).clicked() {
+                        state.training.grad_clip = preset.into();
+                        state.to_persisted().save();
+                    }
+                }
+            });
             ui.label("");
             ui.label("");
             ui.end_row();
@@ -1556,9 +1576,31 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
             return;
         }
     };
+    let grad_clip = if state.training.grad_clip.trim().is_empty() {
+        0.0
+    } else {
+        match state
+            .training
+            .grad_clip
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
+            Some(v) => v,
+            None => {
+                state.last_error = Some(format!(
+                    "Invalid grad clip '{}': expected a non-negative finite number (0 disables clipping)",
+                    state.training.grad_clip.trim()
+                ));
+                return;
+            }
+        }
+    };
     let mut allow_resume_overrides = false;
     if exact_resume && !state.training.resume.trim().is_empty() {
         let user_lr = state.training.learning_rate.clone();
+        let user_grad_clip = state.training.grad_clip.clone();
         let user_backend = state.training.backend.clone();
         let user_steps = state.training.steps.clone();
         let user_interval = state.training.interval.clone();
@@ -1573,6 +1615,7 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
             if let Ok(meta) = zigma_core::training::CheckpointManager::load_metadata(&resolved) {
                 if let Some(ref trainer) = meta.trainer {
                     allow_resume_overrides = (learning_rate - trainer.learning_rate).abs() > 1e-12
+                        || (grad_clip - trainer.grad_clip_norm).abs() > 1e-12
                         || parse(&user_batch).max(1) != trainer.batch_size.max(1)
                         || parse(&user_micro).max(1) != trainer.gradient_accumulation_steps.max(1)
                         || (trainer.seq_len > 0 && parse(&user_seq) != trainer.seq_len);
@@ -1581,6 +1624,7 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
         }
         state.populate_from_checkpoint_path(&raw, true);
         state.training.learning_rate = user_lr;
+        state.training.grad_clip = user_grad_clip;
         state.training.backend = user_backend;
         state.training.steps = user_steps;
         state.training.interval = user_interval;
@@ -1590,11 +1634,13 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
         state.training.seq_len = user_seq;
     } else if warm_start && !state.training.warm_start.trim().is_empty() {
         let user_lr = state.training.learning_rate.clone();
+        let user_grad_clip = state.training.grad_clip.clone();
         let user_backend = state.training.backend.clone();
         let user_steps = state.training.steps.clone();
         let raw = state.training.warm_start.clone();
         state.populate_from_checkpoint_path(&raw, false);
         state.training.learning_rate = user_lr;
+        state.training.grad_clip = user_grad_clip;
         state.training.backend = user_backend;
         state.training.steps = user_steps;
     }
@@ -1637,6 +1683,7 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
         backend: state.training.backend.clone(),
         boundary_dtype: state.training.boundary_dtype.clone(),
         learning_rate,
+        grad_clip,
         allow_resume_overrides,
         tokenizer: state.training.tokenizer.clone(),
         tokenizer_path: (!state.training.tokenizer_path.trim().is_empty())

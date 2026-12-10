@@ -197,6 +197,16 @@ pub(super) fn resolve_worker_safetensors_path(
         }
     }
 
+    // Also accept a workspace-relative logical reference such as
+    // `models/checkpoint.safetensors` when the worker was started from the
+    // workspace root. This keeps coordinator and worker paths independent
+    // while preserving the allowlist check above.
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(accepted) = validate_allowed(&cwd.join(raw_path)) {
+            return Some(accepted);
+        }
+    }
+
     if raw_path.components().count() == 1 {
         let file_name = raw_path.file_name()?;
         if has_safetensors_extension(std::path::Path::new(file_name)) {

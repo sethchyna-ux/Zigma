@@ -763,6 +763,8 @@ pub(super) fn run_cli(
         .arg(launch.micro_batches.to_string())
         .arg("--learning-rate")
         .arg(format!("{}", launch.learning_rate))
+        .arg("--grad-clip")
+        .arg(format!("{}", launch.grad_clip))
         .arg("--eval-interval")
         .arg(launch.eval_interval.to_string())
         .arg("--eval-steps")

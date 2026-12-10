@@ -350,6 +350,22 @@ fn resolve_worker_safetensors_path_enforces_allowlist_and_extension() {
         Some(expected)
     );
 
+    let workspace_allowlist = vec![root.clone()];
+    assert_eq!(
+        resolve_worker_safetensors_path("models/valid.safetensors", &workspace_allowlist),
+        Some(std::fs::canonicalize(&valid_file).unwrap())
+    );
+
+    let absolute_reference = root.join("models").join("nested").join("adapter.safetensors");
+    assert_eq!(
+        logical_worker_asset_reference(&absolute_reference),
+        "models/nested/adapter.safetensors"
+    );
+    assert_eq!(
+        logical_worker_asset_reference(std::path::Path::new("models/valid.safetensors")),
+        "models/valid.safetensors"
+    );
+
     let _ = std::fs::remove_dir_all(&root);
 }
 
