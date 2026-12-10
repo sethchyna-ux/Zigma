@@ -2211,6 +2211,53 @@ pub fn run_safetensors_sd_pipeline_with_events<F>(
 where
     F: FnMut(SdPipelineEvent),
 {
+    let first = run_safetensors_sd_pipeline_on_device(params, None, &mut on_event);
+    match first {
+        Err(err) if is_metal_out_of_memory(&err) && !is_cancelled(&params.cancel_flag) => {
+            // Drop any partially loaded Metal weights before retrying. The CPU path uses FP32,
+            // so it needs more host memory and runs more slowly, but avoids another GPU allocation.
+            clear_sd_model_cache();
+            let reason = format!(
+                "Metal ran out of memory; retrying image generation on CPU (original error: {err})"
+            );
+            on_event(SdPipelineEvent::StageStarted {
+                stage: SdPipelineStage::CheckpointLoad,
+                status: reason.clone(),
+            });
+            match run_safetensors_sd_pipeline_on_device(
+                params,
+                Some((Device::Cpu, DType::F32, "CPU (Metal OOM fallback, Candle FP32)")),
+                &mut on_event,
+            ) {
+                Ok(mut output) => {
+                    output.fallback_events.insert(0, reason);
+                    Ok(output)
+                }
+                Err(retry_err) => Err(format!(
+                    "{err}; CPU fallback also failed: {retry_err}"
+                )),
+            }
+        }
+        result => result,
+    }
+}
+
+fn is_metal_out_of_memory(error: &str) -> bool {
+    let normalized = error.to_ascii_lowercase();
+    normalized.contains("metal")
+        && (normalized.contains("insufficient memory")
+            || normalized.contains("out of memory")
+            || normalized.contains("outofmemory"))
+}
+
+fn run_safetensors_sd_pipeline_on_device<F>(
+    params: &SdGenerationParams,
+    device_override: Option<(Device, DType, &'static str)>,
+    mut on_event: F,
+) -> Result<SdGenerationOutput, String>
+where
+    F: FnMut(SdPipelineEvent),
+{
     let width = (params.width / 8).max(32) * 8;
     let height = (params.height / 8).max(32) * 8;
 
@@ -2311,7 +2358,8 @@ where
     if !cache_hit {
         // Drop any previous cached model first to free GPU memory before allocating new weights
         *cache_guard = None;
-        let (device, dtype, device_label) = select_candle_device();
+        let (device, dtype, device_label) =
+            device_override.unwrap_or_else(select_candle_device);
 
         on_event(SdPipelineEvent::StageStarted {
             stage: SdPipelineStage::CheckpointLoad,
