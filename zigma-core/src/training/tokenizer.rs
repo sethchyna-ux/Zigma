@@ -403,18 +403,23 @@ pub struct HfTokenizer {
 }
 
 impl HfTokenizer {
-    /// Loads a tokenizer from a HuggingFace `tokenizer.json` file.
-    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, std::io::Error> {
-        let bytes = std::fs::read(path.as_ref())?;
-        let artifact_sha256 = format!("sha256:{:x}", Sha256::digest(&bytes));
-        let model_kind = HfModelKind::from_tokenizer_json(&bytes);
-        let inner = tokenizers::Tokenizer::from_bytes(&bytes)
+    /// Loads a tokenizer directly from in-memory `tokenizer.json` bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, std::io::Error> {
+        let artifact_sha256 = format!("sha256:{:x}", Sha256::digest(bytes));
+        let model_kind = HfModelKind::from_tokenizer_json(bytes);
+        let inner = tokenizers::Tokenizer::from_bytes(bytes)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         Ok(Self {
             inner,
             artifact_sha256,
             model_kind,
         })
+    }
+
+    /// Loads a tokenizer from a HuggingFace `tokenizer.json` file.
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, std::io::Error> {
+        let bytes = std::fs::read(path.as_ref())?;
+        Self::from_bytes(&bytes)
     }
 
     pub fn model_kind(&self) -> HfModelKind {

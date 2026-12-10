@@ -64,6 +64,22 @@ pub(super) fn draw_live_viewport_and_gallery(
                     state.image_studio.viewport_zoom = z_val;
                 }
             }
+            if preview_texture.is_some() {
+                ui.separator();
+                let mask_btn = ui
+                    .selectable_label(state.image_studio.inpaint_mode, "🖌 Mask")
+                    .on_hover_text(
+                        "Toggle interactive Inpainting Mask Brush over the viewport (red = regenerate, unpainted = preserve)",
+                    );
+                if mask_btn.clicked() {
+                    state.image_studio.inpaint_mode = !state.image_studio.inpaint_mode;
+                    if state.image_studio.inpaint_mode && state.image_studio.inpaint_mask.is_empty()
+                    {
+                        let (mw, mh) = state.image_studio.inpaint_mask_size;
+                        state.image_studio.inpaint_mask = vec![0u8; (mw as usize) * (mh as usize)];
+                    }
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(out_path) = state.image_studio.latest_output_path.clone() {
                     if ui
@@ -120,40 +136,136 @@ pub(super) fn draw_live_viewport_and_gallery(
         });
         ui.separator();
 
-        let vp_height = (total_avail_h - 275.0).max(220.0);
+        if state.image_studio.inpaint_mode && preview_texture.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Inpaint Brush:")
+                        .small()
+                        .strong()
+                        .color(Color32::from_rgb(245, 130, 130)),
+                );
+                if ui
+                    .selectable_label(!state.image_studio.inpaint_erase, "🖌 Paint")
+                    .clicked()
+                {
+                    state.image_studio.inpaint_erase = false;
+                }
+                if ui
+                    .selectable_label(state.image_studio.inpaint_erase, "🧹 Erase")
+                    .clicked()
+                {
+                    state.image_studio.inpaint_erase = true;
+                }
+                ui.add(
+                    egui::Slider::new(&mut state.image_studio.inpaint_brush_radius, 0.015..=0.25)
+                        .text("Radius")
+                        .fixed_decimals(2),
+                );
+                if ui.small_button("Invert").clicked() {
+                    for px in &mut state.image_studio.inpaint_mask {
+                        *px = 255 - *px;
+                    }
+                }
+                if ui.small_button("Clear").clicked() {
+                    state.image_studio.inpaint_mask.fill(0);
+                }
+                let has_mask = state.image_studio.inpaint_mask.iter().any(|&p| p > 0);
+                if ui
+                    .add_enabled(
+                        has_mask && !state.image_studio.is_generating,
+                        egui::Button::new(
+                            RichText::new("🎨 Inpaint Now")
+                                .small()
+                                .strong()
+                                .color(Color32::BLACK),
+                        )
+                        .fill(Color32::from_rgb(245, 165, 95)),
+                    )
+                    .on_hover_text(
+                        "Regenerate only the red masked region while preserving the unmasked image",
+                    )
+                    .clicked()
+                {
+                    if let Some(out_path) = state.image_studio.latest_output_path.clone() {
+                        state.image_studio.init_image_path = out_path;
+                    }
+                    if state.image_studio.denoise.trim() == "1.00"
+                        || state.image_studio.denoise.trim() == "1.0"
+                        || state.image_studio.denoise.trim() == "1"
+                    {
+                        state.image_studio.denoise = "0.75".into();
+                    }
+                    queue_active_graph(state, bridge);
+                }
+            });
+            ui.add_space(2.0);
+        }
+
+        let vp_height = (total_avail_h - if state.image_studio.inpaint_mode { 340.0 } else { 310.0 })
+            .clamp(200.0, 560.0);
         egui::Frame::canvas(ui.style())
             .fill(Color32::from_rgb(14, 16, 20))
             .show(ui, |ui| {
-                ui.set_min_size(Vec2::new(ui.available_width(), vp_height));
-                if let Some(tex) = preview_texture {
-                    if state.image_studio.viewport_zoom > 0.01 {
-                        let scaled = tex.size_vec2() * state.image_studio.viewport_zoom;
-                        egui::ScrollArea::both()
-                            .max_height(vp_height)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Image::new(tex)
-                                        .fit_to_exact_size(scaled)
-                                        .corner_radius(6.0),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), vp_height),
+                    egui::Layout::top_down(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_size(Vec2::new(ui.available_width(), vp_height));
+                        ui.set_max_height(vp_height);
+                        if let Some(tex) = preview_texture {
+                            let img_resp = if state.image_studio.viewport_zoom > 0.01 {
+                                let scaled = tex.size_vec2() * state.image_studio.viewport_zoom;
+                                egui::ScrollArea::both()
+                                    .max_height(vp_height)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Image::new(tex)
+                                                .fit_to_exact_size(scaled)
+                                                .corner_radius(6.0)
+                                                .sense(if state.image_studio.inpaint_mode {
+                                                    egui::Sense::click_and_drag()
+                                                } else {
+                                                    egui::Sense::hover()
+                                                }),
+                                        )
+                                    })
+                                    .inner
+                            } else {
+                                ui.centered_and_justified(|ui| {
+                                    let max_sz = Vec2::new(
+                                        (ui.available_width() - 12.0).max(64.0),
+                                        (vp_height - 12.0).max(64.0),
+                                    );
+                                    ui.add(
+                                        egui::Image::new(tex)
+                                            .max_size(max_sz)
+                                            .corner_radius(6.0)
+                                            .sense(if state.image_studio.inpaint_mode {
+                                                egui::Sense::click_and_drag()
+                                            } else {
+                                                egui::Sense::hover()
+                                            }),
+                                    )
+                                })
+                                .inner
+                            };
+
+                            if state.image_studio.inpaint_mode {
+                                draw_and_edit_inpaint_mask_overlay(ui, state, &img_resp);
+                            }
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    RichText::new(
+                                        "Click '▶ Queue Prompt (Execute Graph)' to stream progressive latent previews\n\
+                                         and render high-resolution outputs through the node pipeline.",
+                                    )
+                                    .weak(),
                                 );
                             });
-                    } else {
-                        ui.centered_and_justified(|ui| {
-                            let max_sz = Vec2::new(ui.available_width() - 12.0, vp_height - 12.0);
-                            ui.add(egui::Image::new(tex).max_size(max_sz).corner_radius(6.0));
-                        });
-                    }
-                } else {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new(
-                                "Click '▶ Queue Prompt (Execute Graph)' to stream progressive latent previews\n\
-                                 and render high-resolution outputs through the node pipeline.",
-                            )
-                            .weak(),
-                        );
-                    });
-                }
+                        }
+                    },
+                );
             });
 
         // --- CONTINUOUS PREFERENCE & PROMPT LEARNING BAR ---
@@ -360,4 +472,87 @@ pub(super) fn draw_live_viewport_and_gallery(
                 }
             });
     });
+}
+
+fn draw_and_edit_inpaint_mask_overlay(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    img_resp: &egui::Response,
+) {
+    let rect = img_resp.rect;
+    if rect.width() < 2.0 || rect.height() < 2.0 {
+        return;
+    }
+    let (mw, mh) = state.image_studio.inpaint_mask_size;
+    let mw_u = mw as usize;
+    let mh_u = mh as usize;
+    if state.image_studio.inpaint_mask.len() != mw_u * mh_u {
+        state.image_studio.inpaint_mask = vec![0u8; mw_u * mh_u];
+    }
+
+    if (img_resp.dragged() || img_resp.clicked()) && img_resp.interact_pointer_pos().is_some() {
+        if let Some(pos) = img_resp.interact_pointer_pos() {
+            let u = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            let v = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+            let cx = u * (mw_u as f32);
+            let cy = v * (mh_u as f32);
+            let rad_x = (state.image_studio.inpaint_brush_radius * mw_u as f32).max(1.5);
+            let rad_y = (state.image_studio.inpaint_brush_radius * mh_u as f32).max(1.5);
+            let x0 = (cx - rad_x).floor().max(0.0) as usize;
+            let x1 = (cx + rad_x).ceil().min((mw_u - 1) as f32) as usize;
+            let y0 = (cy - rad_y).floor().max(0.0) as usize;
+            let y1 = (cy + rad_y).ceil().min((mh_u - 1) as f32) as usize;
+            let paint_val: u8 = if state.image_studio.inpaint_erase {
+                0
+            } else {
+                255
+            };
+            for y in y0..=y1 {
+                let dy = (y as f32 + 0.5 - cy) / rad_y;
+                for x in x0..=x1 {
+                    let dx = (x as f32 + 0.5 - cx) / rad_x;
+                    if dx * dx + dy * dy <= 1.0 {
+                        state.image_studio.inpaint_mask[y * mw_u + x] = paint_val;
+                    }
+                }
+            }
+        }
+    }
+
+    if state.image_studio.inpaint_mask.iter().any(|&p| p > 0) {
+        let mut rgba = Vec::with_capacity(mw_u * mh_u * 4);
+        for &m in &state.image_studio.inpaint_mask {
+            if m > 0 {
+                rgba.extend_from_slice(&[240, 60, 75, 130]);
+            } else {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+        let color_img = egui::ColorImage::from_rgba_unmultiplied([mw_u, mh_u], &rgba);
+        let tex = ui.ctx().load_texture(
+            "zigma_inpaint_mask_overlay",
+            color_img,
+            egui::TextureOptions::LINEAR,
+        );
+        ui.painter().image(
+            tex.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+
+    if let Some(hover) = img_resp.hover_pos() {
+        let radius_px = (state.image_studio.inpaint_brush_radius * rect.width()).max(4.0);
+        let stroke_color = if state.image_studio.inpaint_erase {
+            Color32::from_rgb(130, 225, 255)
+        } else {
+            Color32::from_rgb(255, 110, 110)
+        };
+        ui.painter().circle_stroke(
+            hover,
+            radius_px,
+            egui::Stroke::new(1.5, stroke_color),
+        );
+    }
 }

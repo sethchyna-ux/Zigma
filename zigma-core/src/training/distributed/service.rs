@@ -26,14 +26,16 @@ use crate::zgeneration::{
     CancelVideoLoraResponse, CheckpointChunk, CommitPipelineGradientsRequest,
     CommitPipelineGradientsResponse, DiscardPipelineGradientsRequest,
     DiscardPipelineGradientsResponse, EvaluatePipelineRequest, EvaluatePipelineResponse,
-    ImageLoraEventKind, InitDiffusionWorkerRequest, InitDiffusionWorkerResponse,
+    GenerateTextEvent, GenerateTextRequest, GenerateTextResponse, ImageLoraEventKind, InitDiffusionWorkerRequest, InitDiffusionWorkerResponse,
     InitSessionRequest, InitSessionResponse, PipelineStepRequest, PipelineStepResponse,
     PreparePipelineCommitRequest, PreparePipelineCommitResponse, ProbeWorkerRequest,
     ProbeWorkerResponse, StepDiffusionUnetRequest, StepDiffusionUnetResponse,
-    StreamCheckpointRequest, TensorParallelMatmulRequest, TensorParallelMatmulResponse,
-    TensorWireDtype, TerminateDiffusionWorkerRequest, TerminateDiffusionWorkerResponse,
-    TerminateSessionRequest, TerminateSessionResponse, TrainImageLoraEvent, TrainImageLoraRequest,
-    TrainVideoLoraEvent, TrainVideoLoraRequest, VideoLoraEventKind, WorkerSaveCheckpointRequest,
+    StreamCheckpointRequest, SynthesizeSpeechRequest, SynthesizeSpeechResponse,
+    TensorParallelMatmulRequest, TensorParallelMatmulResponse, TensorWireDtype,
+    TerminateDiffusionWorkerRequest, TerminateDiffusionWorkerResponse, TerminateSessionRequest,
+    TerminateSessionResponse, TokenizeBatchRequest, TokenizeBatchResponse, TrainImageLoraEvent,
+    TrainImageLoraRequest, TrainVideoLoraEvent, TrainVideoLoraRequest, TranscribeAudioRequest,
+    TranscribeAudioResponse, VideoLoraEventKind, WorkerSaveCheckpointRequest,
     WorkerSaveCheckpointResponse,
 };
 use futures::Stream;
@@ -150,6 +152,8 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         Pin<Box<dyn Stream<Item = Result<TrainImageLoraEvent, Status>> + Send + 'static>>;
     type TrainVideoLoraStream =
         Pin<Box<dyn Stream<Item = Result<TrainVideoLoraEvent, Status>> + Send + 'static>>;
+    type GenerateTextStreamStream =
+        Pin<Box<dyn Stream<Item = Result<GenerateTextEvent, Status>> + Send + 'static>>;
 
     async fn probe_worker(
         &self,
@@ -1048,6 +1052,561 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         .await
     }
 
+    async fn generate_text(
+        &self,
+        request: Request<GenerateTextRequest>,
+    ) -> Result<Response<GenerateTextResponse>, Status> {
+        self.check_auth(&request)?;
+        let service = self.clone();
+        blocking_worker_rpc(async move {
+            let req = request.into_inner();
+            let model_path = resolve_worker_llm_path(&req.model_path, &service.allowed_model_dirs)
+                .ok_or_else(|| {
+                    Status::not_found(format!(
+                        "LLM model '{}' not found in allowed worker model directories ({:?})",
+                        req.model_path, service.allowed_model_dirs
+                    ))
+                })?;
+            let tokenizer_path = if req.tokenizer_path.trim().is_empty() {
+                None
+            } else {
+                resolve_worker_llm_path(&req.tokenizer_path, &service.allowed_model_dirs)
+            };
+            let params = crate::inference::model_loader::SafetensorsLlmParams {
+                model_path,
+                tokenizer_path,
+                prompt: req.prompt,
+                system_prompt: (!req.system_prompt.trim().is_empty()).then_some(req.system_prompt),
+                max_new_tokens: (req.max_new_tokens as usize).clamp(16, 2048),
+                temperature: req.temperature.clamp(0.0, 2.0),
+                top_k: if req.top_k == 0 {
+                    40
+                } else {
+                    req.top_k as usize
+                },
+                top_p: if req.top_p <= 0.0 || req.top_p > 1.0 {
+                    0.9
+                } else {
+                    req.top_p
+                },
+                seed: if req.seed == 0 { 42 } else { req.seed },
+                stop_sequence: (!req.stop_sequence.is_empty()).then_some(req.stop_sequence),
+            };
+            let out =
+                crate::inference::model_loader::run_safetensors_llm_generation(&params, |_| {})
+                    .map_err(Status::internal)?;
+            Ok(Response::new(GenerateTextResponse {
+                text: out.text,
+                tokens_generated: out.token_ids.len() as u32,
+                ttft_ms: out.ttft_ms,
+                tok_per_sec: out.tok_per_sec,
+                device_label: out.device_label,
+                model_label: out.model_label,
+                stop_reason: out.stop_reason.unwrap_or_default(),
+            }))
+        })
+        .await
+    }
+
+    async fn generate_text_stream(
+        &self,
+        request: Request<GenerateTextRequest>,
+    ) -> Result<Response<Self::GenerateTextStreamStream>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        let model_path = resolve_worker_llm_path(&req.model_path, &self.allowed_model_dirs)
+            .ok_or_else(|| {
+                Status::not_found(format!(
+                    "LLM model '{}' not found in allowed worker model directories ({:?})",
+                    req.model_path, self.allowed_model_dirs
+                ))
+            })?;
+        let tokenizer_path = if req.tokenizer_path.trim().is_empty() {
+            None
+        } else {
+            resolve_worker_llm_path(&req.tokenizer_path, &self.allowed_model_dirs)
+        };
+        let params = crate::inference::model_loader::SafetensorsLlmParams {
+            model_path,
+            tokenizer_path,
+            prompt: req.prompt,
+            system_prompt: (!req.system_prompt.trim().is_empty()).then_some(req.system_prompt),
+            max_new_tokens: (req.max_new_tokens as usize).clamp(16, 2048),
+            temperature: req.temperature.clamp(0.0, 2.0),
+            top_k: if req.top_k == 0 {
+                40
+            } else {
+                req.top_k as usize
+            },
+            top_p: if req.top_p <= 0.0 || req.top_p > 1.0 {
+                0.9
+            } else {
+                req.top_p
+            },
+            seed: if req.seed == 0 { 42 } else { req.seed },
+            stop_sequence: (!req.stop_sequence.is_empty()).then_some(req.stop_sequence),
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<GenerateTextEvent, Status>>(64);
+        tokio::task::spawn_blocking(move || {
+            let res = if crate::inference::gguf_loader::is_gguf_file(&params.model_path) {
+                crate::inference::gguf_loader::run_gguf_llm_generation_streaming(
+                    &params,
+                    |piece| {
+                        tx.blocking_send(Ok(GenerateTextEvent {
+                            token: piece.to_string(),
+                            done: false,
+                            tokens_generated: 0,
+                            ttft_ms: 0.0,
+                            tok_per_sec: 0.0,
+                            device_label: String::new(),
+                            model_label: String::new(),
+                            stop_reason: String::new(),
+                        }))
+                        .is_ok()
+                    },
+                )
+            } else {
+                crate::inference::model_loader::run_safetensors_llm_generation(&params, |piece| {
+                    let _ = tx.blocking_send(Ok(GenerateTextEvent {
+                        token: piece.to_string(),
+                        done: false,
+                        tokens_generated: 0,
+                        ttft_ms: 0.0,
+                        tok_per_sec: 0.0,
+                        device_label: String::new(),
+                        model_label: String::new(),
+                        stop_reason: String::new(),
+                    }));
+                })
+            };
+            match res {
+                Ok(out) => {
+                    let _ = tx.blocking_send(Ok(GenerateTextEvent {
+                        token: String::new(),
+                        done: true,
+                        tokens_generated: out.token_ids.len() as u32,
+                        ttft_ms: out.ttft_ms,
+                        tok_per_sec: out.tok_per_sec,
+                        device_label: out.device_label,
+                        model_label: out.model_label,
+                        stop_reason: out.stop_reason.unwrap_or_default(),
+                    }));
+                }
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(Status::internal(e)));
+                }
+            }
+        });
+
+        let stream = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn tokenize_batch(
+        &self,
+        request: Request<TokenizeBatchRequest>,
+    ) -> Result<Response<TokenizeBatchResponse>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        let node_id = self.node_id.clone();
+        let allowed_dirs = self.allowed_model_dirs.clone();
+
+        let resp = tokio::task::spawn_blocking(move || -> Result<TokenizeBatchResponse, Status> {
+            let started = std::time::Instant::now();
+            let cache = remote_tokenizer_cache();
+            let cache_key = if !req.tokenizer_id.trim().is_empty() {
+                req.tokenizer_id.trim().to_string()
+            } else if !req.tokenizer_path.trim().is_empty() {
+                format!("path:{}", req.tokenizer_path.trim())
+            } else if !req.strategy.trim().is_empty() {
+                format!("strategy:{}", req.strategy.trim().to_ascii_lowercase())
+            } else {
+                String::new()
+            };
+
+            let mut cache_hit = false;
+            let cached_tok = if !cache_key.is_empty() {
+                cache
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.get(&cache_key).cloned())
+            } else {
+                None
+            };
+
+            let tokenizer: Arc<dyn crate::training::Tokenizer> = if let Some(tok) = cached_tok {
+                cache_hit = true;
+                tok
+            } else {
+                let loaded: Arc<dyn crate::training::Tokenizer> = if !req.tokenizer_json.is_empty()
+                {
+                    let hf = crate::training::HfTokenizer::from_bytes(&req.tokenizer_json)
+                        .map_err(|e| {
+                            Status::invalid_argument(format!(
+                                "Failed to parse inline tokenizer_json: {e}"
+                            ))
+                        })?;
+                    Arc::new(hf)
+                } else if !req.tokenizer_path.trim().is_empty() {
+                    let resolved = resolve_worker_llm_path(&req.tokenizer_path, &allowed_dirs)
+                        .ok_or_else(|| {
+                            Status::not_found(format!(
+                                "Tokenizer file '{}' not found in allowed worker directories",
+                                req.tokenizer_path
+                            ))
+                        })?;
+                    crate::training::resolve_converter_tokenizer(Some(&resolved), None, None)
+                        .map_err(|e| Status::invalid_argument(format!("Tokenizer load failed: {e}")))?
+                } else if !req.strategy.trim().is_empty() {
+                    crate::training::resolve_converter_tokenizer(
+                        None,
+                        Some(req.strategy.trim()),
+                        None,
+                    )
+                    .map_err(|e| Status::invalid_argument(format!("Tokenizer strategy failed: {e}")))?
+                } else {
+                    return Err(Status::failed_precondition("TOKENIZER_CACHE_MISS"));
+                };
+
+                if !cache_key.is_empty() {
+                    if let Ok(mut guard) = cache.lock() {
+                        if guard.len() >= 8 {
+                            guard.clear();
+                        }
+                        guard.insert(cache_key, Arc::clone(&loaded));
+                    }
+                }
+                loaded
+            };
+
+            let texts = req.texts;
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8);
+
+            let per_text: Vec<Vec<u32>> = if texts.len() >= 16 && n_threads > 1 {
+                let chunk_size = texts.len().div_ceil(n_threads);
+                let mut results: Vec<Result<Vec<Vec<u32>>, String>> = Vec::with_capacity(n_threads);
+                std::thread::scope(|s| {
+                    let mut handles = Vec::new();
+                    for slice in texts.chunks(chunk_size) {
+                        let tok = Arc::clone(&tokenizer);
+                        handles.push(s.spawn(move || -> Result<Vec<Vec<u32>>, String> {
+                            let mut out = Vec::with_capacity(slice.len());
+                            for text in slice {
+                                out.push(tok.encode_checked(text)?);
+                            }
+                            Ok(out)
+                        }));
+                    }
+                    for handle in handles {
+                        match handle.join() {
+                            Ok(r) => results.push(r),
+                            Err(_) => {
+                                results.push(Err("Worker tokenizer thread panicked".to_string()))
+                            }
+                        }
+                    }
+                });
+                let mut merged = Vec::with_capacity(texts.len());
+                for chunk_res in results {
+                    let chunk_vecs = chunk_res.map_err(Status::internal)?;
+                    merged.extend(chunk_vecs);
+                }
+                merged
+            } else {
+                let mut out = Vec::with_capacity(texts.len());
+                for text in &texts {
+                    out.push(tokenizer.encode_checked(text).map_err(Status::internal)?);
+                }
+                out
+            };
+
+            let total_tokens: usize = per_text.iter().map(|v| v.len()).sum();
+            let mut token_ids = Vec::with_capacity(total_tokens);
+            let mut lengths = Vec::with_capacity(per_text.len());
+            for toks in per_text {
+                lengths.push(toks.len() as u32);
+                token_ids.extend_from_slice(&toks);
+            }
+
+            Ok(TokenizeBatchResponse {
+                token_ids,
+                lengths,
+                vocab_size: tokenizer.vocab_size() as u32,
+                tokenizer_identity: tokenizer.identity(),
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                cache_hit,
+                device_label: format!("{node_id} ({n_threads}T CPU)"),
+            })
+        })
+        .await
+        .map_err(|e| Status::internal(format!("TokenizeBatch worker task failed: {e}")))??;
+
+        Ok(Response::new(resp))
+    }
+
+    async fn synthesize_speech(
+        &self,
+        request: Request<SynthesizeSpeechRequest>,
+    ) -> Result<Response<SynthesizeSpeechResponse>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        let node_id = self.node_id.clone();
+
+        let resp = tokio::task::spawn_blocking(move || -> Result<SynthesizeSpeechResponse, Status> {
+            let started = std::time::Instant::now();
+            let text = req.text.trim().to_string();
+            if text.is_empty() {
+                return Err(Status::invalid_argument("SynthesizeSpeech text is empty"));
+            }
+            let engine = req.engine.trim().to_ascii_lowercase();
+            let voice = req.voice.trim().to_string();
+            let speed = if req.speed <= 0.1 || !req.speed.is_finite() {
+                1.0f32
+            } else {
+                req.speed.clamp(0.5, 2.0)
+            };
+
+            let tmp_dir = std::env::temp_dir().join(format!("zigma_tts_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp_dir)
+                .map_err(|e| Status::internal(format!("Failed creating temp TTS dir: {e}")))?;
+            let out_wav = tmp_dir.join("out.wav");
+
+            let ref_wav_path = if !req.reference_wav.is_empty() {
+                let p = tmp_dir.join("ref.wav");
+                std::fs::write(&p, &req.reference_wav)
+                    .map_err(|e| Status::internal(format!("Failed writing ref wav: {e}")))?;
+                Some(p)
+            } else {
+                None
+            };
+
+            let script_path = std::env::var("ZIGMA_TTS_SCRIPT")
+                .ok()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    let cand = PathBuf::from("scripts/tts_worker.py");
+                    cand.is_file().then_some(cand)
+                });
+
+            let wants_neural = matches!(engine.as_str(), "kokoro" | "voice_clone" | "neural")
+                || ref_wav_path.is_some();
+
+            let mut engine_used = String::new();
+            let synth_res: Result<(), String> = if wants_neural {
+                if let Some(script) = script_path {
+                    let python_bin = [
+                        PathBuf::from(".zigma/chatterbox-venv/bin/python"),
+                        PathBuf::from(".zigma/voice-venv/bin/python"),
+                    ]
+                    .into_iter()
+                    .find(|p| p.is_file())
+                    .unwrap_or_else(|| PathBuf::from("python3"));
+                    let mut cmd = std::process::Command::new(python_bin);
+                    cmd.arg(&script)
+                        .arg("--text")
+                        .arg(&text)
+                        .arg("--out")
+                        .arg(&out_wav)
+                        .arg("--engine")
+                        .arg(if engine.is_empty() { "auto" } else { &engine })
+                        .arg("--speed")
+                        .arg(format!("{speed:.2}"));
+                    if !voice.is_empty() {
+                        cmd.arg("--voice").arg(&voice);
+                    }
+                    if let Some(ref rp) = ref_wav_path {
+                        cmd.arg("--reference-wav").arg(rp);
+                    }
+                    if !req.reference_text.trim().is_empty() {
+                        cmd.arg("--reference-text").arg(req.reference_text.trim());
+                    }
+                    match cmd.output() {
+                        Ok(out) if out.status.success() && out_wav.is_file() => {
+                            let stdout = String::from_utf8_lossy(&out.stdout);
+                            engine_used = stdout
+                                .lines()
+                                .find_map(|l| l.strip_prefix("ENGINE:"))
+                                .map(str::trim)
+                                .unwrap_or("neural-python")
+                                .to_string();
+                            Ok(())
+                        }
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr);
+                            let stdout = String::from_utf8_lossy(&out.stdout);
+                            Err(format!(
+                                "Neural TTS worker failed: {} {}",
+                                stderr.trim(),
+                                stdout.trim()
+                            ))
+                        }
+                        Err(e) => Err(format!("Failed launching python3 tts_worker.py: {e}")),
+                    }
+                } else {
+                    Err("scripts/tts_worker.py not found on worker (set ZIGMA_TTS_SCRIPT or sync scripts/tts_worker.py)".into())
+                }
+            } else {
+                // Fast built-in system TTS fallback: macOS `say` or Linux `espeak-ng`
+                if Path::new("/usr/bin/say").is_file() {
+                    let wpm = (190.0 * speed).round().clamp(90.0, 360.0) as u32;
+                    let mut cmd = std::process::Command::new("/usr/bin/say");
+                    if !voice.is_empty() {
+                        cmd.arg("-v").arg(&voice);
+                    }
+                    cmd.arg("-r")
+                        .arg(wpm.to_string())
+                        .arg("-o")
+                        .arg(&out_wav)
+                        .arg("--data-format=LEI16@24000")
+                        .arg(&text);
+                    match cmd.output() {
+                        Ok(o) if o.status.success() => {
+                            engine_used = "macos-say".into();
+                            Ok(())
+                        }
+                        Ok(o) => Err(format!("say failed: {}", String::from_utf8_lossy(&o.stderr))),
+                        Err(e) => Err(format!("Failed running say: {e}")),
+                    }
+                } else if Path::new("/usr/bin/espeak-ng").is_file() {
+                    let wpm = (165.0 * speed).round().clamp(80.0, 320.0) as u32;
+                    let mut cmd = std::process::Command::new("/usr/bin/espeak-ng");
+                    cmd.arg("-s")
+                        .arg(wpm.to_string())
+                        .arg("-w")
+                        .arg(&out_wav)
+                        .arg(&text);
+                    match cmd.output() {
+                        Ok(o) if o.status.success() => {
+                            engine_used = "espeak-ng".into();
+                            Ok(())
+                        }
+                        Ok(o) => Err(format!(
+                            "espeak-ng failed: {}",
+                            String::from_utf8_lossy(&o.stderr)
+                        )),
+                        Err(e) => Err(format!("Failed running espeak-ng: {e}")),
+                    }
+                } else {
+                    Err("No system TTS binary (say / espeak-ng) found on worker".into())
+                }
+            };
+
+            if let Err(err) = synth_res {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(Status::internal(err));
+            }
+
+            let wav_bytes = std::fs::read(&out_wav)
+                .map_err(|e| Status::internal(format!("Failed reading synthesized WAV: {e}")))?;
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+
+            let (sample_rate, duration_secs) = parse_wav_header_meta(&wav_bytes);
+            Ok(SynthesizeSpeechResponse {
+                wav_bytes,
+                sample_rate,
+                duration_secs,
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                engine_used,
+                device_label: node_id,
+            })
+        })
+        .await
+        .map_err(|e| Status::internal(format!("SynthesizeSpeech task failed: {e}")))??;
+
+        Ok(Response::new(resp))
+    }
+
+    async fn transcribe_audio(
+        &self,
+        request: Request<TranscribeAudioRequest>,
+    ) -> Result<Response<TranscribeAudioResponse>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        let node_id = self.node_id.clone();
+        let allowed_dirs = self.allowed_model_dirs.clone();
+
+        let resp = tokio::task::spawn_blocking(move || -> Result<TranscribeAudioResponse, Status> {
+            let started = std::time::Instant::now();
+            if req.wav_bytes.is_empty() {
+                return Err(Status::invalid_argument("TranscribeAudio wav_bytes is empty"));
+            }
+            let whisper_bin = ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli", "/usr/bin/whisper-cli"]
+                .iter()
+                .map(PathBuf::from)
+                .find(|p| p.is_file())
+                .ok_or_else(|| Status::failed_precondition("whisper-cli not installed on worker"))?;
+
+            let model_path = if !req.model_path.trim().is_empty() {
+                resolve_worker_llm_path(&req.model_path, &allowed_dirs)
+                    .or_else(|| {
+                        let p = PathBuf::from(req.model_path.trim());
+                        p.is_file().then_some(p)
+                    })
+            } else {
+                [
+                    PathBuf::from("models/whisper/ggml-base.en.bin"),
+                    PathBuf::from("models/ggml-base.en.bin"),
+                ]
+                .into_iter()
+                .find(|p| p.is_file())
+            }
+            .ok_or_else(|| {
+                Status::not_found("Whisper GGML model not found on worker (models/whisper/ggml-base.en.bin)")
+            })?;
+
+            let tmp_dir = std::env::temp_dir().join(format!("zigma_stt_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp_dir)
+                .map_err(|e| Status::internal(format!("Failed creating temp STT dir: {e}")))?;
+            let in_wav = tmp_dir.join("in.wav");
+            std::fs::write(&in_wav, &req.wav_bytes)
+                .map_err(|e| Status::internal(format!("Failed writing temp wav: {e}")))?;
+
+            let mut cmd = std::process::Command::new(whisper_bin);
+            cmd.arg("-m")
+                .arg(&model_path)
+                .arg("-f")
+                .arg(&in_wav)
+                .args(["--no-timestamps", "-nt"]);
+            if !req.language.trim().is_empty() {
+                cmd.arg("-l").arg(req.language.trim());
+            }
+            let out = cmd.output();
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+
+            match out {
+                Ok(o) if o.status.success() => {
+                    let text = String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    Ok(TranscribeAudioResponse {
+                        text,
+                        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        device_label: node_id,
+                    })
+                }
+                Ok(o) => Err(Status::internal(format!(
+                    "whisper-cli failed: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ))),
+                Err(e) => Err(Status::internal(format!("Failed running whisper-cli: {e}"))),
+            }
+        })
+        .await
+        .map_err(|e| Status::internal(format!("TranscribeAudio task failed: {e}")))??;
+
+        Ok(Response::new(resp))
+    }
+
     async fn train_image_lora(
         &self,
         request: Request<TrainImageLoraRequest>,
@@ -1883,4 +2442,89 @@ pub(super) async fn blocking_worker_rpc<T: Send + 'static>(
     reply_rx
         .await
         .map_err(|_| Status::internal("Dedicated GPU worker task dropped"))?
+}
+
+fn has_allowed_llm_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            e.eq_ignore_ascii_case("gguf")
+                || e.eq_ignore_ascii_case("safetensors")
+                || e.eq_ignore_ascii_case("json")
+        })
+}
+
+fn resolve_worker_llm_path(requested: &str, allowed_model_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw = Path::new(trimmed);
+    if raw
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let allowed_roots: Vec<PathBuf> = allowed_model_dirs
+        .iter()
+        .filter_map(|d| d.canonicalize().ok())
+        .collect();
+    if allowed_roots.is_empty() {
+        return None;
+    }
+    let validate = |cand: &Path| -> Option<PathBuf> {
+        if !cand.is_file() || !has_allowed_llm_extension(cand) {
+            return None;
+        }
+        let canon = cand.canonicalize().ok()?;
+        allowed_roots
+            .iter()
+            .any(|root| canon.starts_with(root))
+            .then_some(canon)
+    };
+    if raw.is_absolute() {
+        return validate(raw);
+    }
+    if let Some(ok) = validate(raw) {
+        return Some(ok);
+    }
+    for root in &allowed_roots {
+        if let Some(ok) = validate(&root.join(raw)) {
+            return Some(ok);
+        }
+    }
+    if let Some(file_name) = raw.file_name() {
+        for root in &allowed_roots {
+            if let Some(ok) = validate(&root.join(file_name)) {
+                return Some(ok);
+            }
+        }
+    }
+    None
+}
+
+fn remote_tokenizer_cache(
+) -> &'static std::sync::Mutex<HashMap<String, Arc<dyn crate::training::Tokenizer>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, Arc<dyn crate::training::Tokenizer>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn parse_wav_header_meta(bytes: &[u8]) -> (u32, f64) {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" {
+        return (24000, 0.0);
+    }
+    let channels = u16::from_le_bytes([bytes[22], bytes[23]]).max(1) as f64;
+    let sample_rate = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]).max(8000);
+    let bits_per_sample = u16::from_le_bytes([bytes[34], bytes[35]]).max(16) as f64;
+    let bytes_per_sec = sample_rate as f64 * channels * (bits_per_sample / 8.0);
+    let data_bytes = bytes.len().saturating_sub(44) as f64;
+    let dur = if bytes_per_sec > 0.0 {
+        data_bytes / bytes_per_sec
+    } else {
+        0.0
+    };
+    (sample_rate, dur)
 }

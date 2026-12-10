@@ -202,7 +202,7 @@ pub(super) fn handle_load_plan(path: PathBuf, tx: &mpsc::Sender<UiEvent>) {
                     .map(|e| e.to_string())
                     .unwrap_or_else(|| "unknown syntax error".into());
                     let _ = tx.send(UiEvent::Error(format!(
-                        "load planner JSON {}: {serde_err}",
+                        "load planner JSON {}: {serde_err} (generate a plan first with '▶ Run live planner & save')",
                         resolved.display()
                     )));
                 }
@@ -519,44 +519,43 @@ pub(super) fn signal_external_pause(pid: u32) -> Result<(), String> {
 }
 
 pub(super) fn run_planner(req: PlanLaunch, tx: mpsc::Sender<UiEvent>) {
-    let adapters = pollster::block_on(WgpuEngine::adapter_names());
-    if adapters.is_empty() {
-        let _ = tx.send(UiEvent::Error(
-            "planner requires a discovered coordinator WGPU adapter".into(),
-        ));
-        return;
-    }
-    if req.worker_adapter.trim().is_empty() {
-        let _ = tx.send(UiEvent::Error("worker adapter identity is required".into()));
-        return;
-    }
-    if req.heads == 0
-        || req.kv_heads == 0
-        || req.kv_heads > req.heads
-        || !req.hidden.is_multiple_of(req.heads)
-        || req.vocab_size == 0
-    {
-        let _ = tx.send(UiEvent::Error(format!(
-            "invalid planner geometry: heads={} kv_heads={} hidden={} vocab_size={}",
-            req.heads, req.kv_heads, req.hidden, req.vocab_size
-        )));
-        return;
-    }
-    let mib = 1024 * 1024;
-    let devices = vec![
-        GpuDevice::new(
-            0,
-            &adapters[0],
-            req.coordinator_vram_mib.saturating_mul(mib),
-            req.coordinator_free_mib.saturating_mul(mib),
-        ),
-        GpuDevice::new(
-            1,
-            req.worker_adapter,
-            req.worker_vram_mib.saturating_mul(mib),
-            req.worker_free_mib.saturating_mul(mib),
-        ),
-    ];
+    std::thread::spawn(move || {
+        let adapters = pollster::block_on(WgpuEngine::adapter_names());
+        let coordinator_name = adapters
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Local Coordinator GPU".to_string());
+        if req.worker_adapter.trim().is_empty() {
+            let _ = tx.send(UiEvent::Error("planner: worker adapter identity is required".into()));
+            return;
+        }
+        if req.heads == 0
+            || req.kv_heads == 0
+            || req.kv_heads > req.heads
+            || !req.hidden.is_multiple_of(req.heads)
+            || req.vocab_size == 0
+        {
+            let _ = tx.send(UiEvent::Error(format!(
+                "invalid planner geometry: heads={} kv_heads={} hidden={} vocab_size={}",
+                req.heads, req.kv_heads, req.hidden, req.vocab_size
+            )));
+            return;
+        }
+        let mib = 1024 * 1024;
+        let devices = vec![
+            GpuDevice::new(
+                0,
+                &coordinator_name,
+                req.coordinator_vram_mib.saturating_mul(mib),
+                req.coordinator_free_mib.saturating_mul(mib),
+            ),
+            GpuDevice::new(
+                1,
+                req.worker_adapter,
+                req.worker_vram_mib.saturating_mul(mib),
+                req.worker_free_mib.saturating_mul(mib),
+            ),
+        ];
     // Token embeddings + LM head + final RMSNorm (in FP32 = 4 bytes/param).
     let non_layer_weights_bytes = ((2u64
         .saturating_mul(req.vocab_size as u64)
@@ -671,6 +670,7 @@ pub(super) fn run_planner(req: PlanLaunch, tx: mpsc::Sender<UiEvent>) {
             let _ = tx.send(UiEvent::Error(format!("planner: {error}")));
         }
     }
+    });
 }
 
 pub(super) fn request_graceful_pause(child: &mut Child) {

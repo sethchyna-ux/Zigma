@@ -1,9 +1,11 @@
+use super::fill_available_width;
 use crate::bridge::{Bridge, BridgeCommand};
 use crate::state::UiState;
 use eframe::egui::{self, RichText, TextEdit};
 use std::path::PathBuf;
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+    fill_available_width(ui);
     ui.heading("Security, governance & determinism");
     ui.label("Pre-flight SecretGuardrail + expected SHA-256 run before training launch (and CLI --expected-data-sha256); PII redaction, Laplace DP vector noise, HMAC ledger checks, and envelope verification operate as inspection/audit utilities.");
 
@@ -26,6 +28,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         // LEFT COLUMN: Tenant Config, Scratchpad & Categorized Action Toolbars
         // =====================================================================
         let left = &mut cols[0];
+        fill_available_width(left);
 
         left.horizontal(|ui| {
             ui.label("Tenant");
@@ -136,11 +139,20 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     TextEdit::singleline(&mut state.security_audit_signature).desired_width(180.0),
                 );
                 if ui.button("Verify").clicked() {
-                    bridge.send(BridgeCommand::VerifyAuditSignature {
-                        payload: state.security_audit_payload.clone(),
-                        key: state.security_audit_key.clone(),
-                        signature: state.security_audit_signature.clone(),
-                    });
+                    if state.security_audit_key.trim().is_empty()
+                        || state.security_audit_signature.trim().is_empty()
+                    {
+                        state.last_error = Some(
+                            "Enter both a Key and an HMAC signature before verifying.".into(),
+                        );
+                    } else {
+                        state.last_error = None;
+                        bridge.send(BridgeCommand::VerifyAuditSignature {
+                            payload: state.security_audit_payload.clone(),
+                            key: state.security_audit_key.clone(),
+                            signature: state.security_audit_signature.clone(),
+                        });
+                    }
                 }
             });
         });
@@ -292,6 +304,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         // RIGHT COLUMN: Live Security & Determinism Audit Report Terminal
         // =====================================================================
         let right = &mut cols[1];
+        fill_available_width(right);
 
         right.horizontal(|ui| {
             ui.label(RichText::new("Verification & Audit Output").strong());
@@ -308,6 +321,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 .auto_shrink([false, false])
                 .max_height((ui.available_height() * 0.55).max(160.0))
                 .show(ui, |ui| {
+                    fill_available_width(ui);
                     if state.security_output.trim().is_empty() {
                         ui.label(
                             RichText::new(
@@ -345,10 +359,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     .id_salt("security-ledger-scroll")
                     .max_height((ui.available_height() - 20.0).max(120.0))
                     .show(ui, |ui| {
+                        fill_available_width(ui);
+                        let table_min_col_width =
+                            ((ui.available_width() - 5.0 * 12.0) / 6.0).max(72.0);
                         egui::Grid::new("security-ledger-grid")
                             .striped(true)
                             .num_columns(6)
                             .spacing([12.0, 4.0])
+                            .min_col_width(table_min_col_width)
                             .show(ui, |ui| {
                                 ui.strong("Action");
                                 ui.strong("Verdict");

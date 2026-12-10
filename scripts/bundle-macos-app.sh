@@ -79,9 +79,13 @@ if [ -n "$APP_VERSION" ] && [ -x /usr/libexec/PlistBuddy ]; then
 fi
 
 cp "$UI_BIN" "$MACOS_DIR/Zigma"
-cp "$UI_BIN" "$MACOS_DIR/zigma-ui"
+ln -sf "Zigma" "$MACOS_DIR/zigma-ui"
 cp "$CLI_BIN" "$MACOS_DIR/zigma-cli"
-chmod +x "$MACOS_DIR/Zigma" "$MACOS_DIR/zigma-ui" "$MACOS_DIR/zigma-cli"
+chmod +x "$MACOS_DIR/Zigma" "$MACOS_DIR/zigma-cli"
+
+if [ "$PROFILE" = "release" ] && [ "$(uname -s)" = "Darwin" ] && command -v strip >/dev/null 2>&1; then
+    strip -x "$MACOS_DIR/Zigma" "$MACOS_DIR/zigma-cli" 2>/dev/null || true
+fi
 
 if [ -f "$ROOT_DIR/assets/clip_tokenizer/vocab.json" ]; then
     cp "$ROOT_DIR/assets/clip_tokenizer/vocab.json" "$CLIP_DIR/vocab.json"

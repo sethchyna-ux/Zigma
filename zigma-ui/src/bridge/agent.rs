@@ -19,6 +19,39 @@ use zigma_core::training::{
 
 const MAX_TOOL_ROUNDS: usize = 5;
 
+pub(super) fn build_cargo_command() -> Command {
+    let mut path_entries: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        path_entries.push(home.join(".cargo/bin"));
+    }
+    path_entries.push(PathBuf::from("/opt/homebrew/opt/rustup/bin"));
+    path_entries.push(PathBuf::from("/opt/homebrew/bin"));
+    path_entries.push(PathBuf::from("/usr/local/bin"));
+
+    let cargo_bin = path_entries
+        .iter()
+        .map(|d| d.join("cargo"))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("cargo"));
+
+    let mut cmd = Command::new(cargo_bin);
+    let existing_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut joined: Vec<PathBuf> = path_entries;
+    joined.extend(std::env::split_paths(&existing_path));
+    if let Ok(new_path) = std::env::join_paths(joined) {
+        cmd.env("PATH", new_path);
+    }
+    if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+        cmd.env("CARGO_BUILD_JOBS", "4");
+    }
+    if let Some(ws) = std::env::var_os("ZIGMA_WORKSPACE_DIR") {
+        if !ws.is_empty() {
+            cmd.current_dir(ws);
+        }
+    }
+    cmd
+}
+
 pub(super) fn handle_send_agent_message(
     launch: Box<AgentTurnLaunch>,
     tx: mpsc::Sender<UiEvent>,
@@ -42,7 +75,20 @@ pub(super) fn handle_send_agent_message(
                     return;
                 }
             };
-            rt.block_on(run_agent_turn(*launch, tx, cancel_flag));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                rt.block_on(run_agent_turn(*launch, tx.clone(), cancel_flag));
+            }));
+            if let Err(payload) = res {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic in agent worker".to_string());
+                let _ = tx.send(UiEvent::AgentError {
+                    turn_id,
+                    message: format!("Agent runtime error: {msg}"),
+                });
+            }
         });
 }
 
@@ -109,7 +155,7 @@ pub(super) fn handle_run_approved_action(
                     status: format!("Running `cargo {subcommand}`…"),
                 });
                 let args: Vec<&str> = subcommand.split_whitespace().collect();
-                let out = Command::new("cargo").args(&args).output();
+                let out = build_cargo_command().args(&args).output();
                 match out {
                     Ok(res) => {
                         let combined = format!(
@@ -315,7 +361,8 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
         McpToolDefinition {
             name: "recent_runs".into(),
             description: Some(
-                "Query ZirconDb for recent training runs and Image Studio generations".into(),
+                "Query Zigma telemetry DB for recent training runs and Image Studio generations"
+                    .into(),
             ),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
         },
@@ -482,6 +529,349 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
 
     reg.register_tool(
         McpToolDefinition {
+            name: "list_skills".into(),
+            description: Some(
+                "List all discovered SKILL.md procedural skills (progressive disclosure catalog)"
+                    .into(),
+            ),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        },
+        |_| async move {
+            let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let skills = crate::agent_skills::discover_skills(&ws);
+            if skills.is_empty() {
+                return Ok(McpToolResult::success(vec![McpContent::text(
+                    "No SKILL.md skills found in .zigma/skills/ or ~/.zigma/skills/.",
+                )]));
+            }
+            let mut out = String::new();
+            for s in skills {
+                let sc = if s.scripts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [scripts: {}]", s.scripts.join(", "))
+                };
+                out.push_str(&format!("- {} ({}): {}{}\n", s.name, s.source, s.description, sc));
+            }
+            Ok(McpToolResult::success(vec![McpContent::text(out)]))
+        },
+    )
+    .await;
+
+    reg.register_tool(
+        McpToolDefinition {
+            name: "load_skill".into(),
+            description: Some(
+                "Load the full SKILL.md procedure and bundled scripts for a specific skill by name (progressive disclosure)"
+                    .into(),
+            ),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Skill name from <available_skills>" }
+                },
+                "required": ["name"]
+            }),
+        },
+        |args| async move {
+            let req_name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if req_name.is_empty() {
+                return Ok(McpToolResult::error("Missing required argument `name`"));
+            }
+            let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let skills = crate::agent_skills::discover_skills(&ws);
+            let Some(skill) = skills
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(req_name))
+            else {
+                let avail: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+                return Ok(McpToolResult::error(format!(
+                    "Skill '{req_name}' not found. Available: {}",
+                    avail.join(", ")
+                )));
+            };
+            match crate::agent_skills::load_skill_full(skill) {
+                Ok(body) => Ok(McpToolResult::success(vec![McpContent::text(body)])),
+                Err(e) => Ok(McpToolResult::error(e)),
+            }
+        },
+    )
+    .await;
+
+    reg.register_tool(
+        McpToolDefinition {
+            name: "run_skill_script".into(),
+            description: Some(
+                "Execute a bundled script inside a skill's scripts/ directory with optional args"
+                    .into(),
+            ),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "skill": { "type": "string" },
+                    "script": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["skill", "script"]
+            }),
+        },
+        |args| async move {
+            let skill_name = args
+                .get("skill")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let script_name = args
+                .get("script")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if skill_name.is_empty()
+                || script_name.is_empty()
+                || script_name.contains('/')
+                || script_name.contains('\\')
+                || script_name.contains("..")
+            {
+                return Ok(McpToolResult::error(
+                    "Invalid skill or script filename (must be a plain filename inside scripts/)",
+                ));
+            }
+            let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let skills = crate::agent_skills::discover_skills(&ws);
+            let Some(skill) = skills
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(skill_name))
+            else {
+                return Ok(McpToolResult::error(format!("Skill '{skill_name}' not found")));
+            };
+            let script_path = skill.skill_dir.join("scripts").join(script_name);
+            if !script_path.is_file() {
+                return Ok(McpToolResult::error(format!(
+                    "Script '{}' not found in {}",
+                    script_name,
+                    skill.skill_dir.join("scripts").display()
+                )));
+            }
+            let extra_args: Vec<String> = args
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut cmd = if script_name.ends_with(".py") {
+                let mut c = tokio::process::Command::new("python3");
+                c.arg(&script_path);
+                c
+            } else {
+                let mut c = tokio::process::Command::new("/bin/bash");
+                c.arg(&script_path);
+                c
+            };
+            cmd.args(&extra_args);
+            match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await {
+                Ok(Ok(out)) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let text = format!(
+                        "exit={}\nstdout:\n{}\nstderr:\n{}",
+                        out.status,
+                        stdout.chars().take(4000).collect::<String>(),
+                        stderr.chars().take(2000).collect::<String>()
+                    );
+                    Ok(McpToolResult::success(vec![McpContent::text(text)]))
+                }
+                Ok(Err(e)) => Ok(McpToolResult::error(format!("Failed running script: {e}"))),
+                Err(_) => Ok(McpToolResult::error("Skill script timed out after 30s")),
+            }
+        },
+    )
+    .await;
+
+    reg.register_tool(
+        McpToolDefinition {
+            name: "training_status".into(),
+            description: Some(
+                "Inspect active Zigma training runs, latest step, loss, val_loss, and tok/s from .zigma/runs/*.metrics.jsonl"
+                    .into(),
+            ),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        },
+        |_| async move {
+            let runs_dir = PathBuf::from(".zigma/runs");
+            let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+            if let Ok(entries) = std::fs::read_dir(&runs_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().is_some_and(|e| e == "jsonl") {
+                        if let Ok(m) = entry.metadata().and_then(|md| md.modified()) {
+                            if newest.as_ref().is_none_or(|(t, _)| m > *t) {
+                                newest = Some((m, p));
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((_, path)) = newest else {
+                return Ok(McpToolResult::success(vec![McpContent::text(
+                    "No .zigma/runs/*.metrics.jsonl telemetry files found.",
+                )]));
+            };
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            let tail: Vec<&str> = content
+                .lines()
+                .rev()
+                .filter(|l| !l.trim().is_empty())
+                .take(5)
+                .collect();
+            let mut out = format!("Latest telemetry file: {}\n", path.display());
+            for line in tail.into_iter().rev() {
+                out.push_str(line);
+                out.push('\n');
+            }
+            Ok(McpToolResult::success(vec![McpContent::text(out)]))
+        },
+    )
+    .await;
+
+    reg.register_tool(
+        McpToolDefinition {
+            name: "probe_cluster_nodes".into(),
+            description: Some(
+                "Probe all configured Zigma cluster nodes (Arch CUDA, Pixel 10 Pro, Pixel 8a) and report live status, backend, step, and RTT"
+                    .into(),
+            ),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        },
+        |_| async move {
+            let mut endpoints: Vec<(String, String)> = Vec::new();
+            if let Ok(raw) = std::fs::read_to_string(".zigma/zigma_ui_state.json") {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(arr) = v.get("cluster_nodes").and_then(|c| c.as_array()) {
+                        for item in arr {
+                            let label = item
+                                .get("label")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("Node")
+                                .to_string();
+                            let ep = item
+                                .get("endpoint")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if !ep.is_empty() {
+                                endpoints.push((label, ep));
+                            }
+                        }
+                    }
+                }
+            }
+            if endpoints.is_empty() {
+                endpoints.push(("Arch Linux GTX 1070".into(), "http://10.77.0.2:50051".into()));
+            }
+            let auth_token = std::env::var("ZIGMA_RPC_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var("HOME")
+                        .ok()
+                        .and_then(|h| {
+                            std::fs::read_to_string(PathBuf::from(h).join(".zigma/rpc_token")).ok()
+                        })
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
+            let mut report = String::new();
+            for (label, ep) in endpoints {
+                let start = std::time::Instant::now();
+                let res = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    let mut client =
+                        zigma_core::training::distributed::DistributedCoordinatorClient::connect_with_token(
+                            ep.clone(),
+                            auth_token.clone(),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    client.probe_worker().await.map_err(|e| e.to_string())
+                })
+                .await;
+                let rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
+                match res {
+                    Ok(Ok(p)) => {
+                        report.push_str(&format!(
+                            "- ONLINE  | {label} ({ep}) | node_id={} | backend={} | active={} | step={} | {:.1} ms\n",
+                            p.node_id, p.backend, p.session_active, p.step, rtt_ms
+                        ));
+                    }
+                    Ok(Err(e)) => {
+                        report.push_str(&format!("- OFFLINE | {label} ({ep}) | {e}\n"));
+                    }
+                    Err(_) => {
+                        report.push_str(&format!("- TIMEOUT | {label} ({ep}) | >2000ms\n"));
+                    }
+                }
+            }
+            Ok(McpToolResult::success(vec![McpContent::text(report)]))
+        },
+    )
+    .await;
+
+    reg.register_tool(
+        McpToolDefinition {
+            name: "list_checkpoints".into(),
+            description: Some(
+                "List saved Zigma training checkpoint directories and their latest step folders"
+                    .into(),
+            ),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        },
+        |_| async move {
+            let root = PathBuf::from("checkpoints");
+            let mut lines = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let name = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("?")
+                            .to_string();
+                        let mut steps: Vec<String> = std::fs::read_dir(&p)
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .filter_map(|e| e.file_name().into_string().ok())
+                            .filter(|n| n.starts_with("step_"))
+                            .collect();
+                        steps.sort();
+                        let latest = steps.last().cloned().unwrap_or_else(|| "(no step_* dirs)".into());
+                        lines.push(format!("- checkpoints/{name} -> latest: {latest} ({} saved)", steps.len()));
+                    }
+                }
+            }
+            lines.sort();
+            let text = if lines.is_empty() {
+                "No checkpoint directories found under checkpoints/.".into()
+            } else {
+                lines.join("\n")
+            };
+            Ok(McpToolResult::success(vec![McpContent::text(text)]))
+        },
+    )
+    .await;
+
+    reg.register_tool(
+        McpToolDefinition {
             name: "git_status".into(),
             description: Some(
                 "Inspect current git branch, dirty files, diff stat, and recent commits".into(),
@@ -501,7 +891,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
         McpToolDefinition {
             name: "watchdog_check".into(),
             description: Some(
-                "Assemble Context Packet from ZirconDb and run early-warning anomaly watchdog"
+                "Assemble Context Packet from Zigma telemetry DB and run early-warning anomaly watchdog"
                     .into(),
             ),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
@@ -701,7 +1091,11 @@ async fn run_agent_turn(
         }
     }
     if launch.tools_enabled && !tools.is_empty() {
-        system_full.push_str("\n\nYou have access to these Zigma MCP tools. To call a tool, emit a single block:\n<tool_call>{\"name\": \"tool_name\", \"arguments\": {...}}</tool_call>\nAvailable tools:\n");
+        system_full.push_str(
+            "\n\nTools: Only call a tool when the user asks for live workspace data; otherwise answer directly in natural language.\n\
+             Format: <tool_call>{\"name\": \"list_models\", \"arguments\": {}}</tool_call>\n\
+             Available tools:\n",
+        );
         for t in &tools {
             system_full.push_str(&format!(
                 "- {}: {}\n",
@@ -740,6 +1134,8 @@ async fn run_agent_turn(
 
         let reply_res = if launch.backend_mode == "openai_compat" {
             call_openai_compat(&launch, &system_full, &working_history, &tx, &cancel_flag)
+        } else if launch.backend_mode == "remote_node" {
+            call_remote_node_llm(&launch, &system_full, &working_history, &tx, &cancel_flag).await
         } else {
             call_local_llm(&launch, &system_full, &working_history, &tx, &cancel_flag)
         };
@@ -765,7 +1161,8 @@ async fn run_agent_turn(
         };
 
         if launch.tools_enabled {
-            if let Some(call) = parse_tool_call(&reply) {
+            let known_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+            if let Some(call) = parse_tool_call_with_known(&reply, &known_names) {
                 let _ = tx.send(UiEvent::AgentStatus {
                     turn_id,
                     status: format!("Running tool '{}'…", call.name),
@@ -865,33 +1262,192 @@ async fn run_agent_turn(
     });
 }
 
+#[cfg(test)]
 fn parse_tool_call(text: &str) -> Option<McpToolCall> {
+    parse_tool_call_with_known(text, &[])
+}
+
+fn parse_tool_call_with_known(text: &str, known_tools: &[&str]) -> Option<McpToolCall> {
     let start_tag = "<tool_call>";
     let end_tag = "</tool_call>";
-    let start = text.find(start_tag)? + start_tag.len();
-    let end = text[start..].find(end_tag)? + start;
-    let json_str = text[start..end].trim();
-    let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
-    let name = val.get("name")?.as_str()?.to_string();
-    let arguments = val
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    Some(McpToolCall { name, arguments })
+    if let Some(s) = text.find(start_tag) {
+        let start = s + start_tag.len();
+        if let Some(rel_end) = text[start..].find(end_tag) {
+            let json_str = text[start..start + rel_end].trim();
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
+                if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
+                    let arguments = val
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    return Some(McpToolCall {
+                        name: name.to_string(),
+                        arguments,
+                    });
+                }
+            }
+        }
+    }
+    // Fallback for smaller 3B models that emit raw JSON or a bare zero-arg tool name
+    let trimmed = text.trim().trim_matches('`').trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
+                if known_tools.is_empty() || known_tools.contains(&name) {
+                    let arguments = val
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    return Some(McpToolCall {
+                        name: name.to_string(),
+                        arguments,
+                    });
+                }
+            }
+        }
+    }
+    if known_tools.contains(&trimmed) {
+        return Some(McpToolCall {
+            name: trimmed.to_string(),
+            arguments: serde_json::json!({}),
+        });
+    }
+    None
 }
 
 fn format_chat_prompt(system: &str, history: &[crate::agent_state::AgentMessage]) -> String {
-    let mut out = format!("<|im_start|>system\n{system}<|im_end|>\n");
-    for msg in history {
+    // Keep a bounded sliding window of recent non-error turns (~6000 chars ≈ 1500 tokens)
+    // so long saved chats or old error messages never stall local 3B prefill on 16 GiB M4.
+    const MAX_HISTORY_CHARS: usize = 6000;
+    const MAX_MSG_CHARS: usize = 1600;
+
+    let mut selected: Vec<(&str, String)> = Vec::new();
+    let mut used_chars = 0usize;
+    for msg in history.iter().rev() {
+        if msg.is_error {
+            continue;
+        }
         let role = match msg.role {
             AgentRole::User => "user",
             AgentRole::Assistant => "assistant",
             AgentRole::Tool => "user",
         };
-        out.push_str(&format!("<|im_start|>{role}\n{}<|im_end|>\n", msg.content));
+        let content = if msg.content.chars().count() > MAX_MSG_CHARS {
+            let truncated: String = msg.content.chars().take(MAX_MSG_CHARS).collect();
+            format!("{truncated}… [truncated]")
+        } else {
+            msg.content.clone()
+        };
+        if !selected.is_empty() && used_chars + content.len() > MAX_HISTORY_CHARS {
+            break;
+        }
+        used_chars += content.len();
+        selected.push((role, content));
+    }
+    selected.reverse();
+
+    let mut out = format!("<|im_start|>system\n{system}<|im_end|>\n");
+    for (role, content) in selected {
+        out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
     }
     out.push_str("<|im_start|>assistant\n");
     out
+}
+
+async fn call_remote_node_llm(
+    launch: &AgentTurnLaunch,
+    system: &str,
+    history: &[crate::agent_state::AgentMessage],
+    tx: &mpsc::Sender<UiEvent>,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<String, String> {
+    let endpoint = launch.remote_node_endpoint.trim();
+    if endpoint.is_empty() {
+        return Err("Remote node endpoint is empty (e.g. http://127.0.0.1:50052)".into());
+    }
+    let model_name = launch.remote_model_name.trim();
+    if model_name.is_empty() {
+        return Err("Remote model filename is empty (e.g. cora_qwen_q4_k_m.gguf)".into());
+    }
+    let _ = tx.send(UiEvent::AgentStatus {
+        turn_id: launch.turn_id,
+        status: format!("Streaming '{model_name}' from {endpoint}…"),
+    });
+    let prompt = format_chat_prompt(system, history);
+    let mut client =
+        zigma_core::training::distributed::DistributedCoordinatorClient::connect(endpoint.to_string())
+            .await
+            .map_err(|e| format!("Failed connecting to remote node {endpoint}: {e}"))?;
+    let payload = zigma_core::zgeneration::GenerateTextRequest {
+        model_path: model_name.to_string(),
+        tokenizer_path: launch
+            .local_tokenizer_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string(),
+        prompt,
+        system_prompt: String::new(),
+        max_new_tokens: launch.max_tokens.clamp(32, 2048) as u32,
+        temperature: launch.temperature.clamp(0.0, 2.0),
+        top_k: 40,
+        top_p: 0.9,
+        seed: 42,
+        stop_sequence: "<|im_end|>".into(),
+    };
+
+    match client.generate_text_stream(payload.clone()).await {
+        Ok(mut stream) => {
+            let mut full = String::new();
+            while let Some(ev) = stream
+                .message()
+                .await
+                .map_err(|e| format!("Remote stream error on {endpoint}: {e}"))?
+            {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                if !ev.token.is_empty() {
+                    full.push_str(&ev.token);
+                    let _ = tx.send(UiEvent::AgentToken {
+                        turn_id: launch.turn_id,
+                        piece: ev.token,
+                    });
+                }
+                if ev.done {
+                    let _ = tx.send(UiEvent::AgentStatus {
+                        turn_id: launch.turn_id,
+                        status: format!(
+                            "Remote node ({}) — {} tok @ {:.1} tok/s",
+                            ev.device_label, ev.tokens_generated, ev.tok_per_sec
+                        ),
+                    });
+                    break;
+                }
+            }
+            Ok(full)
+        }
+        Err(_) => {
+            // Backward-compatible fallback for older workers without GenerateTextStream
+            let resp = client
+                .generate_text(payload)
+                .await
+                .map_err(|e| format!("Remote GenerateText on {endpoint} failed: {e}"))?;
+            let _ = tx.send(UiEvent::AgentStatus {
+                turn_id: launch.turn_id,
+                status: format!(
+                    "Remote node ({}) — {} tok @ {:.1} tok/s",
+                    resp.device_label, resp.tokens_generated, resp.tok_per_sec
+                ),
+            });
+            let _ = tx.send(UiEvent::AgentToken {
+                turn_id: launch.turn_id,
+                piece: resp.text.clone(),
+            });
+            Ok(resp.text)
+        }
+    }
 }
 
 fn call_local_llm(

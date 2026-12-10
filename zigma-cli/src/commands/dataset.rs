@@ -104,6 +104,63 @@ pub(crate) fn run(args: &Args, matches: &ArgMatches) -> anyhow::Result<bool> {
         });
         let explicit_strategy =
             cli_provided(matches, "tokenizer").then_some(args.tokenizer.as_str());
+        use std::io::Write;
+        if let Some(ref worker_url) = args.tokenizer_worker {
+            let auth_token = std::env::var("ZIGMA_RPC_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var("HOME")
+                        .ok()
+                        .and_then(|h| std::fs::read_to_string(PathBuf::from(h).join(".zigma/rpc_token")).ok())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
+            println!(
+                "Remote pre-tokenizing {} -> {} on worker {}...",
+                input.display(),
+                output.display(),
+                worker_url
+            );
+            let (stats, device_label) =
+                zigma_core::training::dataset::DatasetManager::tokenize_to_bin_remote(
+                    input,
+                    &output,
+                    worker_url,
+                    auth_token.as_deref(),
+                    args.effective_tokenizer_path(),
+                    explicit_strategy,
+                    args.vocab_size,
+                    |curr, tot| {
+                        if tot > 0 {
+                            print!(
+                                "\rRemote progress: {:.1}% ({} MB)",
+                                (curr as f64 / tot as f64) * 100.0,
+                                curr / (1024 * 1024)
+                            );
+                            let _ = std::io::stdout().flush();
+                        }
+                    },
+                )?;
+            let skipped_note = if stats.skipped_lines > 0 {
+                format!(
+                    ", skipped {} empty/unextractable JSONL lines",
+                    stats.skipped_lines
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "\nDone on {device_label}! Wrote {} tokens ({} bytes) in {:.2}s ({:.0} tok/s{skipped_note}).",
+                stats.total_tokens,
+                stats.output_bytes,
+                stats.duration_ms as f64 / 1000.0,
+                stats.tok_per_sec
+            );
+            return Ok(true);
+        }
+
         let tokenizer = resolve_converter_tokenizer(
             args.effective_tokenizer_path(),
             explicit_strategy,
@@ -125,7 +182,6 @@ pub(crate) fn run(args: &Args, matches: &ArgMatches) -> anyhow::Result<bool> {
             tokenizer.identity(),
             tokenizer.vocab_size()
         );
-        use std::io::Write;
         let stats = zigma_core::training::dataset::DatasetManager::tokenize_to_bin(
             input,
             &output,

@@ -1,0 +1,554 @@
+{
+  "split_mode": "layer",
+  "model_name": "",
+  "memory_plan": {
+    "split_mode": "layer",
+    "devices": [
+      {
+        "device_id": 0,
+        "device_name": "Apple M4",
+        "weight_bytes": 1048727552,
+        "scratch_buffer_bytes": 41943040,
+        "communication_buffer_bytes": 0,
+        "safety_reserve_bytes": 536870912,
+        "total_accounted_bytes": 1627541504,
+        "available_free_bytes": 13690208256,
+        "remaining_headroom_bytes": 12062666752,
+        "is_oom": false,
+        "assigned_layer_range": [
+          0,
+          17
+        ],
+        "row_split_fraction": null
+      },
+      {
+        "device_id": 1,
+        "device_name": "arch-gtx1070 (native-cuda)",
+        "weight_bytes": 981614592,
+        "scratch_buffer_bytes": 41943040,
+        "communication_buffer_bytes": 50331648,
+        "safety_reserve_bytes": 536870912,
+        "total_accounted_bytes": 1610760192,
+        "available_free_bytes": 7381975040,
+        "remaining_headroom_bytes": 5771214848,
+        "is_oom": false,
+        "assigned_layer_range": [
+          18,
+          35
+        ],
+        "row_split_fraction": null
+      }
+    ],
+    "total_weights_bytes": 2030342144,
+    "total_allocated_bytes": 3238301696,
+    "fits_in_vram": true,
+    "conservative_accounting_applied": false
+  },
+  "topology": {
+    "links": {
+      "0->1": {
+        "source_gpu_id": 0,
+        "target_gpu_id": 1,
+        "link_type": "HostBridge",
+        "bandwidth_gbps": 2.0,
+        "p2p_supported": true,
+        "latency_us": 43.0
+      },
+      "1->0": {
+        "source_gpu_id": 1,
+        "target_gpu_id": 0,
+        "link_type": "HostBridge",
+        "bandwidth_gbps": 2.0,
+        "p2p_supported": true,
+        "latency_us": 43.0
+      }
+    },
+    "min_bandwidth_gbps": 2.0,
+    "min_latency_us": 43.0,
+    "all_pairs_p2p": true
+  },
+  "topology_warnings": [],
+  "lora_plan": {
+    "requested_mode": "immediately",
+    "split_mode": "layer",
+    "adapter_name": "zircon-planner-lora",
+    "scaling_factor": 1.0,
+    "resolutions": [
+      {
+        "tensor_name": "model.layers.0.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.0.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.1.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.1.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.2.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.2.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.3.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.3.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.4.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.4.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.5.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.5.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.6.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.6.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.7.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.7.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.8.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.8.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.9.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.9.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.10.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.10.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.11.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.11.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.12.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.12.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.13.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.13.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.14.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.14.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.15.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.15.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.16.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.16.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.17.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.17.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.18.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.18.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.19.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.19.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.20.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.20.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.21.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.21.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.22.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.22.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.23.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.23.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.24.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.24.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.25.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.25.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.26.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.26.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.27.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.27.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.28.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.28.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.29.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.29.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.30.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.30.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.31.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.31.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.32.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.32.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.33.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.33.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.34.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.34.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.35.self_attn.q_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      },
+      {
+        "tensor_name": "model.layers.35.self_attn.v_proj.weight",
+        "is_row_split": false,
+        "action": "PatchedStatically",
+        "effective_mode": "immediately"
+      }
+    ],
+    "warnings": [],
+    "static_patches_count": 72,
+    "runtime_evaluations_count": 0,
+    "skipped_count": 0
+  },
+  "auto_fit_plan": null,
+  "execution_stages": [
+    {
+      "SequentialLayerBlock": {
+        "device_id": 0,
+        "start_layer": 0,
+        "end_layer": 17
+      }
+    },
+    {
+      "ResidualTransfer": {
+        "from_device_id": 0,
+        "to_device_id": 1,
+        "bytes": 50331648
+      }
+    },
+    {
+      "SequentialLayerBlock": {
+        "device_id": 1,
+        "start_layer": 18,
+        "end_layer": 35
+      }
+    }
+  ],
+  "model_spec": {
+    "model_name": "",
+    "num_layers": 36,
+    "hidden_dim": 1024,
+    "intermediate_dim": 3072,
+    "num_attention_heads": 16,
+    "num_kv_heads": 16,
+    "bytes_per_param": 4.0,
+    "vocab_size": 8192,
+    "non_layer_weights_bytes": 67112960,
+    "bytes_per_layer": 54534144,
+    "single_layer_scratch_bytes": 41943040
+  },
+  "batch_size": 4,
+  "seq_len": 3072
+}

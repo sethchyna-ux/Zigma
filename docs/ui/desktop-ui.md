@@ -21,6 +21,11 @@ CLIP tokenizer assets. It does not contain datasets, checkpoints, model weights,
 or RPC credentials. Use `--skip-build` only after the matching release
 binaries already exist in `target/release`.
 
+The desktop window opens maximized from the first launch (restore size
+`1680×1040`, minimum `1120×720`). This keeps the training hyperparameter grid,
+tokenizer library, and loss plot visible without an initial resize. The layout
+still adapts down to the minimum size; controls reflow rather than clipping.
+
 ## Main surfaces
 
 | Surface | Purpose |
@@ -34,17 +39,48 @@ binaries already exist in `target/release`.
 | Security center | Run local security probes and inspect policy/audit information exposed by the workspace. |
 
 The compact runtime header is collapsed by default. Expand **Runtime** when
-changing the workspace, CLI path, worker endpoint, or RPC token. The bottom
-drawer is the single resizable drawer and contains **Terminal** plus **CLI Sync
-& Generator**.
+changing the workspace, CLI path, worker endpoint, or RPC token. The global
+bottom drawer contains **Terminal** plus **CLI Sync & Generator**; it and the
+Training log pane are independently resizable.
+
+### Training studio layout
+
+- Hyperparameters use a six-column grid (three label/value pairs per row). The
+  previous eight-column grid clipped right-most controls at smaller window
+  sizes, including **Vocab size**. Numeric drag controls also reserve width for
+  their current digits, so values such as `256000` are fully visible.
+- The **Training log** is a dedicated bottom pane in the loss-plot area rather
+  than a collapsing section inside the scrolling controls. It is always visible
+  while training, resizable from 120–520 px, shows the newest 200 lines, and has
+  a **Clear** action. New log lines no longer snap it shut.
+- The **Tokenizer Creator** left pane defaults to 500 px and is resizable.
+  Vocab-size presets (`2048` … `32768`) sit on their own full-width row so the
+  larger presets are not cut off.
+- Labeled-tokenizer pickers use a 320 px menu so the full
+  `[vocab=… · domain]` badge is visible instead of being clipped.
+
+### Responsive layout
+
+All application surfaces share the same width-aware layout behavior. The
+central content area and split panes expand to the current window width; text
+fields and output areas grow with their pane, while compact numeric controls
+retain readable minimum widths. Grids and tables reflow at smaller sizes, and
+only genuinely wide tables or canvases use horizontal scrolling. Resizing the
+window therefore updates every tab consistently without requiring per-tab
+layout settings.
 
 ## macOS menus and zoom
 
-The macOS bundle installs native **Zigma**, **View**, and **Help** menus. The
-View menu includes **Zoom In**, **Zoom Out**, **Reset Zoom**, and **Enter Full
-Screen**. The keyboard equivalents are `⌘+`, `⌘−`, and `⌘0`; egui keyboard zoom
-is enabled as well. Zoom is a UI scale operation and does not change image
-canvas zoom or model inference parameters.
+The macOS bundle installs native **Zigma**, **File**, **Edit**, **View**,
+**Window**, and **Help** menus. File includes window close and quit commands;
+Edit provides the standard undo, redo, cut, copy, paste, and select-all
+commands; Window provides minimize, zoom, and bring-all-to-front. The View menu
+includes **Zoom In**, **Zoom Out**, **Reset Zoom**, and **Enter Full Screen**.
+The Zigma application menu includes a populated **About Zigma** panel with
+version, build, product description, and copyright metadata. The keyboard
+equivalents are `⌘+`, `⌘−`, and `⌘0`; egui keyboard zoom is enabled as well.
+Zoom is a UI scale operation and does not change image canvas zoom or model
+inference parameters.
 
 ## Runtime data and safety
 

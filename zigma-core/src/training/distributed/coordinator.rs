@@ -9,13 +9,15 @@ use crate::zgeneration::{
     CancelImageLoraRequest, CancelImageLoraResponse, CancelVideoLoraRequest,
     CancelVideoLoraResponse, CommitPipelineGradientsRequest, CommitPipelineGradientsResponse,
     DiscardPipelineGradientsRequest, DiscardPipelineGradientsResponse, EvaluatePipelineRequest,
-    InitDiffusionWorkerRequest, InitDiffusionWorkerResponse, InitSessionRequest,
+    GenerateTextEvent, GenerateTextRequest, GenerateTextResponse, InitDiffusionWorkerRequest, InitDiffusionWorkerResponse, InitSessionRequest,
     InitSessionResponse, PipelineStepRequest, PreparePipelineCommitRequest,
     PreparePipelineCommitResponse, ProbeWorkerRequest, ProbeWorkerResponse,
     StepDiffusionUnetRequest, StepDiffusionUnetResponse, StreamCheckpointRequest,
-    TensorParallelMatmulRequest, TensorWireDtype, TerminateDiffusionWorkerRequest,
-    TerminateSessionRequest, TrainImageLoraEvent, TrainImageLoraRequest, TrainVideoLoraEvent,
-    TrainVideoLoraRequest, WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
+    SynthesizeSpeechRequest, SynthesizeSpeechResponse, TensorParallelMatmulRequest,
+    TensorWireDtype, TerminateDiffusionWorkerRequest, TerminateSessionRequest,
+    TokenizeBatchRequest, TokenizeBatchResponse, TrainImageLoraEvent, TrainImageLoraRequest,
+    TrainVideoLoraEvent, TrainVideoLoraRequest, TranscribeAudioRequest, TranscribeAudioResponse,
+    WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -36,7 +38,22 @@ impl DistributedCoordinatorClient {
         let auth_token = std::env::var("ZIGMA_RPC_TOKEN")
             .ok()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+                if let Some(home) = std::env::var_os("HOME") {
+                    let h = std::path::PathBuf::from(home);
+                    candidates.push(h.join(".zigma/rpc_token"));
+                    candidates.push(h.join(".config/zigma/rpc_token"));
+                }
+                candidates.push(std::path::PathBuf::from(".zigma/rpc_token"));
+                candidates.into_iter().find_map(|p| {
+                    std::fs::read_to_string(p)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+            });
         Self::connect_with_token(addr, auth_token).await
     }
 
@@ -1045,12 +1062,43 @@ impl DistributedCoordinatorClient {
         lora_scale: f32,
         neg_emb_f32: Vec<u8>,
     ) -> Result<InitDiffusionWorkerResponse, DistributedError> {
+        self.init_diffusion_worker_with_conditioning(
+            session_id,
+            model_path,
+            lora_path,
+            lora_scale,
+            neg_emb_f32,
+            77,
+            768,
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn init_diffusion_worker_with_conditioning(
+        &mut self,
+        session_id: &str,
+        model_path: &str,
+        lora_path: &str,
+        lora_scale: f32,
+        neg_emb_f32: Vec<u8>,
+        neg_emb_seq_len: u32,
+        neg_emb_dim: u32,
+        neg_pooled_emb_f32: Vec<u8>,
+        time_ids_f32: Vec<u8>,
+    ) -> Result<InitDiffusionWorkerResponse, DistributedError> {
         let req = self.authorized_request(InitDiffusionWorkerRequest {
             session_id: session_id.to_string(),
             model_path: model_path.to_string(),
             lora_path: lora_path.to_string(),
             lora_scale,
             neg_emb_f32,
+            neg_emb_seq_len,
+            neg_emb_dim,
+            neg_pooled_emb_f32,
+            time_ids_f32,
         })?;
         let resp = self.client.init_diffusion_worker(req).await?.into_inner();
         Ok(resp)
@@ -1093,6 +1141,51 @@ impl DistributedCoordinatorClient {
             .await?
             .into_inner();
         Ok(resp.ok)
+    }
+
+    pub async fn generate_text(
+        &mut self,
+        payload: GenerateTextRequest,
+    ) -> Result<GenerateTextResponse, DistributedError> {
+        let req = self.authorized_request(payload)?;
+        let resp = self.client.generate_text(req).await?.into_inner();
+        Ok(resp)
+    }
+
+    pub async fn generate_text_stream(
+        &mut self,
+        payload: GenerateTextRequest,
+    ) -> Result<tonic::Streaming<GenerateTextEvent>, DistributedError> {
+        let req = self.authorized_request(payload)?;
+        let stream = self.client.generate_text_stream(req).await?.into_inner();
+        Ok(stream)
+    }
+
+    pub async fn tokenize_batch(
+        &mut self,
+        payload: TokenizeBatchRequest,
+    ) -> Result<TokenizeBatchResponse, DistributedError> {
+        let req = self.authorized_request(payload)?;
+        let resp = self.client.tokenize_batch(req).await?.into_inner();
+        Ok(resp)
+    }
+
+    pub async fn synthesize_speech(
+        &mut self,
+        payload: SynthesizeSpeechRequest,
+    ) -> Result<SynthesizeSpeechResponse, DistributedError> {
+        let req = self.authorized_request(payload)?;
+        let resp = self.client.synthesize_speech(req).await?.into_inner();
+        Ok(resp)
+    }
+
+    pub async fn transcribe_audio(
+        &mut self,
+        payload: TranscribeAudioRequest,
+    ) -> Result<TranscribeAudioResponse, DistributedError> {
+        let req = self.authorized_request(payload)?;
+        let resp = self.client.transcribe_audio(req).await?.into_inner();
+        Ok(resp)
     }
 
     pub async fn train_image_lora(

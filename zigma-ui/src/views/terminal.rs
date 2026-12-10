@@ -15,12 +15,20 @@ fn draw_terminal_surface(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge
             ui.spinner();
             if ui
                 .button(
-                    RichText::new("⏹ Stop / SIGINT (Ctrl+C)")
+                    RichText::new("⏹ Ctrl+C")
                         .color(Color32::from_rgb(255, 100, 100)),
                 )
+                .on_hover_text("Send Ctrl+C (SIGINT / ETX) to the running PTY process")
                 .clicked()
             {
                 bridge.send(BridgeCommand::InterruptTerminalProcess);
+            }
+            if ui
+                .small_button("Ctrl+D (EOF)")
+                .on_hover_text("Send Ctrl+D (EOF) to cleanly exit SSH or interactive shells")
+                .clicked()
+            {
+                bridge.send(BridgeCommand::SendTerminalInput("\x04".into()));
             }
         } else {
             ui.colored_label(Color32::from_rgb(46, 204, 113), "● IDLE");
@@ -160,16 +168,47 @@ fn draw_terminal_surface(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge
             scroll.show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
 
-                for line in &state.terminal_lines {
-                    render_terminal_line(ui, line);
-                }
+                if let Some(ref alt_lines) = state.terminal_alt_screen {
+                    for line in alt_lines {
+                        render_ansi_text(ui, line, Color32::from_rgb(220, 225, 235));
+                    }
+                } else {
+                    for line in &state.terminal_lines {
+                        render_terminal_line(ui, line);
+                    }
 
-                if state.terminal_scroll_to_bottom {
-                    ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
-                    state.terminal_scroll_to_bottom = false;
+                    if state.terminal_scroll_to_bottom {
+                        ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                        state.terminal_scroll_to_bottom = false;
+                    }
                 }
             });
         });
+
+    if state.terminal_alt_screen.is_some() && state.terminal_is_running {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("TUI Keys:")
+                    .small()
+                    .strong()
+                    .color(Color32::from_rgb(130, 215, 255)),
+            );
+            for (lbl, seq) in [
+                ("q (Quit)", "q"),
+                ("Esc", "\x1b"),
+                ("↑", "\x1b[A"),
+                ("↓", "\x1b[B"),
+                ("←", "\x1b[D"),
+                ("→", "\x1b[C"),
+                ("Tab", "\t"),
+                ("Enter", "\r"),
+            ] {
+                if ui.small_button(lbl).clicked() {
+                    bridge.send(BridgeCommand::SendTerminalInput(seq.into()));
+                }
+            }
+        });
+    }
 
     ui.add_space(4.0);
 
@@ -203,20 +242,14 @@ fn draw_terminal_surface(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge
 
         // Handle Enter key
         if input_response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            let cmd = state.terminal_input.trim().to_string();
-            if !cmd.is_empty() {
-                if state.terminal_is_running {
-                    // Send to running process stdin
-                    bridge.send(BridgeCommand::SendTerminalInput(format!("{cmd}\n")));
-                    state.terminal_lines.push_back(TerminalLine {
-                        text: format!("stdin ❯ {cmd}"),
-                        is_stderr: false,
-                        is_command: true,
-                        timestamp: current_time_str(),
-                    });
-                    state.terminal_input.clear();
-                    state.terminal_scroll_to_bottom = true;
-                } else {
+            if state.terminal_is_running {
+                // Send directly to the PTY (allow empty Enter; PTY handles echo and hides passwords)
+                let raw = std::mem::take(&mut state.terminal_input);
+                bridge.send(BridgeCommand::SendTerminalInput(format!("{raw}\n")));
+                state.terminal_scroll_to_bottom = true;
+            } else {
+                let cmd = state.terminal_input.trim().to_string();
+                if !cmd.is_empty() {
                     execute_command(cmd, state, bridge);
                 }
             }

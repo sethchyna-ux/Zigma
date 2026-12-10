@@ -2,8 +2,10 @@ const MAX_WORKER_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 pub enum DiffusionBackend {
     Candle {
-        unet: Box<candle_transformers::models::stable_diffusion::unet_2d::UNet2DConditionModel>,
+        unet: Box<crate::inference::sdxl_unet::SdxlUNet2D>,
         neg_emb: candle::Tensor,
+        neg_pooled: Option<candle::Tensor>,
+        time_ids: Option<candle::Tensor>,
         device: candle::Device,
         dtype: candle::DType,
     },
@@ -241,17 +243,58 @@ pub(super) fn init_diffusion_worker_session(
         )
     };
 
-    let (backend, device_label) = if let Some((cuda_backend, cuda_label)) =
-        try_spawn_cuda_unet_helper(
+    let seq_len = if req.neg_emb_seq_len > 0 {
+        req.neg_emb_seq_len as usize
+    } else {
+        77
+    };
+    let emb_dim = if req.neg_emb_dim > 0 {
+        req.neg_emb_dim as usize
+    } else {
+        768
+    };
+    let is_sdxl_req = emb_dim > 1024 || !req.neg_pooled_emb_f32.is_empty();
+
+    let (backend, device_label) = if !is_sdxl_req && seq_len == 77 {
+        if let Some((cuda_backend, cuda_label)) = try_spawn_cuda_unet_helper(
             &resolved_model,
             resolved_lora.as_deref(),
             req.lora_scale,
             &req.neg_emb_f32,
         ) {
-        (cuda_backend, cuda_label)
+            (cuda_backend, cuda_label)
+        } else {
+            let (device, dtype, label) = crate::inference::sd_pipeline::select_worker_device();
+            let unet = crate::inference::sd_pipeline::load_sdxl_unet_from_safetensors(
+                &resolved_model,
+                resolved_lora.as_deref(),
+                req.lora_scale,
+                &device,
+                dtype,
+            )
+            .map_err(tonic::Status::internal)?;
+            let neg_emb = crate::inference::sd_pipeline::f32_le_bytes_to_tensor(
+                &req.neg_emb_f32,
+                &[1, seq_len, emb_dim],
+                &device,
+                dtype,
+            )
+            .map_err(tonic::Status::invalid_argument)?;
+            (
+                DiffusionBackend::Candle {
+                    unet: Box::new(unet),
+                    neg_emb,
+                    neg_pooled: None,
+                    time_ids: None,
+                    device,
+                    dtype,
+                },
+                label.to_string(),
+            )
+        }
     } else {
         let (device, dtype, label) = crate::inference::sd_pipeline::select_worker_device();
-        let unet = crate::inference::sd_pipeline::load_unet_from_safetensors(
+        let unet = crate::inference::sd_pipeline::load_sdxl_unet_from_safetensors(
             &resolved_model,
             resolved_lora.as_deref(),
             req.lora_scale,
@@ -261,19 +304,53 @@ pub(super) fn init_diffusion_worker_session(
         .map_err(tonic::Status::internal)?;
         let neg_emb = crate::inference::sd_pipeline::f32_le_bytes_to_tensor(
             &req.neg_emb_f32,
-            &[1, 77, 768],
+            &[1, seq_len, emb_dim],
             &device,
             dtype,
         )
         .map_err(tonic::Status::invalid_argument)?;
+        let neg_pooled = if !req.neg_pooled_emb_f32.is_empty() {
+            let pooled_dim = req.neg_pooled_emb_f32.len() / 4;
+            Some(
+                crate::inference::sd_pipeline::f32_le_bytes_to_tensor(
+                    &req.neg_pooled_emb_f32,
+                    &[1, pooled_dim],
+                    &device,
+                    dtype,
+                )
+                .map_err(tonic::Status::invalid_argument)?,
+            )
+        } else {
+            None
+        };
+        let time_ids = if !req.time_ids_f32.is_empty() {
+            let tid_len = req.time_ids_f32.len() / 4;
+            Some(
+                crate::inference::sd_pipeline::f32_le_bytes_to_tensor(
+                    &req.time_ids_f32,
+                    &[1, tid_len],
+                    &device,
+                    dtype,
+                )
+                .map_err(tonic::Status::invalid_argument)?,
+            )
+        } else {
+            None
+        };
         (
             DiffusionBackend::Candle {
                 unet: Box::new(unet),
                 neg_emb,
+                neg_pooled,
+                time_ids,
                 device,
                 dtype,
             },
-            label.to_string(),
+            if is_sdxl_req {
+                format!("{label} (SDXL)")
+            } else {
+                label.to_string()
+            },
         )
     };
 
@@ -319,6 +396,8 @@ pub(super) fn step_diffusion_unet_session(
         DiffusionBackend::Candle {
             unet,
             neg_emb,
+            neg_pooled,
+            time_ids,
             device,
             dtype,
         } => {
@@ -335,8 +414,9 @@ pub(super) fn step_diffusion_unet_session(
             )
             .map_err(tonic::Status::invalid_argument)?;
 
+            let added_cond = neg_pooled.as_ref().zip(time_ids.as_ref());
             let pred = unet
-                .forward(&latent, req.timestep, neg_emb)
+                .forward(&latent, req.timestep, neg_emb, added_cond)
                 .map_err(|e| tonic::Status::internal(format!("Worker UNet forward failed: {e}")))?;
             crate::inference::sd_pipeline::tensor_to_f32_le_bytes(&pred)
                 .map_err(tonic::Status::internal)?

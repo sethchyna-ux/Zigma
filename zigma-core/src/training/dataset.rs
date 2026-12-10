@@ -1704,6 +1704,390 @@ impl DatasetManager {
         })
     }
 
+    /// Pre-tokenizes a raw text or JSONL dataset into a little-endian `u16` binary dataset (`.bin`)
+    /// by offloading batch BPE/HF tokenization to a remote Zigma worker node over gRPC (`TokenizeBatch`).
+    /// The tokenizer JSON is uploaded once (or on cache miss) and cached in memory on the worker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tokenize_to_bin_remote<P1: AsRef<Path>, P2: AsRef<Path>, F>(
+        input_path: P1,
+        output_bin_path: P2,
+        worker_endpoint: &str,
+        auth_token: Option<&str>,
+        tokenizer_path: Option<&Path>,
+        strategy: Option<&str>,
+        vocab_size_hint: Option<usize>,
+        mut progress: F,
+    ) -> Result<(TokenizeStats, String), std::io::Error>
+    where
+        F: FnMut(usize, usize),
+    {
+        let start = Instant::now();
+        let in_ref = input_path.as_ref();
+        let out_ref = output_bin_path.as_ref();
+
+        if in_ref == out_ref {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Source input dataset and destination binary output paths must be distinct",
+            ));
+        }
+
+        let (tokenizer_id, tokenizer_json, remote_strategy, tokenizer_kind) =
+            if let Some(tok_path) = tokenizer_path {
+                let bytes = std::fs::read(tok_path)?;
+                let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+                (digest, bytes, String::new(), "hf".to_string())
+            } else {
+                let strat = match (strategy, vocab_size_hint) {
+                    (Some(s), _) if !s.trim().is_empty() => s.trim().to_ascii_lowercase(),
+                    (_, Some(256)) => "byte".to_string(),
+                    (_, None | Some(50257)) => "gpt2".to_string(),
+                    (_, Some(other)) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "Cannot remotely pre-tokenize for vocab_size={other} without a tokenizer.json path"
+                            ),
+                        ));
+                    }
+                };
+                (
+                    format!("strategy:{strat}"),
+                    Vec::new(),
+                    strat.clone(),
+                    strat,
+                )
+            };
+
+        let is_jsonl = in_ref
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+
+        let in_file = std::fs::File::open(in_ref)?;
+        let total_bytes = in_file.metadata()?.len() as usize;
+        if total_bytes == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Input dataset {} is empty (0 bytes); refusing to create empty binary dataset",
+                    in_ref.display()
+                ),
+            ));
+        }
+        let mut reader = BufReader::with_capacity(128 * 1024, in_file);
+
+        let endpoint = worker_endpoint.trim().to_string();
+        let token_opt = auth_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+
+        // Run the gRPC client on a dedicated OS thread with its own single-threaded Tokio runtime
+        // so this function is safe whether called from a plain sync thread (zigma-ui) or from
+        // inside an existing #[tokio::main] runtime (zigma-cli).
+        let (req_tx, req_rx) =
+            std::sync::mpsc::sync_channel::<crate::zgeneration::TokenizeBatchRequest>(1);
+        let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel::<
+            Result<crate::zgeneration::TokenizeBatchResponse, String>,
+        >(1);
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let endpoint_bg = endpoint.clone();
+        let grpc_thread = std::thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = init_tx.send(Err(format!("Failed to build Tokio runtime: {e}")));
+                    return;
+                }
+            };
+            let mut client = match rt.block_on(
+                crate::training::distributed::DistributedCoordinatorClient::connect_with_token(
+                    endpoint_bg.clone(),
+                    token_opt,
+                ),
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = init_tx.send(Err(format!(
+                        "Failed to connect to remote tokenizer node {endpoint_bg}: {e}"
+                    )));
+                    return;
+                }
+            };
+            let _ = init_tx.send(Ok(()));
+            while let Ok(req) = req_rx.recv() {
+                let res = rt
+                    .block_on(client.tokenize_batch(req))
+                    .map_err(|e| e.to_string());
+                if resp_tx.send(res).is_err() {
+                    break;
+                }
+            }
+        });
+
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => {
+                let _ = grpc_thread.join();
+                return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, msg));
+            }
+            Err(_) => {
+                let _ = grpc_thread.join();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    format!("Remote tokenizer client thread terminated while connecting to {endpoint}"),
+                ));
+            }
+        }
+
+        let send_rpc = |req: crate::zgeneration::TokenizeBatchRequest| -> Result<crate::zgeneration::TokenizeBatchResponse, String> {
+            req_tx
+                .send(req)
+                .map_err(|_| format!("Remote tokenizer channel closed for {endpoint}"))?;
+            resp_rx
+                .recv()
+                .map_err(|_| format!("Remote tokenizer response channel closed for {endpoint}"))?
+        };
+
+        let out_parent = out_ref
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(out_parent)?;
+        let out_name = out_ref
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("dataset.bin");
+        let temp_path = out_parent.join(format!(".{out_name}.{}.tmp", uuid::Uuid::new_v4()));
+
+        const BATCH_TARGET_BYTES: usize = 256 * 1024;
+        const BATCH_MAX_LINES: usize = 512;
+
+        let write_result: Result<(usize, usize, usize, String, usize, String, String), std::io::Error> =
+            (|| {
+                let out_file = std::fs::File::create(&temp_path)?;
+                let mut writer = BufWriter::with_capacity(512 * 1024, out_file);
+                let mut bin_hasher = Sha256::new();
+
+                let mut line = String::new();
+                let mut batch: Vec<String> = Vec::with_capacity(BATCH_MAX_LINES);
+                let mut batch_bytes = 0usize;
+                let mut bytes_read = 0usize;
+                let mut line_number = 0usize;
+                let mut total_tokens = 0usize;
+                let mut skipped_lines = 0usize;
+                let mut sent_json_once = false;
+                let mut reported_vocab = 0usize;
+                let mut reported_identity = String::new();
+                let mut device_label = endpoint.clone();
+
+                let mut flush_batch = |texts: &mut Vec<String>| -> Result<(), std::io::Error> {
+                    if texts.is_empty() {
+                        return Ok(());
+                    }
+                    let payload_texts = std::mem::take(texts);
+                    let first_send = !sent_json_once && !tokenizer_json.is_empty();
+                    let make_req = |include_json: bool, texts_vec: Vec<String>| {
+                        crate::zgeneration::TokenizeBatchRequest {
+                            tokenizer_id: tokenizer_id.clone(),
+                            tokenizer_json: if include_json {
+                                tokenizer_json.clone()
+                            } else {
+                                Vec::new()
+                            },
+                            tokenizer_path: String::new(),
+                            strategy: remote_strategy.clone(),
+                            texts: texts_vec,
+                        }
+                    };
+
+                    let resp = match send_rpc(make_req(first_send, payload_texts.clone())) {
+                        Ok(r) => {
+                            if first_send {
+                                sent_json_once = true;
+                            }
+                            r
+                        }
+                        Err(err)
+                            if !tokenizer_json.is_empty()
+                                && err.contains("TOKENIZER_CACHE_MISS") =>
+                        {
+                            let r = send_rpc(make_req(true, payload_texts)).map_err(|e| {
+                                std::io::Error::other(format!(
+                                    "Remote TokenizeBatch retry failed on {endpoint}: {e}"
+                                ))
+                            })?;
+                            sent_json_once = true;
+                            r
+                        }
+                        Err(err) => {
+                            return Err(std::io::Error::other(format!(
+                                "Remote TokenizeBatch failed on {endpoint}: {err}"
+                            )));
+                        }
+                    };
+
+                    if reported_vocab == 0 && resp.vocab_size > 0 {
+                        reported_vocab = resp.vocab_size as usize;
+                    }
+                    if reported_identity.is_empty() && !resp.tokenizer_identity.is_empty() {
+                        reported_identity = resp.tokenizer_identity;
+                    }
+                    if !resp.device_label.is_empty() {
+                        device_label = resp.device_label;
+                    }
+
+                    for tok in resp.token_ids {
+                        if tok > 65535 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "Token ID {tok} exceeds u16 range (max 65535) for binary stream"
+                                ),
+                            ));
+                        }
+                        let bytes = (tok as u16).to_le_bytes();
+                        writer.write_all(&bytes)?;
+                        bin_hasher.update(bytes);
+                        total_tokens += 1;
+                    }
+                    Ok(())
+                };
+
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line)?;
+                    if n == 0 {
+                        break;
+                    }
+                    bytes_read += n;
+                    line_number += 1;
+
+                    let text_to_encode = if is_jsonl {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        let value: serde_json::Value =
+                            serde_json::from_str(&line).map_err(|err| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!(
+                                        "Malformed JSONL record at line {} in {}: {err}",
+                                        line_number,
+                                        in_ref.display()
+                                    ),
+                                )
+                            })?;
+                        match extract_text_from_json_value(&value) {
+                            Some(clean) => format!("{clean}\n\n"),
+                            None => {
+                                skipped_lines += 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        line.clone()
+                    };
+
+                    batch_bytes += text_to_encode.len();
+                    batch.push(text_to_encode);
+
+                    if batch_bytes >= BATCH_TARGET_BYTES || batch.len() >= BATCH_MAX_LINES {
+                        flush_batch(&mut batch)?;
+                        batch_bytes = 0;
+                        progress(bytes_read, total_bytes);
+                    }
+                }
+
+                flush_batch(&mut batch)?;
+
+                if total_tokens == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "Remote tokenization produced zero tokens from {} (skipped_lines={skipped_lines}); refusing to create empty binary dataset",
+                            in_ref.display()
+                        ),
+                    ));
+                }
+
+                writer.flush()?;
+                let handle = writer
+                    .into_inner()
+                    .map_err(std::io::IntoInnerError::into_error)?;
+                handle.sync_all()?;
+                progress(total_bytes, total_bytes);
+                Ok((
+                    total_tokens,
+                    bytes_read,
+                    skipped_lines,
+                    format!("sha256:{:x}", bin_hasher.finalize()),
+                    reported_vocab,
+                    reported_identity,
+                    device_label,
+                ))
+            })();
+
+        drop(req_tx);
+        let _ = grpc_thread.join();
+
+        let (
+            total_tokens,
+            bytes_read,
+            skipped_lines,
+            bin_sha256,
+            reported_vocab,
+            reported_identity,
+            device_label,
+        ) = match write_result {
+            Ok(ok) => ok,
+            Err(err) => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = std::fs::rename(&temp_path, out_ref) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        if let Ok(dir) = std::fs::File::open(out_parent) {
+            let _ = dir.sync_all();
+        }
+        let meta = BinaryDatasetMeta {
+            version: 1,
+            vocab_size: reported_vocab,
+            tokenizer_id: if reported_identity.is_empty() {
+                tokenizer_id
+            } else {
+                reported_identity
+            },
+            tokenizer_kind,
+            token_count: total_tokens as u64,
+            bin_sha256,
+        };
+        BinaryDatasetMeta::write_atomic(out_ref, &meta)?;
+
+        let elapsed = start.elapsed();
+        let duration_ms = elapsed.as_millis().max(1) as u64;
+        let tok_per_sec = (total_tokens as f64) / (elapsed.as_secs_f64().max(0.001));
+
+        Ok((
+            TokenizeStats {
+                total_tokens,
+                total_bytes_read: bytes_read as u64,
+                output_bytes: (total_tokens * 2) as u64,
+                duration_ms,
+                tok_per_sec,
+                skipped_lines,
+            },
+            device_label,
+        ))
+    }
+
     /// Splits a text or JSONL dataset into disjoint, deduplicated train and validation sets.
     pub fn split_corpus<P1: AsRef<Path>, P2: AsRef<Path>, P3: AsRef<Path>>(
         input_path: P1,
@@ -2098,27 +2482,41 @@ impl DatasetManager {
         })
     }
 
-    /// Extracts clean training text from a JSONL corpus (e.g. instruction/response, chat, prompt/chosen).
+    /// Extracts clean training text from a JSONL or JSON corpus (arrays, wrapped objects,
+    /// instruction/response, chat, prompt/chosen, etc.).
     pub fn extract_jsonl_to_text<P1: AsRef<Path>, P2: AsRef<Path>>(
         jsonl_path: P1,
         txt_path: P2,
     ) -> Result<ExtractStats, std::io::Error> {
+        Self::extract_jsonl_to_text_with_progress(jsonl_path, txt_path, |_, _| {})
+    }
+
+    /// Extracts clean training text from a JSONL or JSON corpus with progress reporting.
+    pub fn extract_jsonl_to_text_with_progress<P1: AsRef<Path>, P2: AsRef<Path>, F>(
+        jsonl_path: P1,
+        txt_path: P2,
+        mut progress: F,
+    ) -> Result<ExtractStats, std::io::Error>
+    where
+        F: FnMut(usize, usize),
+    {
         let in_ref = jsonl_path.as_ref();
         let out_ref = txt_path.as_ref();
 
         if in_ref == out_ref {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "Source JSONL path and destination text path must be distinct",
+                "Source JSON/JSONL path and destination text path must be distinct",
             ));
         }
 
         let in_file = std::fs::File::open(in_ref)?;
-        if in_file.metadata()?.len() == 0 {
+        let total_bytes = in_file.metadata()?.len() as usize;
+        if total_bytes == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
-                    "Input JSONL file {} is empty (0 bytes); cannot extract text",
+                    "Input JSON/JSONL file {} is empty (0 bytes); cannot extract text",
                     in_ref.display()
                 ),
             ));
@@ -2135,55 +2533,158 @@ impl DatasetManager {
             .unwrap_or("extracted.txt");
         let temp_path = out_parent.join(format!(".{out_name}.{}.tmp", uuid::Uuid::new_v4()));
 
+        let is_json_ext = in_ref
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+
         let extract_res: Result<ExtractStats, std::io::Error> = (|| {
             let mut reader = BufReader::with_capacity(128 * 1024, in_file);
             let out_file = std::fs::File::create(&temp_path)?;
             let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
 
-            let mut line = String::new();
-            let mut line_number = 0usize;
             let mut records_extracted = 0usize;
             let mut lines_skipped = 0usize;
             let mut output_bytes = 0u64;
 
-            loop {
-                line.clear();
-                let n = reader.read_line(&mut line)?;
-                if n == 0 {
-                    break;
-                }
-                line_number += 1;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "Malformed JSONL record at line {line_number} in {}: {err}",
-                            in_ref.display()
-                        ),
-                    )
-                })?;
-                if let Some(clean_text) = extract_text_from_json_value(&value) {
-                    if clean_text.len() >= 10 {
+            let mut emit_value = |value: &serde_json::Value| -> Result<(), std::io::Error> {
+                if let Some(clean_text) = extract_text_from_json_value(value) {
+                    if clean_text.trim().len() >= 2 {
                         let formatted = format!("{}\n\n", clean_text);
                         let bytes = formatted.as_bytes();
                         writer.write_all(bytes)?;
                         output_bytes += bytes.len() as u64;
                         records_extracted += 1;
-                        continue;
+                        return Ok(());
                     }
                 }
                 lines_skipped += 1;
+                Ok(())
+            };
+
+            // Peek first non-empty line to detect JSON arrays (`[...]`) or multi-line `.json` documents.
+            let mut first_line = String::new();
+            let mut first_line_number = 0usize;
+            let mut bytes_read = 0usize;
+            loop {
+                first_line.clear();
+                let n = reader.read_line(&mut first_line)?;
+                if n == 0 {
+                    break;
+                }
+                bytes_read += n;
+                first_line_number += 1;
+                let trimmed = first_line.trim_start_matches('\u{feff}').trim();
+                if !trimmed.is_empty() {
+                    break;
+                }
+            }
+
+            let first_trimmed = first_line.trim_start_matches('\u{feff}').trim();
+            let parse_whole_json_doc = first_trimmed.starts_with('[')
+                || (first_trimmed.starts_with('{')
+                    && (is_json_ext || serde_json::from_str::<serde_json::Value>(first_trimmed).is_err()));
+
+            if parse_whole_json_doc {
+                // Reconstruct full JSON document from first line + remainder.
+                let mut full_json = String::with_capacity(total_bytes);
+                full_json.push_str(first_line.trim_start_matches('\u{feff}'));
+                use std::io::Read;
+                reader.read_to_string(&mut full_json)?;
+                let root: serde_json::Value = serde_json::from_str(full_json.trim()).map_err(|err| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("Failed to parse JSON document {}: {err}", in_ref.display()),
+                    )
+                })?;
+
+                let items_opt: Option<&[serde_json::Value]> = if let Some(arr) = root.as_array() {
+                    Some(arr.as_slice())
+                } else if let Some(obj) = root.as_object() {
+                    [
+                        "data",
+                        "records",
+                        "examples",
+                        "items",
+                        "rows",
+                        "samples",
+                        "train",
+                        "dataset",
+                    ]
+                    .iter()
+                    .find_map(|key| obj.get(*key).and_then(|v| v.as_array()).map(Vec::as_slice))
+                } else {
+                    None
+                };
+
+                if let Some(items) = items_opt {
+                    let total_items = items.len().max(1);
+                    for (idx, item) in items.iter().enumerate() {
+                        emit_value(item)?;
+                        if idx % 256 == 0 {
+                            progress(idx + 1, total_items);
+                        }
+                    }
+                    progress(total_items, total_items);
+                } else {
+                    emit_value(&root)?;
+                    progress(total_bytes, total_bytes);
+                }
+            } else {
+                // Standard line-delimited JSONL mode.
+                let mut last_reported = 0usize;
+                if !first_trimmed.is_empty() {
+                    let value: serde_json::Value =
+                        serde_json::from_str(first_trimmed).map_err(|err| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "Malformed JSONL record at line {first_line_number} in {}: {err}",
+                                    in_ref.display()
+                                ),
+                            )
+                        })?;
+                    emit_value(&value)?;
+                }
+
+                let mut line = String::new();
+                let mut line_number = first_line_number;
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line)?;
+                    if n == 0 {
+                        break;
+                    }
+                    bytes_read += n;
+                    line_number += 1;
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "Malformed JSONL record at line {line_number} in {}: {err}",
+                                in_ref.display()
+                            ),
+                        )
+                    })?;
+                    emit_value(&value)?;
+
+                    if bytes_read.saturating_sub(last_reported) >= 512 * 1024 {
+                        progress(bytes_read, total_bytes);
+                        last_reported = bytes_read;
+                    }
+                }
+                progress(total_bytes, total_bytes);
             }
 
             if records_extracted == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
-                        "JSONL extraction produced zero valid records from {} ({lines_skipped} skipped lines); refusing to write empty document",
+                        "JSON/JSONL extraction produced zero valid records from {} ({lines_skipped} skipped records); refusing to write empty document",
                         in_ref.display()
                     ),
                 ));
@@ -2366,19 +2867,50 @@ fn extract_text_from_json_value(val: &serde_json::Value) -> Option<String> {
                 }
             }
         }
-        // Prompt + Completion (standard OpenAI fine-tuning)
-        if let (Some(p), Some(c)) = (obj.get("prompt"), obj.get("completion")) {
-            if let (Some(ps), Some(cs)) = (p.as_str(), c.as_str()) {
-                let (pt, ct) = (ps.trim(), cs.trim());
+        // Prompt + Completion / Response / Output
+        if let Some(p) = obj.get("prompt").and_then(|v| v.as_str()) {
+            let c = obj
+                .get("completion")
+                .or_else(|| obj.get("response"))
+                .or_else(|| obj.get("output"))
+                .and_then(|v| v.as_str());
+            if let Some(cs) = c {
+                let (pt, ct) = (p.trim(), cs.trim());
                 if !pt.is_empty() && !ct.is_empty() {
                     return Some(format!("Prompt: {}\nCompletion: {}", pt, ct));
                 }
             }
         }
-        // Question + Answer
-        if let (Some(q), Some(a)) = (obj.get("question"), obj.get("answer")) {
-            if let (Some(qs), Some(as_)) = (q.as_str(), a.as_str()) {
-                let (qt, at) = (qs.trim(), as_.trim());
+        // User / Human + Assistant (with optional System)
+        if let (Some(u), Some(a)) = (
+            obj.get("user")
+                .or_else(|| obj.get("human"))
+                .and_then(|v| v.as_str()),
+            obj.get("assistant").and_then(|v| v.as_str()),
+        ) {
+            let (ut, at) = (u.trim(), a.trim());
+            if !ut.is_empty() && !at.is_empty() {
+                if let Some(sys) = obj.get("system").and_then(|v| v.as_str()) {
+                    let st = sys.trim();
+                    if !st.is_empty() {
+                        return Some(format!("System: {}\nUser: {}\nAssistant: {}", st, ut, at));
+                    }
+                }
+                return Some(format!("User: {}\nAssistant: {}", ut, at));
+            }
+        }
+        // Question / Query + Answer / Response
+        if let Some(q) = obj
+            .get("question")
+            .or_else(|| obj.get("query"))
+            .and_then(|v| v.as_str())
+        {
+            let a = obj
+                .get("answer")
+                .or_else(|| obj.get("response"))
+                .and_then(|v| v.as_str());
+            if let Some(as_) = a {
+                let (qt, at) = (q.trim(), as_.trim());
                 if !qt.is_empty() && !at.is_empty() {
                     return Some(format!("Question: {}\nAnswer: {}", qt, at));
                 }
@@ -2393,18 +2925,32 @@ fn extract_text_from_json_value(val: &serde_json::Value) -> Option<String> {
                 }
             }
         }
-        // ChatML / OpenAI Messages array: [{"role": "...", "content": "..."}]
+        // ChatML / OpenAI Messages array: [{"role": "...", "content": "..." | [{"type":"text","text":"..."}]}]
         if let Some(messages) = obj.get("messages").and_then(|v| v.as_array()) {
             let mut formatted = Vec::new();
             for m in messages {
-                if let (Some(role), Some(content)) = (
-                    m.get("role").and_then(|v| v.as_str()),
-                    m.get("content").and_then(|v| v.as_str()),
-                ) {
-                    let c_trim = content.trim();
-                    if !c_trim.is_empty() {
-                        formatted.push(format!("{}: {}", role.trim(), c_trim));
-                    }
+                let Some(role) = m.get("role").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let content_str = if let Some(s) = m.get("content").and_then(|v| v.as_str()) {
+                    s.trim().to_string()
+                } else if let Some(parts) = m.get("content").and_then(|v| v.as_array()) {
+                    parts
+                        .iter()
+                        .filter_map(|p| {
+                            p.get("text")
+                                .and_then(|t| t.as_str())
+                                .or_else(|| p.as_str())
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    String::new()
+                };
+                if !content_str.is_empty() {
+                    formatted.push(format!("{}: {}", role.trim(), content_str));
                 }
             }
             if !formatted.is_empty() {
@@ -3095,6 +3641,42 @@ mod tests {
         assert!(content.contains("The stars shine bright"));
         assert!(content.contains("Paris"));
         assert!(content.contains("Simple document entry"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn extract_json_array_wrapped_object_and_multimodal_messages() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_extract_json_arr_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        // 1. Pretty-printed JSON array (.json)
+        let arr_file = temp_dir.join("alpaca.json");
+        let arr_json = r#"[
+            {"instruction": "Summarize Rust", "output": "Memory-safe systems language"},
+            {"user": "Hi", "assistant": "Hello there!"},
+            {"messages": [{"role": "user", "content": [{"type": "text", "text": "What is 2+2?"}]}, {"role": "assistant", "content": "Four."}]}
+        ]"#;
+        std::fs::write(&arr_file, arr_json).unwrap();
+        let arr_out = temp_dir.join("alpaca_clean.txt");
+        let stats = DatasetManager::extract_jsonl_to_text(&arr_file, &arr_out).unwrap();
+        assert_eq!(stats.records_extracted, 3);
+        let text = std::fs::read_to_string(&arr_out).unwrap();
+        assert!(text.contains("Memory-safe systems language"));
+        assert!(text.contains("Hello there!"));
+        assert!(text.contains("What is 2+2?"));
+
+        // 2. Wrapped object {"data": [...]}
+        let wrapped_file = temp_dir.join("wrapped.json");
+        let wrapped_json = r#"{"version": 1, "data": [{"query": "Sky color", "response": "Blue"}, {"prompt": "Ping", "response": "Pong"}]}"#;
+        std::fs::write(&wrapped_file, wrapped_json).unwrap();
+        let wrapped_out = temp_dir.join("wrapped_clean.txt");
+        let stats2 = DatasetManager::extract_jsonl_to_text(&wrapped_file, &wrapped_out).unwrap();
+        assert_eq!(stats2.records_extracted, 2);
+        let text2 = std::fs::read_to_string(&wrapped_out).unwrap();
+        assert!(text2.contains("Sky color"));
+        assert!(text2.contains("Pong"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

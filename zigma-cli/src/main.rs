@@ -51,6 +51,9 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if commands::growth::run(&args, &matches)? {
+        return Ok(());
+    }
     if commands::dataset::run(&args, &matches)? {
         return Ok(());
     }
@@ -65,6 +68,9 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     if commands::train_vision::run(&args, &matches).await? {
+        return Ok(());
+    }
+    if commands::train_audio::run(&args, &matches).await? {
         return Ok(());
     }
     if commands::train_image::run(&args).await? {

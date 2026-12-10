@@ -12,9 +12,11 @@ use zigma_core::{
 pub(crate) mod agent;
 pub(crate) mod dataset;
 pub(crate) mod generate;
+pub(crate) mod growth;
 pub(crate) mod plan;
 pub(crate) mod probe;
 pub(crate) mod train;
+pub(crate) mod train_audio;
 pub(crate) mod train_distributed;
 pub(crate) mod train_image;
 pub(crate) mod train_video;

@@ -4,8 +4,9 @@ use clap::ArgMatches;
 use std::path::{Path, PathBuf};
 use zigma_core::compute::{PagedTensorStore, SplitMode};
 use zigma_core::training::{
-    generate_vision_caption, load_vision_checkpoint, resolve_inference_tokenizer,
-    select_vision_device, CheckpointManager, GenerationConfig, InferenceTokenizerSpec,
+    generate_audio_response, generate_vision_caption, load_audio_checkpoint_state,
+    load_vision_checkpoint, resolve_inference_tokenizer, select_vision_device,
+    AudioGenerateRequest, CheckpointManager, GenerationConfig, InferenceTokenizerSpec,
     TextGenerator, Tokenizer, TransformerLm, VisionCaptionRequest,
 };
 
@@ -45,6 +46,14 @@ pub(crate) async fn run(
     println!("Loading checkpoint snapshot from: {}", ckpt_path.display());
     if let Some(ref image_path) = args.image {
         let output = run_multimodal_generate(args, matches, &ckpt_dir, &ckpt_path, image_path)?;
+        println!("\nGenerated Output:\n{output}");
+        println!(
+            "================================================================================"
+        );
+        return Ok(true);
+    }
+    if let Some(ref audio_path) = args.audio {
+        let output = run_audio_generate(args, matches, &ckpt_dir, &ckpt_path, audio_path)?;
         println!("\nGenerated Output:\n{output}");
         println!(
             "================================================================================"
@@ -522,6 +531,94 @@ pub(crate) fn run_multimodal_generate(
         llm_weights: &ckpt.weights,
         tokenizer: tokenizer.as_ref(),
         image_path,
+        prompt: &args.prompt,
+        max_new_tokens: args.max_new_tokens,
+        device,
+    })
+    .map_err(anyhow::Error::msg)
+}
+
+fn discover_audio_checkpoint_dir(
+    args: &Args,
+    ckpt_dir: &Path,
+    ckpt_path: &Path,
+) -> anyhow::Result<PathBuf> {
+    if let Some(ref explicit) = args.audio_checkpoint {
+        anyhow::ensure!(
+            explicit.join("audio_meta.json").is_file(),
+            "Audio checkpoint directory {} is missing audio_meta.json",
+            explicit.display()
+        );
+        return Ok(explicit.clone());
+    }
+    let mut candidates = vec![ckpt_path.join("audio")];
+    if let Some(parent) = ckpt_path.parent() {
+        candidates.push(parent.join("audio"));
+    }
+    candidates.push(ckpt_dir.join("audio"));
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("audio_meta.json").is_file())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Could not locate a sibling audio checkpoint for {}; pass --audio-checkpoint DIR",
+                ckpt_path.display()
+            )
+        })
+}
+
+fn run_audio_generate(
+    args: &Args,
+    matches: &ArgMatches,
+    ckpt_dir: &Path,
+    ckpt_path: &Path,
+    audio_path: &Path,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        audio_path.is_file(),
+        "Input audio file not found: {}",
+        audio_path.display()
+    );
+    let audio_dir = discover_audio_checkpoint_dir(args, ckpt_dir, ckpt_path)?;
+    let audio_state = load_audio_checkpoint_state(&audio_dir).map_err(anyhow::Error::msg)?;
+    let ckpt = CheckpointManager::load(ckpt_path)?;
+    anyhow::ensure!(
+        audio_state.config.llm_d_model == ckpt.config.d_model,
+        "Audio checkpoint llm_d_model ({}) does not match LLM checkpoint d_model ({})",
+        audio_state.config.llm_d_model,
+        ckpt.config.d_model
+    );
+    let explicit_strategy = cli_provided(matches, "tokenizer").then_some(args.tokenizer.as_str());
+    let ckpt_trainer = ckpt.resume.trainer.as_ref();
+    let tokenizer = resolve_inference_tokenizer(&InferenceTokenizerSpec {
+        explicit_path: args.effective_tokenizer_path(),
+        explicit_strategy,
+        checkpoint_path: Some(ckpt_path),
+        model_vocab_size: ckpt.config.vocab_size,
+        checkpoint_tokenizer_id: ckpt_trainer.and_then(|t| t.tokenizer_id.as_deref()),
+        checkpoint_tokenizer_sha256: ckpt_trainer.and_then(|t| t.tokenizer_sha256.as_deref()),
+    })
+    .map_err(anyhow::Error::msg)?;
+
+    println!(
+        "Audio Checkpoint:       {} (step {}, whisper_dim={}, stride={})",
+        audio_dir.display(),
+        audio_state.step,
+        audio_state.config.audio_dim,
+        audio_state.config.downsample_stride
+    );
+    println!("Input Audio:            {}", audio_path.display());
+    println!("Prompt:                 \"{}\"", args.prompt);
+    println!("--------------------------------------------------------------------------------");
+
+    let device = select_vision_device(&args.training_backend).map_err(anyhow::Error::msg)?;
+    generate_audio_response(&AudioGenerateRequest {
+        audio_config: &audio_state.config,
+        audio_weights: &audio_state.weights,
+        llm_config: &ckpt.config,
+        llm_weights: &ckpt.weights,
+        tokenizer: tokenizer.as_ref(),
+        audio_path,
         prompt: &args.prompt,
         max_new_tokens: args.max_new_tokens,
         device,

@@ -6,7 +6,9 @@ use zigma_core::compute::MultiGpuExecutionPlan;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Agent,
+    Voice,
     Training,
+    Nodes,
     Checkpoints,
     ModelExport,
     Datasets,
@@ -21,7 +23,9 @@ impl View {
     pub fn label(self) -> &'static str {
         match self {
             Self::Agent => "Agent Chat",
+            Self::Voice => "Voice Studio",
             Self::Training => "Training",
+            Self::Nodes => "Nodes",
             Self::Checkpoints => "Checkpoints",
             Self::ModelExport => "Model Export",
             Self::Datasets => "Datasets",
@@ -199,10 +203,73 @@ pub struct ArenaComparisonReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterNodeEntry {
+    pub label: String,
+    pub endpoint: String,
+    #[serde(default = "default_cluster_node_role")]
+    pub role: String,
+    #[serde(skip)]
+    pub online: Option<bool>,
+    #[serde(skip)]
+    pub node_id: String,
+    #[serde(skip)]
+    pub backend: String,
+    #[serde(skip)]
+    pub session_active: bool,
+    #[serde(skip)]
+    pub step: u64,
+    #[serde(skip)]
+    pub rtt_ms: Option<f64>,
+    #[serde(skip)]
+    pub status_detail: String,
+    #[serde(skip)]
+    pub probing: bool,
+}
+
+impl ClusterNodeEntry {
+    pub fn new(label: impl Into<String>, endpoint: impl Into<String>, role: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            endpoint: endpoint.into(),
+            role: role.into(),
+            online: None,
+            node_id: String::new(),
+            backend: String::new(),
+            session_active: false,
+            step: 0,
+            rtt_ms: None,
+            status_detail: "Not checked".into(),
+            probing: false,
+        }
+    }
+}
+
+fn default_cluster_node_role() -> String {
+    "Compute Worker".into()
+}
+
+pub fn default_cluster_nodes() -> Vec<ClusterNodeEntry> {
+    vec![
+        ClusterNodeEntry::new(
+            "Arch Linux GTX 1070",
+            "http://10.77.0.2:50051",
+            "CUDA Worker (sm_61)",
+        ),
+        ClusterNodeEntry::new(
+            "Pixel 10 Pro (USB)",
+            "http://127.0.0.1:50052",
+            "Android Tensor G5",
+        ),
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedWorkspaceState {
     pub worker_endpoint: String,
     #[serde(default = "default_recent_worker_endpoints")]
     pub recent_worker_endpoints: Vec<String>,
+    #[serde(default = "default_cluster_nodes")]
+    pub cluster_nodes: Vec<ClusterNodeEntry>,
     pub checkpoints_dir: String,
     #[serde(default = "default_datasets_dir")]
     pub datasets_dir: String,
@@ -292,6 +359,7 @@ impl Default for PersistedWorkspaceState {
         Self {
             worker_endpoint: default_worker_endpoint(),
             recent_worker_endpoints: default_recent_worker_endpoints(),
+            cluster_nodes: default_cluster_nodes(),
             checkpoints_dir: "./checkpoints".into(),
             datasets_dir: "./data".into(),
             recent_checkpoint_dirs: Vec::new(),
@@ -544,6 +612,10 @@ pub struct UiState {
     pub worker_snapshot_status: String,
     pub worker_endpoint: String,
     pub recent_worker_endpoints: Vec<String>,
+    pub cluster_nodes: Vec<ClusterNodeEntry>,
+    pub new_node_label: String,
+    pub new_node_endpoint: String,
+    pub new_node_role: String,
     pub probe_in_flight: bool,
     pub discovered_cli_runs: Vec<DiscoveredRun>,
     pub attached_process: Option<AttachedProcess>,
@@ -599,9 +671,11 @@ pub struct UiState {
     pub dataset_import_tokenizer_path: String,
     pub dataset_target_vocab_size: String,
     pub dataset_tokenizer_path: String,
+    pub dataset_tokenizer_worker: String,
     pub tokenizer_studio: TokenizerStudioState,
     pub model_export: ModelExportState,
     pub agent: crate::agent_state::AgentChatState,
+    pub voice: crate::voice_state::VoiceStudioState,
     pub dataset_split_ratio: String,
     pub dataset_bin_output_path: String,
     pub dataset_split_train_path: String,
@@ -663,6 +737,7 @@ pub struct UiState {
     pub planner_output: String,
     pub planner_plan: Option<MultiGpuExecutionPlan>,
     pub planner_applied_status: Option<String>,
+    pub planner_error: Option<String>,
     pub apply_loaded_plan_to_training: bool,
     pub security_input: String,
     pub security_audit_payload: String,
@@ -678,6 +753,7 @@ pub struct UiState {
     pub security_output: String,
     pub security_audit_history: Vec<zigma_core::db::SecurityAuditRow>,
     pub terminal_lines: VecDeque<TerminalLine>,
+    pub terminal_alt_screen: Option<Vec<String>>,
     pub terminal_input: String,
     pub terminal_history: Vec<String>,
     pub terminal_history_index: Option<usize>,
@@ -688,6 +764,10 @@ pub struct UiState {
     pub bottom_drawer_tab: BottomDrawerTab,
     pub image_studio: ImageStudioState,
     pub last_error: Option<String>,
+    /// Active completion notification beacon `(label, [r, g, b], triggered_at_ms)`.
+    pub completion_signal: Option<(String, [u8; 3], i64)>,
+    /// Whether to play a non-blocking audible chime when image/training/LoRA tasks finish.
+    pub completion_sound_enabled: bool,
 }
 
 impl Default for UiState {
@@ -699,6 +779,10 @@ impl Default for UiState {
             worker_snapshot_status: "No checkpoint snapshot observed".into(),
             worker_endpoint: default_worker_endpoint(),
             recent_worker_endpoints: default_recent_worker_endpoints(),
+            cluster_nodes: default_cluster_nodes(),
+            new_node_label: String::new(),
+            new_node_endpoint: String::new(),
+            new_node_role: "Android / Linux Worker".into(),
             probe_in_flight: false,
             discovered_cli_runs: Vec::new(),
             attached_process: None,
@@ -754,9 +838,11 @@ impl Default for UiState {
             dataset_import_tokenizer_path: String::new(),
             dataset_target_vocab_size: "50257".into(),
             dataset_tokenizer_path: String::new(),
+            dataset_tokenizer_worker: String::new(),
             tokenizer_studio: TokenizerStudioState::default(),
             model_export: ModelExportState::default(),
             agent: crate::agent_state::AgentChatState::default(),
+            voice: crate::voice_state::VoiceStudioState::default(),
             dataset_split_ratio: "0.95".into(),
             dataset_bin_output_path: String::new(),
             dataset_split_train_path: String::new(),
@@ -818,6 +904,7 @@ impl Default for UiState {
             planner_output: String::new(),
             planner_plan: None,
             planner_applied_status: None,
+            planner_error: None,
             apply_loaded_plan_to_training: false,
             security_input: String::new(),
             security_audit_payload: String::new(),
@@ -848,6 +935,7 @@ impl Default for UiState {
                 });
                 q
             },
+            terminal_alt_screen: None,
             terminal_input: String::new(),
             terminal_history: Vec::new(),
             terminal_history_index: None,
@@ -858,6 +946,8 @@ impl Default for UiState {
             bottom_drawer_tab: BottomDrawerTab::Terminal,
             image_studio: ImageStudioState::default(),
             last_error: None,
+            completion_signal: None,
+            completion_sound_enabled: true,
         }
     }
 }
@@ -866,6 +956,9 @@ impl UiState {
     pub fn apply_persisted(&mut self, persisted: PersistedWorkspaceState) {
         if !persisted.recent_worker_endpoints.is_empty() {
             self.recent_worker_endpoints = persisted.recent_worker_endpoints;
+        }
+        if !persisted.cluster_nodes.is_empty() {
+            self.cluster_nodes = persisted.cluster_nodes;
         }
         if !persisted.worker_endpoint.trim().is_empty() {
             self.worker_endpoint = persisted.worker_endpoint.clone();
@@ -917,6 +1010,7 @@ impl UiState {
         PersistedWorkspaceState {
             worker_endpoint: self.worker_endpoint.clone(),
             recent_worker_endpoints: self.recent_worker_endpoints.clone(),
+            cluster_nodes: self.cluster_nodes.clone(),
             checkpoints_dir: self.checkpoints_dir.clone(),
             datasets_dir: self.datasets_dir.clone(),
             recent_checkpoint_dirs: self.recent_checkpoint_dirs.clone(),
@@ -1860,6 +1954,8 @@ pub struct ImageStudioState {
     pub lora_path: String,
     pub lora_scale: String,
     pub lora_mode: String,
+    /// Additional stacked LoRA adapters `(path, scale_str)` applied after `lora_path`.
+    pub extra_loras: Vec<(String, String)>,
     pub use_llm_expander: bool,
     pub llm_checkpoint: String,
     pub prompt: String,
@@ -1872,6 +1968,7 @@ pub struct ImageStudioState {
     pub sampler: String,
     pub scheduler: String,
     pub denoise: String,
+    pub temperature: String,
     pub seed: String,
     pub execution_target: String,
     pub auto_fit_enabled: bool,
@@ -1904,6 +2001,16 @@ pub struct ImageStudioState {
     pub video_playing: bool,
     pub active_video_frame_idx: usize,
     pub last_frame_tick_ms: i64,
+    // --- Inpainting Mask Canvas State ---
+    pub inpaint_mode: bool,
+    pub inpaint_brush_radius: f32,
+    pub inpaint_erase: bool,
+    pub inpaint_mask_size: (u32, u32),
+    pub inpaint_mask: Vec<u8>,
+    // --- ControlNet / Reference Conditioning State ---
+    pub control_image_path: String,
+    pub control_mode: String,     // "canny", "softedge", "depth", "reference"
+    pub control_strength: String, // "0.65" default
 }
 
 impl Default for ImageStudioState {
@@ -1942,6 +2049,7 @@ impl Default for ImageStudioState {
             lora_path: String::new(),
             lora_scale: "0.85".into(),
             lora_mode: "runtime".into(),
+            extra_loras: Vec::new(),
             use_llm_expander: false,
             llm_checkpoint: String::new(),
             prompt: "cinematic alpine lake at golden hour, volumetric lighting, ultra-detailed"
@@ -1956,6 +2064,7 @@ impl Default for ImageStudioState {
             sampler: "dpmpp_2m".into(),
             scheduler: "karras".into(),
             denoise: "1.00".into(),
+            temperature: "0.70".into(),
             seed: "42".into(),
             execution_target: "split-auto-fit".into(),
             auto_fit_enabled: true,
@@ -1987,6 +2096,14 @@ impl Default for ImageStudioState {
             video_playing: true,
             active_video_frame_idx: 0,
             last_frame_tick_ms: 0,
+            inpaint_mode: false,
+            inpaint_brush_radius: 0.06,
+            inpaint_erase: false,
+            inpaint_mask_size: (128, 128),
+            inpaint_mask: Vec::new(),
+            control_image_path: String::new(),
+            control_mode: "canny".into(),
+            control_strength: "0.65".into(),
         }
     }
 }

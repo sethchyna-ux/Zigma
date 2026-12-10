@@ -4,6 +4,8 @@
 <dict>
 	<key>CFBundleDisplayName</key>
 	<string>Zigma</string>
+	<key>CFBundleGetInfoString</key>
+	<string>Zigma — Training, inference, datasets, tokenizers, and distributed pipeline tools.</string>
 	<key>CFBundleExecutable</key>
 	<string>Zigma</string>
 	<key>CFBundleIconFile</key>
@@ -24,9 +26,13 @@
 	<string>0.1.0</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>12.0</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>© 2026 Zigma Project. All rights reserved.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Zigma uses the local network to connect to configured training and inference workers.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Zigma uses your microphone for Voice Studio speech-to-text recording and voice chat.</string>
 </dict>
 </plist>

@@ -131,6 +131,81 @@ pub(super) fn handle_probe_node(endpoint: String, tx: mpsc::Sender<UiEvent>) {
     let _ = tx.send(UiEvent::ProbeFinished);
 }
 
+pub(super) fn handle_probe_cluster_node(
+    index: usize,
+    endpoint: String,
+    tx: mpsc::Sender<UiEvent>,
+) {
+    let (normalized_url, target) = normalize_worker_endpoint(&endpoint);
+    let started = Instant::now();
+    let link_class = endpoint_link_class(&target);
+    let tcp_result = target
+        .to_socket_addrs()
+        .and_then(|mut addrs| {
+            addrs.next().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "resolved to no address")
+            })
+        })
+        .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(3)));
+
+    match tcp_result {
+        Ok(_) => match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())
+            .and_then(|runtime| {
+                runtime.block_on(async {
+                    let mut client = DistributedCoordinatorClient::connect(normalized_url.clone())
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    client
+                        .probe_worker()
+                        .await
+                        .map_err(|error| error.to_string())
+                })
+            }) {
+            Ok(info) => {
+                let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let _ = tx.send(UiEvent::ClusterNodeProbed {
+                    index,
+                    online: true,
+                    node_id: info.node_id,
+                    backend: info.backend,
+                    session_active: info.session_active,
+                    step: info.step,
+                    rtt_ms: Some(rtt_ms),
+                    detail: format!("Connected ({link_class})"),
+                });
+            }
+            Err(error) => {
+                let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let _ = tx.send(UiEvent::ClusterNodeProbed {
+                    index,
+                    online: false,
+                    node_id: String::new(),
+                    backend: String::new(),
+                    session_active: false,
+                    step: 0,
+                    rtt_ms: Some(rtt_ms),
+                    detail: format!("gRPC error: {error}"),
+                });
+            }
+        },
+        Err(err) => {
+            let _ = tx.send(UiEvent::ClusterNodeProbed {
+                index,
+                online: false,
+                node_id: String::new(),
+                backend: String::new(),
+                session_active: false,
+                step: 0,
+                rtt_ms: None,
+                detail: format!("Unreachable ({err})"),
+            });
+        }
+    }
+}
+
 pub(super) fn system_total_ram_gib() -> Option<f64> {
     #[cfg(unix)]
     {
@@ -182,7 +257,7 @@ pub(super) fn run_cubecl_probe(tx: mpsc::Sender<UiEvent>) {
             record_security_audit_and_emit(
                 &tx,
                 SecurityAuditEvent {
-                    tenant: "zircon-ui",
+                    tenant: "zigma-ui",
                     action_type: "cubecl_probe",
                     target_ref: "wgpu",
                     verdict: if output.status.success() {
@@ -224,7 +299,7 @@ pub(super) fn run_kernel_probe(tx: mpsc::Sender<UiEvent>) {
 }
 
 pub(super) fn run_deterministic_suite(tx: mpsc::Sender<UiEvent>) {
-    let mut command = Command::new("cargo");
+    let mut command = super::agent::build_cargo_command();
     command
         .args([
             "test",
@@ -251,7 +326,7 @@ pub(super) fn run_deterministic_suite(tx: mpsc::Sender<UiEvent>) {
             record_security_audit_and_emit(
                 &tx,
                 SecurityAuditEvent {
-                    tenant: "zircon-ui",
+                    tenant: "zigma-ui",
                     action_type: "det_suite",
                     target_ref: "correct_training+pausable_training_test",
                     verdict: if output.status.success() {

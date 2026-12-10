@@ -1,9 +1,11 @@
+pub mod audio;
 pub mod autodiff;
 pub mod checkpoint;
 pub mod corpus_bpe;
 pub mod dataset;
 pub mod distributed;
 pub mod generator;
+pub mod growth;
 pub mod image_lora;
 pub mod kv_cache;
 pub mod lora_unet;
@@ -16,6 +18,14 @@ pub mod video_dataset;
 pub mod video_lora;
 pub mod vision;
 
+pub use audio::{
+    audio_eval_loss, audio_train_step_accumulated, build_alm_masked_targets,
+    compute_slaney_mel_filters, generate_audio_response, init_audio_weights,
+    load_audio_checkpoint_state, load_audio_mono_16khz, save_audio_checkpoint_state,
+    AlmAccumulatedStepConfig, AlmMicroBatch, AlmTrainState, AudioCaptionDataset,
+    AudioCheckpointState, AudioConfig, AudioEncoderModel, AudioGenerateRequest, AudioSample,
+    PretrainedWhisperAudioTower,
+};
 pub use autodiff::{
     should_enable_gradient_checkpointing, DeviceResidentStage, DifferentiableModel, Weights,
     IGNORE_INDEX,
@@ -45,6 +55,11 @@ pub use distributed::{
     IMAGE_LORA_STREAM_CHUNK_BYTES, INT8_WIRE_BLOCK_SIZE, MAX_GRPC_MESSAGE_BYTES,
 };
 pub use generator::{GenerationConfig, TextGenerator};
+pub use growth::{
+    deepen_weights, expected_tensor_lengths, grow_checkpoint, grow_weights,
+    merged_checkpoint_weights, resolve_target_config, validate_growth_targets, validate_weight_map,
+    widen_weights, DepthMode, GrowOptions, GrowthError,
+};
 pub use image_lora::{
     collect_image_samples, compute_aspect_bucket, detect_safetensors_is_sdxl,
     load_preprocessed_image_tensor, min_snr_weight, scheduled_lr, train_sd15_image_lora,
@@ -86,9 +101,9 @@ pub use vision::{
     load_and_patchify_image, load_vision_checkpoint, load_vision_checkpoint_state,
     patchify_rgb_bytes, save_vision_checkpoint, save_vision_checkpoint_state, select_vision_device,
     vision_eval_loss, vision_eval_loss_masked, vision_train_step, vision_train_step_accumulated,
-    DeviceResidentVisionEncoder, VisionCaptionDataset, VisionCaptionRequest, VisionCheckpointState,
-    VisionConfig, VisionEncoderModel, VisionSample, VlmAccumulatedStepConfig, VlmMicroBatch,
-    VlmTrainState, VlmTrainStepInput,
+    DeviceResidentVisionEncoder, PretrainedClipVisionTower, VisionCaptionDataset,
+    VisionCaptionRequest, VisionCheckpointState, VisionConfig, VisionEncoderModel, VisionSample,
+    VlmAccumulatedStepConfig, VlmMicroBatch, VlmTrainState, VlmTrainStepInput,
 };
 
 /// Stages a temporary file inside `target`'s parent directory, flushes + `sync_all`s it,

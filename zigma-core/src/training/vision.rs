@@ -14,12 +14,19 @@ use super::tokenizer::Tokenizer;
 use super::trainer::TrainerConfig;
 use super::write_file_atomic;
 use burn::tensor::{activation, Device, Tensor, TensorData};
+use candle::{DType as CandleDType, Device as CandleDevice, IndexOp, Tensor as CandleTensor};
+use candle_nn::VarBuilder as CandleVarBuilder;
+use candle_transformers::models::clip::text_model::Activation as ClipActivation;
+use candle_transformers::models::clip::vision_model::{
+    ClipVisionConfig, ClipVisionTransformer,
+};
 use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VisionConfig {
@@ -31,6 +38,12 @@ pub struct VisionConfig {
     pub vision_heads: usize,
     pub llm_d_model: usize,
     pub rms_norm_eps: f32,
+    /// Optional path to a pretrained OpenAI CLIP vision safetensors file (e.g. ViT-B/16).
+    /// When set, the frozen CLIP vision tower extracts `[num_patches, vision_dim]` features
+    /// and only the 2-layer GELU multimodal projector (`vision.norm.gamma`, `mm_proj_1`, `mm_proj_2`)
+    /// is trained in Burn.
+    #[serde(default)]
+    pub pretrained_clip_path: Option<String>,
 }
 
 impl Default for VisionConfig {
@@ -44,6 +57,7 @@ impl Default for VisionConfig {
             vision_heads: 4,
             llm_d_model: 256,
             rms_norm_eps: 1e-5,
+            pretrained_clip_path: None,
         }
     }
 }
@@ -127,6 +141,237 @@ pub fn patchify_rgb_bytes(rgb: &[u8], config: &VisionConfig) -> Vec<f32> {
         );
         out
     })
+}
+
+const CLIP_IMAGE_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
+const CLIP_IMAGE_STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
+const CLIP_FEATURE_CACHE_LIMIT: usize = 512;
+
+fn select_clip_candle_device() -> CandleDevice {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(dev) = CandleDevice::new_metal(0) {
+            return dev;
+        }
+    }
+    #[cfg(feature = "cuda")]
+    {
+        if let Ok(dev) = CandleDevice::new_cuda(0) {
+            return dev;
+        }
+    }
+    CandleDevice::Cpu
+}
+
+fn load_clip_vision_config(safetensors_path: &Path) -> ClipVisionConfig {
+    let mut cfg = ClipVisionConfig {
+        embed_dim: 768,
+        activation: ClipActivation::QuickGelu,
+        intermediate_size: 3072,
+        num_hidden_layers: 12,
+        num_attention_heads: 12,
+        projection_dim: 512,
+        num_channels: 3,
+        image_size: 224,
+        patch_size: 16,
+    };
+    let Some(cfg_path) = safetensors_path.parent().map(|d| d.join("config.json")) else {
+        return cfg;
+    };
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return cfg;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return cfg;
+    };
+    let vc = json.get("vision_config").unwrap_or(&json);
+    if let Some(v) = vc.get("hidden_size").and_then(|x| x.as_u64()) {
+        cfg.embed_dim = v as usize;
+    }
+    if let Some(v) = vc.get("intermediate_size").and_then(|x| x.as_u64()) {
+        cfg.intermediate_size = v as usize;
+    }
+    if let Some(v) = vc.get("num_hidden_layers").and_then(|x| x.as_u64()) {
+        cfg.num_hidden_layers = v as usize;
+    }
+    if let Some(v) = vc.get("num_attention_heads").and_then(|x| x.as_u64()) {
+        cfg.num_attention_heads = v as usize;
+    }
+    if let Some(v) = vc.get("projection_dim").and_then(|x| x.as_u64()) {
+        cfg.projection_dim = v as usize;
+    }
+    if let Some(v) = vc.get("image_size").and_then(|x| x.as_u64()) {
+        cfg.image_size = v as usize;
+    }
+    if let Some(v) = vc.get("patch_size").and_then(|x| x.as_u64()) {
+        cfg.patch_size = v as usize;
+    }
+    cfg
+}
+
+/// Frozen pretrained OpenAI CLIP Vision Tower (e.g. ViT-B/16) backed by Candle.
+///
+/// Extracts LLaVA-1.5-style penultimate-layer spatial patch embeddings `[num_patches, embed_dim]`
+/// (stripping the leading CLS token) and caches recent images in RAM.
+pub struct PretrainedClipVisionTower {
+    model: Mutex<ClipVisionTransformer>,
+    device: CandleDevice,
+    config: ClipVisionConfig,
+    cache: Mutex<HashMap<PathBuf, Vec<f32>>>,
+}
+
+impl PretrainedClipVisionTower {
+    pub fn load(safetensors_path: &Path) -> Result<Self, String> {
+        if !safetensors_path.is_file() {
+            return Err(format!(
+                "Pretrained CLIP vision weights not found: {}",
+                safetensors_path.display()
+            ));
+        }
+        let device = select_clip_candle_device();
+        let config = load_clip_vision_config(safetensors_path);
+        // SAFETY: The safetensors file is opened read-only and stays immutable for the session.
+        let vb = unsafe {
+            CandleVarBuilder::from_mmaped_safetensors(&[safetensors_path], CandleDType::F32, &device)
+                .map_err(|e| {
+                    format!(
+                        "Failed to mmap CLIP safetensors {}: {e}",
+                        safetensors_path.display()
+                    )
+                })?
+        };
+        let scoped_vb = if vb.contains_tensor("vision_model.embeddings.patch_embedding.weight") {
+            vb.pp("vision_model")
+        } else {
+            vb
+        };
+        let model = ClipVisionTransformer::new(scoped_vb, &config).map_err(|e| {
+            format!(
+                "Failed to initialize CLIP vision tower from {}: {e}",
+                safetensors_path.display()
+            )
+        })?;
+        println!(
+            "[ZIGMA CLIP] Loaded pretrained vision tower {} ({}x{}, patch={}, dim={}, layers={}, heads={}, device={:?})",
+            safetensors_path.display(),
+            config.image_size,
+            config.image_size,
+            config.patch_size,
+            config.embed_dim,
+            config.num_hidden_layers,
+            config.num_attention_heads,
+            device,
+        );
+        Ok(Self {
+            model: Mutex::new(model),
+            device,
+            config,
+            cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn image_size(&self) -> usize {
+        self.config.image_size
+    }
+
+    pub fn patch_size(&self) -> usize {
+        self.config.patch_size
+    }
+
+    pub fn embed_dim(&self) -> usize {
+        self.config.embed_dim
+    }
+
+    pub fn num_heads(&self) -> usize {
+        self.config.num_attention_heads
+    }
+
+    pub fn num_patches(&self) -> usize {
+        let g = self.config.image_size / self.config.patch_size.max(1);
+        g * g
+    }
+
+    /// Loads an image, applies CLIP preprocessing (center-crop, bicubic resize, OpenAI mean/std),
+    /// and returns flattened `[num_patches * embed_dim]` penultimate-layer patch features.
+    pub fn encode_image_path(&self, path: &Path) -> Result<Vec<f32>, String> {
+        if let Ok(cache) = self.cache.lock() {
+            if let Some(hit) = cache.get(path) {
+                return Ok(hit.clone());
+            }
+        }
+        let img = image::open(path)
+            .map_err(|e| format!("Failed to open image {} for CLIP: {e}", path.display()))?;
+        let side = img.width().min(img.height());
+        let left = (img.width() - side) / 2;
+        let top = (img.height() - side) / 2;
+        let cropped = img.crop_imm(left, top, side, side);
+        let sz = self.config.image_size;
+        let rgb = cropped
+            .resize_exact(sz as u32, sz as u32, FilterType::CatmullRom)
+            .to_rgb8();
+        let raw = rgb.as_raw();
+        let hw = sz * sz;
+        let mut chw = vec![0.0f32; 3 * hw];
+        for i in 0..hw {
+            let r = raw[i * 3] as f32 / 255.0;
+            let g = raw[i * 3 + 1] as f32 / 255.0;
+            let b = raw[i * 3 + 2] as f32 / 255.0;
+            chw[i] = (r - CLIP_IMAGE_MEAN[0]) / CLIP_IMAGE_STD[0];
+            chw[hw + i] = (g - CLIP_IMAGE_MEAN[1]) / CLIP_IMAGE_STD[1];
+            chw[2 * hw + i] = (b - CLIP_IMAGE_MEAN[2]) / CLIP_IMAGE_STD[2];
+        }
+        let pixel_values = CandleTensor::from_vec(chw, (1, 3, sz, sz), &self.device)
+            .map_err(|e| format!("Failed to upload CLIP image tensor: {e}"))?;
+
+        let states = {
+            let guard = self
+                .model
+                .lock()
+                .map_err(|_| "Pretrained CLIP vision tower lock poisoned".to_string())?;
+            guard
+                .output_hidden_states(&pixel_values)
+                .map_err(|e| format!("CLIP vision forward failed: {e}"))?
+        };
+        // `output_hidden_states` returns `[enc_in, layer_0, ..., layer_{N-1}, pooled_cls]`.
+        // LLaVA-1.5 selects the penultimate encoder layer (`len - 3`) and strips the leading CLS token.
+        let feat_layer = if states.len() >= 3 {
+            &states[states.len() - 3]
+        } else if states.len() >= 2 {
+            &states[states.len() - 2]
+        } else {
+            return Err("CLIP vision tower returned insufficient hidden states".into());
+        };
+        let patch_tokens = feat_layer
+            .i((0, 1.., ..))
+            .map_err(|e| format!("Failed to slice CLIP patch tokens: {e}"))?
+            .contiguous()
+            .map_err(|e| format!("Failed to make CLIP patch tokens contiguous: {e}"))?
+            .to_dtype(CandleDType::F32)
+            .map_err(|e| format!("Failed to cast CLIP features to f32: {e}"))?
+            .flatten_all()
+            .map_err(|e| format!("Failed to flatten CLIP features: {e}"))?
+            .to_vec1::<f32>()
+            .map_err(|e| format!("Failed to read CLIP features from device: {e}"))?;
+
+        let expected = self.num_patches() * self.config.embed_dim;
+        if patch_tokens.len() != expected {
+            return Err(format!(
+                "Unexpected CLIP feature length: got {}, expected {} ({}x{})",
+                patch_tokens.len(),
+                expected,
+                self.num_patches(),
+                self.config.embed_dim
+            ));
+        }
+
+        if let Ok(mut cache) = self.cache.lock() {
+            if cache.len() >= CLIP_FEATURE_CACHE_LIMIT {
+                cache.clear();
+            }
+            cache.insert(path.to_path_buf(), patch_tokens.clone());
+        }
+        Ok(patch_tokens)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -365,49 +610,51 @@ pub fn init_vision_weights(config: &VisionConfig, seed: u64) -> Result<Weights, 
     let d = config.vision_dim;
     let ff = d * 4;
     let mut w = HashMap::new();
-    w.insert(
-        "vision.patch_proj".into(),
-        next_vec(
-            config.patch_dim() * d,
-            (2.0 / config.patch_dim() as f32).sqrt(),
-        ),
-    );
-    w.insert(
-        "vision.pos_embed".into(),
-        next_vec(config.num_patches() * d, 0.02),
-    );
     let layer_scale = (2.0 / d as f32).sqrt();
-    for l in 0..config.vision_layers {
-        w.insert(format!("vision.layer_{l}.norm1.gamma"), vec![1.0; d]);
+    if config.pretrained_clip_path.is_none() {
         w.insert(
-            format!("vision.layer_{l}.attn.w_q"),
-            next_vec(d * d, layer_scale),
+            "vision.patch_proj".into(),
+            next_vec(
+                config.patch_dim() * d,
+                (2.0 / config.patch_dim() as f32).sqrt(),
+            ),
         );
         w.insert(
-            format!("vision.layer_{l}.attn.w_k"),
-            next_vec(d * d, layer_scale),
+            "vision.pos_embed".into(),
+            next_vec(config.num_patches() * d, 0.02),
         );
-        w.insert(
-            format!("vision.layer_{l}.attn.w_v"),
-            next_vec(d * d, layer_scale),
-        );
-        w.insert(
-            format!("vision.layer_{l}.attn.w_out"),
-            next_vec(d * d, layer_scale),
-        );
-        w.insert(format!("vision.layer_{l}.norm2.gamma"), vec![1.0; d]);
-        w.insert(
-            format!("vision.layer_{l}.mlp.w_gate"),
-            next_vec(d * ff, layer_scale),
-        );
-        w.insert(
-            format!("vision.layer_{l}.mlp.w_up"),
-            next_vec(d * ff, layer_scale),
-        );
-        w.insert(
-            format!("vision.layer_{l}.mlp.w_down"),
-            next_vec(ff * d, (2.0 / ff as f32).sqrt()),
-        );
+        for l in 0..config.vision_layers {
+            w.insert(format!("vision.layer_{l}.norm1.gamma"), vec![1.0; d]);
+            w.insert(
+                format!("vision.layer_{l}.attn.w_q"),
+                next_vec(d * d, layer_scale),
+            );
+            w.insert(
+                format!("vision.layer_{l}.attn.w_k"),
+                next_vec(d * d, layer_scale),
+            );
+            w.insert(
+                format!("vision.layer_{l}.attn.w_v"),
+                next_vec(d * d, layer_scale),
+            );
+            w.insert(
+                format!("vision.layer_{l}.attn.w_out"),
+                next_vec(d * d, layer_scale),
+            );
+            w.insert(format!("vision.layer_{l}.norm2.gamma"), vec![1.0; d]);
+            w.insert(
+                format!("vision.layer_{l}.mlp.w_gate"),
+                next_vec(d * ff, layer_scale),
+            );
+            w.insert(
+                format!("vision.layer_{l}.mlp.w_up"),
+                next_vec(d * ff, layer_scale),
+            );
+            w.insert(
+                format!("vision.layer_{l}.mlp.w_down"),
+                next_vec(ff * d, (2.0 / ff as f32).sqrt()),
+            );
+        }
     }
     w.insert("vision.norm.gamma".into(), vec![1.0; d]);
     w.insert(
@@ -438,9 +685,23 @@ impl VisionEncoderModel {
         device: Device,
         requires_grad: bool,
     ) -> Result<Self, String> {
+        Self::new_with_checkpointing(config, weights, device, requires_grad, true)
+    }
+
+    pub fn new_with_checkpointing(
+        config: &VisionConfig,
+        weights: &Weights,
+        device: Device,
+        requires_grad: bool,
+        gradient_checkpointing: bool,
+    ) -> Result<Self, String> {
         config.validate()?;
         let device = if requires_grad {
-            device.autodiff().gradient_checkpointing()
+            if gradient_checkpointing {
+                device.autodiff().gradient_checkpointing()
+            } else {
+                device.autodiff()
+            }
         } else {
             device
         };
@@ -527,8 +788,33 @@ impl VisionEncoderModel {
         Ok(x * inv * self.p(name)?)
     }
 
-    /// Encodes flattened patches `[num_patches, patch_dim]` into `[num_patches, llm_d_model]`.
+    /// Projects pre-extracted frozen CLIP patch embeddings `[num_patches, vision_dim]`
+    /// through the trainable 2-layer GELU multimodal projector into `[num_patches, llm_d_model]`.
+    pub fn encode_clip_features(&self, clip_features: &[f32]) -> Result<Tensor<2>, String> {
+        let n = self.config.num_patches();
+        let d = self.config.vision_dim;
+        if clip_features.len() != n * d {
+            return Err(format!(
+                "Expected {} CLIP feature floats ({}x{}), got {}",
+                n * d,
+                n,
+                d,
+                clip_features.len()
+            ));
+        }
+        let x = Tensor::from_data(TensorData::new(clip_features.to_vec(), [n, d]), &self.device);
+        let normed = self.norm(x, "vision.norm.gamma")?;
+        let h = normed.matmul(self.p("vision.mm_proj_1")?);
+        let act = activation::gelu(h);
+        Ok(act.matmul(self.p("vision.mm_proj_2")?))
+    }
+
+    /// Encodes flattened patches `[num_patches, patch_dim]` (or pre-extracted CLIP features
+    /// `[num_patches, vision_dim]` when `pretrained_clip_path` is set) into `[num_patches, llm_d_model]`.
     pub fn encode_patches(&self, patches: &[f32]) -> Result<Tensor<2>, String> {
+        if self.config.pretrained_clip_path.is_some() {
+            return self.encode_clip_features(patches);
+        }
         let n = self.config.num_patches();
         let pd = self.config.patch_dim();
         if patches.len() != n * pd {
@@ -602,8 +888,32 @@ impl DeviceResidentVisionEncoder {
         host_optimizer_v: &Weights,
         base_device: Device,
     ) -> Result<Self, String> {
+        Self::new_with_checkpointing(
+            config,
+            weights,
+            host_optimizer_m,
+            host_optimizer_v,
+            base_device,
+            true,
+        )
+    }
+
+    pub fn new_with_checkpointing(
+        config: &VisionConfig,
+        weights: &Weights,
+        host_optimizer_m: &Weights,
+        host_optimizer_v: &Weights,
+        base_device: Device,
+        gradient_checkpointing: bool,
+    ) -> Result<Self, String> {
         let base_device = base_device.inner();
-        let model = VisionEncoderModel::new(config, weights, base_device.clone(), true)?;
+        let model = VisionEncoderModel::new_with_checkpointing(
+            config,
+            weights,
+            base_device.clone(),
+            true,
+            gradient_checkpointing,
+        )?;
         let mut optimizer_m = HashMap::with_capacity(model.params.len());
         let mut optimizer_v = HashMap::with_capacity(model.params.len());
         for (name, param) in &model.params {
@@ -1149,22 +1459,30 @@ pub struct VisionCaptionRequest<'a> {
 
 /// Generates an autoregressive caption or answer for an image given a text prompt.
 pub fn generate_vision_caption(req: &VisionCaptionRequest<'_>) -> Result<String, String> {
-    let patches = load_and_patchify_image(req.image_path, req.vision_config)?;
-    let vision_model = VisionEncoderModel::new(
+    let visual_input = if let Some(ref clip_path) = req.vision_config.pretrained_clip_path {
+        let tower = PretrainedClipVisionTower::load(Path::new(clip_path))?;
+        tower.encode_image_path(req.image_path)?
+    } else {
+        load_and_patchify_image(req.image_path, req.vision_config)?
+    };
+    let vision_model = VisionEncoderModel::new_with_checkpointing(
         req.vision_config,
         req.vision_weights,
         req.device.clone(),
         false,
+        false,
     )?;
     let llm_graph = DifferentiableModel::new(req.llm_config, req.llm_weights, req.device.clone())?;
-    let visual_embeds = vision_model.encode_patches(&patches)?;
+    let visual_embeds = vision_model.encode_patches(&visual_input)?;
     let mut prompt_ids = req.tokenizer.encode(req.prompt);
     if prompt_ids.is_empty() {
         prompt_ids.push(0);
     }
 
     let n_patches = req.vision_config.num_patches();
-    let mut generated = Vec::new();
+    let grid_size = req.vision_config.grid_size();
+    let rep_penalty = 1.18f32;
+    let mut generated: Vec<u32> = Vec::new();
     for _ in 0..req.max_new_tokens {
         let max_text = req.llm_config.max_seq_len.saturating_sub(n_patches);
         if prompt_ids.len() > max_text {
@@ -1173,10 +1491,27 @@ pub fn generate_vision_caption(req: &VisionCaptionRequest<'_>) -> Result<String,
         }
         let text_embeds = llm_graph.embeddings(&prompt_ids);
         let combined = Tensor::cat(vec![visual_embeds.clone(), text_embeds], 0);
-        let hidden = llm_graph.layers(combined, 0, req.llm_config.num_layers);
+        let hidden = llm_graph.layers_prefix_vlm(
+            combined,
+            0,
+            req.llm_config.num_layers,
+            n_patches,
+            Some(grid_size),
+        );
         let logits = llm_graph.head(hidden);
         let total = n_patches + prompt_ids.len();
-        let last_logits = values(logits.slice([total - 1..total, 0..req.llm_config.vocab_size]))?;
+        let mut last_logits =
+            values(logits.slice([total - 1..total, 0..req.llm_config.vocab_size]))?;
+        for &prev in &generated {
+            let idx = prev as usize;
+            if let Some(score) = last_logits.get_mut(idx) {
+                if *score > 0.0 {
+                    *score /= rep_penalty;
+                } else {
+                    *score *= rep_penalty;
+                }
+            }
+        }
         let next_token = last_logits
             .iter()
             .enumerate()
@@ -1185,8 +1520,17 @@ pub fn generate_vision_caption(req: &VisionCaptionRequest<'_>) -> Result<String,
             .unwrap_or(0);
         generated.push(next_token);
         prompt_ids.push(next_token);
+
+        let decoded_so_far = req.tokenizer.decode(&generated);
+        if let Some(pos) = decoded_so_far
+            .find("<|endoftext|>")
+            .or_else(|| decoded_so_far.find("<|im_end|>"))
+            .or_else(|| decoded_so_far.find("\n\n"))
+        {
+            return Ok(decoded_so_far[..pos].trim().to_string());
+        }
     }
-    Ok(req.tokenizer.decode(&generated))
+    Ok(req.tokenizer.decode(&generated).trim().to_string())
 }
 
 /// Complete resumable Vision-Language encoder checkpoint payload.
@@ -1397,6 +1741,7 @@ mod tests {
             vision_heads: 2,
             llm_d_model: 32,
             rms_norm_eps: 1e-5,
+            pretrained_clip_path: None,
         };
         let mut v_weights = init_vision_weights(&v_cfg, 7).expect("init vision");
         let llm = TransformerLm::new(llm_cfg.clone());
@@ -1536,6 +1881,7 @@ mod tests {
             vision_heads: 2,
             llm_d_model: 16,
             rms_norm_eps: 1e-5,
+            pretrained_clip_path: None,
         };
         let dev = Device::flex();
         let llm = TransformerLm::new_seeded(llm_cfg.clone(), 3);
@@ -1596,6 +1942,7 @@ mod tests {
             vision_heads: 2,
             llm_d_model: 16,
             rms_norm_eps: 1e-5,
+            pretrained_clip_path: None,
         };
         let weights = init_vision_weights(&v_cfg, 12).unwrap();
         let mut opt_m = Weights::new();
@@ -1669,6 +2016,7 @@ mod tests {
             vision_heads: 2,
             llm_d_model: 16,
             rms_norm_eps: 1e-5,
+            pretrained_clip_path: None,
         };
         let mut v_weights = init_vision_weights(&v_cfg, 5).unwrap();
         let llm = TransformerLm::new_seeded(llm_cfg.clone(), 5);
@@ -1799,5 +2147,92 @@ mod tests {
         );
         assert!(cos_vals.iter().all(|v| v.is_finite()));
         assert!(sin_vals.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn clip_projector_mode_trains_only_projector_and_respects_checkpointing_flag() {
+        let llm_cfg = TransformerConfig {
+            vocab_size: 256,
+            d_model: 32,
+            num_layers: 1,
+            num_heads: 2,
+            num_kv_heads: 2,
+            d_ff: 64,
+            max_seq_len: 64,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+        };
+        let v_cfg = VisionConfig {
+            image_size: 32,
+            patch_size: 16,
+            in_channels: 3,
+            vision_dim: 32,
+            vision_layers: 1,
+            vision_heads: 2,
+            llm_d_model: 32,
+            rms_norm_eps: 1e-5,
+            pretrained_clip_path: Some("/virtual/clip_vit_b16.safetensors".to_string()),
+        };
+        let mut v_weights = init_vision_weights(&v_cfg, 42).expect("init projector weights");
+        assert_eq!(v_weights.len(), 3);
+        assert!(v_weights.contains_key("vision.norm.gamma"));
+        assert!(v_weights.contains_key("vision.mm_proj_1"));
+        assert!(v_weights.contains_key("vision.mm_proj_2"));
+
+        let llm = TransformerLm::new_seeded(llm_cfg.clone(), 11);
+        let mut l_weights = llm.export_weights();
+        let dev = Device::flex();
+        let mut v_model =
+            VisionEncoderModel::new_with_checkpointing(&v_cfg, &v_weights, dev.clone(), true, false)
+                .unwrap();
+        let mut l_graph = DifferentiableModel::new_for_stage_with_checkpointing(
+            &llm_cfg,
+            &l_weights,
+            dev,
+            0..llm_cfg.num_layers,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+
+        let clip_feats = vec![0.25f32; v_cfg.num_patches() * v_cfg.vision_dim];
+        let tok = ByteTokenizer;
+        let tokens = tok.encode("a cat sitting on a mat");
+        let trainer_cfg = TrainerConfig {
+            learning_rate: 1e-3,
+            ..Default::default()
+        };
+        let (mut vm, mut vv, mut lm, mut lv) = (
+            Weights::new(),
+            Weights::new(),
+            Weights::new(),
+            Weights::new(),
+        );
+        let mut state = VlmTrainState {
+            vision_model: &mut v_model,
+            llm_graph: &mut l_graph,
+            vision_weights: &mut v_weights,
+            vision_m: &mut vm,
+            vision_v: &mut vv,
+            llm_weights: &mut l_weights,
+            llm_m: &mut lm,
+            llm_v: &mut lv,
+        };
+        let (loss, gnorm) = vision_train_step(
+            &mut state,
+            &VlmTrainStepInput {
+                patches: &clip_feats,
+                caption_tokens: &tokens,
+                prompt_mask_len: 0,
+                trainer_cfg: &trainer_cfg,
+                vision_lr: Some(1e-3),
+                llm_lr: None,
+                step: 0,
+                freeze_llm: true,
+            },
+        )
+        .expect("clip projector train step");
+        assert!(loss.is_finite() && gnorm.is_finite() && gnorm > 0.0);
     }
 }

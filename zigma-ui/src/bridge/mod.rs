@@ -8,12 +8,15 @@ mod paths;
 mod probes;
 mod security_probes;
 mod terminal;
+mod terminal_vt;
 #[cfg(test)]
 mod tests;
 mod training;
+mod voice;
 
 #[allow(unused_imports)]
 pub use probes::format_adapter_summary;
+pub use voice::{VoiceTranscribeFileRequest, VoiceTurnRequest};
 
 use crate::state::{
     checkpoint_dir_signature, ArenaComparisonReport, AttachedProcess, CheckpointInfo,
@@ -175,6 +178,10 @@ pub struct PlanLaunch {
 pub enum BridgeCommand {
     ProbeHardware,
     ProbeNode(String),
+    ProbeClusterNode {
+        index: usize,
+        endpoint: String,
+    },
     ScanExternalRuns,
     AttachExternalRun(DiscoveredRun),
     DetachExternalRun,
@@ -248,6 +255,7 @@ pub enum BridgeCommand {
         output: PathBuf,
         tokenizer_path: Option<PathBuf>,
         vocab_size: usize,
+        worker_endpoint: Option<String>,
     },
     TrainTokenizer {
         input: PathBuf,
@@ -314,6 +322,27 @@ pub enum BridgeCommand {
     LoadLatestDbRun {
         preset: String,
     },
+    ProbeVoiceEnv,
+    DownloadWhisperModel(PathBuf),
+    VoiceStartRecording {
+        mic_index: usize,
+    },
+    VoiceSubmitTurn(Box<VoiceTurnRequest>),
+    VoiceSpeakOnly {
+        text: String,
+        tts_backend: crate::voice_state::VoiceTtsBackend,
+        tts_worker_endpoint: String,
+        voice: String,
+        rate_wpm: u32,
+        speed: f32,
+        reference_wav: Option<PathBuf>,
+        reference_text: String,
+        export_path: Option<PathBuf>,
+    },
+    VoiceStopReferenceRecording(PathBuf),
+    VoiceTranscribeFile(Box<VoiceTranscribeFileRequest>),
+    VoicePlayAudio(PathBuf),
+    VoiceStopAudio,
 }
 
 #[derive(Debug, Clone)]
@@ -329,8 +358,14 @@ pub struct ImageWorkflowLaunch {
     pub i2v_source_image_path: Option<PathBuf>,
     pub lora_path: Option<String>,
     pub lora_scale: f32,
+    pub extra_loras: Vec<(PathBuf, f32)>,
     pub init_image_path: Option<PathBuf>,
+    pub inpaint_mask: Option<(u32, u32, Vec<u8>)>,
+    pub control_image_path: Option<PathBuf>,
+    pub control_mode: String,
+    pub control_strength: f32,
     pub denoise: f32,
+    pub temperature: f32,
     pub use_llm_expander: bool,
     pub llm_checkpoint: Option<PathBuf>,
     pub width: u32,
@@ -358,6 +393,8 @@ pub struct AgentTurnLaunch {
     pub backend_mode: String,
     pub local_model_path: String,
     pub local_tokenizer_path: Option<PathBuf>,
+    pub remote_node_endpoint: String,
+    pub remote_model_name: String,
     pub api_base_url: String,
     pub api_model: String,
     pub api_key: String,
@@ -395,6 +432,7 @@ pub enum UiEvent {
         text: String,
         is_stderr: bool,
     },
+    TerminalAltScreen(Option<Vec<String>>),
     TerminalProcessFinished {
         exit_code: Option<i32>,
     },
@@ -417,6 +455,16 @@ pub enum UiEvent {
     Security(String),
     SecurityAudits(Vec<SecurityAuditRow>),
     KernelReport(String),
+    ClusterNodeProbed {
+        index: usize,
+        online: bool,
+        node_id: String,
+        backend: String,
+        session_active: bool,
+        step: u64,
+        rtt_ms: Option<f64>,
+        detail: String,
+    },
     ImageNodeProgress {
         node_id: Option<usize>,
         step: usize,
@@ -492,12 +540,58 @@ pub enum UiEvent {
     ModelExportPreview(Box<zigma_core::inference::model_exporter::CheckpointExportPreview>),
     ModelExportFinished(Box<zigma_core::inference::model_exporter::ModelExportSummary>),
     ModelExportError(String),
+    VoiceEnvProbed {
+        ffmpeg_available: bool,
+        whisper_available: bool,
+        mic_devices: Vec<crate::voice_state::AudioInputDevice>,
+        voices: Vec<String>,
+        detected_whisper_model: Option<PathBuf>,
+    },
+    VoiceWhisperDownloaded(PathBuf),
+    VoiceRecordingStarted(PathBuf),
+    VoiceUserTurn {
+        text: String,
+        audio_path: Option<PathBuf>,
+        waveform: Vec<f32>,
+        duration_secs: f32,
+        stt_ms: f64,
+    },
+    VoiceLlmToken(String),
+    VoiceAssistantTurn {
+        text: String,
+        audio_path: Option<PathBuf>,
+        waveform: Vec<f32>,
+        duration_secs: f32,
+        meta: String,
+    },
+    VoiceTtsReady {
+        text: String,
+        audio_path: PathBuf,
+        waveform: Vec<f32>,
+        duration_secs: f32,
+        tts_ms: f64,
+    },
+    VoiceReferenceReady {
+        wav_path: PathBuf,
+        waveform: Vec<f32>,
+        duration_secs: f32,
+    },
+    VoiceTranscribeFinished {
+        output_path: PathBuf,
+        segments: usize,
+        preview: String,
+    },
+    VoicePlaybackStarted,
+    VoicePlaybackFinished,
+    VoiceStatus(String),
+    VoiceError(String),
     Error(String),
 }
 
 pub struct TerminalChildProcess {
-    child: Child,
-    stdin: Option<std::process::ChildStdin>,
+    pub(super) child: Child,
+    pub(super) stdin: Option<Box<dyn std::io::Write + Send>>,
+    pub(super) is_pty: bool,
 }
 
 struct BridgeContext {
@@ -506,15 +600,17 @@ struct BridgeContext {
     terminal_slot: Arc<Mutex<Option<TerminalChildProcess>>>,
     attached_slot: Arc<Mutex<Option<AttachedProcess>>>,
     checkpoint_watch: Arc<Mutex<(PathBuf, bool, u64)>>,
-    image_cancel: Arc<AtomicBool>,
+    image_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     lora_cancel: Arc<AtomicBool>,
     agent_cancel: Arc<AtomicBool>,
+    voice_record_slot: Arc<Mutex<Option<Child>>>,
+    voice_play_slot: Arc<Mutex<Option<Child>>>,
 }
 
 pub struct Bridge {
     commands: mpsc::Sender<BridgeCommand>,
     events: mpsc::Receiver<UiEvent>,
-    image_cancel: Arc<AtomicBool>,
+    image_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     lora_cancel: Arc<AtomicBool>,
     agent_cancel: Arc<AtomicBool>,
 }
@@ -527,9 +623,11 @@ impl Bridge {
         let terminal_proc: Arc<Mutex<Option<TerminalChildProcess>>> = Arc::new(Mutex::new(None));
         let attached: Arc<Mutex<Option<AttachedProcess>>> = Arc::new(Mutex::new(None));
         let checkpoint_watch = Arc::new(Mutex::new((PathBuf::from("./checkpoints"), true, 0u64)));
-        let image_cancel = Arc::new(AtomicBool::new(false));
+        let image_cancel = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         let lora_cancel = Arc::new(AtomicBool::new(false));
         let agent_cancel = Arc::new(AtomicBool::new(false));
+        let voice_record_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let voice_play_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
 
         let watcher_tx = event_tx.clone();
         let watcher_attached = Arc::clone(&attached);
@@ -549,6 +647,8 @@ impl Bridge {
         let cancel_clone = Arc::clone(&image_cancel);
         let lora_cancel_clone = Arc::clone(&lora_cancel);
         let agent_cancel_clone = Arc::clone(&agent_cancel);
+        let voice_rec_clone = Arc::clone(&voice_record_slot);
+        let voice_play_clone = Arc::clone(&voice_play_slot);
         if let Err(err) = thread::Builder::new()
             .name("zircon-bridge".into())
             .spawn(move || {
@@ -562,6 +662,8 @@ impl Bridge {
                         image_cancel: Arc::clone(&cancel_clone),
                         lora_cancel: Arc::clone(&lora_cancel_clone),
                         agent_cancel: Arc::clone(&agent_cancel_clone),
+                        voice_record_slot: Arc::clone(&voice_rec_clone),
+                        voice_play_slot: Arc::clone(&voice_play_clone),
                     };
                     thread::spawn(move || handle_command(command, ctx));
                 }
@@ -581,7 +683,9 @@ impl Bridge {
 
     pub fn send(&self, command: BridgeCommand) {
         if matches!(command, BridgeCommand::CancelImageWorkflow) {
-            self.image_cancel.store(true, Ordering::SeqCst);
+            if let Ok(guard) = self.image_cancel.lock() {
+                guard.store(true, Ordering::SeqCst);
+            }
             return;
         }
         if matches!(command, BridgeCommand::CancelImageLoraTraining) {
@@ -660,6 +764,9 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
     match command {
         BridgeCommand::ProbeHardware => probes::handle_probe_hardware(tx),
         BridgeCommand::ProbeNode(endpoint) => probes::handle_probe_node(endpoint, tx),
+        BridgeCommand::ProbeClusterNode { index, endpoint } => {
+            probes::handle_probe_cluster_node(index, endpoint, tx)
+        }
         BridgeCommand::ScanExternalRuns => {
             let db = ZirconDb::open_default().ok();
             let _ = tx.send(UiEvent::ExternalRunsUpdated(
@@ -801,7 +908,15 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
             output,
             tokenizer_path,
             vocab_size,
-        } => datasets::handle_tokenize_dataset(input, output, tokenizer_path, vocab_size, tx),
+            worker_endpoint,
+        } => datasets::handle_tokenize_dataset(
+            input,
+            output,
+            tokenizer_path,
+            vocab_size,
+            worker_endpoint,
+            tx,
+        ),
         BridgeCommand::TrainTokenizer {
             input,
             output,
@@ -819,7 +934,7 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
             val_fraction,
         } => datasets::handle_split_paragraphs(input, destination, val_fraction, &tx),
         BridgeCommand::ExtractJsonl { input, output } => {
-            datasets::handle_extract_jsonl(input, output, &tx)
+            datasets::handle_extract_jsonl(input, output, tx)
         }
         BridgeCommand::ValidateDataset { path, vocab_size } => {
             datasets::handle_validate_dataset(path, vocab_size, &tx)
@@ -857,10 +972,18 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
             }
         }
         BridgeCommand::QueueImageWorkflow(launch) => {
-            image_workflow::handle_queue_image_workflow(launch, tx, ctx.image_cancel);
+            let fresh_cancel = Arc::new(AtomicBool::new(false));
+            if let Ok(mut guard) = ctx.image_cancel.lock() {
+                // Permanently cancel any in-flight job so it cannot be un-cancelled by the new run.
+                guard.store(true, Ordering::SeqCst);
+                *guard = Arc::clone(&fresh_cancel);
+            }
+            image_workflow::handle_queue_image_workflow(launch, tx, fresh_cancel);
         }
         BridgeCommand::CancelImageWorkflow => {
-            ctx.image_cancel.store(true, Ordering::SeqCst);
+            if let Ok(guard) = ctx.image_cancel.lock() {
+                guard.store(true, Ordering::SeqCst);
+            }
         }
         BridgeCommand::ClearDiffusionCache => {
             let freed = zigma_core::inference::sd_pipeline::clear_sd_model_cache();
@@ -932,6 +1055,55 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         }
         BridgeCommand::LoadLatestDbRun { preset } => {
             training::handle_load_latest_db_run(preset, &tx);
+        }
+        BridgeCommand::ProbeVoiceEnv => {
+            voice::handle_probe_voice_env(tx);
+        }
+        BridgeCommand::DownloadWhisperModel(dest) => {
+            voice::handle_download_whisper_model(dest, tx);
+        }
+        BridgeCommand::VoiceStartRecording { mic_index } => {
+            voice::handle_start_recording(mic_index, ctx.voice_record_slot, tx);
+        }
+        BridgeCommand::VoiceSubmitTurn(req) => {
+            voice::handle_voice_turn(*req, ctx.voice_record_slot, ctx.voice_play_slot, tx);
+        }
+        BridgeCommand::VoiceSpeakOnly {
+            text,
+            tts_backend,
+            tts_worker_endpoint,
+            voice,
+            rate_wpm,
+            speed,
+            reference_wav,
+            reference_text,
+            export_path,
+        } => {
+            voice::handle_speak_only(
+                text,
+                tts_backend,
+                tts_worker_endpoint,
+                voice,
+                rate_wpm,
+                speed,
+                reference_wav,
+                reference_text,
+                export_path,
+                ctx.voice_play_slot,
+                tx,
+            );
+        }
+        BridgeCommand::VoiceStopReferenceRecording(wav_path) => {
+            voice::handle_stop_reference_recording(wav_path, ctx.voice_record_slot, tx);
+        }
+        BridgeCommand::VoiceTranscribeFile(req) => {
+            voice::handle_transcribe_file(*req, tx);
+        }
+        BridgeCommand::VoicePlayAudio(wav_path) => {
+            voice::handle_play_audio(wav_path, ctx.voice_play_slot, tx);
+        }
+        BridgeCommand::VoiceStopAudio => {
+            voice::handle_stop_audio(&ctx.voice_play_slot, &tx);
         }
     }
 }

@@ -105,6 +105,38 @@ pub fn install() {
     app_item.setSubmenu(Some(&app_menu));
     main.addItem(&app_item);
 
+    let file_menu = submenu("File", mtm);
+    let close_window = item("Close Window", "w", Some(sel!(performClose:)), mtm);
+    file_menu.addItem(&close_window);
+    file_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let file_quit = item("Quit Zigma", "q", Some(sel!(terminate:)), mtm);
+    file_menu.addItem(&file_quit);
+    let file_item = item("File", "", None, mtm);
+    file_item.setSubmenu(Some(&file_menu));
+    main.addItem(&file_item);
+
+    let edit_menu = submenu("Edit", mtm);
+    let undo = item("Undo", "z", Some(sel!(undo:)), mtm);
+    let redo = item("Redo", "Z", Some(sel!(redo:)), mtm);
+    let cut = item("Cut", "x", Some(sel!(cut:)), mtm);
+    let copy = item("Copy", "c", Some(sel!(copy:)), mtm);
+    let paste = item("Paste", "v", Some(sel!(paste:)), mtm);
+    let select_all = item("Select All", "a", Some(sel!(selectAll:)), mtm);
+    for command_item in [&undo, &redo, &cut, &copy, &paste, &select_all] {
+        command_item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+    }
+    redo.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Shift);
+    edit_menu.addItem(&undo);
+    edit_menu.addItem(&redo);
+    edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    edit_menu.addItem(&cut);
+    edit_menu.addItem(&copy);
+    edit_menu.addItem(&paste);
+    edit_menu.addItem(&select_all);
+    let edit_item = item("Edit", "", None, mtm);
+    edit_item.setSubmenu(Some(&edit_menu));
+    main.addItem(&edit_item);
+
     let view_menu = submenu("View", mtm);
     let zoom_in = item("Zoom In", "+", Some(sel!(zoomIn:)), mtm);
     let zoom_out = item("Zoom Out", "-", Some(sel!(zoomOut:)), mtm);
@@ -130,6 +162,18 @@ pub fn install() {
     let view_item = item("View", "", None, mtm);
     view_item.setSubmenu(Some(&view_menu));
     main.addItem(&view_item);
+
+    let window_menu = submenu("Window", mtm);
+    let minimize = item("Minimize", "m", Some(sel!(performMiniaturize:)), mtm);
+    let zoom = item("Zoom", "", Some(sel!(performZoom:)), mtm);
+    let bring_all_to_front = item("Bring All to Front", "", Some(sel!(arrangeInFront:)), mtm);
+    window_menu.addItem(&minimize);
+    window_menu.addItem(&zoom);
+    window_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    window_menu.addItem(&bring_all_to_front);
+    let window_item = item("Window", "", None, mtm);
+    window_item.setSubmenu(Some(&window_menu));
+    main.addItem(&window_item);
 
     let help_menu = submenu("Help", mtm);
     let help = item("Zigma Help", "", None, mtm);

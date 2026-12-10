@@ -1,11 +1,12 @@
 [workspace]
-members = ["zigma-governance", "zigma-db", "zigma-core", "zigma-cli", "zigma-ui", "zigma-node", "zigma-cubecl-macros"]
+members = ["zigma-governance", "zigma-db", "zigma-core", "zigma-cli", "zigma-ui", "zigma-node", "zigma-node-android", "zigma-cubecl-macros"]
 resolver = "2"
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 4
+strip = "symbols"
 
 [patch.crates-io]
 candle-kernels = { path = "vendor/candle-kernels" }

@@ -55,3 +55,12 @@ id_ed25519
 .agents/hooks.json
 
 checkpoints_archive/
+
+# Android Gradle & NDK build outputs
+android/**/build/
+android/**/.gradle/
+android/**/local.properties
+android/**/jniLibs/
+*.apk
+*.aab
+*.dex

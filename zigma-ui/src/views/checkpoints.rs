@@ -1,9 +1,11 @@
+use super::fill_available_width;
 use crate::bridge::{Bridge, BridgeCommand};
 use crate::state::{CheckpointInfo, UiState, View};
 use eframe::egui::{self, Color32, RichText, TextEdit};
 use std::path::PathBuf;
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+    fill_available_width(ui);
     ui.heading("Atomic checkpoint manager");
     ui.add_space(4.0);
 
@@ -11,6 +13,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         .num_columns(3)
         .spacing([10.0, 6.0])
         .show(ui, |ui| {
+            fill_available_width(ui);
             ui.label("Directory");
             let dir_resp = ui.add(
                 TextEdit::singleline(&mut state.checkpoints_dir)
@@ -190,10 +193,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         .id_salt("checkpoints-table-scroll")
         .max_height(270.0)
         .show(ui, |ui| {
+            fill_available_width(ui);
+            let table_min_col_width = ((ui.available_width() - 7.0 * 14.0) / 8.0).max(70.0);
             egui::Grid::new("checkpoints_table_grid")
                 .num_columns(8)
                 .striped(true)
                 .spacing([14.0, 6.0])
+                .min_col_width(table_min_col_width)
                 .show(ui, |ui| {
                     ui.strong("Checkpoint");
                     ui.strong("Step");
@@ -273,7 +279,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             "local".into()
                         });
 
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui.selectable_label(is_diff_b, "Diff B").clicked() {
                                 state.compare_checkpoint =
                                     if is_diff_b { None } else { Some(index) };

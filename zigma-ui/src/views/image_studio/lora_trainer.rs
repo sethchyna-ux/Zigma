@@ -1,3 +1,4 @@
+use super::super::fill_available_width;
 use crate::bridge::{Bridge, BridgeCommand, ImageLoraLaunch};
 use crate::file_dialog;
 use crate::state::UiState;
@@ -11,6 +12,7 @@ pub fn draw(
     bridge: &Bridge,
     preview_texture: Option<&egui::TextureHandle>,
 ) {
+    fill_available_width(ui);
     if let Some(path) = file_dialog::take("lora_model_path") {
         state.image_studio.lora_trainer.model_path = path.display().to_string();
     }
@@ -163,6 +165,7 @@ pub fn draw(
         .default_size((avail.x * 0.48).clamp(360.0, 560.0))
         .size_range(320.0..=(avail.x - 280.0).max(360.0))
         .show(ui, |ui| {
+            fill_available_width(ui);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -476,6 +479,7 @@ pub fn draw(
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                fill_available_width(ui);
                 egui::Frame::group(ui.style())
                     .inner_margin(10.0)
                     .show(ui, |ui| {

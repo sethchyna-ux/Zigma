@@ -74,7 +74,7 @@ pub(super) fn inspect_checkpoint(path: PathBuf, tx: mpsc::Sender<UiEvent>) {
             record_security_audit_and_emit(
                 &tx,
                 SecurityAuditEvent {
-                    tenant: "zircon-ui",
+                    tenant: "zigma-ui",
                     action_type: "ckpt_audit",
                     target_ref: &path.display().to_string(),
                     verdict,
@@ -105,7 +105,7 @@ pub(super) fn inspect_checkpoint(path: PathBuf, tx: mpsc::Sender<UiEvent>) {
             record_security_audit_and_emit(
                 &tx,
                 SecurityAuditEvent {
-                    tenant: "zircon-ui",
+                    tenant: "zigma-ui",
                     action_type: "ckpt_audit",
                     target_ref: &path.display().to_string(),
                     verdict: "VIOLATION",
@@ -136,7 +136,7 @@ pub(super) fn verify_audit_signature(
     record_security_audit_and_emit(
         &tx,
         SecurityAuditEvent {
-            tenant: "zircon-ui",
+            tenant: "zigma-ui",
             action_type: "hmac_verify",
             target_ref: &target_hash,
             verdict,
@@ -182,7 +182,7 @@ pub(super) fn verify_envelope(
     let (tenant, verdict, report) = match result {
         Ok((tenant, msg)) => (tenant, "PASS", msg),
         Err(error) => (
-            "zircon-ui".into(),
+            "zigma-ui".into(),
             "VIOLATION",
             format!("Encrypted envelope: INVALID ({error})"),
         ),

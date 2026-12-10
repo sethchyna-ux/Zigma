@@ -1,3 +1,4 @@
+mod agent_skills;
 mod agent_state;
 mod app;
 mod bridge;
@@ -10,6 +11,7 @@ mod state;
 mod theme;
 mod tokenizer_registry;
 mod views;
+mod voice_state;
 
 fn ensure_writable_workspace_cwd() {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
@@ -48,10 +50,24 @@ fn ensure_writable_workspace_cwd() {
 }
 
 fn load_rpc_token_environment() {
-    if std::env::var("ZIGMA_RPC_TOKEN").is_ok() {
+    if std::env::var("ZIGMA_RPC_TOKEN")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
         return;
     }
-    // 1. Check app bundle Resources: <exe>/../Resources/rpc_token
+    // 1. Check primary user token file: ~/.zigma/rpc_token
+    if let Some(home) = std::env::var_os("HOME") {
+        let primary = std::path::PathBuf::from(&home).join(".zigma/rpc_token");
+        if let Ok(token) = std::fs::read_to_string(&primary) {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                std::env::set_var("ZIGMA_RPC_TOKEN", trimmed);
+                return;
+            }
+        }
+    }
+    // 2. Check app bundle Resources: <exe>/../Resources/rpc_token
     if let Ok(exe) = std::env::current_exe() {
         if let Some(macos_dir) = exe.parent() {
             let bundle_token = macos_dir.join("../Resources/rpc_token");
@@ -64,7 +80,7 @@ fn load_rpc_token_environment() {
             }
         }
     }
-    // 2. Check workspace metadata directory: .zigma/rpc_token or .zigma/token
+    // 3. Check workspace metadata directory: .zigma/rpc_token or .zigma/token
     for candidate in [".zigma/rpc_token", ".zigma/token"] {
         if let Ok(token) = std::fs::read_to_string(candidate) {
             let trimmed = token.trim();
@@ -74,7 +90,7 @@ fn load_rpc_token_environment() {
             }
         }
     }
-    // 3. Check user configuration directory: ~/.config/zigma/rpc_token
+    // 4. Check user configuration directory: ~/.config/zigma/rpc_token
     if let Some(home) = std::env::var_os("HOME") {
         let user_token = std::path::PathBuf::from(home).join(".config/zigma/rpc_token");
         if let Ok(token) = std::fs::read_to_string(user_token) {
@@ -102,8 +118,9 @@ fn main() -> Result<(), eframe::Error> {
         });
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([1440.0, 920.0])
-        .with_min_inner_size([960.0, 620.0])
+        .with_inner_size([1680.0, 1040.0])
+        .with_min_inner_size([1120.0, 720.0])
+        .with_maximized(true)
         .with_resizable(true);
     if let Some(icon) = icon_data {
         viewport = viewport.with_icon(icon);

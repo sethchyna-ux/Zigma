@@ -1,3 +1,4 @@
+use super::fill_available_width;
 use crate::bridge::{Bridge, BridgeCommand};
 use crate::state::{UiState, View};
 use eframe::egui::{self, Color32, RichText, TextEdit};
@@ -84,6 +85,7 @@ fn preview_dataset_slug(label: &str) -> String {
 }
 
 fn draw_import_panel(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+    fill_available_width(ui);
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
@@ -237,6 +239,7 @@ fn draw_import_panel(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 }
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+    fill_available_width(ui);
     ui.heading("Dataset & Corpus Manager");
     ui.add_space(4.0);
 
@@ -355,10 +358,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         .id_salt("datasets_table_scroll_area")
         .max_height(250.0)
         .show(ui, |ui| {
+            fill_available_width(ui);
+            let table_min_col_width = ((ui.available_width() - 6.0 * 12.0) / 7.0).max(50.0);
             egui::Grid::new("datasets_table_header")
                 .striped(true)
                 .spacing([12.0, 6.0])
-                .min_col_width(50.0)
+                .min_col_width(table_min_col_width)
                 .show(ui, |ui| {
                     ui.strong("Status");
                     ui.strong("File Name");
@@ -452,7 +457,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 } else {
                                     hash.clone()
                                 };
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.monospace(short);
                                     if ui
                                         .small_button("📋")
@@ -466,7 +471,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 ui.label("(not computed)");
                             }
 
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let path_str = d.path.display().to_string();
                                 if ui
                                     .small_button("▶ Train")
@@ -559,7 +564,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     current_tab = DatasetTab::Split;
                 }
                 if ui
-                    .selectable_label(current_tab == DatasetTab::ExtractJsonl, "📜 JSONL Extractor")
+                    .selectable_label(
+                        current_tab == DatasetTab::ExtractJsonl,
+                        "📜 JSON / JSONL Extractor",
+                    )
                     .on_hover_text("Extract prompt/response or text fields from JSON Lines into clean corpus text")
                     .clicked()
                 {
@@ -586,12 +594,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
             egui::ScrollArea::vertical()
                 .id_salt("dataset_studio_active_tab_scroll")
-                .show(ui, |ui| match current_tab {
-                    DatasetTab::Overview => draw_overview_tab(ui, state, bridge, &dataset),
-                    DatasetTab::Tokenize => draw_tokenize_tab(ui, state, bridge, &dataset),
-                    DatasetTab::Split => draw_split_tab(ui, state, bridge, &dataset),
-                    DatasetTab::ExtractJsonl => draw_extract_tab(ui, state, bridge, &dataset),
-                    DatasetTab::Validate => draw_validate_tab(ui, state, bridge, &dataset),
+                .show(ui, |ui| {
+                    fill_available_width(ui);
+                    match current_tab {
+                        DatasetTab::Overview => draw_overview_tab(ui, state, bridge, &dataset),
+                        DatasetTab::Tokenize => draw_tokenize_tab(ui, state, bridge, &dataset),
+                        DatasetTab::Split => draw_split_tab(ui, state, bridge, &dataset),
+                        DatasetTab::ExtractJsonl => draw_extract_tab(ui, state, bridge, &dataset),
+                        DatasetTab::Validate => draw_validate_tab(ui, state, bridge, &dataset),
+                    }
                 });
         }
     } else {
@@ -766,6 +777,46 @@ fn draw_tokenize_tab(
                 }
             });
             ui.end_row();
+
+            ui.label("Tokenizer Node:");
+            ui.horizontal(|ui| {
+                let selected_label = if state.dataset_tokenizer_worker.trim().is_empty() {
+                    "Local Mac CPU".to_string()
+                } else {
+                    state
+                        .cluster_nodes
+                        .iter()
+                        .find(|n| n.endpoint.trim() == state.dataset_tokenizer_worker.trim())
+                        .map(|n| format!("📡 {} ({})", n.label, n.endpoint))
+                        .unwrap_or_else(|| format!("📡 {}", state.dataset_tokenizer_worker.trim()))
+                };
+                egui::ComboBox::from_id_salt("dataset_tokenizer_node_combo")
+                    .selected_text(selected_label)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.dataset_tokenizer_worker,
+                            String::new(),
+                            "Local Mac CPU",
+                        );
+                        let nodes: Vec<(String, String)> = state
+                            .cluster_nodes
+                            .iter()
+                            .filter(|n| !n.endpoint.trim().is_empty())
+                            .map(|n| (n.label.clone(), n.endpoint.trim().to_string()))
+                            .collect();
+                        for (name, ep) in nodes {
+                            let label = format!("📡 {name} ({ep})");
+                            ui.selectable_value(&mut state.dataset_tokenizer_worker, ep, label);
+                        }
+                    });
+                ui.add(
+                    TextEdit::singleline(&mut state.dataset_tokenizer_worker)
+                        .desired_width(190.0)
+                        .hint_text("Empty = Local CPU"),
+                );
+            });
+            ui.end_row();
         });
 
     ui.add_space(6.0);
@@ -845,20 +896,38 @@ fn draw_tokenize_tab(
                 .parse::<usize>()
                 .unwrap_or(8192);
 
+            let worker_endpoint = {
+                let trimmed = state.dataset_tokenizer_worker.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            };
+
             state.dataset_busy = true;
             state.dataset_progress = (0, 0);
-            state.dataset_status_msg = Some(format!(
-                "Tokenizing '{}' to '{}' (vocab {})...",
-                dataset.file_name,
-                output.display(),
-                vocab_size
-            ));
+            state.dataset_status_msg = Some(match worker_endpoint.as_deref() {
+                Some(ep) => format!(
+                    "Remote tokenizing '{}' on {} -> '{}'...",
+                    dataset.file_name,
+                    ep,
+                    output.display()
+                ),
+                None => format!(
+                    "Tokenizing '{}' to '{}' (vocab {})...",
+                    dataset.file_name,
+                    output.display(),
+                    vocab_size
+                ),
+            });
 
             bridge.send(BridgeCommand::TokenizeDataset {
                 input,
                 output,
                 tokenizer_path,
                 vocab_size,
+                worker_endpoint,
             });
         }
 
@@ -1187,38 +1256,56 @@ fn draw_extract_tab(
     dataset: &DatasetMetadata,
 ) {
     ui.add_space(4.0);
-    ui.label(RichText::new("JSONL Instruction & Prompt Extractor").strong());
-    ui.label("Extracts text from JSON Lines (instruction/output, prompt/chosen, text) into clean normalized corpus text.");
+    ui.label(RichText::new("JSON / JSONL Instruction & Prompt Extractor").strong());
+    ui.label("Extracts text from JSON arrays (.json), wrapped JSON objects, or JSON Lines (.jsonl / .ndjson) into clean normalized corpus text.");
 
     ui.add_space(4.0);
     egui::Grid::new("dataset_extract_grid")
         .num_columns(2)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
-            ui.label("JSONL Source:");
+            ui.label("JSON / JSONL Source:");
             ui.monospace(dataset.path.display().to_string());
             ui.end_row();
 
             ui.label("Clean Text Output:");
-            ui.add(TextEdit::singleline(&mut state.dataset_jsonl_output_path).desired_width(320.0));
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut state.dataset_jsonl_output_path).desired_width(320.0),
+                );
+                if ui.button("Browse…").clicked() {
+                    crate::file_dialog::save_file(
+                        ui.ctx(),
+                        "datasets.jsonl_output",
+                        Some("Save extracted clean text"),
+                        &[],
+                    );
+                }
+                if let Some(path) = crate::file_dialog::take("datasets.jsonl_output") {
+                    state.dataset_jsonl_output_path = path.display().to_string();
+                }
+            });
             ui.end_row();
         });
 
     ui.add_space(6.0);
-    let is_jsonl = dataset.format == DatasetFormat::JsonLines
-        || dataset
-            .path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+    let is_json_source = matches!(
+        dataset.format,
+        DatasetFormat::JsonLines | DatasetFormat::JsonCorpus
+    ) || dataset.path.extension().is_some_and(|e| {
+        e.eq_ignore_ascii_case("jsonl")
+            || e.eq_ignore_ascii_case("json")
+            || e.eq_ignore_ascii_case("ndjson")
+    });
     let is_empty = dataset.size_bytes == 0;
     let out_path = PathBuf::from(state.dataset_jsonl_output_path.trim());
     let is_self_conflict =
         !state.dataset_jsonl_output_path.trim().is_empty() && out_path == dataset.path;
 
-    if !is_jsonl {
+    if !is_json_source {
         ui.colored_label(
             Color32::from_rgb(220, 160, 40),
-            "⚠️ Selected file is not a JSONL dataset. Extracting on raw text or binary will fail.",
+            "⚠️ Selected file is not a JSON or JSONL dataset (.json, .jsonl, .ndjson).",
         );
     } else if is_empty {
         ui.colored_label(
@@ -1228,12 +1315,12 @@ fn draw_extract_tab(
     } else if is_self_conflict {
         ui.colored_label(
             Color32::from_rgb(230, 80, 80),
-            "⚠️ Output clean text path cannot overwrite the input JSONL file.",
+            "⚠️ Output clean text path cannot overwrite the input JSON/JSONL file.",
         );
     }
 
     let can_extract = !state.dataset_busy
-        && is_jsonl
+        && is_json_source
         && !is_empty
         && !is_self_conflict
         && !state.dataset_jsonl_output_path.trim().is_empty();
@@ -1245,6 +1332,7 @@ fn draw_extract_tab(
         let output = PathBuf::from(state.dataset_jsonl_output_path.trim());
 
         state.dataset_busy = true;
+        state.dataset_progress = (0, 0);
         state.dataset_status_msg = Some(format!(
             "Extracting clean text from '{}'...",
             dataset.file_name

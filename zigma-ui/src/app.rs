@@ -202,12 +202,14 @@ impl ZigmaApp {
                     self.state.dataset_busy = false;
                     self.state.dataset_progress = (0, 0);
                     self.state.dataset_status_msg = Some(msg);
+                    self.trigger_completion_signal("Dataset Ready", [90, 200, 250], false);
                 }
                 UiEvent::DatasetOperationError(err) => {
                     self.state.dataset_busy = false;
                     self.state.dataset_progress = (0, 0);
                     self.state.dataset_status_msg = Some(format!("Error: {err}"));
                     self.state.last_error = Some(err);
+                    self.trigger_completion_signal("Dataset Error", [245, 95, 95], true);
                 }
                 UiEvent::Fingerprint { path, hash } => {
                     self.state.dataset_fingerprint = hash.clone();
@@ -264,6 +266,7 @@ impl ZigmaApp {
                 UiEvent::TrainingFinished(value) => {
                     self.state.training_running = false;
                     self.push_training_log(format!("Training process finished: {value}"));
+                    self.trigger_completion_signal("Training Done", [70, 235, 130], false);
                 }
                 UiEvent::TerminalOutput { text, is_stderr } => {
                     self.state
@@ -281,8 +284,12 @@ impl ZigmaApp {
                         self.state.terminal_scroll_to_bottom = true;
                     }
                 }
+                UiEvent::TerminalAltScreen(screen) => {
+                    self.state.terminal_alt_screen = screen;
+                }
                 UiEvent::TerminalProcessFinished { exit_code } => {
                     self.state.terminal_is_running = false;
+                    self.state.terminal_alt_screen = None;
                     let msg = match exit_code {
                         Some(0) => "[Process exited successfully with code 0]".to_string(),
                         Some(code) => format!("[Process exited with error code {code}]"),
@@ -308,11 +315,33 @@ impl ZigmaApp {
                 UiEvent::GenerationFinished => self.state.inference_running = false,
                 UiEvent::ArenaReport(report) => self.state.arena_report = Some(*report),
                 UiEvent::KernelReport(value) => self.state.inference_kernel_report = value,
+                UiEvent::ClusterNodeProbed {
+                    index,
+                    online,
+                    node_id,
+                    backend,
+                    session_active,
+                    step,
+                    rtt_ms,
+                    detail,
+                } => {
+                    if let Some(node) = self.state.cluster_nodes.get_mut(index) {
+                        node.probing = false;
+                        node.online = Some(online);
+                        node.node_id = node_id;
+                        node.backend = backend;
+                        node.session_active = session_active;
+                        node.step = step;
+                        node.rtt_ms = rtt_ms;
+                        node.status_detail = detail;
+                    }
+                }
                 UiEvent::Planner {
                     report,
                     plan,
                     source_path,
                 } => {
+                    self.state.planner_error = None;
                     self.state.planner_output = report;
                     if let Some(ref loaded) = *plan {
                         self.state
@@ -322,6 +351,10 @@ impl ZigmaApp {
                             self.state.apply_loaded_plan_to_training = false;
                             views::planner::apply_plan_to_training_studio(&mut self.state);
                         } else {
+                            self.state.planner_applied_status = Some(match source_path.as_deref() {
+                                Some(p) => format!("Plan ready ({}) — click '⚡ Apply Plan to Training Studio' to apply.", p.display()),
+                                None => "Plan ready — click '⚡ Apply Plan to Training Studio' to apply.".into(),
+                            });
                             self.state.to_persisted().save();
                         }
                     } else {
@@ -389,6 +422,9 @@ impl ZigmaApp {
                         !self.state.image_studio.video_frames_png.is_empty();
                     self.studio_preview_texture = None;
                     self.state.image_studio.history.insert(0, *row);
+                    if batch_done {
+                        self.trigger_completion_signal("Image Ready", [70, 235, 130], false);
+                    }
                 }
                 UiEvent::ImageHistoryLoaded(rows) => {
                     self.state.image_studio.history = rows;
@@ -434,12 +470,14 @@ impl ZigmaApp {
                     lt.status_line = format!(
                         "Finished {steps_completed} steps on {device_label} ({lora_layers} LoRA layers, final loss {final_loss:.4}) -> {output_path}"
                     );
+                    self.trigger_completion_signal("LoRA Ready", [70, 235, 130], false);
                 }
                 UiEvent::ImageLoraError(err) => {
                     let lt = &mut self.state.image_studio.lora_trainer;
                     lt.is_training = false;
                     lt.status_line = format!("LoRA error: {err}");
                     self.state.last_error = Some(err);
+                    self.trigger_completion_signal("LoRA Error", [245, 95, 95], true);
                 }
                 UiEvent::ImageLoraHistoryLoaded(curve) => {
                     let lt = &mut self.state.image_studio.lora_trainer;
@@ -532,6 +570,7 @@ impl ZigmaApp {
                         .record_success("agent_turn");
                     self.state.agent.escalation_report = None;
                     self.state.agent.store.save_default();
+                    self.trigger_completion_signal("Agent Replied", [90, 200, 250], false);
                 }
                 UiEvent::AgentLearningUpdated { stats, note } => {
                     self.state.agent.learning_stats = stats;
@@ -581,7 +620,9 @@ impl ZigmaApp {
                             episode_id: None,
                             feedback: None,
                         });
+                        sess.updated_at_ms = crate::agent_state::now_ms();
                     }
+                    self.state.agent.store.save_default();
                     self.state.last_error = Some(message);
                 }
                 UiEvent::ModelExportPreview(preview) => {
@@ -611,8 +652,186 @@ impl ZigmaApp {
                     self.state.model_export.status_line = format!("Export error: {err}");
                     self.state.last_error = Some(err);
                 }
+                UiEvent::VoiceEnvProbed {
+                    ffmpeg_available,
+                    whisper_available,
+                    mic_devices,
+                    voices,
+                    detected_whisper_model,
+                } => {
+                    self.state.voice.ffmpeg_available = ffmpeg_available;
+                    self.state.voice.whisper_available = whisper_available;
+                    if !mic_devices.is_empty() {
+                        // Prefer built-in / non-virtual microphone by default.
+                        let preferred_idx = mic_devices
+                            .iter()
+                            .find(|d| !d.name.to_ascii_lowercase().contains("virtual"))
+                            .map(|d| d.index)
+                            .unwrap_or(mic_devices[0].index);
+                        if !mic_devices
+                            .iter()
+                            .any(|d| d.index == self.state.voice.selected_mic_index)
+                            || self.state.voice.mic_devices.is_empty()
+                        {
+                            self.state.voice.selected_mic_index = preferred_idx;
+                        }
+                        self.state.voice.mic_devices = mic_devices;
+                    }
+                    if !voices.is_empty() {
+                        if !voices.contains(&self.state.voice.selected_voice) {
+                            self.state.voice.selected_voice = voices[0].clone();
+                        }
+                        self.state.voice.available_voices = voices;
+                    }
+                    if let Some(model_path) = detected_whisper_model {
+                        self.state.voice.whisper_model_path = model_path.display().to_string();
+                    }
+                    self.state.voice.status_line = format!(
+                        "Audio ready ({} mics, {} voices)",
+                        self.state.voice.mic_devices.len(),
+                        self.state.voice.available_voices.len()
+                    );
+                }
+                UiEvent::VoiceWhisperDownloaded(path) => {
+                    self.state.voice.downloading_whisper = false;
+                    self.state.voice.whisper_model_path = path.display().to_string();
+                    self.state.voice.status_line =
+                        format!("Whisper model ready: {}", path.display());
+                    self.state.voice.error_line = None;
+                }
+                UiEvent::VoiceRecordingStarted(wav_path) => {
+                    self.state.voice.is_recording = true;
+                    self.state.voice.active_recording_path = Some(wav_path);
+                    self.state.voice.status_line =
+                        "🔴 Recording… speak now, then click Stop & Send to Cora".into();
+                }
+                UiEvent::VoiceUserTurn {
+                    text,
+                    audio_path,
+                    waveform,
+                    duration_secs,
+                    stt_ms,
+                } => {
+                    if !waveform.is_empty() {
+                        self.state.voice.last_waveform = waveform.clone();
+                    }
+                    let meta = if stt_ms > 0.0 {
+                        format!("Whisper STT {:.0}ms", stt_ms)
+                    } else {
+                        "Typed".into()
+                    };
+                    self.state.voice.turns.push(crate::voice_state::VoiceTurn {
+                        is_user: true,
+                        text,
+                        audio_path,
+                        waveform,
+                        duration_secs,
+                        meta,
+                    });
+                }
+                UiEvent::VoiceLlmToken(tok) => {
+                    self.state.voice.streaming_reply.push_str(&tok);
+                }
+                UiEvent::VoiceAssistantTurn {
+                    text,
+                    audio_path,
+                    waveform,
+                    duration_secs,
+                    meta,
+                } => {
+                    self.state.voice.is_processing = false;
+                    self.state.voice.streaming_reply.clear();
+                    if !waveform.is_empty() {
+                        self.state.voice.last_waveform = waveform.clone();
+                    }
+                    self.state.voice.turns.push(crate::voice_state::VoiceTurn {
+                        is_user: false,
+                        text,
+                        audio_path,
+                        waveform,
+                        duration_secs,
+                        meta: meta.clone(),
+                    });
+                    self.state.voice.status_line = format!("Cora replied ({meta})");
+                }
+                UiEvent::VoiceTtsReady {
+                    text,
+                    audio_path,
+                    waveform,
+                    duration_secs,
+                    tts_ms,
+                } => {
+                    if !waveform.is_empty() {
+                        self.state.voice.last_waveform = waveform.clone();
+                    }
+                    self.state.voice.turns.push(crate::voice_state::VoiceTurn {
+                        is_user: false,
+                        text,
+                        audio_path: Some(audio_path.clone()),
+                        waveform,
+                        duration_secs,
+                        meta: format!("TTS {:.0}ms · {}", tts_ms, audio_path.display()),
+                    });
+                    self.state.voice.status_line =
+                        format!("Synthesized ({:.1}s) -> {}", duration_secs, audio_path.display());
+                }
+                UiEvent::VoiceReferenceReady {
+                    wav_path,
+                    waveform,
+                    duration_secs,
+                } => {
+                    self.state.voice.is_recording = false;
+                    self.state.voice.is_recording_reference = false;
+                    self.state.voice.reference_wav_path = wav_path.display().to_string();
+                    if !waveform.is_empty() {
+                        self.state.voice.last_waveform = waveform;
+                    }
+                    self.state.voice.status_line = format!(
+                        "Reference voice clip captured ({:.1}s) -> {}",
+                        duration_secs,
+                        wav_path.display()
+                    );
+                }
+                UiEvent::VoiceTranscribeFinished {
+                    output_path,
+                    segments,
+                    preview,
+                } => {
+                    self.state.voice.transcribe_busy = false;
+                    self.state.voice.transcribe_preview = preview;
+                    self.state.voice.status_line = format!(
+                        "Transcribed {segments} segment(s) -> {}",
+                        output_path.display()
+                    );
+                }
+                UiEvent::VoicePlaybackStarted => {
+                    self.state.voice.is_speaking = true;
+                }
+                UiEvent::VoicePlaybackFinished => {
+                    self.state.voice.is_speaking = false;
+                }
+                UiEvent::VoiceStatus(msg) => {
+                    self.state.voice.status_line = msg;
+                }
+                UiEvent::VoiceError(err) => {
+                    self.state.voice.is_recording = false;
+                    self.state.voice.is_recording_reference = false;
+                    self.state.voice.is_processing = false;
+                    self.state.voice.is_speaking = false;
+                    self.state.voice.transcribe_busy = false;
+                    self.state.voice.downloading_whisper = false;
+                    self.state.voice.streaming_reply.clear();
+                    self.state.voice.error_line = Some(err.clone());
+                    self.state.voice.status_line = "Voice error".into();
+                }
                 UiEvent::Error(value) => {
                     self.state.agent.invalidate_pending_approval(None);
+                    let lower = value.to_ascii_lowercase();
+                    if lower.contains("planner") || lower.contains("plan json") || lower.contains("compute plan") {
+                        self.state.planner_error = Some(value.clone());
+                        self.state.planner_applied_status = None;
+                        self.state.apply_loaded_plan_to_training = false;
+                    }
                     if self.state.image_studio.is_generating {
                         self.state.image_studio.is_generating = false;
                         self.state.image_studio.active_execution_node = None;
@@ -698,6 +917,98 @@ impl ZigmaApp {
                 data.step_time_ms,
                 data.gradient_norm
             ));
+        }
+    }
+
+    fn trigger_completion_signal(&mut self, label: &str, rgb: [u8; 3], is_error: bool) {
+        self.state.completion_signal = Some((label.to_string(), rgb, zigma_core::db::now_ms()));
+        if self.state.completion_sound_enabled {
+            #[cfg(target_os = "macos")]
+            {
+                let sound = if is_error {
+                    "/System/Library/Sounds/Basso.aiff"
+                } else {
+                    "/System/Library/Sounds/Glass.aiff"
+                };
+                let _ = std::process::Command::new("afplay").arg(sound).spawn();
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = is_error;
+        }
+    }
+
+    fn draw_completion_beacon(&mut self, ui: &mut egui::Ui) {
+        let is_busy = self.state.training_running
+            || self.state.image_studio.is_generating
+            || self.state.image_studio.lora_trainer.is_training
+            || self.state.dataset_busy
+            || self.state.agent.is_generating;
+
+        let t = ui.input(|i| i.time);
+        let pulse = ((t * 4.0).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
+
+        if let Some((label, rgb, _ts)) = self.state.completion_signal.clone() {
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
+            let center = rect.center();
+            let halo_alpha = (60.0 + pulse * 120.0) as u8;
+            ui.painter().circle_filled(
+                center,
+                6.5,
+                egui::Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], halo_alpha),
+            );
+            ui.painter().circle_filled(
+                center,
+                4.0,
+                egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+            );
+            let pill = ui
+                .small_button(
+                    egui::RichText::new(format!("{label} ✕"))
+                        .strong()
+                        .color(egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])),
+                )
+                .on_hover_text("Click to acknowledge and clear the completion light");
+            if pill.clicked() || resp.clicked() {
+                self.state.completion_signal = None;
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(120));
+        } else if is_busy {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            let center = rect.center();
+            let halo_alpha = (45.0 + pulse * 95.0) as u8;
+            ui.painter().circle_filled(
+                center,
+                6.0,
+                egui::Color32::from_rgba_unmultiplied(250, 185, 60, halo_alpha),
+            );
+            ui.painter()
+                .circle_filled(center, 3.8, egui::Color32::from_rgb(250, 185, 60));
+            ui.small(
+                egui::RichText::new("Working…").color(egui::Color32::from_rgb(250, 195, 90)),
+            );
+        } else {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+            ui.painter()
+                .circle_filled(rect.center(), 3.5, egui::Color32::from_rgb(80, 90, 105));
+        }
+
+        let sound_icon = if self.state.completion_sound_enabled {
+            "🔔"
+        } else {
+            "🔕"
+        };
+        if ui
+            .small_button(sound_icon)
+            .on_hover_text(if self.state.completion_sound_enabled {
+                "Completion chime ON (click to mute)"
+            } else {
+                "Completion chime MUTED (click to unmute)"
+            })
+            .clicked()
+        {
+            self.state.completion_sound_enabled = !self.state.completion_sound_enabled;
         }
     }
 }
@@ -1144,6 +1455,8 @@ impl eframe::App for ZigmaApp {
                 } else {
                     "Repaint: 1000 ms (idle)"
                 });
+                ui.separator();
+                self.draw_completion_beacon(ui);
             });
             ui.separator();
             draw_global_profile_bar(ui, &mut self.state, &self.bridge, &mut self.profile_store);
@@ -1163,8 +1476,12 @@ impl eframe::App for ZigmaApp {
                 ui.heading("Surfaces");
                 ui.selectable_value(&mut self.state.view, View::Agent, "🤖 Agent Chat")
                     .on_hover_text("Chat with Zigma Agent (local GGUF/LLM or Ollama/API) with built-in Zigma MCP tools");
+                ui.selectable_value(&mut self.state.view, View::Voice, "🎙 Voice Studio")
+                    .on_hover_text("Push-to-Talk voice chat with Cora (Whisper STT + Local/Remote Cora + TTS & WAV export)");
                 ui.selectable_value(&mut self.state.view, View::Training, "Training studio")
                     .on_hover_text("Configure and run local or distributed Transformer training");
+                ui.selectable_value(&mut self.state.view, View::Nodes, "🖥 Nodes")
+                    .on_hover_text("Monitor & switch between Linux CUDA, Android Tensor, and local Metal compute nodes");
                 ui.selectable_value(&mut self.state.view, View::Checkpoints, "Checkpoints")
                     .on_hover_text("Inspect, verify, compare, and resume atomic ZGS2 checkpoints");
                 ui.selectable_value(&mut self.state.view, View::ModelExport, "📦 Model Export")
@@ -1316,28 +1633,33 @@ impl eframe::App for ZigmaApp {
             }
         });
 
-        egui::CentralPanel::default().show(root_ui, |ui| match self.state.view {
-            View::Agent => views::agent::draw(ui, &mut self.state, &self.bridge),
-            View::Training => views::training::draw(ui, &mut self.state, &self.bridge),
-            View::Checkpoints => views::checkpoints::draw(ui, &mut self.state, &self.bridge),
-            View::ModelExport => views::model_export::draw(ui, &mut self.state, &self.bridge),
-            View::Datasets => views::datasets::draw(ui, &mut self.state, &self.bridge),
-            View::Tokenizers => views::tokenizers::draw(ui, &mut self.state, &self.bridge),
-            View::Inference => views::inference::draw(
-                ui,
-                &mut self.state,
-                &self.bridge,
-                self.inference_image_texture.as_ref(),
-            ),
-            View::ImageStudio => views::image_studio::draw(
-                ui,
-                &mut self.state,
-                &self.bridge,
-                self.studio_preview_texture.as_ref(),
-                self.lora_preview_texture.as_ref(),
-            ),
-            View::Planner => views::planner::draw(ui, &mut self.state, &self.bridge),
-            View::Security => views::security::draw(ui, &mut self.state, &self.bridge),
+        egui::CentralPanel::default().show(root_ui, |ui| {
+            views::fill_available_width(ui);
+            match self.state.view {
+                View::Agent => views::agent::draw(ui, &mut self.state, &self.bridge),
+                View::Voice => views::voice::draw(ui, &mut self.state, &self.bridge),
+                View::Training => views::training::draw(ui, &mut self.state, &self.bridge),
+                View::Nodes => views::nodes::draw(ui, &mut self.state, &self.bridge),
+                View::Checkpoints => views::checkpoints::draw(ui, &mut self.state, &self.bridge),
+                View::ModelExport => views::model_export::draw(ui, &mut self.state, &self.bridge),
+                View::Datasets => views::datasets::draw(ui, &mut self.state, &self.bridge),
+                View::Tokenizers => views::tokenizers::draw(ui, &mut self.state, &self.bridge),
+                View::Inference => views::inference::draw(
+                    ui,
+                    &mut self.state,
+                    &self.bridge,
+                    self.inference_image_texture.as_ref(),
+                ),
+                View::ImageStudio => views::image_studio::draw(
+                    ui,
+                    &mut self.state,
+                    &self.bridge,
+                    self.studio_preview_texture.as_ref(),
+                    self.lora_preview_texture.as_ref(),
+                ),
+                View::Planner => views::planner::draw(ui, &mut self.state, &self.bridge),
+                View::Security => views::security::draw(ui, &mut self.state, &self.bridge),
+            }
         });
     }
 }

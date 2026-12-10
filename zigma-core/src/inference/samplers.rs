@@ -140,7 +140,17 @@ pub fn build_sigma_schedule(
                 timesteps.push(sigma_to_t(s, &sigmas_all));
             }
         }
-        KSigmaSchedule::Normal | KSigmaSchedule::Linspace => {
+        KSigmaSchedule::Normal => {
+            // Leading spacing matching Diffusers default (e.g. 10 steps -> 900, 800, ..., 0)
+            let step_ratio = 1000usize / n;
+            for i in 0..n {
+                let t = ((n - 1 - i) * step_ratio).min(999) as f64;
+                let s = t_to_sigma(t, &sigmas_all);
+                sigmas.push(s);
+                timesteps.push(t as usize);
+            }
+        }
+        KSigmaSchedule::Linspace => {
             for i in 0..n {
                 let ramp = if n == 1 {
                     0.0

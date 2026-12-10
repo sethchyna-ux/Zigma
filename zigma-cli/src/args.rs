@@ -123,6 +123,10 @@ pub(crate) struct Args {
     #[arg(long, value_name = "FILE")]
     pub(crate) tokenize_output: Option<PathBuf>,
 
+    /// Offload --tokenize-dataset to a remote Zigma worker node over gRPC (e.g. http://127.0.0.1:50052)
+    #[arg(long, value_name = "URL")]
+    pub(crate) tokenizer_worker: Option<String>,
+
     /// Split a dataset into train and validation sets (e.g. --split-dataset data/corpus.txt --split-ratio 0.95)
     #[arg(long, value_name = "FILE")]
     pub(crate) split_dataset: Option<PathBuf>,
@@ -288,6 +292,58 @@ pub(crate) struct Args {
     #[arg(long, value_name = "DIR")]
     pub(crate) reshard_output: Option<PathBuf>,
 
+    /// Offline function-preserving checkpoint growth (deeper and/or wider).
+    #[arg(long)]
+    pub(crate) grow_model: bool,
+
+    /// Source checkpoint directory or file for --grow-model.
+    #[arg(long = "from", value_name = "CKPT")]
+    pub(crate) grow_from: Option<PathBuf>,
+
+    /// Destination directory for the grown checkpoint (--grow-model).
+    #[arg(long = "out", value_name = "DIR")]
+    pub(crate) grow_out: Option<PathBuf>,
+
+    /// Target number of transformer layers for --grow-model.
+    #[arg(long, value_name = "N")]
+    pub(crate) target_layers: Option<usize>,
+
+    /// Target d_model for --grow-model (heads grow in lockstep to preserve head_dim/RoPE).
+    #[arg(long, value_name = "D")]
+    pub(crate) target_d_model: Option<usize>,
+
+    /// Target feed-forward width for --grow-model.
+    #[arg(long, value_name = "F")]
+    pub(crate) target_d_ff: Option<usize>,
+
+    /// Target attention head count for --grow-model.
+    #[arg(long, value_name = "H")]
+    pub(crate) target_heads: Option<usize>,
+
+    /// Placement of new identity blocks: interleave, stack, or append-identity.
+    #[arg(
+        long = "grow-depth-mode",
+        default_value = "interleave",
+        value_parser = ["interleave", "stack", "append-identity"]
+    )]
+    pub(crate) grow_depth_mode: String,
+
+    /// Optional symmetric noise added to duplicated/new neurons to break symmetry.
+    #[arg(long = "noise-std", default_value_t = 0.0)]
+    pub(crate) noise_std: f32,
+
+    /// Verify the grown model against the source on real --data batches.
+    #[arg(long)]
+    pub(crate) verify: bool,
+
+    /// Number of real batches used by --verify.
+    #[arg(long, default_value_t = 4)]
+    pub(crate) verify_batches: usize,
+
+    /// Maximum allowed absolute logit difference for --verify.
+    #[arg(long, default_value_t = 1e-4)]
+    pub(crate) verify_tolerance: f32,
+
     /// Network address of the remote Arch Linux NVIDIA worker (e.g. http://127.0.0.1:50051)
     #[arg(long, alias = "worker", value_name = "ADDR")]
     pub(crate) arch_worker: Option<String>,
@@ -399,9 +455,45 @@ pub(crate) struct Args {
     #[arg(long, value_name = "DIR")]
     pub(crate) vision_checkpoint: Option<PathBuf>,
 
+    /// Path to a pretrained OpenAI CLIP vision safetensors file (e.g. ViT-B/16) for frozen vision tower + trainable 2-layer GELU projector
+    #[arg(long, value_name = "SAFETENSORS")]
+    pub(crate) clip_vision_model: Option<PathBuf>,
+
     /// Optional image path for multimodal --generate captioning/answering
     #[arg(long, value_name = "IMAGE")]
     pub(crate) image: Option<PathBuf>,
+
+    /// Train a native Audio-Language Model (frozen Whisper encoder + 2-layer GELU audio projector + Zigma LLM)
+    #[arg(long)]
+    pub(crate) train_audio: bool,
+
+    /// Audio-text training dataset (directory of <audio>+<stem>.txt or manifest .jsonl)
+    #[arg(long, value_name = "PATH")]
+    pub(crate) audio_data: Option<PathBuf>,
+
+    /// Optional held-out validation audio dataset for --train-audio
+    #[arg(long, value_name = "PATH")]
+    pub(crate) val_audio_data: Option<PathBuf>,
+
+    /// Path to pretrained OpenAI Whisper safetensors file (defaults to models/whisper/whisper-base.en/model.safetensors)
+    #[arg(long, value_name = "SAFETENSORS")]
+    pub(crate) whisper_audio_model: Option<PathBuf>,
+
+    /// Directory of a saved ALM audio projector checkpoint (audio_meta.json + audio_weights.zbin)
+    #[arg(long, value_name = "DIR")]
+    pub(crate) audio_checkpoint: Option<PathBuf>,
+
+    /// Optional learning rate override for audio projector parameters during --train-audio
+    #[arg(long)]
+    pub(crate) audio_lr: Option<f64>,
+
+    /// Temporal average-pooling stride over 50 Hz Whisper encoder frames (default: 8 -> ~6.25 audio tokens/sec)
+    #[arg(long, default_value_t = 8)]
+    pub(crate) audio_stride: usize,
+
+    /// Optional audio clip path (.wav/.mp3/.m4a) for multimodal --generate audio answering
+    #[arg(long, value_name = "AUDIO")]
+    pub(crate) audio: Option<PathBuf>,
 
     /// Train an SD 1.5 Kohya-compatible Diffusion LoRA adapter
     #[arg(long)]
@@ -578,6 +670,7 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
     let active_modes: Vec<&'static str> = [
         (args.train, "--train"),
         (args.train_vision, "--train-vision"),
+        (args.train_audio, "--train-audio"),
         (args.train_image_lora, "--train-image-lora"),
         (args.train_video_lora, "--train-video-lora"),
         (args.generate_video, "--generate-video"),
@@ -605,8 +698,50 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
         );
     }
 
+    if args.grow_model {
+        anyhow::ensure!(
+            active_modes.is_empty(),
+            "--grow-model is an offline operation; do not combine it with execution flags"
+        );
+        anyhow::ensure!(
+            args.grow_from.is_some(),
+            "--grow-model requires --from <checkpoint dir|file>"
+        );
+        anyhow::ensure!(args.grow_out.is_some(), "--grow-model requires --out <dir>");
+        anyhow::ensure!(
+            args.noise_std.is_finite() && args.noise_std >= 0.0,
+            "--noise-std must be finite and non-negative"
+        );
+        anyhow::ensure!(
+            args.verify_tolerance.is_finite() && args.verify_tolerance > 0.0,
+            "--verify-tolerance must be finite and positive"
+        );
+        anyhow::ensure!(args.verify_batches > 0, "--verify-batches must be positive");
+    }
+
     if args.image.is_some() {
         anyhow::ensure!(args.generate, "--image is only supported with --generate");
+    }
+    if args.audio.is_some() {
+        anyhow::ensure!(args.generate, "--audio is only supported with --generate");
+        anyhow::ensure!(
+            args.image.is_none(),
+            "Choose either --image or --audio with --generate"
+        );
+    }
+    if args.train_audio {
+        anyhow::ensure!(
+            args.audio_data.is_some(),
+            "--train-audio requires --audio-data PATH"
+        );
+        anyhow::ensure!(args.steps > 0, "--steps must be positive");
+        anyhow::ensure!(args.audio_stride > 0, "--audio-stride must be positive");
+        if let Some(lr) = args.audio_lr {
+            anyhow::ensure!(
+                lr.is_finite() && lr > 0.0,
+                "--audio-lr must be finite and positive"
+            );
+        }
     }
 
     if args.train_vision {

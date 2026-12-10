@@ -1,0 +1,169 @@
+{
+	"Zigma thiserror Error Enum": {
+		"scope": "rust",
+		"prefix": "zerr",
+		"body": [
+			"#[derive(Debug, thiserror::Error)]",
+			"pub enum ${1:Module}Error {",
+			"\t#[error(\"${2:operation failed}: {0}\")]",
+			"\t${3:Failed}(String),",
+			"\t#[error(\"I/O error: {0}\")]",
+			"\tIo(#[from] std::io::Error),",
+			"}",
+			"$0"
+		],
+		"description": "Production-safe thiserror enum (no unwrap/panic)"
+	},
+	"Zigma Backwards-Compatible Serde Field": {
+		"scope": "rust",
+		"prefix": "zserde",
+		"body": [
+			"fn default_${1:field_name}() -> ${2:String} {",
+			"\t${3:\"default\".into()}",
+			"}",
+			"",
+			"#[serde(default = \"default_${1:field_name}\")]",
+			"pub ${1:field_name}: ${2:String},",
+			"$0"
+		],
+		"description": "Persisted UI state / profile field with serde(default) backwards compatibility"
+	},
+	"Zigma Unit Test Module": {
+		"scope": "rust",
+		"prefix": "ztest",
+		"body": [
+			"#[cfg(test)]",
+			"mod tests {",
+			"\tuse super::*;",
+			"",
+			"\t#[test]",
+			"\tfn ${1:test_name}() {",
+			"\t\t$0",
+			"\t}",
+			"}"
+		],
+		"description": "Rust unit test module scaffold"
+	},
+	"Zigma egui File Picker Row": {
+		"scope": "rust",
+		"prefix": "zegui-file",
+		"body": [
+			"ui.label(\"${1:Label}\");",
+			"ui.add(TextEdit::singleline(&mut ${2:state.field}).desired_width(185.0));",
+			"ui.horizontal(|ui| {",
+			"\tif ui.small_button(\"Browse…\").clicked() {",
+			"\t\tcrate::file_dialog::pick_file(",
+			"\t\t\tui.ctx(),",
+			"\t\t\t\"${3:dialog.key}\",",
+			"\t\t\tSome(\"${4:Choose File}\"),",
+			"\t\t\t&[(\"${5:Models}\", &[\"${6:safetensors}\", \"gguf\"])],",
+			"\t\t);",
+			"\t}",
+			"\tif let Some(p) = crate::file_dialog::take(\"${3:dialog.key}\") {",
+			"\t\t${2:state.field} = p.display().to_string();",
+			"\t}",
+			"});",
+			"ui.end_row();",
+			"$0"
+		],
+		"description": "egui Grid row with TextEdit and native file dialog picker"
+	},
+	"Zigma Safe Candle Op": {
+		"scope": "rust",
+		"prefix": "zcandle",
+		"body": [
+			"let ${1:out} = ${2:tensor}",
+			"\t.${3:to_dtype(DType::F32)}",
+			"\t.map_err(|e| format!(\"${4:Candle op failed}: {e}\"))?;",
+			"$0"
+		],
+		"description": "Error-propagating Candle tensor operation"
+	},
+	"Zigma Bundle macOS Release App": {
+		"scope": "shellscript",
+		"prefix": "zbundle",
+		"body": [
+			"CARGO_BUILD_JOBS=${1:6} ./scripts/bundle-macos-app.sh --release && afplay /System/Library/Sounds/Glass.aiff$0"
+		],
+		"description": "Build and bundle Zigma.app release on Apple M4 with completion chime"
+	},
+	"Zigma Workspace Check": {
+		"scope": "shellscript",
+		"prefix": "zcheck",
+		"body": [
+			"CARGO_BUILD_JOBS=${1:6} cargo check --workspace --all-targets$0"
+		],
+		"description": "Fast full-workspace cargo check with capped parallelism"
+	},
+	"Zigma Distributed 135M Training Resume": {
+		"scope": "shellscript",
+		"prefix": "ztrain-dist",
+		"body": [
+			"ZIGMA_RPC_TOKEN=\"\\$(tr -d '\\r\\n' < \"\\$HOME/.zigma/rpc_token\")\" ./target/release/zigma-cli \\",
+			"\t--train \\",
+			"\t--training-backend metal \\",
+			"\t--worker http://${1:10.77.0.2}:50051 \\",
+			"\t--boundary-dtype int8 \\",
+			"\t--stage-split-layer ${2:5} \\",
+			"\t--data ${3:data/zigma-foundation-v2-train/train.bin} \\",
+			"\t--val-data ${4:data/zigma-foundation-v2-train/val.txt} \\",
+			"\t--tokenizer-path ${5:data/zigma-foundation-v2-train/tokenizer.json} \\",
+			"\t--resume ${6:checkpoints/zigma_135m_fineweb_edu/step_00002024} \\",
+			"\t--checkpoint-dir ${7:checkpoints/zigma_135m_fineweb_edu} \\",
+			"\t--steps ${8:31250} \\",
+			"\t--batch-size 1 \\",
+			"\t--micro-batches ${9:16} \\",
+			"\t--seq-len ${10:800} \\",
+			"\t--learning-rate ${11:0.0002} \\",
+			"\t--grad-clip 1.0 \\",
+			"\t--checkpoint-interval 500 \\",
+			"\t--keep-checkpoints 5$0"
+		],
+		"description": "Resume Mac (Metal) <-> Arch (CUDA) heterogeneous distributed training"
+	},
+	"Zigma Model Growth": {
+		"scope": "shellscript",
+		"prefix": "zgrow",
+		"body": [
+			"./target/release/zigma-cli --grow-model \\",
+			"\t--grow-from ${1:checkpoints/src/step_00000000} \\",
+			"\t--grow-out ${2:checkpoints/dst/step_00000000} \\",
+			"\t--target-layers ${3:16} \\",
+			"\t--target-d-model ${4:768} \\",
+			"\t--target-heads ${5:12} \\",
+			"\t--target-d-ff ${6:2304} \\",
+			"\t--grow-mode ${7:interleave} \\",
+			"\t--verify$0"
+		],
+		"description": "Function-preserving depth/width model growth with logit parity verification"
+	},
+	"Zigma Arch CUDA Worker Build": {
+		"scope": "shellscript",
+		"prefix": "zarch-node",
+		"body": [
+			"CARGO_TARGET_DIR=/home/chyna/Zigma/target CARGO_BUILD_JOBS=4 cargo build --release -p zigma-node --features native-cuda$0"
+		],
+		"description": "Build zigma-node on Arch Linux with auto-detected CUDA 12.6 + rpath"
+	},
+	"Zigma Arch CUDA Worker Run": {
+		"scope": "shellscript",
+		"prefix": "zarch-run",
+		"body": [
+			"cargo run --release -p zigma-node --features native-cuda -- --auth-token \"\\$ZIGMA_RPC_TOKEN\" --listen ${1:0.0.0.0:50051} --allowed-model-dir ${2:/home/chyna/ComfyUI/models}$0"
+		],
+		"description": "Run zigma-node on Arch Linux with native-cuda, auth token, and allowed model dir"
+	},
+	"Zigma Zig Explicit Allocator Function": {
+		"scope": "zig",
+		"prefix": "zalloc",
+		"body": [
+			"pub fn ${1:init}(allocator: std.mem.Allocator, ${2:len}: usize) ![]${3:f32} {",
+			"\tconst buf = try allocator.alloc(${3:f32}, ${2:len});",
+			"\terrdefer allocator.free(buf);",
+			"\t$0",
+			"\treturn buf;",
+			"}"
+		],
+		"description": "Zig explicit Allocator function with errdefer cleanup"
+	}
+}

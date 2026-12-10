@@ -1203,11 +1203,14 @@ where
         });
         let t_lora = std::time::Instant::now();
         let mut empty_clip = HashMap::new();
+        let mut empty_clip2 = HashMap::new();
         let _ = apply_lora_to_maps(
             lp,
             params.lora_scale,
             &mut empty_clip,
+            &mut empty_clip2,
             &mut unet_map,
+            false,
             &device,
             dtype,
         )?;

@@ -121,6 +121,7 @@ struct CachedQwen2 {
     device: Device,
     device_label: String,
     eos_token_ids: Vec<u32>,
+    max_position_embeddings: usize,
 }
 
 static QWEN2_CACHE: OnceLock<Mutex<Option<CachedQwen2>>> = OnceLock::new();
@@ -275,8 +276,8 @@ fn load_qwen2_config(model_path: &Path) -> Qwen2Config {
                 let max_pos = val
                     .get("max_position_embeddings")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(4096)
-                    .min(4096) as usize;
+                    .unwrap_or(8192)
+                    .min(8192) as usize;
                 let tie_word_embeddings = val
                     .get("tie_word_embeddings")
                     .and_then(|v| v.as_bool())
@@ -321,8 +322,8 @@ fn load_qwen2_config(model_path: &Path) -> Qwen2Config {
         num_hidden_layers: 36,
         num_attention_heads: 16,
         num_key_value_heads: 2,
-        max_position_embeddings: 4096,
-        sliding_window: 4096,
+        max_position_embeddings: 8192,
+        sliding_window: 8192,
         max_window_layers: 36,
         tie_word_embeddings: true,
         rope_theta: 1_000_000.0,
@@ -495,11 +496,10 @@ where
     F: FnMut(&str),
 {
     if crate::inference::gguf_loader::is_gguf_file(&params.model_path) {
-        let outcome = crate::inference::gguf_loader::run_gguf_llm_generation(params)?;
-        for sample in &outcome.samples {
-            on_chunk(&sample.text);
-        }
-        return Ok(outcome);
+        return crate::inference::gguf_loader::run_gguf_llm_generation_streaming(params, |piece| {
+            on_chunk(piece);
+            true
+        });
     }
     match classify_safetensors(&params.model_path) {
         SafetensorsModelKind::Qwen2Llm => run_qwen2_generation(params, &mut on_chunk),
@@ -544,23 +544,30 @@ where
 
     if needs_reload {
         *guard = None;
+        // Reclaim any GPU-resident Stable Diffusion weights before loading a 5.7 GB Qwen2 LLM
+        // on 16 GiB unified-memory Apple Silicon hosts.
+        let _ = crate::inference::sd_pipeline::clear_sd_model_cache();
         let tok_path = find_qwen_tokenizer(&params.model_path, params.tokenizer_path.as_deref())?;
         let tokenizer = tokenizers::Tokenizer::from_file(&tok_path)
             .map_err(|e| format!("Failed to load Qwen2 tokenizer {}: {e}", tok_path.display()))?;
         let cfg = load_qwen2_config(&params.model_path);
         let preferred_half = detect_safetensors_half_dtype(&params.model_path);
         let (device, dtype, device_label) = select_llm_device(preferred_half);
-        let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(&[params.model_path.as_path()], dtype, &device)
-        }
-        .map_err(|e| {
-            format_candle_err(
-                &format!("Failed to mmap {}", params.model_path.display()),
-                e,
-            )
-        })?;
-        let model = Qwen2Model::new(&cfg, vb)
-            .map_err(|e| format_candle_err("Failed to build Qwen2 model", e))?;
+        let model = {
+            let vb = unsafe {
+                VarBuilder::from_mmaped_safetensors(&[params.model_path.as_path()], dtype, &device)
+            }
+            .map_err(|e| {
+                format_candle_err(
+                    &format!("Failed to mmap {}", params.model_path.display()),
+                    e,
+                )
+            })?;
+            Qwen2Model::new(&cfg, vb)
+                .map_err(|e| format_candle_err("Failed to build Qwen2 model", e))?
+            // `vb` (and its 5.7 GB mmap) drops immediately here before prefill starts.
+        };
+        let _ = device.synchronize();
 
         let mut eos_token_ids = vec![151645u32, 151643u32];
         if let Some(id) = tokenizer.token_to_id("<|im_end|>") {
@@ -582,6 +589,7 @@ where
             device,
             device_label,
             eos_token_ids,
+            max_position_embeddings: cfg.max_position_embeddings,
         });
     }
 
@@ -609,6 +617,11 @@ where
     if prompt_ids.is_empty() {
         prompt_ids.push(151643);
     }
+    let max_prompt_len = cached.max_position_embeddings.saturating_sub(1).max(1);
+    if prompt_ids.len() > max_prompt_len {
+        let drop_count = prompt_ids.len() - max_prompt_len;
+        prompt_ids.drain(0..drop_count);
+    }
 
     let mut rng = SimpleRng::new(params.seed);
     let mut generated_ids = Vec::with_capacity(params.max_new_tokens);
@@ -617,16 +630,42 @@ where
     let mut stop_reason = None;
 
     let t_prefill = Instant::now();
-    let input_tensor = Tensor::new(prompt_ids.as_slice(), &cached.device)
-        .and_then(|t| t.unsqueeze(0))
-        .map_err(|e| format_candle_err("Failed creating prompt tensor", e))?;
-    let logits_tensor = cached
-        .model
-        .forward(&input_tensor, 0)
-        .map_err(|e| format_candle_err("Qwen2 prefill forward failed", e))?;
+    // Chunked prefill (256 tokens/chunk) bounds peak attention scratch memory on 16 GiB Metal
+    // from O(N^2) to O(256 * N), preventing OOM/hangs on long multi-turn Agent Studio chats.
+    const PREFILL_CHUNK: usize = 256;
+    let mut last_logits_tensor: Option<Tensor> = None;
+    let mut offset = 0usize;
+    while offset < prompt_ids.len() {
+        let end = (offset + PREFILL_CHUNK).min(prompt_ids.len());
+        let chunk = &prompt_ids[offset..end];
+        let input_tensor = Tensor::new(chunk, &cached.device)
+            .and_then(|t| t.unsqueeze(0))
+            .map_err(|e| format_candle_err("Failed creating prompt chunk tensor", e))?;
+        let out = cached
+            .model
+            .forward(&input_tensor, offset)
+            .map_err(|e| {
+                format_candle_err(
+                    &format!("Qwen2 prefill chunk [{offset}..{end}] failed"),
+                    e,
+                )
+            })?;
+        let _ = cached.device.synchronize();
+        last_logits_tensor = Some(out);
+        offset = end;
+    }
+    let logits_tensor =
+        last_logits_tensor.ok_or_else(|| "Qwen2 prefill produced no logits".to_string())?;
     let logits_vec = logits_tensor
         .squeeze(0)
-        .and_then(|t| t.squeeze(0))
+        .and_then(|t| {
+            if t.rank() == 2 {
+                let seq = t.dim(0)?;
+                t.i(seq.saturating_sub(1))
+            } else {
+                t.squeeze(0)
+            }
+        })
         .and_then(|t| t.to_dtype(DType::F32))
         .and_then(|t| t.to_vec1::<f32>())
         .map_err(|e| format_candle_err("Qwen2 prefill logits readback failed", e))?;
@@ -643,6 +682,10 @@ where
 
     for step_idx in 0..params.max_new_tokens.max(1) {
         let seqlen_offset = prompt_len + step_idx;
+        if seqlen_offset >= cached.max_position_embeddings {
+            stop_reason = Some("max_context".to_string());
+            break;
+        }
         let sampled = sample_logits_with_repetition_penalty(
             &current_logits,
             &generated_ids,
@@ -662,10 +705,23 @@ where
             .tokenizer
             .decode(&generated_ids, true)
             .unwrap_or_default();
-        if decoded_full.len() > generated_text.len() {
-            let delta = &decoded_full[generated_text.len()..];
-            on_chunk(delta);
-            generated_text = decoded_full;
+        // UTF-8 safe delta emission: never slice mid-character when multi-byte sequences
+        // (emojis, smart quotes, em-dashes) span multiple BPE tokens.
+        if !decoded_full.ends_with('\u{FFFD}') {
+            if let Some(delta) = decoded_full.strip_prefix(&generated_text) {
+                if !delta.is_empty() {
+                    on_chunk(delta);
+                }
+                generated_text = decoded_full;
+            } else if decoded_full.len() > generated_text.len()
+                && decoded_full.is_char_boundary(generated_text.len())
+            {
+                let delta = &decoded_full[generated_text.len()..];
+                if !delta.is_empty() {
+                    on_chunk(delta);
+                }
+                generated_text = decoded_full;
+            }
         }
         samples.push(sampled.clone());
 
