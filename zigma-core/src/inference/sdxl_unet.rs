@@ -28,6 +28,22 @@ enum UpBlock {
     CrossAttn(CrossAttnUpBlock2D),
 }
 
+/// Maps a UNet-level `sliced_attention_size` onto one attention block.
+///
+/// `Some(0)` keeps Candle's automatic rule (half a head per slice).  Callers
+/// that must bound peak attention memory pass an explicit slice size instead;
+/// note that Candle drops the remainder when `batch * heads` is not a multiple
+/// of the slice size, so `Some(1)` is the only always-safe low-memory choice.
+fn sliced_attention_size_for(
+    config: &UNet2DConditionModelConfig,
+    attention_head_dim: usize,
+) -> Option<usize> {
+    match config.sliced_attention_size {
+        Some(0) => Some((attention_head_dim / 2).max(1)),
+        other => other,
+    }
+}
+
 pub struct SdxlUNet2D {
     conv_in: nn::Conv2d,
     time_proj: Timesteps,
@@ -87,10 +103,7 @@ impl SdxlUNet2D {
                     use_cross_attn,
                     attention_head_dim,
                 } = config.blocks[i];
-                let sliced_attention_size = match config.sliced_attention_size {
-                    Some(0) => Some(attention_head_dim / 2),
-                    other => other,
-                };
+                let sliced_attention_size = sliced_attention_size_for(&config, attention_head_dim);
                 let in_ch = if i > 0 {
                     config.blocks[i - 1].out_channels
                 } else {
@@ -136,12 +149,17 @@ impl SdxlUNet2D {
             .collect::<Result<Vec<_>>>()?;
 
         let mid_transformer_layers = last_block.use_cross_attn.unwrap_or(1);
+        // Candle leaves the mid block unsliced (`..Default::default()`), yet it
+        // attends over the lowest-resolution feature map, which is the largest
+        // self-attention in SDXL.  Carry the slice size through here too.
+        let mid_sliced_attention_size = sliced_attention_size_for(&config, bl_attention_head_dim);
         let mid_cfg = UNetMidBlock2DCrossAttnConfig {
             resnet_eps: config.norm_eps,
             output_scale_factor: config.mid_block_scale_factor,
             cross_attn_dim: config.cross_attention_dim,
             attn_num_head_channels: bl_attention_head_dim,
             resnet_groups: Some(config.norm_num_groups),
+            sliced_attention_size: mid_sliced_attention_size,
             use_linear_projection: config.use_linear_projection,
             transformer_layers_per_block: mid_transformer_layers,
             ..Default::default()
@@ -162,10 +180,7 @@ impl SdxlUNet2D {
                     use_cross_attn,
                     attention_head_dim,
                 } = config.blocks[n_blocks - 1 - i];
-                let sliced_attention_size = match config.sliced_attention_size {
-                    Some(0) => Some(attention_head_dim / 2),
-                    other => other,
-                };
+                let sliced_attention_size = sliced_attention_size_for(&config, attention_head_dim);
                 let prev_out_channels = if i > 0 {
                     config.blocks[n_blocks - i].out_channels
                 } else {
@@ -327,5 +342,46 @@ impl SdxlUNet2D {
         let xs = self.conv_norm_out.forward(&xs)?;
         let xs = nn::ops::silu(&xs)?;
         self.conv_out.forward(&xs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_transformers::models::stable_diffusion::unet_2d::UNet2DConditionModelConfig;
+
+    fn config_with_slice(sliced_attention_size: Option<usize>) -> UNet2DConditionModelConfig {
+        UNet2DConditionModelConfig {
+            sliced_attention_size,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sliced_attention_size_keeps_configured_values_and_safes_automatic_mode() {
+        assert_eq!(
+            sliced_attention_size_for(&config_with_slice(None), 10),
+            None,
+            "unsliced inference must stay unsliced"
+        );
+        assert_eq!(
+            sliced_attention_size_for(&config_with_slice(Some(0)), 10),
+            Some(5),
+            "0 keeps Candle's half-a-head automatic rule"
+        );
+        assert_eq!(
+            sliced_attention_size_for(&config_with_slice(Some(0)), 1),
+            Some(1),
+            "automatic slicing must never request zero heads per slice"
+        );
+        assert_eq!(
+            sliced_attention_size_for(&config_with_slice(Some(1)), 10),
+            Some(1),
+            "explicit slice sizes are forwarded unchanged"
+        );
+        assert_eq!(
+            sliced_attention_size_for(&config_with_slice(Some(3)), 10),
+            Some(3)
+        );
     }
 }

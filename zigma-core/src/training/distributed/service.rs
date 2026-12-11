@@ -1043,13 +1043,16 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 ));
             }
 
-            // Evict the previous session before loading its replacement.  The
-            // coordinator reuses deterministic session ids for repeatable
-            // seeds; inserting after initialization would briefly keep both
-            // full UNets resident and commonly OOM an 8 GiB worker.
+            // Keep exactly one diffusion session resident.  The coordinator
+            // reuses deterministic session ids for repeatable seeds, and a
+            // cancelled or failed run can leave its session behind; either way
+            // loading a second full SDXL UNet beside the first OOMs an 8 GiB
+            // worker, and the failure surfaces as "init failed".  Dropping the
+            // old session before initializing also frees its VRAM/CUDA helper
+            // process first, so the replacement load has the whole budget.
             {
                 let mut lock = service.diffusion_workers.lock().await;
-                lock.remove(&req.session_id);
+                lock.clear();
             }
             let (session, resp) = init_diffusion_worker_session(req, &service.allowed_model_dirs)?;
             let mut lock = service.diffusion_workers.lock().await;

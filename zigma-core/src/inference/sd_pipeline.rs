@@ -1045,14 +1045,22 @@ pub fn sdxl_unet_config(
     }
 }
 
-/// Uses Candle's automatic attention slicing for SDXL inference.
+/// UNet config for SDXL inference on memory-constrained hosts (16 GiB Macs and
+/// 8 GiB worker GPUs).
 ///
-/// SDXL's attention activations grow quickly with image area.  Passing `0`
-/// lets Candle choose half a head per slice, which keeps the peak activation
-/// allocation bounded on 16 GiB unified-memory Macs and smaller worker GPUs.
+/// SDXL's self-attention dominates peak memory: Candle upcasts queries/keys to
+/// F32 and materialises the whole `seq_len²` score matrix.  Slicing attention
+/// bounds that matrix to one head at a time, which is what keeps a 1024x1024
+/// generation from exhausting unified memory and failing to initialize.
+///
+/// `Some(1)` is used rather than Candle's `Some(0)` rule (half a head) because
+/// Candle's slicer drops the remainder rows when `batch * heads` is not a
+/// multiple of the slice size, which can turn a low-memory run into a reshape
+/// error instead of a generation.  One head always divides evenly and gives the
+/// smallest possible peak.
 fn sdxl_inference_unet_config(
 ) -> candle_transformers::models::stable_diffusion::unet_2d::UNet2DConditionModelConfig {
-    sdxl_unet_config(Some(0))
+    sdxl_unet_config(Some(1))
 }
 
 pub(crate) fn remap_sdxl_unet_key(ldm_key: &str) -> String {
@@ -3928,10 +3936,7 @@ mod tests {
             "up_blocks.1.upsamplers.0.conv.bias"
         );
         assert_eq!(sdxl_unet_config(None).sliced_attention_size, None);
-        assert_eq!(
-            sdxl_inference_unet_config().sliced_attention_size,
-            Some(0)
-        );
+        assert_eq!(sdxl_inference_unet_config().sliced_attention_size, Some(1));
         assert_eq!(
             kohya_base_to_unet_weight_key_for_arch(
                 "lora_unet_input_blocks_4_1_transformer_blocks_0_attn1_to_q",
