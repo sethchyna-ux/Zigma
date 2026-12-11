@@ -201,6 +201,31 @@ async fn test_grpc_distributed_training_handshake_and_step() {
         .expect("Save checkpoint");
     assert!(ckpt_resp.success);
 
+    // Stream checkpoint directly to file and verify exact parity with in-memory stream
+    let streamed_mem = client
+        .stream_checkpoint_snapshot("test-session-1", 1)
+        .await
+        .expect("Stream checkpoint to memory");
+    let streamed_file_path = test_checkpoint_dir.join("streamed.zgs2");
+    let (streamed_len, streamed_hash) = client
+        .stream_checkpoint_snapshot_to_file("test-session-1", 1, &streamed_file_path)
+        .await
+        .expect("Stream checkpoint to file");
+    let file_bytes = std::fs::read(&streamed_file_path).expect("Read streamed file");
+    assert_eq!(streamed_len, streamed_mem.len() as u64);
+    assert_eq!(file_bytes, streamed_mem);
+    let expected_hash = format!(
+        "sha256:{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(&streamed_mem)
+    );
+    assert_eq!(streamed_hash, expected_hash);
+    let (hdr, extracted_w) =
+        read_snapshot_header_and_weights_from_file(&streamed_file_path)
+            .expect("Read header and weights from streamed snapshot");
+    assert_eq!(hdr.version, 2);
+    assert_eq!(hdr.step, 1);
+    assert!(!extracted_w.is_empty());
+
     // Terminate
     let term_ok = client
         .terminate_session("test-session-1")
@@ -257,6 +282,36 @@ fn encoded_snapshots_are_stable_for_manifest_hashing() {
         encode_snapshot(&snapshot(first)).expect("encode first"),
         encode_snapshot(&snapshot(second)).expect("encode second")
     );
+
+    let snap = snapshot(HashMap::from([
+        ("a.weight".into(), vec![1.0, 2.0]),
+        ("z.weight".into(), vec![3.0]),
+    ]));
+    let expected = encode_snapshot(&snap).expect("encode snap");
+    let mut streamed = Vec::new();
+    let written = encode_snapshot_to_writer(&mut streamed, &snap).expect("stream encode");
+    assert_eq!(written, expected.len() as u64);
+    assert_eq!(streamed, expected);
+    assert_eq!(
+        hash_snapshot(&snap).expect("hash snap"),
+        format!(
+            "sha256:{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(&expected)
+        )
+    );
+
+    // Trailing bytes must be rejected by read_snapshot_header_and_weights_from_file
+    let tmp_path = std::env::temp_dir().join(format!(
+        "zigma-snap-trailing-{}.zgs2",
+        uuid::Uuid::new_v4()
+    ));
+    let mut corrupted = expected;
+    corrupted.push(0xAA);
+    std::fs::write(&tmp_path, &corrupted).expect("write corrupted snap");
+    let err = read_snapshot_header_and_weights_from_file(&tmp_path)
+        .expect_err("trailing byte must fail");
+    assert!(err.contains("trailing snapshot data"));
+    let _ = std::fs::remove_file(&tmp_path);
 }
 
 #[test]

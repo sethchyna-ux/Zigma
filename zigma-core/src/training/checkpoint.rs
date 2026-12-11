@@ -139,7 +139,7 @@ pub struct CheckpointIntegrityReport {
 }
 
 /// Borrowed view used to stream a checkpoint to disk without cloning tensor maps.
-pub struct BorrowedCheckpoint<'a> {
+pub struct BorrowedCheckpoint<'a, W = Vec<f32>> {
     pub version: u32,
     pub trainer: Option<&'a super::trainer::TrainerConfig>,
     pub dataset_identity: Option<&'a str>,
@@ -154,7 +154,7 @@ pub struct BorrowedCheckpoint<'a> {
     pub learning_rate: f64,
     pub dataset_cursor: u64,
     pub config: &'a TransformerConfig,
-    pub weights: &'a HashMap<String, Vec<f32>>,
+    pub weights: &'a HashMap<String, W>,
     pub optimizer_m: &'a HashMap<String, Vec<f32>>,
     pub optimizer_v: &'a HashMap<String, Vec<f32>>,
     pub timestamp_utc: &'a str,
@@ -162,6 +162,7 @@ pub struct BorrowedCheckpoint<'a> {
 
 const ZCKP_MAGIC: &[u8; 8] = b"ZCKP0001";
 const COMPACT_METADATA_MAX_BYTES: u64 = 512 * 1024;
+const CHECKPOINT_IO_BUF_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::enum_variant_names)]
@@ -182,7 +183,10 @@ fn is_managed_tensor_filename(name: &str) -> bool {
 }
 
 fn is_managed_temp_filename(name: &str) -> bool {
-    (name.starts_with(".tensors-") || name.starts_with(".checkpoint-")) && name.ends_with(".tmp")
+    (name.starts_with(".tensors-")
+        || name.starts_with(".checkpoint-")
+        || name.starts_with(".manifest-"))
+        && name.ends_with(".tmp")
 }
 
 fn format_generation_tensors_name(tensors_sha256: &str, generation_id: &str) -> String {
@@ -283,12 +287,58 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-fn write_tensor_map<W: Write>(w: &mut W, map: &HashMap<String, Vec<f32>>) -> std::io::Result<()> {
+struct HashingReader<R: Read> {
+    inner: R,
+    hasher: Sha256,
+    bytes_read: u64,
+}
+
+impl<R: Read> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes_read: 0,
+        }
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.bytes_read
+    }
+
+    fn drain_and_finalize(mut self) -> Result<String, CheckpointError> {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = self.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+        }
+        Ok(format!("sha256:{:x}", self.hasher.finalize()))
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        }
+        Ok(n)
+    }
+}
+
+fn write_tensor_map<W: Write, V: AsRef<[f32]>>(
+    w: &mut W,
+    map: &HashMap<String, V>,
+) -> std::io::Result<()> {
     let count = u32::try_from(map.len()).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "tensor map exceeds u32")
     })?;
     w.write_all(&count.to_le_bytes())?;
-    let mut entries: Vec<(&String, &Vec<f32>)> = map.iter().collect();
+    let mut entries: Vec<(&String, &[f32])> =
+        map.iter().map(|(k, v)| (k, v.as_ref())).collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
     for (name, values) in entries {
         let name_bytes = name.as_bytes();
@@ -315,66 +365,107 @@ fn write_tensor_map<W: Write>(w: &mut W, map: &HashMap<String, Vec<f32>>) -> std
     Ok(())
 }
 
-fn read_bytes<'a>(
-    data: &'a [u8],
-    cursor: &mut usize,
-    len: usize,
-) -> Result<&'a [u8], CheckpointError> {
-    let end = cursor
-        .checked_add(len)
-        .filter(|&end| end <= data.len())
-        .ok_or_else(|| {
+fn copy_file_exact<W: Write>(
+    path: &Path,
+    expected_len: u64,
+    dst: &mut W,
+) -> Result<(), CheckpointError> {
+    let mut src = File::open(path)?;
+    let mut buf = vec![0u8; CHECKPOINT_IO_BUF_BYTES];
+    let mut copied: u64 = 0;
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n])?;
+        copied = copied.saturating_add(n as u64);
+    }
+    if copied != expected_len {
+        return Err(CheckpointError::CorruptedCheckpoint(format!(
+            "worker snapshot file size changed during write (expected {expected_len}, copied {copied})"
+        )));
+    }
+    Ok(())
+}
+
+fn read_exact_or_truncated<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<(), CheckpointError> {
+    r.read_exact(buf).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
             CheckpointError::CorruptedCheckpoint("truncated binary tensor payload".into())
-        })?;
-    let slice = &data[*cursor..end];
-    *cursor = end;
-    Ok(slice)
+        } else {
+            CheckpointError::IoError(e)
+        }
+    })
 }
 
-fn read_u32(data: &[u8], cursor: &mut usize) -> Result<u32, CheckpointError> {
-    let bytes = read_bytes(data, cursor, 4)?;
-    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+fn read_u32_from_reader<R: Read>(r: &mut R) -> Result<u32, CheckpointError> {
+    let mut bytes = [0u8; 4];
+    read_exact_or_truncated(r, &mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
 }
 
-fn read_u64(data: &[u8], cursor: &mut usize) -> Result<u64, CheckpointError> {
-    let bytes = read_bytes(data, cursor, 8)?;
-    Ok(u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]))
+fn read_u64_from_reader<R: Read>(r: &mut R) -> Result<u64, CheckpointError> {
+    let mut bytes = [0u8; 8];
+    read_exact_or_truncated(r, &mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
-fn read_tensor_map(
-    data: &[u8],
-    cursor: &mut usize,
+fn read_tensor_map_from_reader<R: Read>(
+    r: &mut HashingReader<R>,
+    file_len: u64,
 ) -> Result<HashMap<String, Vec<f32>>, CheckpointError> {
-    let count = read_u32(data, cursor)? as usize;
-    let remaining_after_count = data.len().saturating_sub(*cursor);
-    if count > remaining_after_count / 12 + 1 {
+    let count = read_u32_from_reader(r)? as usize;
+    let remaining_after_count = file_len.saturating_sub(r.bytes_read());
+    if (count as u64) > remaining_after_count / 12 + 1 {
         return Err(CheckpointError::CorruptedCheckpoint(
             "invalid tensor count in binary checkpoint".into(),
         ));
     }
     let mut map = HashMap::with_capacity(count);
     for _ in 0..count {
-        let name_len = read_u32(data, cursor)? as usize;
-        let name_bytes = read_bytes(data, cursor, name_len)?;
-        let name = std::str::from_utf8(name_bytes)
-            .map_err(|_| CheckpointError::CorruptedCheckpoint("invalid UTF-8 tensor name".into()))?
-            .to_string();
-        let elem_count_u64 = read_u64(data, cursor)?;
-        let elem_count = usize::try_from(elem_count_u64)
-            .ok()
-            .and_then(|elems| elems.checked_mul(4))
-            .ok_or_else(|| {
+        let name_len = read_u32_from_reader(r)? as usize;
+        let remaining = file_len.saturating_sub(r.bytes_read());
+        if (name_len as u64) > remaining {
+            return Err(CheckpointError::CorruptedCheckpoint(
+                "truncated binary tensor payload".into(),
+            ));
+        }
+        let mut name_bytes = vec![0u8; name_len];
+        read_exact_or_truncated(r, &mut name_bytes)?;
+        let name = String::from_utf8(name_bytes).map_err(|_| {
+            CheckpointError::CorruptedCheckpoint("invalid UTF-8 tensor name".into())
+        })?;
+        let elem_count_u64 = read_u64_from_reader(r)?;
+        let byte_len_u64 = elem_count_u64.checked_mul(4).ok_or_else(|| {
+            CheckpointError::CorruptedCheckpoint("tensor byte length overflow".into())
+        })?;
+        let remaining = file_len.saturating_sub(r.bytes_read());
+        if byte_len_u64 > remaining {
+            return Err(CheckpointError::CorruptedCheckpoint(
+                "truncated binary tensor payload".into(),
+            ));
+        }
+        let elem_count = usize::try_from(elem_count_u64).map_err(|_| {
+            CheckpointError::CorruptedCheckpoint("tensor byte length overflow".into())
+        })?;
+        let mut values = vec![0.0f32; elem_count];
+        #[cfg(target_endian = "little")]
+        {
+            let raw: &mut [u8] = bytemuck::cast_slice_mut(&mut values);
+            read_exact_or_truncated(r, raw)?;
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let byte_len = usize::try_from(byte_len_u64).map_err(|_| {
                 CheckpointError::CorruptedCheckpoint("tensor byte length overflow".into())
             })?;
-        let raw = read_bytes(data, cursor, elem_count)?;
-        let values: Vec<f32> = raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect();
+            let mut raw = vec![0u8; byte_len];
+            read_exact_or_truncated(r, &mut raw)?;
+            for (dst, chunk) in values.iter_mut().zip(raw.chunks_exact(4)) {
+                *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+        }
         map.insert(name, values);
     }
     Ok(map)
@@ -393,6 +484,11 @@ impl CheckpointManager {
             fs::create_dir_all(&path)?;
         }
         Ok(Self { base_dir: path })
+    }
+
+    /// Returns the root directory managed by this checkpoint manager.
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
     }
 
     /// Saves a training checkpoint to a designated step subdirectory using compact binary tensor storage.
@@ -422,25 +518,39 @@ impl CheckpointManager {
     /// Saves borrowed checkpoint state as an immutable binary tensor generation +
     /// compact `checkpoint.json` without cloning tensor maps or overwriting live blobs
     /// before manifest publication.
-    pub fn save_borrowed(&self, ckpt: &BorrowedCheckpoint<'_>) -> Result<PathBuf, CheckpointError> {
-        self.save_borrowed_internal(ckpt, &mut |_| Ok(()))
+    pub fn save_borrowed<W: AsRef<[f32]>>(
+        &self,
+        ckpt: &BorrowedCheckpoint<'_, W>,
+    ) -> Result<PathBuf, CheckpointError> {
+        self.save_borrowed_internal(ckpt, None, &mut |_| Ok(()))
+    }
+
+    /// Saves borrowed checkpoint state while streaming a pre-encoded worker snapshot directly
+    /// from `worker_file` into the binary tensor generation without re-encoding or buffering it.
+    pub fn save_borrowed_with_worker_file<W: AsRef<[f32]>>(
+        &self,
+        ckpt: &BorrowedCheckpoint<'_, W>,
+        worker_file: &Path,
+    ) -> Result<PathBuf, CheckpointError> {
+        self.save_borrowed_internal(ckpt, Some(worker_file), &mut |_| Ok(()))
     }
 
     #[cfg(test)]
-    pub(crate) fn save_borrowed_with_hook<F>(
+    pub(crate) fn save_borrowed_with_hook<W: AsRef<[f32]>, F>(
         &self,
-        ckpt: &BorrowedCheckpoint<'_>,
+        ckpt: &BorrowedCheckpoint<'_, W>,
         mut hook: F,
     ) -> Result<PathBuf, CheckpointError>
     where
         F: FnMut(SaveFailurePoint) -> Result<(), CheckpointError>,
     {
-        self.save_borrowed_internal(ckpt, &mut hook)
+        self.save_borrowed_internal(ckpt, None, &mut hook)
     }
 
-    fn save_borrowed_internal<F>(
+    fn save_borrowed_internal<W: AsRef<[f32]>, F>(
         &self,
-        ckpt: &BorrowedCheckpoint<'_>,
+        ckpt: &BorrowedCheckpoint<'_, W>,
+        worker_file: Option<&Path>,
         hook: &mut F,
     ) -> Result<PathBuf, CheckpointError>
     where
@@ -453,14 +563,26 @@ impl CheckpointManager {
         }
 
         // Pre-flight check estimated footprint against available filesystem bytes
-        let mut estimated_floats: usize = 0;
-        for m in [ckpt.weights, ckpt.optimizer_m, ckpt.optimizer_v] {
+        let mut estimated_floats: u64 = 0;
+        for v in ckpt.weights.values() {
+            estimated_floats = estimated_floats.saturating_add(v.as_ref().len() as u64);
+        }
+        for m in [ckpt.optimizer_m, ckpt.optimizer_v] {
             for v in m.values() {
-                estimated_floats = estimated_floats.saturating_add(v.len());
+                estimated_floats = estimated_floats.saturating_add(v.len() as u64);
             }
         }
-        let estimated_bytes = (estimated_floats as u64)
+        let worker_bytes = if let Some(path) = worker_file {
+            fs::metadata(path)?.len()
+        } else if let Some(worker) = ckpt.worker {
+            super::distributed::encoded_snapshot_len(worker)
+                .map_err(CheckpointError::CorruptedCheckpoint)?
+        } else {
+            0
+        };
+        let estimated_bytes = estimated_floats
             .saturating_mul(4)
+            .saturating_add(worker_bytes)
             .saturating_add(1024 * 1024);
         if let Ok(space) = fs2::available_space(&ckpt_dir) {
             // Require 1.5x buffer so previous checkpoint is not endangered before atomic switch
@@ -490,20 +612,29 @@ impl CheckpointManager {
 
         let commit_result: Result<(PathBuf, String), CheckpointError> = (|| {
             let bin_file = File::create(&temp_bin)?;
-            let mut hashing_writer = HashingWriter::new(BufWriter::new(bin_file));
+            let mut hashing_writer =
+                HashingWriter::new(BufWriter::with_capacity(CHECKPOINT_IO_BUF_BYTES, bin_file));
             hashing_writer.write_all(ZCKP_MAGIC)?;
             write_tensor_map(&mut hashing_writer, ckpt.weights)?;
             write_tensor_map(&mut hashing_writer, ckpt.optimizer_m)?;
             write_tensor_map(&mut hashing_writer, ckpt.optimizer_v)?;
-            if let Some(worker) = ckpt.worker {
-                let encoded = super::distributed::encode_snapshot(worker)
-                    .map_err(CheckpointError::CorruptedCheckpoint)?;
-                let worker_len = u64::try_from(encoded.len()).map_err(|_| {
-                    CheckpointError::CorruptedCheckpoint("worker snapshot length overflow".into())
-                })?;
+            if let Some(path) = worker_file {
                 hashing_writer.write_all(&[1u8])?;
-                hashing_writer.write_all(&worker_len.to_le_bytes())?;
-                hashing_writer.write_all(&encoded)?;
+                hashing_writer.write_all(&worker_bytes.to_le_bytes())?;
+                copy_file_exact(path, worker_bytes, &mut hashing_writer)?;
+            } else if let Some(worker) = ckpt.worker {
+                hashing_writer.write_all(&[1u8])?;
+                hashing_writer.write_all(&worker_bytes.to_le_bytes())?;
+                let written = super::distributed::encode_snapshot_to_writer(
+                    &mut hashing_writer,
+                    worker,
+                )
+                .map_err(CheckpointError::CorruptedCheckpoint)?;
+                if written != worker_bytes {
+                    return Err(CheckpointError::CorruptedCheckpoint(format!(
+                        "worker snapshot byte length mismatch (expected {worker_bytes}, wrote {written})"
+                    )));
+                }
             } else {
                 hashing_writer.write_all(&[0u8])?;
             }
@@ -553,7 +684,7 @@ impl CheckpointManager {
                 learning_rate: ckpt.learning_rate,
                 dataset_cursor: ckpt.dataset_cursor,
                 config: ckpt.config,
-                has_worker: ckpt.worker.is_some(),
+                has_worker: worker_file.is_some() || ckpt.worker.is_some(),
                 tensors_file: &gen_tensors_name,
                 tensors_sha256: &tensors_sha256,
                 timestamp_utc: ckpt.timestamp_utc,
@@ -579,7 +710,11 @@ impl CheckpointManager {
                 json_sha, tensors_sha256, gen_tensors_name
             );
             let temp_manifest = ckpt_dir.join(format!(".manifest-{}.tmp", uuid::Uuid::new_v4()));
-            fs::write(&temp_manifest, manifest_str.as_bytes())?;
+            {
+                let mut mf = File::create(&temp_manifest)?;
+                mf.write_all(manifest_str.as_bytes())?;
+                mf.sync_all()?;
+            }
             fs::rename(&temp_manifest, ckpt_dir.join("manifest.sha256"))?;
 
             File::open(&ckpt_dir)?.sync_all()?;
@@ -659,12 +794,29 @@ impl CheckpointManager {
     }
 
     /// Saves borrowed checkpoint state and prunes older snapshots without cloning tensor maps.
-    pub fn save_borrowed_with_retention(
+    pub fn save_borrowed_with_retention<W: AsRef<[f32]>>(
         &self,
-        ckpt: &BorrowedCheckpoint<'_>,
+        ckpt: &BorrowedCheckpoint<'_, W>,
         keep_count: usize,
     ) -> Result<PathBuf, CheckpointError> {
         let saved_file = self.save_borrowed(ckpt)?;
+
+        if keep_count > 0 {
+            self.prune(keep_count)?;
+        }
+
+        Ok(saved_file)
+    }
+
+    /// Saves borrowed checkpoint state with a pre-streamed worker snapshot file and prunes older
+    /// snapshots without cloning tensor maps or re-encoding the worker snapshot.
+    pub fn save_borrowed_with_worker_file_and_retention<W: AsRef<[f32]>>(
+        &self,
+        ckpt: &BorrowedCheckpoint<'_, W>,
+        worker_file: &Path,
+        keep_count: usize,
+    ) -> Result<PathBuf, CheckpointError> {
+        let saved_file = self.save_borrowed_with_worker_file(ckpt, worker_file)?;
 
         if keep_count > 0 {
             self.prune(keep_count)?;
@@ -1016,59 +1168,85 @@ impl CheckpointManager {
                 )
             })?;
             let tensors_path = ckpt_dir.join(rel);
-            let mut raw = Vec::new();
-            File::open(&tensors_path)
-                .map_err(|e| {
-                    CheckpointError::CorruptedCheckpoint(format!(
-                        "missing binary tensor file {}: {e}",
-                        tensors_path.display()
-                    ))
-                })?
-                .read_to_end(&mut raw)?;
-            let actual_hash = format!("sha256:{:x}", Sha256::digest(&raw));
+            let bin_file = File::open(&tensors_path).map_err(|e| {
+                CheckpointError::CorruptedCheckpoint(format!(
+                    "missing binary tensor file {}: {e}",
+                    tensors_path.display()
+                ))
+            })?;
+            let file_len = bin_file.metadata()?.len();
+            let mut reader = HashingReader::new(BufReader::with_capacity(
+                CHECKPOINT_IO_BUF_BYTES,
+                bin_file,
+            ));
+
+            let parse_result: Result<(), CheckpointError> = (|| {
+                let mut magic = [0u8; ZCKP_MAGIC.len()];
+                read_exact_or_truncated(&mut reader, &mut magic).map_err(|e| match e {
+                    CheckpointError::CorruptedCheckpoint(_) => {
+                        CheckpointError::CorruptedCheckpoint(
+                            "Invalid binary checkpoint magic header".into(),
+                        )
+                    }
+                    other => other,
+                })?;
+                if &magic != ZCKP_MAGIC {
+                    return Err(CheckpointError::CorruptedCheckpoint(
+                        "Invalid binary checkpoint magic header".into(),
+                    ));
+                }
+                disk.weights = read_tensor_map_from_reader(&mut reader, file_len)?;
+                disk.optimizer_m = read_tensor_map_from_reader(&mut reader, file_len)?;
+                disk.optimizer_v = read_tensor_map_from_reader(&mut reader, file_len)?;
+                let mut has_worker_buf = [0u8; 1];
+                read_exact_or_truncated(&mut reader, &mut has_worker_buf).map_err(|e| match e {
+                    CheckpointError::CorruptedCheckpoint(_) => {
+                        CheckpointError::CorruptedCheckpoint("missing worker flag".into())
+                    }
+                    other => other,
+                })?;
+                disk.resume.worker = match has_worker_buf[0] {
+                    0 => None,
+                    1 => {
+                        let worker_len = read_u64_from_reader(&mut reader)?;
+                        let remaining = file_len.saturating_sub(reader.bytes_read());
+                        if worker_len > remaining {
+                            return Err(CheckpointError::CorruptedCheckpoint(
+                                "truncated binary tensor payload".into(),
+                            ));
+                        }
+                        let mut limited = (&mut reader).take(worker_len);
+                        let worker =
+                            super::distributed::decode_snapshot_from_reader(&mut limited)
+                                .map_err(CheckpointError::CorruptedCheckpoint)?;
+                        if limited.limit() != 0 {
+                            return Err(CheckpointError::CorruptedCheckpoint(
+                                "truncated binary tensor payload".into(),
+                            ));
+                        }
+                        Some(worker)
+                    }
+                    other => {
+                        return Err(CheckpointError::CorruptedCheckpoint(format!(
+                            "invalid worker flag {other}"
+                        )))
+                    }
+                };
+                if reader.bytes_read() != file_len {
+                    return Err(CheckpointError::CorruptedCheckpoint(
+                        "unexpected trailing bytes in binary checkpoint".into(),
+                    ));
+                }
+                Ok(())
+            })();
+
+            let actual_hash = reader.drain_and_finalize()?;
             if disk.tensors_sha256.as_deref() != Some(actual_hash.as_str()) {
                 return Err(CheckpointError::CorruptedCheckpoint(
                     "Binary tensor payload SHA-256 mismatch".into(),
                 ));
             }
-            if raw.len() < ZCKP_MAGIC.len() || &raw[..ZCKP_MAGIC.len()] != ZCKP_MAGIC {
-                return Err(CheckpointError::CorruptedCheckpoint(
-                    "Invalid binary checkpoint magic header".into(),
-                ));
-            }
-            let mut cursor = ZCKP_MAGIC.len();
-            disk.weights = read_tensor_map(&raw, &mut cursor)?;
-            disk.optimizer_m = read_tensor_map(&raw, &mut cursor)?;
-            disk.optimizer_v = read_tensor_map(&raw, &mut cursor)?;
-            let has_worker = *read_bytes(&raw, &mut cursor, 1)?.first().ok_or_else(|| {
-                CheckpointError::CorruptedCheckpoint("missing worker flag".into())
-            })?;
-            disk.resume.worker = match has_worker {
-                0 => None,
-                1 => {
-                    let worker_len =
-                        usize::try_from(read_u64(&raw, &mut cursor)?).map_err(|_| {
-                            CheckpointError::CorruptedCheckpoint(
-                                "worker snapshot length overflow".into(),
-                            )
-                        })?;
-                    let worker_bytes = read_bytes(&raw, &mut cursor, worker_len)?;
-                    Some(
-                        super::distributed::decode_snapshot(worker_bytes)
-                            .map_err(CheckpointError::CorruptedCheckpoint)?,
-                    )
-                }
-                other => {
-                    return Err(CheckpointError::CorruptedCheckpoint(format!(
-                        "invalid worker flag {other}"
-                    )))
-                }
-            };
-            if cursor != raw.len() {
-                return Err(CheckpointError::CorruptedCheckpoint(
-                    "unexpected trailing bytes in binary checkpoint".into(),
-                ));
-            }
+            parse_result?;
         }
 
         Ok(TrainingCheckpoint {
@@ -1419,8 +1597,9 @@ mod tests {
         let mut raw = Vec::new();
         raw.extend_from_slice(ZCKP_MAGIC);
         write_tensor_map(&mut raw, &weights).unwrap();
-        write_tensor_map(&mut raw, &HashMap::new()).unwrap();
-        write_tensor_map(&mut raw, &HashMap::new()).unwrap();
+        let empty: HashMap<String, Vec<f32>> = HashMap::new();
+        write_tensor_map(&mut raw, &empty).unwrap();
+        write_tensor_map(&mut raw, &empty).unwrap();
         raw.push(0u8);
         let sha = format!("sha256:{:x}", Sha256::digest(&raw));
         fs::write(step_dir.join("tensors.zbin"), &raw).expect("Write legacy tensors.zbin");
@@ -1734,6 +1913,130 @@ mod tests {
             bad_report.expected_tensors_sha256,
             bad_report.actual_tensors_sha256
         );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn worker_file_streaming_save_matches_in_memory_and_roundtrips() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "test_ckpt_worker_stream_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mem_dir = temp_dir.join("in_memory");
+        let file_dir = temp_dir.join("from_file");
+        let mem_mgr = CheckpointManager::new(&mem_dir).expect("mem manager");
+        let file_mgr = CheckpointManager::new(&file_dir).expect("file manager");
+
+        let cfg = TransformerConfig::micro_config();
+        let model = crate::training::model::TransformerLm::new(cfg.clone());
+        let borrowed_w = model.borrowed_weights();
+        let owned_w = model.export_weights();
+
+        let mut worker_weights = HashMap::new();
+        worker_weights.insert("layer_1.mlp.w_up".into(), vec![0.5, -1.25, 2.0, 0.75]);
+        let mut worker_m = HashMap::new();
+        worker_m.insert("layer_1.mlp.w_up".into(), vec![0.01, -0.02, 0.03, 0.04]);
+        let mut worker_v = HashMap::new();
+        worker_v.insert("layer_1.mlp.w_up".into(), vec![0.001, 0.002, 0.003, 0.004]);
+
+        let worker_snap = WorkerSnapshot {
+            version: 2,
+            step: 42,
+            start_layer: 1,
+            end_layer: 2,
+            config: cfg.clone(),
+            weights: worker_weights.clone(),
+            optimizer_m: worker_m.clone(),
+            optimizer_v: worker_v.clone(),
+            trainer: crate::training::trainer::TrainerConfig::default(),
+        };
+        let encoded_snap = crate::training::distributed::encode_snapshot(&worker_snap)
+            .expect("encode worker snap");
+        let snap_hash = crate::training::distributed::hash_snapshot(&worker_snap)
+            .expect("hash worker snap");
+        assert_eq!(
+            snap_hash,
+            format!("sha256:{:x}", Sha256::digest(&encoded_snap))
+        );
+
+        let snap_file = temp_dir.join("worker_snap.zgs2");
+        fs::write(&snap_file, &encoded_snap).expect("write worker snap file");
+
+        let (hdr, extracted_weights) =
+            crate::training::distributed::read_snapshot_header_and_weights_from_file(&snap_file)
+                .expect("read header and weights from file");
+        assert_eq!(hdr.version, 2);
+        assert_eq!(hdr.step, 42);
+        assert_eq!(hdr.start_layer, 1);
+        assert_eq!(hdr.end_layer, 2);
+        assert!(hdr.optimizer_m.is_empty());
+        assert!(hdr.optimizer_v.is_empty());
+        assert_eq!(extracted_weights, worker_weights);
+
+        let empty_opt: HashMap<String, Vec<f32>> = HashMap::new();
+        let ckpt_mem = BorrowedCheckpoint {
+            version: 2,
+            trainer: None,
+            dataset_identity: Some("sha256:abc"),
+            dataset_path: None,
+            worker_snapshot_hash: Some(&snap_hash),
+            execution_plan_hash: None,
+            worker: Some(&worker_snap),
+            step: 42,
+            epoch: 1,
+            loss: 1.25,
+            validation_loss: Some(1.3),
+            learning_rate: 1e-4,
+            dataset_cursor: 1024,
+            config: &cfg,
+            weights: &owned_w,
+            optimizer_m: &empty_opt,
+            optimizer_v: &empty_opt,
+            timestamp_utc: "2026-12-11T00:00:00Z",
+        };
+        let ckpt_file = BorrowedCheckpoint {
+            version: 2,
+            trainer: None,
+            dataset_identity: Some("sha256:abc"),
+            dataset_path: None,
+            worker_snapshot_hash: Some(&snap_hash),
+            execution_plan_hash: None,
+            worker: None,
+            step: 42,
+            epoch: 1,
+            loss: 1.25,
+            validation_loss: Some(1.3),
+            learning_rate: 1e-4,
+            dataset_cursor: 1024,
+            config: &cfg,
+            weights: &borrowed_w,
+            optimizer_m: &empty_opt,
+            optimizer_v: &empty_opt,
+            timestamp_utc: "2026-12-11T00:00:00Z",
+        };
+
+        let p_mem = mem_mgr.save_borrowed(&ckpt_mem).expect("save in-memory");
+        let p_file = file_mgr
+            .save_borrowed_with_worker_file(&ckpt_file, &snap_file)
+            .expect("save from worker file");
+
+        let meta_mem = CheckpointManager::load_metadata(&p_mem).expect("meta mem");
+        let meta_file = CheckpointManager::load_metadata(&p_file).expect("meta file");
+        assert!(meta_file.has_worker);
+        assert_eq!(meta_mem.tensors_sha256, meta_file.tensors_sha256);
+
+        let loaded = CheckpointManager::load(&p_file).expect("stream-load checkpoint");
+        assert_eq!(loaded.step, 42);
+        assert_eq!(loaded.weights, owned_w);
+        let loaded_worker = loaded.resume.worker.expect("worker restored");
+        assert_eq!(loaded_worker.step, 42);
+        assert_eq!(loaded_worker.weights, worker_weights);
+        assert_eq!(loaded_worker.optimizer_m, worker_m);
+        assert_eq!(loaded_worker.optimizer_v, worker_v);
+
+        let report = CheckpointManager::verify_integrity(&p_file).expect("verify integrity");
+        assert!(report.verified_ok);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

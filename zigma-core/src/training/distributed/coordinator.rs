@@ -25,12 +25,16 @@ use crate::zgeneration::{
     TrainVideoLoraEvent, TrainVideoLoraRequest, TranscribeAudioRequest, TranscribeAudioResponse,
     WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
 };
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::{BufWriter, Write};
+use std::path::Path;
 use std::time::Duration;
 use tonic::transport::{Channel, Endpoint};
 use tonic::Request;
 
-const MAX_CHECKPOINT_STREAM_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+const MAX_CHECKPOINT_STREAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const CHECKPOINT_STREAM_IO_BUF_BYTES: usize = 4 * 1024 * 1024;
 
 /// Client used by the coordinator to manage remote worker execution over gRPC.
 #[derive(Clone)]
@@ -1029,7 +1033,7 @@ impl DistributedCoordinatorClient {
                 }
             } else {
                 total_size = Some(chunk.total_size);
-                snapshot.reserve(chunk.total_size.min(64 * 1024 * 1024) as usize);
+                snapshot.reserve(chunk.total_size.min(256 * 1024 * 1024) as usize);
             }
             expected_offset = expected_offset
                 .checked_add(chunk.data.len() as u64)
@@ -1050,6 +1054,91 @@ impl DistributedCoordinatorClient {
             ));
         }
         Ok(snapshot)
+    }
+
+    /// Streams the worker's compact snapshot directly to `dest_path` while hashing it on the fly,
+    /// keeping coordinator memory usage bounded regardless of snapshot size.
+    pub async fn stream_checkpoint_snapshot_to_file(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        dest_path: &Path,
+    ) -> Result<(u64, String), DistributedError> {
+        let request = self.authorized_request(StreamCheckpointRequest {
+            session_id: session_id.to_string(),
+            step,
+        })?;
+        let mut stream = self
+            .client
+            .stream_checkpoint_chunk(request)
+            .await?
+            .into_inner();
+        let file = std::fs::File::create(dest_path)
+            .map_err(|e| DistributedError::Session(format!("failed creating snapshot temp file: {e}")))?;
+        let mut writer = BufWriter::with_capacity(CHECKPOINT_STREAM_IO_BUF_BYTES, file);
+        let mut hasher = Sha256::new();
+        let mut expected_offset = 0_u64;
+        let mut total_size = None;
+
+        let stream_result: Result<u64, DistributedError> = async {
+            while let Some(chunk) = stream.message().await? {
+                if chunk.total_size > MAX_CHECKPOINT_STREAM_BYTES {
+                    return Err(DistributedError::Session(format!(
+                        "checkpoint stream size {} exceeds limit {}",
+                        chunk.total_size, MAX_CHECKPOINT_STREAM_BYTES
+                    )));
+                }
+                if chunk.offset != expected_offset {
+                    return Err(DistributedError::Session(format!(
+                        "checkpoint stream offset mismatch: expected {}, got {}",
+                        expected_offset, chunk.offset
+                    )));
+                }
+                if let Some(total) = total_size {
+                    if total != chunk.total_size {
+                        return Err(DistributedError::Session(
+                            "checkpoint stream total-size mismatch".into(),
+                        ));
+                    }
+                } else {
+                    total_size = Some(chunk.total_size);
+                }
+                expected_offset = expected_offset
+                    .checked_add(chunk.data.len() as u64)
+                    .filter(|&off| off <= MAX_CHECKPOINT_STREAM_BYTES)
+                    .ok_or_else(|| {
+                        DistributedError::Session("checkpoint stream exceeded size limit".into())
+                    })?;
+                hasher.update(&chunk.data);
+                writer.write_all(&chunk.data).map_err(|e| {
+                    DistributedError::Session(format!("failed writing snapshot chunk: {e}"))
+                })?;
+                if chunk.eof && expected_offset != chunk.total_size {
+                    return Err(DistributedError::Session(
+                        "truncated checkpoint stream".into(),
+                    ));
+                }
+            }
+            if total_size != Some(expected_offset) {
+                return Err(DistributedError::Session(
+                    "checkpoint stream ended before EOF".into(),
+                ));
+            }
+            writer.flush().map_err(|e| {
+                DistributedError::Session(format!("failed flushing snapshot temp file: {e}"))
+            })?;
+            Ok(expected_offset)
+        }
+        .await;
+
+        drop(writer);
+        match stream_result {
+            Ok(bytes_written) => Ok((bytes_written, format!("sha256:{:x}", hasher.finalize()))),
+            Err(err) => {
+                let _ = std::fs::remove_file(dest_path);
+                Err(err)
+            }
+        }
     }
 
     pub async fn terminate_session(&mut self, session_id: &str) -> Result<bool, DistributedError> {

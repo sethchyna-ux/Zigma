@@ -1,9 +1,9 @@
 use crate::args::Args;
 use crate::commands::plan::{planned_layer_split, validate_plan_link_budget};
 use crate::telemetry::{CliTelemetrySink, StepTelemetryInput};
-use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use zigma_core::compute::{MultiGpuExecutionPlan, SplitMode};
 use zigma_core::training::{
     autodiff, boundary_dtype_label, parse_boundary_dtype, DistributedCoordinatorClient,
@@ -373,7 +373,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         ctx.trainer.step == 0 || ctx.trainer.worker_snapshot.is_some(),
         "Local checkpoints require weights-only warm start when switching to distributed training"
     );
-    let initial_worker_weights = ctx.trainer.model.export_weights();
+    let initial_weights = ctx.trainer.model.export_weights();
     let mut worker_trainer_cfg = ctx.trainer.config.clone();
     if ctx.args.worker_backend != "auto" {
         worker_trainer_cfg.backend = ctx.args.worker_backend.clone();
@@ -391,7 +391,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             dist_spec.total_layers,
             ctx.trainer.config.learning_rate,
             ctx.trainer.config.weight_decay,
-            Some(&initial_worker_weights),
+            Some(&initial_weights),
             ctx.trainer.worker_snapshot.as_ref(),
             &worker_trainer_cfg,
             requested_wire_dtype,
@@ -399,6 +399,8 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             batch_size,
         )
         .await?;
+    // Worker state now lives remotely; release the resumed snapshot from coordinator RAM.
+    ctx.trainer.worker_snapshot = None;
     let effective_wire_dtype =
         TensorWireDtype::try_from(init_resp.negotiated_wire_dtype).unwrap_or(requested_wire_dtype);
     if !init_resp.wire_dtype_warning.is_empty() {
@@ -436,7 +438,6 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         ctx.dataset.seek(ctx.trainer.initial_dataset_cursor)?;
     }
 
-    let initial_weights = ctx.trainer.model.export_weights();
     let mut resident = if matches!(ctx.trainer.config.backend.as_str(), "metal" | "native-cuda") {
         let compiled = zigma_core::training::compiled_native_backend_name();
         anyhow::ensure!(
@@ -510,6 +511,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         }
         CoordinatorStage::Burn(Box::new(burn_resident))
     };
+    drop(initial_weights);
 
     while ctx.trainer.step < ctx.trainer.config.max_steps {
         let step_started = std::time::Instant::now();
@@ -1149,6 +1151,22 @@ async fn evaluate_distributed(
     result
 }
 
+struct TempFileGuard(PathBuf);
+
+impl TempFileGuard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+static TEMP_WORKER_SNAP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 async fn save_distributed(
     trainer: &mut Trainer,
     client: &mut DistributedCoordinatorClient,
@@ -1160,35 +1178,49 @@ async fn save_distributed(
         "[CHECKPOINT] Requesting worker checkpoint snapshot for step {}...",
         trainer.step
     );
+    let seq = TEMP_WORKER_SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_snap_path = trainer.checkpoint_base_dir().join(format!(
+        ".worker-snap-{}-{}-{}.tmp",
+        trainer.step,
+        std::process::id(),
+        seq
+    ));
+    let temp_guard = TempFileGuard(temp_snap_path);
+
     let t_stream = std::time::Instant::now();
-    let snapshot_json = client
-        .stream_checkpoint_snapshot("zigma-training-session", trainer.step as u64)
+    let (snap_bytes, snap_hash) = client
+        .stream_checkpoint_snapshot_to_file(
+            "zigma-training-session",
+            trainer.step as u64,
+            temp_guard.path(),
+        )
         .await?;
     let stream_ms = t_stream.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "[CHECKPOINT] Received worker snapshot in {:.1} ms ({:.2} MB)",
+        "[CHECKPOINT] Streamed worker snapshot to disk in {:.1} ms ({:.2} MB)",
         stream_ms,
-        snapshot_json.len() as f64 / (1024.0 * 1024.0)
+        snap_bytes as f64 / (1024.0 * 1024.0)
     );
-    let snapshot: zigma_core::training::checkpoint::WorkerSnapshot =
-        zigma_core::training::distributed::decode_snapshot(&snapshot_json)
-            .map_err(anyhow::Error::msg)?;
+    let (header, worker_weights) = tokio::task::block_in_place(|| {
+        zigma_core::training::distributed::read_snapshot_header_and_weights_from_file(
+            temp_guard.path(),
+        )
+    })
+    .map_err(anyhow::Error::msg)?;
     anyhow::ensure!(
-        snapshot.version == 2 && snapshot.step == trainer.step,
+        header.version == 2 && header.step == trainer.step,
         "Worker checkpoint step/version mismatch"
     );
-    trainer.model.load_weights(&snapshot.weights);
-    trainer.worker_snapshot = Some(snapshot);
-    trainer.worker_snapshot_hash = Some(format!("sha256:{:x}", Sha256::digest(&snapshot_json)));
+    trainer.model.load_weights(&worker_weights);
+    drop(worker_weights);
+    trainer.worker_snapshot = None;
+    trainer.worker_snapshot_hash = Some(snap_hash);
 
-    println!("[CHECKPOINT] Writing checkpoint to disk asynchronously (keep={keep})...");
+    println!("[CHECKPOINT] Publishing checkpoint to disk (keep={keep})...");
     let t_disk = std::time::Instant::now();
-    let trainer_clone = trainer.clone();
-    let path = tokio::task::spawn_blocking(move || {
-        trainer_clone.save_state_with_retention(cursor, loss, keep)
+    let path = tokio::task::block_in_place(|| {
+        trainer.save_state_with_worker_file(cursor, loss, keep, temp_guard.path())
     })
-    .await
-    .map_err(|e| anyhow::anyhow!("checkpoint background save task failed: {e}"))?
     .map_err(anyhow::Error::msg)?;
     let disk_ms = t_disk.elapsed().as_secs_f64() * 1000.0;
     println!(

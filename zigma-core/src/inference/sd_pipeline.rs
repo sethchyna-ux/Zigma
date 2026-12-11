@@ -128,12 +128,32 @@ pub fn upscale_image_lanczos(
     })
 }
 
+/// Multiplies `t` by an `f32` scalar via a 0-dim tensor in `t`'s own dtype
+/// on `t`'s own device.
+///
+/// Candle's `Tensor * f64` / `/ f64` operators dispatch through the f64
+/// `affine` path; on Metal that fails outright for F64 storage
+/// ("Metal contiguous affine F64 not implemented" / "unsupported const-set
+/// f64"). A broadcast_mul with a dtype-matched scalar tensor keeps
+/// VAE/latent scaling in F32/F16/BF16 on every backend — note a plain F32
+/// scalar tensor mismatches F16 Metal latents (`dtype mismatch in mul,
+/// lhs: F16, rhs: F32`), so the scalar must be converted to `t.dtype()`.
+/// The scalar is created on `t.device()` because the tiled VAE
+/// encode/decode paths return CPU tensors even when model tensors live on
+/// Metal.
+pub(crate) fn scale_tensor_f32(t: &Tensor, scale: f32) -> Result<Tensor, String> {
+    let scalar = Tensor::new(scale, t.device())
+        .and_then(|s| s.to_dtype(t.dtype()))
+        .map_err(|e| e.to_string())?;
+    t.broadcast_mul(&scalar).map_err(|e| e.to_string())
+}
+
 fn encode_init_image_latent(
     image_path: &Path,
     vae: &AutoEncoderKL,
     width: usize,
     height: usize,
-    vae_scale: f64,
+    vae_scale: f32,
     dtype: DType,
     device: &Device,
 ) -> Result<Tensor, String> {
@@ -158,8 +178,9 @@ fn encode_init_image_latent(
     // automatically switches to overlapped tiled encoding above 1024px to prevent M4 OOM.
     let img_t = Tensor::from_vec(chw, (1, 3, height, width), device).map_err(|e| e.to_string())?;
     let z = vae_encode_fp32_auto(vae, &img_t, device)?;
-    (z * vae_scale)
-        .and_then(|z| z.to_dtype(dtype))
+    let z = scale_tensor_f32(&z, vae_scale)
+        .map_err(|e| format!("VAE latent scale error: {e}"))?;
+    z.to_dtype(dtype)
         .map_err(|e| format!("VAE latent scale error: {e}"))
 }
 
@@ -602,15 +623,16 @@ fn encode_control_image_latent(
     vae: &AutoEncoderKL,
     width: usize,
     height: usize,
-    vae_scale: f64,
+    vae_scale: f32,
     dtype: DType,
     device: &Device,
 ) -> Result<Tensor, String> {
     let chw = extract_control_map_chw(image_path, mode, width, height)?;
     let img_t = Tensor::from_vec(chw, (1, 3, height, width), device).map_err(|e| e.to_string())?;
     let z = vae_encode_fp32_auto(vae, &img_t, device)?;
-    (z * vae_scale)
-        .and_then(|z| z.to_dtype(dtype))
+    let z = scale_tensor_f32(&z, vae_scale)
+        .map_err(|e| format!("ControlNet latent encode error: {e}"))?;
+    z.to_dtype(dtype)
         .map_err(|e| format!("ControlNet latent encode error: {e}"))
 }
 
@@ -636,7 +658,7 @@ fn apply_control_guidance_step(
         return Ok(latents.clone());
     }
     let decay = (1.0 - (progress / 0.65)).powf(1.5);
-    let alpha = (s * 0.22 * decay).clamp(0.0, 0.35) as f64;
+    let alpha = (s * 0.22 * decay).clamp(0.0, 0.35);
     if alpha <= 1e-4 {
         return Ok(latents.clone());
     }
@@ -644,8 +666,8 @@ fn apply_control_guidance_step(
     let ctrl_noised = scheduler
         .add_noise(control_latent, noise_cast, next_t)
         .map_err(|e| format!("Control guidance add_noise error: {e}"))?;
-    let kept = (latents * (1.0 - alpha)).map_err(|e| e.to_string())?;
-    let pulled = (ctrl_noised * alpha).map_err(|e| e.to_string())?;
+    let kept = scale_tensor_f32(latents, 1.0 - alpha)?;
+    let pulled = scale_tensor_f32(&ctrl_noised, alpha)?;
     (&kept + &pulled).map_err(|e| e.to_string())
 }
 
@@ -1372,11 +1394,35 @@ pub(crate) fn load_clip_tokenizer() -> Result<tokenizers::Tokenizer, String> {
     if let Some(ws) = std::env::var_os("ZIGMA_WORKSPACE_DIR") {
         candidates.push(PathBuf::from(ws).join("assets/clip_tokenizer"));
     }
+    // Walk up from the CWD: `cargo test`/tooling run from a crate directory
+    // (e.g. zigma-core/), where the workspace-root assets/ is one level up.
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            candidates.push(ancestor.join("assets/clip_tokenizer"));
+        }
+    }
+    // Walk up from the executable: covers the macOS app bundle
+    // (Contents/MacOS -> ../Resources/assets/...) and dev binaries in target/.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            for ancestor in exe_dir.ancestors() {
+                candidates.push(ancestor.join("assets/clip_tokenizer"));
+                candidates.push(ancestor.join("Resources/assets/clip_tokenizer"));
+            }
+        }
+    }
+    let searched: Vec<String> = candidates
+        .iter()
+        .map(|d| d.display().to_string())
+        .collect();
     let dir = candidates
         .into_iter()
         .find(|d| d.join("vocab.json").is_file() && d.join("merges.txt").is_file())
         .ok_or_else(|| {
-            "CLIP tokenizer vocab.json / merges.txt not found in assets/clip_tokenizer".to_string()
+            format!(
+                "CLIP tokenizer vocab.json / merges.txt not found (searched: {}); set ZIGMA_CLIP_TOKENIZER_DIR or ZIGMA_WORKSPACE_DIR to the workspace root containing assets/clip_tokenizer",
+                searched.join(", ")
+            )
         })?;
 
     let bpe = BPE::from_file(
@@ -2242,6 +2288,58 @@ where
     }
 }
 
+/// Builds an actionable remote-worker init failure reason from the raw gRPC error.
+///
+/// The worker returns specific causes (auth, allowlisted-asset miss, TLS,
+/// connectivity); preserving the raw error plus the logical asset reference
+/// actually sent lets the user fix the worker side instead of seeing a
+/// generic "init failed".
+fn remote_init_failure_reason(
+    kind: &str,
+    endpoint: &str,
+    model_ref: &str,
+    lora_ref: &str,
+    err: &str,
+) -> String {
+    let lower = err.to_ascii_lowercase();
+    let category_hint = if lower.contains("unauthenticated")
+        || lower.contains("missing authorization")
+        || lower.contains("permissiondenied")
+        || lower.contains("permission denied")
+        || lower.contains("invalid token")
+        || lower.contains("token")
+    {
+        "authentication failed: ensure ZIGMA_RPC_TOKEN (or ~/.zigma/rpc_token) on this host matches the worker's --auth-token"
+    } else if lower.contains("not found")
+        || lower.contains("allowed worker")
+        || lower.contains("allowlist")
+        || lower.contains("no such file")
+    {
+        "asset not found on worker: place the checkpoint under models/, checkpoints/ or data/ on the worker (or add its directory via ZIGMA_ALLOWED_MODEL_DIRS / --allowed-model-dir); a path outside those roots, or a non-.safetensors file, is rejected"
+    } else if lower.contains("certificate") || lower.contains("tls") {
+        "TLS failure: check the worker certificate / ZIGMA_TLS_CA_CERT and that the endpoint uses the matching http:// or https:// scheme"
+    } else if lower.contains("connect")
+        || lower.contains("transport")
+        || lower.contains("timed out")
+        || lower.contains("deadline")
+        || lower.contains("dns")
+        || lower.contains("unreachable")
+        || lower.contains("connection refused")
+    {
+        "connectivity failure: worker is unreachable; check the endpoint address/port and that zigma-node (or the UI worker service) is running"
+    } else {
+        "worker returned an error during init; see the raw worker error below"
+    };
+    let lora_part = if lora_ref.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" lora='{lora_ref}'")
+    };
+    format!(
+        "Remote {kind} worker {endpoint} init failed (model='{model_ref}'{lora_part}): {category_hint}; worker error: {err}"
+    )
+}
+
 fn is_metal_out_of_memory(error: &str) -> bool {
     let normalized = error.to_ascii_lowercase();
     normalized.contains("metal")
@@ -2624,7 +2722,7 @@ where
     let device = cached.device.clone();
     let dtype = cached.dtype;
     let device_label = cached.device_label;
-    let vae_scale = if is_sdxl { 0.13025 } else { 0.18215 };
+    let vae_scale: f32 = if is_sdxl { 0.13025 } else { 0.18215 };
 
     // 1. CLIP Text Encode (using resident CLIP weights, with A1111 weighting & >77-token chunking)
     // SDXL requires penultimate (-2) unnormalized hidden states for both CLIP-1 and OpenCLIP-2,
@@ -2835,7 +2933,7 @@ where
                 }
                 Ok((_, _, resp)) => {
                     let reason = format!(
-                        "Remote diffusion worker {} not ready ({}); falling back to local execution",
+                        "Remote diffusion worker {} not ready ({}; model='{model_str}'); falling back to local execution",
                         ep, resp.device_label
                     );
                     tracing::warn!("{reason}");
@@ -2848,7 +2946,8 @@ where
                 }
                 Err(err) => {
                     let reason = format!(
-                        "Remote diffusion worker {ep} connect/init failed ({err}); falling back to local execution"
+                        "{}; falling back to local execution",
+                        remote_init_failure_reason("diffusion", ep, &model_str, &lora_str, &err)
                     );
                     tracing::warn!("{reason}");
                     final_device_label = format!("{device_label} (local fallback: init failed)");
@@ -3136,9 +3235,8 @@ where
         status: format!("Decoding latent via FP32 VAE on {final_device_label}..."),
     });
     let t_vae = std::time::Instant::now();
-    let scaled_latents = (&latents / vae_scale)
-        .and_then(|t| t.to_dtype(DType::F32))
-        .map_err(|e| e.to_string())?;
+    let scaled_latents = scale_tensor_f32(&latents, vae_scale.recip())
+        .and_then(|t| t.to_dtype(DType::F32).map_err(|e| e.to_string()))?;
     let decoded = vae_decode_fp32_auto(
         &cached.vae,
         &scaled_latents,
@@ -3196,7 +3294,7 @@ where
     let mut stage_timings = SdStageTimings::default();
     let mut fallback_events = Vec::new();
     let mut final_device_label = format!("{device_label} (SDXL Staged Offload)");
-    let vae_scale = 0.13025f64;
+    let vae_scale = 0.13025f32;
 
     let sd_cfg = StableDiffusionConfig::sdxl(None, Some(height), Some(width));
 
@@ -3624,7 +3722,7 @@ where
                 }
                 Ok((_, _, resp)) => {
                     let reason = format!(
-                        "Remote SDXL worker {ep} not ready ({}); running locally",
+                        "Remote SDXL worker {ep} not ready ({}; model='{model_str}'); running locally",
                         resp.device_label
                     );
                     tracing::warn!("{reason}");
@@ -3636,7 +3734,8 @@ where
                 }
                 Err(err) => {
                     let reason = format!(
-                        "Remote SDXL worker {ep} init failed ({err}); running locally"
+                        "{}; running locally",
+                        remote_init_failure_reason("SDXL", ep, &model_str, &lora_str, &err)
                     );
                     tracing::warn!("{reason}");
                     fallback_events.push(reason.clone());
@@ -3817,9 +3916,8 @@ where
     let t_vae = std::time::Instant::now();
     let image = {
         let vae = load_fp32_vae(&params.model_path, &device, &params.cancel_flag)?;
-        let scaled_latents = (&latents / vae_scale)
-            .and_then(|t| t.to_dtype(DType::F32))
-            .map_err(|e| e.to_string())?;
+        let scaled_latents = scale_tensor_f32(&latents, vae_scale.recip())
+            .and_then(|t| t.to_dtype(DType::F32).map_err(|e| e.to_string()))?;
         let decoded = vae_decode_fp32_auto(
             &vae,
             &scaled_latents,
@@ -4123,6 +4221,74 @@ mod tests {
         let orig_mean = hidden.mean_all().unwrap().to_scalar::<f32>().unwrap();
         let new_mean = weighted.mean_all().unwrap().to_scalar::<f32>().unwrap();
         assert!((orig_mean - new_mean).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scale_tensor_f32_scales_without_promoting_dtype() {
+        let dev = Device::Cpu;
+        let t = Tensor::new(vec![1.0f32, -2.0, 0.5], &dev).unwrap();
+        let scaled = scale_tensor_f32(&t, 0.13025).unwrap();
+        assert_eq!(scaled.dtype(), DType::F32);
+        assert_eq!(
+            scaled.to_vec1::<f32>().unwrap(),
+            vec![0.13025f32, -0.2605, 0.065125]
+        );
+        // Reciprocal round-trip mirrors the VAE encode/decode scaling pair.
+        let back = scale_tensor_f32(&scaled, 0.13025f32.recip()).unwrap();
+        let vals = back.to_vec1::<f32>().unwrap();
+        assert!((vals[0] - 1.0).abs() < 1e-5, "{vals:?}");
+        assert!((vals[1] + 2.0).abs() < 1e-5, "{vals:?}");
+
+        // F16 latents (the Metal decode case) must not mismatch against an F32 scalar.
+        let t16 = t.to_dtype(DType::F16).unwrap();
+        let scaled16 = scale_tensor_f32(&t16, 0.13025).unwrap();
+        assert_eq!(scaled16.dtype(), DType::F16);
+        let _ = dev.synchronize();
+
+        // Same scaling must work on Metal, where the f64 affine path is unsupported.
+        #[cfg(target_os = "macos")]
+        if let Ok(metal) = Device::new_metal(0) {
+            let t = Tensor::new(vec![1.0f32, -2.0, 0.5], &metal).unwrap();
+            let scaled = scale_tensor_f32(&t, 0.13025).unwrap();
+            assert_eq!(scaled.dtype(), DType::F32);
+            let vals = scaled.to_vec1::<f32>().unwrap();
+            assert!((vals[0] - 0.13025).abs() < 1e-5, "{vals:?}");
+            assert!((vals[1] + 0.261).abs() < 1e-5, "{vals:?}");
+            // F16 Metal latents, as produced by the FP16 UNet before VAE decode.
+            let t16 = t.to_dtype(DType::F16).unwrap();
+            let scaled16 = scale_tensor_f32(&t16, 0.13025).unwrap();
+            assert_eq!(scaled16.dtype(), DType::F16);
+            let back = scale_tensor_f32(&scaled16, 0.13025f32.recip()).unwrap();
+            let vals = back.to_dtype(DType::F32).unwrap().to_vec1::<f32>().unwrap();
+            assert!((vals[0] - 1.0).abs() < 1e-3, "{vals:?}");
+            let _ = metal.synchronize();
+        }
+    }
+
+    #[test]
+    fn remote_init_failure_reason_classifies_worker_errors() {
+        let auth = remote_init_failure_reason(
+            "diffusion",
+            "http://10.77.0.2:50051",
+            "models/a.safetensors",
+            "",
+            "status: Unauthenticated, message: \"missing authorization token\"",
+        );
+        assert!(auth.contains("authentication failed"), "{auth}");
+        assert!(auth.contains("models/a.safetensors"), "{auth}");
+
+        let asset = remote_init_failure_reason(
+            "SDXL",
+            "http://10.77.0.2:50051",
+            "models/missing.safetensors",
+            "models/lora.safetensors",
+            "status: NotFound, message: \"Safetensors checkpoint 'models/missing.safetensors' not found in allowed worker directories\"",
+        );
+        assert!(asset.contains("asset not found on worker"), "{asset}");
+        assert!(asset.contains("ZIGMA_ALLOWED_MODEL_DIRS"), "{asset}");
+        assert!(asset.contains("models/lora.safetensors"), "{asset}");
+        // Raw worker error is always preserved for diagnosis.
+        assert!(asset.contains("NotFound"), "{asset}");
     }
 
     #[test]

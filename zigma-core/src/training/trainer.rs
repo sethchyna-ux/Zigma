@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -686,9 +685,8 @@ impl Trainer {
                 ));
             }
             if let Some(expected_hash) = ckpt.resume.worker_snapshot_hash.as_deref() {
-                let encoded = super::distributed::encode_snapshot(worker)
+                let actual_hash = super::distributed::hash_snapshot(worker)
                     .map_err(CheckpointError::CorruptedCheckpoint)?;
-                let actual_hash = format!("sha256:{:x}", Sha256::digest(encoded));
                 if actual_hash != expected_hash {
                     return Err(CheckpointError::CorruptedCheckpoint(
                         "Worker snapshot manifest hash mismatch".into(),
@@ -1584,6 +1582,11 @@ impl Trainer {
         }
     }
 
+    /// Returns the root checkpoint directory managed by this trainer.
+    pub fn checkpoint_base_dir(&self) -> &Path {
+        self.checkpoint_manager.base_dir()
+    }
+
     /// Persists the active trainer state into a checkpoint and prunes older snapshots using `keep_checkpoints`.
     pub fn save_state(&self, dataset_cursor: u64, loss: f32) -> Result<PathBuf, CheckpointError> {
         self.save_state_with_retention(dataset_cursor, loss, self.config.keep_checkpoints)
@@ -1598,7 +1601,7 @@ impl Trainer {
     ) -> Result<PathBuf, CheckpointError> {
         #[cfg(test)]
         tests::record_test_save();
-        let weights = self.model.export_weights();
+        let weights = self.model.borrowed_weights();
         let timestamp_utc = chrono::Utc::now().to_rfc3339();
         let borrowed = super::checkpoint::BorrowedCheckpoint {
             version: 2,
@@ -1623,6 +1626,49 @@ impl Trainer {
 
         self.checkpoint_manager
             .save_borrowed_with_retention(&borrowed, keep_count)
+    }
+
+    /// Persists the active trainer state into a checkpoint while streaming a pre-encoded worker
+    /// snapshot directly from `worker_snapshot_file` without cloning weights or re-encoding the
+    /// worker payload.
+    pub fn save_state_with_worker_file(
+        &self,
+        dataset_cursor: u64,
+        loss: f32,
+        keep_count: usize,
+        worker_snapshot_file: &Path,
+    ) -> Result<PathBuf, CheckpointError> {
+        #[cfg(test)]
+        tests::record_test_save();
+        let weights = self.model.borrowed_weights();
+        let timestamp_utc = chrono::Utc::now().to_rfc3339();
+        let borrowed = super::checkpoint::BorrowedCheckpoint {
+            version: 2,
+            trainer: Some(&self.config),
+            dataset_identity: self.dataset_identity.as_deref(),
+            dataset_path: self.dataset_path.as_deref(),
+            worker_snapshot_hash: self.worker_snapshot_hash.as_deref(),
+            execution_plan_hash: self.execution_plan_hash.as_deref(),
+            worker: None,
+            step: self.step,
+            epoch: self.epoch,
+            loss,
+            validation_loss: self.validation_loss,
+            learning_rate: self.config.learning_rate,
+            dataset_cursor,
+            config: &self.model.config,
+            weights: &weights,
+            optimizer_m: &self.optimizer_m,
+            optimizer_v: &self.optimizer_v,
+            timestamp_utc: &timestamp_utc,
+        };
+
+        self.checkpoint_manager
+            .save_borrowed_with_worker_file_and_retention(
+                &borrowed,
+                worker_snapshot_file,
+                keep_count,
+            )
     }
 }
 

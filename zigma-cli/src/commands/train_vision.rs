@@ -5,11 +5,11 @@ use clap::ArgMatches;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::time::Instant;
-use zigma_core::training::distributed::decode_snapshot;
+use zigma_core::training::distributed::read_snapshot_header_and_weights_from_file;
 use zigma_core::training::{
     boundary_dtype_label, distributed_vision_eval_loss, distributed_vision_train_step_resident,
     init_vision_weights, load_and_patchify_image, load_vision_checkpoint_state,
@@ -989,6 +989,7 @@ pub(crate) async fn execute_vlm_training_distributed(
             args.freeze_llm,
         )
         .await?;
+    trainer.worker_snapshot = None;
     let effective_wire =
         TensorWireDtype::try_from(init_resp.negotiated_wire_dtype).unwrap_or(requested_wire);
     if !init_resp.wire_dtype_warning.is_empty() {
@@ -1021,10 +1022,9 @@ pub(crate) async fn execute_vlm_training_distributed(
         stage1_checkpointing,
     )
     .map_err(anyhow::Error::msg)?;
-    let l_weights = trainer.model.export_weights();
     let mut llm_stage1 = DeviceResidentStage::new_for_stage_with_checkpointing(
         &trainer.model.config,
-        &l_weights,
+        &init_weights,
         &trainer.optimizer_m,
         &trainer.optimizer_v,
         device,
@@ -1038,7 +1038,7 @@ pub(crate) async fn execute_vlm_training_distributed(
     drop(v_weights);
     drop(vm);
     drop(vv);
-    drop(l_weights);
+    drop(init_weights);
 
     let data_label = vision_data_path.display().to_string();
     let val_label = args
@@ -1249,19 +1249,46 @@ pub(crate) async fn execute_vlm_training_distributed(
             || completed_step == total_steps
             || cancel_flag.load(Ordering::SeqCst);
         if ckpt_due {
-            let snap_bytes = client
-                .stream_checkpoint_snapshot(session_id, completed_step as u64)
+            static VLM_TEMP_SNAP_SEQ: AtomicU64 = AtomicU64::new(0);
+            struct VlmTempFileGuard(PathBuf);
+            impl Drop for VlmTempFileGuard {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            let seq = VLM_TEMP_SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let temp_snap_path = trainer.checkpoint_base_dir().join(format!(
+                ".worker-vlm-snap-{}-{}-{}.tmp",
+                completed_step,
+                std::process::id(),
+                seq
+            ));
+            let temp_guard = VlmTempFileGuard(temp_snap_path);
+            let (_snap_bytes, snap_hash) = client
+                .stream_checkpoint_snapshot_to_file(
+                    session_id,
+                    completed_step as u64,
+                    &temp_guard.0,
+                )
                 .await?;
-            let snapshot = decode_snapshot(&snap_bytes).map_err(anyhow::Error::msg)?;
+            let (header, worker_weights) = tokio::task::block_in_place(|| {
+                read_snapshot_header_and_weights_from_file(&temp_guard.0)
+            })
+            .map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(
+                header.version == 2 && header.step == completed_step,
+                "Worker checkpoint step/version mismatch"
+            );
             let stage1_weights = llm_stage1.export_weights().map_err(anyhow::Error::msg)?;
             let (stage1_m, stage1_v) = llm_stage1
                 .export_optimizer_state()
                 .map_err(anyhow::Error::msg)?;
             trainer.model.load_weights(&stage1_weights);
-            trainer.model.load_weights(&snapshot.weights);
-            trainer.worker_snapshot = Some(snapshot);
-            trainer.worker_snapshot_hash =
-                Some(format!("sha256:{:x}", Sha256::digest(&snap_bytes)));
+            drop(stage1_weights);
+            trainer.model.load_weights(&worker_weights);
+            drop(worker_weights);
+            trainer.worker_snapshot = None;
+            trainer.worker_snapshot_hash = Some(snap_hash);
             for (k, v) in stage1_m {
                 trainer.optimizer_m.insert(k, v);
             }
@@ -1271,11 +1298,15 @@ pub(crate) async fn execute_vlm_training_distributed(
             trainer.step = completed_step;
             trainer.last_loss = final_loss;
             trainer.validation_loss = latest_val_loss;
-            trainer.save_state_with_retention(
-                last_dataset_cursor as u64,
-                final_loss,
-                args.keep_checkpoints,
-            )?;
+            tokio::task::block_in_place(|| {
+                trainer.save_state_with_worker_file(
+                    last_dataset_cursor as u64,
+                    final_loss,
+                    args.keep_checkpoints,
+                    &temp_guard.0,
+                )
+            })?;
+            drop(temp_guard);
             let v_weights_now = vision_stage.export_weights().map_err(anyhow::Error::msg)?;
             let (vm_now, vv_now) = vision_stage
                 .export_optimizer_state()

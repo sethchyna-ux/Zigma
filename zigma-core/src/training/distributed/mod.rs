@@ -12,11 +12,12 @@ mod tests_transport;
 
 pub use crate::zgeneration::distributed_training_service_server::DistributedTrainingServiceServer;
 pub use codec::{
-    decode_snapshot, encode_snapshot, int8_block_wire_byte_len, pack_f32_le_bytes,
+    decode_snapshot, decode_snapshot_from_reader, encode_snapshot, encode_snapshot_to_writer,
+    encoded_snapshot_len, hash_snapshot, int8_block_wire_byte_len, pack_f32_le_bytes,
     pack_f32_to_bf16_bytes, pack_f32_to_fp16_bytes, pack_f32_to_int8_block_bytes, pack_weights_bin,
-    unpack_bf16_bytes_to_f32, unpack_f32_le_bytes, unpack_fp16_bytes_to_f32,
-    unpack_int8_block_bytes_to_f32, unpack_weights_bin, ChunkedBlobAssembler, FP16_MAX_FINITE,
-    IMAGE_LORA_STREAM_CHUNK_BYTES, INT8_WIRE_BLOCK_SIZE,
+    read_snapshot_header_and_weights_from_file, unpack_bf16_bytes_to_f32, unpack_f32_le_bytes,
+    unpack_fp16_bytes_to_f32, unpack_int8_block_bytes_to_f32, unpack_weights_bin,
+    ChunkedBlobAssembler, FP16_MAX_FINITE, IMAGE_LORA_STREAM_CHUNK_BYTES, INT8_WIRE_BLOCK_SIZE,
 };
 pub use coordinator::DistributedCoordinatorClient;
 pub use diffusion_worker::{DiffusionBackend, DiffusionWorkerSession};

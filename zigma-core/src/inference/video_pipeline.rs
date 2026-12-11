@@ -11,9 +11,9 @@ use crate::inference::motion_module::{
 };
 use crate::inference::sd_pipeline::{
     apply_lora_to_maps, encode_clip_prompt, insert_sdxl_clip2_tensor, latent_to_quick_preview,
-    load_clip_tokenizer, remap_sdxl_unet_key, remap_unet_key, remap_vae_key, sd15_unet_config,
-    sdxl_unet_config, select_candle_device, tensor_to_rgba, SdImageBuffer, SdPipelineEvent,
-    SdPipelineStage, SdStageTimings,
+    load_clip_tokenizer, remap_sdxl_unet_key, remap_unet_key, remap_vae_key, scale_tensor_f32,
+    sd15_unet_config, sdxl_unet_config, select_candle_device, tensor_to_rgba, SdImageBuffer,
+    SdPipelineEvent, SdPipelineStage, SdStageTimings,
 };
 use candle::{DType, Device, Module, Result as CandleResult, Tensor, D};
 use candle_nn as nn;
@@ -864,7 +864,7 @@ fn encode_i2v_anchor_latent(
     vae: &AutoEncoderKL,
     width: usize,
     height: usize,
-    vae_scale: f64,
+    vae_scale: f32,
     dtype: DType,
     device: &Device,
 ) -> Result<Tensor, String> {
@@ -891,9 +891,10 @@ fn encode_i2v_anchor_latent(
     let dist = vae
         .encode(&img_t)
         .map_err(|e| format!("VAE encode anchor failed: {e}"))?;
-    let lat = dist
+    let lat_z = dist
         .sample()
-        .and_then(|z| z * vae_scale)
+        .map_err(|e| format!("VAE latent sample error: {e}"))?;
+    let lat = scale_tensor_f32(&lat_z, vae_scale)
         .map_err(|e| format!("VAE latent sample error: {e}"))?;
     Ok(lat)
 }
@@ -1035,7 +1036,7 @@ where
         Tensor::cat(&[&neg_frames, &pos_frames], 0).map_err(|e| e.to_string())?;
 
     // Optional I2V: Pre-encode anchor frame via VAE before loading UNet so VRAM never overlaps
-    let vae_scale = if is_sdxl { 0.13025 } else { 0.18215 };
+    let vae_scale: f32 = if is_sdxl { 0.13025 } else { 0.18215 };
     let anchor_latent = if let Some(ref i2v_path) = params.i2v_source_image {
         on_event(SdPipelineEvent::StageStarted {
             stage: SdPipelineStage::LatentInit,
@@ -1392,8 +1393,8 @@ where
     for f_idx in 0..num_frames {
         let single_lat = latents
             .narrow(0, f_idx, 1)
-            .and_then(|l| l / vae_scale)
             .map_err(|e| e.to_string())?;
+        let single_lat = scale_tensor_f32(&single_lat, vae_scale.recip())?;
         let decoded = vae
             .decode(&single_lat)
             .map_err(|e| format!("VAE decode error on frame {f_idx}: {e}"))?;

@@ -1878,6 +1878,61 @@ impl TransformerLm {
         (total_loss / (seq_len as f32), d_logits)
     }
 
+    /// Borrows model weights as a map of flat tensor slices without cloning tensor buffers.
+    pub fn borrowed_weights(&self) -> HashMap<String, &[f32]> {
+        let mut map: HashMap<String, &[f32]> = HashMap::with_capacity(3 + self.layers.len() * 9);
+        map.insert(
+            "token_embeddings".into(),
+            self.token_embeddings.data.as_slice(),
+        );
+        map.insert(
+            "final_norm.gamma".into(),
+            self.final_norm.gamma.data.as_slice(),
+        );
+        map.insert("lm_head".into(), self.lm_head.data.as_slice());
+
+        for (i, layer) in self.layers.iter().enumerate() {
+            map.insert(
+                format!("layer_{i}.norm1.gamma"),
+                layer.norm1.gamma.data.as_slice(),
+            );
+            map.insert(
+                format!("layer_{i}.attn.w_q"),
+                layer.attn.w_q.data.as_slice(),
+            );
+            map.insert(
+                format!("layer_{i}.attn.w_k"),
+                layer.attn.w_k.data.as_slice(),
+            );
+            map.insert(
+                format!("layer_{i}.attn.w_v"),
+                layer.attn.w_v.data.as_slice(),
+            );
+            map.insert(
+                format!("layer_{i}.attn.w_out"),
+                layer.attn.w_out.data.as_slice(),
+            );
+            map.insert(
+                format!("layer_{i}.norm2.gamma"),
+                layer.norm2.gamma.data.as_slice(),
+            );
+            map.insert(
+                format!("layer_{i}.mlp.w_gate"),
+                layer.mlp.w_gate.data.as_slice(),
+            );
+            map.insert(
+                format!("layer_{i}.mlp.w_up"),
+                layer.mlp.w_up.data.as_slice(),
+            );
+            map.insert(
+                format!("layer_{i}.mlp.w_down"),
+                layer.mlp.w_down.data.as_slice(),
+            );
+        }
+
+        map
+    }
+
     /// Exports model weights as a map of flat tensor arrays.
     pub fn export_weights(&self) -> HashMap<String, Vec<f32>> {
         let mut map = HashMap::new();

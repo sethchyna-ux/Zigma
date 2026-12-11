@@ -1,17 +1,55 @@
 use super::DistributedError;
 use crate::zgeneration::TensorWireDtype;
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use tonic::Status;
 
 pub const FP16_MAX_FINITE: f32 = 65504.0;
 pub const INT8_WIRE_BLOCK_SIZE: usize = 64;
 pub const IMAGE_LORA_STREAM_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const SNAPSHOT_IO_BUF_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SNAPSHOT_HEADER_BYTES: usize = 16 * 1024 * 1024;
 
-/// Packs a dictionary of named tensor arrays into a compact, zero-overhead binary buffer.
-/// Layout: [num_tensors: u32] { [name_len: u16][name_bytes][num_floats: u32][floats: 4 * num_floats] }
-pub fn pack_weights_bin(map: &HashMap<String, Vec<f32>>) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(map.len() as u32).to_le_bytes());
+fn checked_packed_weights_bin_len(map: &HashMap<String, Vec<f32>>) -> Result<usize, String> {
+    if u32::try_from(map.len()).is_err() {
+        return Err("snapshot tensor map count exceeds u32".into());
+    }
+    let mut total: usize = 4;
+    for (name, tensor) in map {
+        if u16::try_from(name.len()).is_err() {
+            return Err(format!("snapshot tensor name exceeds u16: {name}"));
+        }
+        if u32::try_from(tensor.len()).is_err() {
+            return Err(format!("snapshot tensor length exceeds u32: {name}"));
+        }
+        let float_bytes = tensor
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| "snapshot tensor byte length overflow".to_string())?;
+        total = total
+            .checked_add(2)
+            .and_then(|v| v.checked_add(name.len()))
+            .and_then(|v| v.checked_add(4))
+            .and_then(|v| v.checked_add(float_bytes))
+            .ok_or_else(|| "snapshot section byte length overflow".to_string())?;
+    }
+    Ok(total)
+}
+
+fn write_weights_bin<W: Write>(
+    w: &mut W,
+    map: &HashMap<String, Vec<f32>>,
+) -> std::io::Result<()> {
+    let count = u32::try_from(map.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "tensor map count exceeds u32",
+        )
+    })?;
+    w.write_all(&count.to_le_bytes())?;
     // Stable key ordering makes ZGS2 snapshots byte-identical across processes,
     // which is required for the coordinator's worker-shard manifest hash.
     let mut names: Vec<&String> = map.keys().collect();
@@ -19,12 +57,42 @@ pub fn pack_weights_bin(map: &HashMap<String, Vec<f32>>) -> Vec<u8> {
     for name in names {
         let tensor = &map[name];
         let name_bytes = name.as_bytes();
-        bytes.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        bytes.extend_from_slice(name_bytes);
-        bytes.extend_from_slice(&(tensor.len() as u32).to_le_bytes());
-        let float_bytes: &[u8] = bytemuck::cast_slice(tensor);
-        bytes.extend_from_slice(float_bytes);
+        let name_len = u16::try_from(name_bytes.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "tensor name exceeds u16",
+            )
+        })?;
+        let tensor_len = u32::try_from(tensor.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "tensor length exceeds u32",
+            )
+        })?;
+        w.write_all(&name_len.to_le_bytes())?;
+        w.write_all(name_bytes)?;
+        w.write_all(&tensor_len.to_le_bytes())?;
+        #[cfg(target_endian = "little")]
+        {
+            let float_bytes: &[u8] = bytemuck::cast_slice(tensor);
+            w.write_all(float_bytes)?;
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for &value in tensor {
+                w.write_all(&value.to_le_bytes())?;
+            }
+        }
     }
+    Ok(())
+}
+
+/// Packs a dictionary of named tensor arrays into a compact, zero-overhead binary buffer.
+/// Layout: [num_tensors: u32] { [name_len: u16][name_bytes][num_floats: u32][floats: 4 * num_floats] }
+pub fn pack_weights_bin(map: &HashMap<String, Vec<f32>>) -> Vec<u8> {
+    let cap = checked_packed_weights_bin_len(map).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    let _ = write_weights_bin(&mut bytes, map);
     bytes
 }
 
@@ -105,9 +173,24 @@ pub(super) fn validate_optimizer_moment_map(
     Ok(())
 }
 
-/// Versioned FP32 snapshot envelope; legacy JSON remains readable. Avoids JSON
-/// float expansion and redundant weight copies in the checkpoint RPC.
-pub fn encode_snapshot(s: &crate::training::checkpoint::WorkerSnapshot) -> Result<Vec<u8>, String> {
+struct Sha256Sink {
+    hasher: Sha256,
+}
+
+impl Write for Sha256Sink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn prepare_zgs2_header_and_sizes(
+    s: &crate::training::checkpoint::WorkerSnapshot,
+) -> Result<(Vec<u8>, [u32; 4], u64), String> {
     let header = crate::training::checkpoint::WorkerSnapshot {
         version: s.version,
         step: s.step,
@@ -119,70 +202,329 @@ pub fn encode_snapshot(s: &crate::training::checkpoint::WorkerSnapshot) -> Resul
         optimizer_m: HashMap::new(),
         optimizer_v: HashMap::new(),
     };
-    let header = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
-    let mut bytes = b"ZGS2".to_vec();
-    for part in [
-        header,
-        pack_weights_bin(&s.weights),
-        pack_weights_bin(&s.optimizer_m),
-        pack_weights_bin(&s.optimizer_v),
-    ] {
+    let header_bytes = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
+    let section_lens = [
+        header_bytes.len(),
+        checked_packed_weights_bin_len(&s.weights)?,
+        checked_packed_weights_bin_len(&s.optimizer_m)?,
+        checked_packed_weights_bin_len(&s.optimizer_v)?,
+    ];
+    let mut section_u32 = [0u32; 4];
+    let mut total_len: u64 = 4; // "ZGS2"
+    for (idx, len) in section_lens.into_iter().enumerate() {
         let size =
-            u32::try_from(part.len()).map_err(|_| "snapshot section exceeds u32".to_string())?;
-        bytes.extend_from_slice(&size.to_le_bytes());
-        bytes.extend_from_slice(&part);
+            u32::try_from(len).map_err(|_| "snapshot section exceeds u32".to_string())?;
+        section_u32[idx] = size;
+        total_len = total_len
+            .checked_add(4)
+            .and_then(|v| v.checked_add(u64::from(size)))
+            .ok_or_else(|| "snapshot total length overflow".to_string())?;
     }
+    Ok((header_bytes, section_u32, total_len))
+}
+
+/// Computes the exact byte length of the `ZGS2` encoding for `s` without allocating tensor buffers.
+pub fn encoded_snapshot_len(s: &crate::training::checkpoint::WorkerSnapshot) -> Result<u64, String> {
+    let (_, _, total_len) = prepare_zgs2_header_and_sizes(s)?;
+    Ok(total_len)
+}
+
+/// Streams a versioned `ZGS2` FP32 snapshot directly into `w` without intermediate packed copies.
+pub fn encode_snapshot_to_writer<W: Write>(
+    w: &mut W,
+    s: &crate::training::checkpoint::WorkerSnapshot,
+) -> Result<u64, String> {
+    let (header_bytes, section_u32, total_len) = prepare_zgs2_header_and_sizes(s)?;
+    w.write_all(b"ZGS2").map_err(|e| e.to_string())?;
+    w.write_all(&section_u32[0].to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(&header_bytes).map_err(|e| e.to_string())?;
+    w.write_all(&section_u32[1].to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    write_weights_bin(w, &s.weights).map_err(|e| e.to_string())?;
+    w.write_all(&section_u32[2].to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    write_weights_bin(w, &s.optimizer_m).map_err(|e| e.to_string())?;
+    w.write_all(&section_u32[3].to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    write_weights_bin(w, &s.optimizer_v).map_err(|e| e.to_string())?;
+    Ok(total_len)
+}
+
+/// Computes the canonical `sha256:...` digest of `encode_snapshot(s)` in streaming fashion.
+pub fn hash_snapshot(s: &crate::training::checkpoint::WorkerSnapshot) -> Result<String, String> {
+    let mut sink = Sha256Sink {
+        hasher: Sha256::new(),
+    };
+    encode_snapshot_to_writer(&mut sink, s)?;
+    Ok(format!("sha256:{:x}", sink.hasher.finalize()))
+}
+
+/// Versioned FP32 snapshot envelope; legacy JSON remains readable. Avoids JSON
+/// float expansion and redundant weight copies in the checkpoint RPC.
+pub fn encode_snapshot(s: &crate::training::checkpoint::WorkerSnapshot) -> Result<Vec<u8>, String> {
+    let (header_bytes, section_u32, total_len) = prepare_zgs2_header_and_sizes(s)?;
+    let cap = usize::try_from(total_len)
+        .map_err(|_| "snapshot length exceeds platform address space".to_string())?;
+    let mut bytes = Vec::with_capacity(cap);
+    bytes.extend_from_slice(b"ZGS2");
+    bytes.extend_from_slice(&section_u32[0].to_le_bytes());
+    bytes.extend_from_slice(&header_bytes);
+    bytes.extend_from_slice(&section_u32[1].to_le_bytes());
+    write_weights_bin(&mut bytes, &s.weights).map_err(|e| e.to_string())?;
+    bytes.extend_from_slice(&section_u32[2].to_le_bytes());
+    write_weights_bin(&mut bytes, &s.optimizer_m).map_err(|e| e.to_string())?;
+    bytes.extend_from_slice(&section_u32[3].to_le_bytes());
+    write_weights_bin(&mut bytes, &s.optimizer_v).map_err(|e| e.to_string())?;
     Ok(bytes)
 }
+
+fn read_exact_u32<R: Read>(r: &mut R, err_msg: &str) -> Result<u32, String> {
+    let mut buf = [0u8; 4];
+    r.read_exact(&mut buf).map_err(|_| err_msg.to_string())?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn read_weights_bin_exact<R: Read>(
+    r: &mut R,
+    section_len: usize,
+) -> Result<HashMap<String, Vec<f32>>, String> {
+    if section_len < 4 {
+        return Err("malformed snapshot tensor map".into());
+    }
+    let num_tensors = read_exact_u32(r, "truncated snapshot data")? as usize;
+    let mut consumed: usize = 4;
+    if num_tensors > (section_len - consumed) / 6 {
+        return Err("malformed snapshot tensor map".into());
+    }
+    let mut map = HashMap::with_capacity(num_tensors);
+    for _ in 0..num_tensors {
+        if section_len.saturating_sub(consumed) < 2 {
+            return Err("malformed snapshot tensor map".into());
+        }
+        let mut name_len_buf = [0u8; 2];
+        r.read_exact(&mut name_len_buf)
+            .map_err(|_| "truncated snapshot data".to_string())?;
+        let name_len = u16::from_le_bytes(name_len_buf) as usize;
+        consumed += 2;
+        if section_len.saturating_sub(consumed) < name_len.saturating_add(4) {
+            return Err("malformed snapshot tensor map".into());
+        }
+        let mut name_bytes = vec![0u8; name_len];
+        r.read_exact(&mut name_bytes)
+            .map_err(|_| "truncated snapshot data".to_string())?;
+        let name = String::from_utf8_lossy(&name_bytes).to_string();
+        consumed += name_len;
+        let num_floats = read_exact_u32(r, "truncated snapshot data")? as usize;
+        consumed += 4;
+        let byte_len = num_floats
+            .checked_mul(4)
+            .ok_or_else(|| "malformed snapshot tensor map".to_string())?;
+        if section_len.saturating_sub(consumed) < byte_len {
+            return Err("malformed snapshot tensor map".into());
+        }
+        let mut floats = vec![0.0f32; num_floats];
+        #[cfg(target_endian = "little")]
+        {
+            let float_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut floats);
+            r.read_exact(float_bytes)
+                .map_err(|_| "truncated snapshot data".to_string())?;
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut raw = vec![0u8; byte_len];
+            r.read_exact(&mut raw)
+                .map_err(|_| "truncated snapshot data".to_string())?;
+            for (dst, chunk) in floats.iter_mut().zip(raw.chunks_exact(4)) {
+                *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+        }
+        consumed += byte_len;
+        map.insert(name, floats);
+    }
+    if consumed != section_len || map.len() != num_tensors {
+        return Err("malformed snapshot tensor map".into());
+    }
+    Ok(map)
+}
+
+fn skip_and_validate_weights_bin_exact<R: Read + Seek>(
+    r: &mut R,
+    section_len: usize,
+) -> Result<(), String> {
+    if section_len < 4 {
+        return Err("malformed snapshot tensor map".into());
+    }
+    let num_tensors = read_exact_u32(r, "truncated snapshot data")? as usize;
+    let mut consumed: usize = 4;
+    if num_tensors > (section_len - consumed) / 6 {
+        return Err("malformed snapshot tensor map".into());
+    }
+    let mut seen_names: HashSet<Vec<u8>> = HashSet::with_capacity(num_tensors);
+    for _ in 0..num_tensors {
+        if section_len.saturating_sub(consumed) < 2 {
+            return Err("malformed snapshot tensor map".into());
+        }
+        let mut name_len_buf = [0u8; 2];
+        r.read_exact(&mut name_len_buf)
+            .map_err(|_| "truncated snapshot data".to_string())?;
+        let name_len = u16::from_le_bytes(name_len_buf) as usize;
+        consumed += 2;
+        if section_len.saturating_sub(consumed) < name_len.saturating_add(4) {
+            return Err("malformed snapshot tensor map".into());
+        }
+        let mut name_bytes = vec![0u8; name_len];
+        r.read_exact(&mut name_bytes)
+            .map_err(|_| "truncated snapshot data".to_string())?;
+        consumed += name_len;
+        let num_floats = read_exact_u32(r, "truncated snapshot data")? as usize;
+        consumed += 4;
+        let byte_len = num_floats
+            .checked_mul(4)
+            .ok_or_else(|| "malformed snapshot tensor map".to_string())?;
+        if section_len.saturating_sub(consumed) < byte_len {
+            return Err("malformed snapshot tensor map".into());
+        }
+        let seek_delta = i64::try_from(byte_len)
+            .map_err(|_| "malformed snapshot tensor map".to_string())?;
+        r.seek(SeekFrom::Current(seek_delta))
+            .map_err(|_| "truncated snapshot data".to_string())?;
+        consumed += byte_len;
+        if !seen_names.insert(name_bytes) {
+            return Err("malformed snapshot tensor map".into());
+        }
+    }
+    if consumed != section_len || seen_names.len() != num_tensors {
+        return Err("malformed snapshot tensor map".into());
+    }
+    Ok(())
+}
+
+/// Decodes a `ZGS2` or legacy JSON worker snapshot directly from a stream without buffering
+/// the entire encoded payload in memory.
+pub fn decode_snapshot_from_reader<R: Read>(
+    r: &mut R,
+) -> Result<crate::training::checkpoint::WorkerSnapshot, String> {
+    let mut magic = [0u8; 4];
+    let mut magic_read = 0usize;
+    while magic_read < 4 {
+        let n = r.read(&mut magic[magic_read..]).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        magic_read += n;
+    }
+    if magic_read < 4 || &magic != b"ZGS2" {
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&magic[..magic_read]);
+        r.read_to_end(&mut legacy).map_err(|e| e.to_string())?;
+        return serde_json::from_slice(&legacy).map_err(|e| e.to_string());
+    }
+    let header_len = read_exact_u32(r, "truncated snapshot section")? as usize;
+    if header_len > MAX_SNAPSHOT_HEADER_BYTES {
+        return Err("snapshot header exceeds maximum size".into());
+    }
+    let mut header_bytes = vec![0u8; header_len];
+    r.read_exact(&mut header_bytes)
+        .map_err(|_| "truncated snapshot data".to_string())?;
+    let mut snapshot: crate::training::checkpoint::WorkerSnapshot =
+        serde_json::from_slice(&header_bytes).map_err(|e| e.to_string())?;
+
+    let weights_len = read_exact_u32(r, "truncated snapshot section")? as usize;
+    snapshot.weights = read_weights_bin_exact(r, weights_len)?;
+
+    let m_len = read_exact_u32(r, "truncated snapshot section")? as usize;
+    snapshot.optimizer_m = read_weights_bin_exact(r, m_len)?;
+
+    let v_len = read_exact_u32(r, "truncated snapshot section")? as usize;
+    snapshot.optimizer_v = read_weights_bin_exact(r, v_len)?;
+
+    let mut extra = [0u8; 1];
+    if r.read(&mut extra).map_err(|e| e.to_string())? != 0 {
+        return Err("trailing snapshot data".into());
+    }
+    Ok(snapshot)
+}
+
+/// Validates a persisted `ZGS2` snapshot file (including optimizer section framing) and returns
+/// only the metadata shell and `weights` map, avoiding allocation of worker optimizer moments.
+pub fn read_snapshot_header_and_weights_from_file(
+    path: &Path,
+) -> Result<
+    (
+        crate::training::checkpoint::WorkerSnapshot,
+        HashMap<String, Vec<f32>>,
+    ),
+    String,
+> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut reader = BufReader::with_capacity(SNAPSHOT_IO_BUF_BYTES, file);
+
+    let mut magic = [0u8; 4];
+    if file_len < 4 {
+        let mut legacy = Vec::new();
+        reader.read_to_end(&mut legacy).map_err(|e| e.to_string())?;
+        let mut snap = decode_snapshot(&legacy)?;
+        let weights = std::mem::take(&mut snap.weights);
+        snap.optimizer_m.clear();
+        snap.optimizer_v.clear();
+        return Ok((snap, weights));
+    }
+    reader
+        .read_exact(&mut magic)
+        .map_err(|_| "truncated snapshot section".to_string())?;
+    if &magic != b"ZGS2" {
+        reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        let mut legacy = Vec::new();
+        reader.read_to_end(&mut legacy).map_err(|e| e.to_string())?;
+        let mut snap = decode_snapshot(&legacy)?;
+        let weights = std::mem::take(&mut snap.weights);
+        snap.optimizer_m.clear();
+        snap.optimizer_v.clear();
+        return Ok((snap, weights));
+    }
+
+    let header_len = read_exact_u32(&mut reader, "truncated snapshot section")? as usize;
+    if header_len > MAX_SNAPSHOT_HEADER_BYTES {
+        return Err("snapshot header exceeds maximum size".into());
+    }
+    let remaining_after_hdr_len = file_len
+        .saturating_sub(reader.stream_position().map_err(|e| e.to_string())?);
+    if (header_len as u64) > remaining_after_hdr_len {
+        return Err("truncated snapshot data".into());
+    }
+    let mut header_bytes = vec![0u8; header_len];
+    reader
+        .read_exact(&mut header_bytes)
+        .map_err(|_| "truncated snapshot data".to_string())?;
+    let mut header: crate::training::checkpoint::WorkerSnapshot =
+        serde_json::from_slice(&header_bytes).map_err(|e| e.to_string())?;
+    header.weights.clear();
+    header.optimizer_m.clear();
+    header.optimizer_v.clear();
+
+    let weights_len = read_exact_u32(&mut reader, "truncated snapshot section")? as usize;
+    let weights = read_weights_bin_exact(&mut reader, weights_len)?;
+
+    let m_len = read_exact_u32(&mut reader, "truncated snapshot section")? as usize;
+    skip_and_validate_weights_bin_exact(&mut reader, m_len)?;
+
+    let v_len = read_exact_u32(&mut reader, "truncated snapshot section")? as usize;
+    skip_and_validate_weights_bin_exact(&mut reader, v_len)?;
+
+    let end_pos = reader.stream_position().map_err(|e| e.to_string())?;
+    if end_pos != file_len {
+        return Err("trailing snapshot data".into());
+    }
+    Ok((header, weights))
+}
+
 pub fn decode_snapshot(
     bytes: &[u8],
 ) -> Result<crate::training::checkpoint::WorkerSnapshot, String> {
-    if !bytes.starts_with(b"ZGS2") {
-        return serde_json::from_slice(bytes).map_err(|e| e.to_string());
-    }
-    let mut tail = &bytes[4..];
-    let mut parts = Vec::new();
-    for _ in 0..4 {
-        let n_bytes = tail.get(..4).ok_or("truncated snapshot section")?;
-        let n_arr: [u8; 4] = n_bytes
-            .try_into()
-            .map_err(|_| "truncated snapshot section".to_string())?;
-        let n = u32::from_le_bytes(n_arr) as usize;
-        tail = &tail[4..];
-        parts.push(tail.get(..n).ok_or("truncated snapshot data")?);
-        tail = &tail[n..];
-    }
-    if !tail.is_empty() {
-        return Err("trailing snapshot data".into());
-    }
-    let mut snapshot: crate::training::checkpoint::WorkerSnapshot =
-        serde_json::from_slice(parts[0]).map_err(|e| e.to_string())?;
-    let mut maps = Vec::new();
-    for data in &parts[1..] {
-        let map = unpack_weights_bin(data);
-        let expected = 4 + map
-            .iter()
-            .map(|(n, v)| 2 + n.len() + 4 + v.len() * 4)
-            .sum::<usize>();
-        let header_bytes: [u8; 4] = data
-            .get(..4)
-            .and_then(|s| s.try_into().ok())
-            .ok_or_else(|| "malformed snapshot tensor map".to_string())?;
-        if expected != data.len() || u32::from_le_bytes(header_bytes) as usize != map.len() {
-            return Err("malformed snapshot tensor map".into());
-        }
-        maps.push(map);
-    }
-    snapshot.optimizer_v = maps
-        .pop()
-        .ok_or_else(|| "missing optimizer_v map in snapshot".to_string())?;
-    snapshot.optimizer_m = maps
-        .pop()
-        .ok_or_else(|| "missing optimizer_m map in snapshot".to_string())?;
-    snapshot.weights = maps
-        .pop()
-        .ok_or_else(|| "missing weights map in snapshot".to_string())?;
-    Ok(snapshot)
+    let mut cursor = std::io::Cursor::new(bytes);
+    decode_snapshot_from_reader(&mut cursor)
 }
 
 /// Packs an `f32` slice into tightly packed little-endian bytes for zero-copy gRPC transport.

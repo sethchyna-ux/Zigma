@@ -234,8 +234,8 @@ pub(super) fn init_diffusion_worker_session(
     let resolved_model = resolve_worker_safetensors_path(&req.model_path, allowed_model_dirs)
         .ok_or_else(|| {
             tonic::Status::not_found(format!(
-                "Safetensors checkpoint '{}' not found in allowed worker directories",
-                req.model_path
+                "Safetensors checkpoint '{}' not found in allowed worker directories {:?} (see --allowed-model-dir / ZIGMA_ALLOWED_MODEL_DIRS); copy the .safetensors file under one of these directories on the worker, keeping the same relative layout the coordinator sent",
+                req.model_path, allowed_model_dirs
             ))
         })?;
     let resolved_lora = if req.lora_path.trim().is_empty() {
@@ -245,8 +245,8 @@ pub(super) fn init_diffusion_worker_session(
             resolve_worker_safetensors_path(&req.lora_path, allowed_model_dirs).ok_or_else(
                 || {
                     tonic::Status::not_found(format!(
-                        "Safetensors LoRA '{}' not found in allowed worker directories",
-                        req.lora_path
+                        "Safetensors LoRA '{}' not found in allowed worker directories {:?} (see --allowed-model-dir / ZIGMA_ALLOWED_MODEL_DIRS)",
+                        req.lora_path, allowed_model_dirs
                     ))
                 },
             )?,
