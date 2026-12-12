@@ -1,4 +1,33 @@
 const MAX_WORKER_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const MAX_VAE_DECODE_LATENT_SIDE: u32 = 512;
+
+pub(super) fn validate_vae_decode_payload(
+    latent_height: u32,
+    latent_width: u32,
+    latent_f32: &[u8],
+) -> Result<(), tonic::Status> {
+    if latent_height == 0
+        || latent_width == 0
+        || latent_height > MAX_VAE_DECODE_LATENT_SIDE
+        || latent_width > MAX_VAE_DECODE_LATENT_SIDE
+    {
+        return Err(tonic::Status::invalid_argument(format!(
+            "VAE decode latent dimensions must be in 1..={MAX_VAE_DECODE_LATENT_SIDE}, got {latent_height}x{latent_width}"
+        )));
+    }
+    let expected_len = (latent_height as usize)
+        .checked_mul(latent_width as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .and_then(|values| values.checked_mul(std::mem::size_of::<f32>()))
+        .ok_or_else(|| tonic::Status::invalid_argument("VAE decode latent size overflow"))?;
+    if latent_f32.len() != expected_len {
+        return Err(tonic::Status::invalid_argument(format!(
+            "VAE decode latent payload has {} bytes; expected {expected_len}",
+            latent_f32.len()
+        )));
+    }
+    Ok(())
+}
 
 pub enum DiffusionBackend {
     Candle {
@@ -437,4 +466,17 @@ pub(super) fn step_diffusion_unet_session(
         noise_pred_f32,
         step_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vae_decode_payload_checks_shape_and_exact_f32_byte_count() {
+        assert!(validate_vae_decode_payload(1, 1, &[0; 16]).is_ok());
+        assert!(validate_vae_decode_payload(0, 1, &[]).is_err());
+        assert!(validate_vae_decode_payload(513, 1, &[]).is_err());
+        assert!(validate_vae_decode_payload(1, 1, &[0; 15]).is_err());
+    }
 }

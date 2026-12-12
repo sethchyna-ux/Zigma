@@ -29,6 +29,7 @@ use crate::zgeneration::{
     CancelLtxVideoResponse, CancelVideoLoraRequest, CancelVideoLoraResponse, CheckpointChunk,
     CancelMotionVideoRequest, CancelMotionVideoResponse,
     CommitPipelineGradientsRequest, CommitPipelineGradientsResponse, DiscardPipelineGradientsRequest,
+    DecodeDiffusionVaeRequest, DecodeDiffusionVaeResponse,
     DiscardPipelineGradientsResponse, EvaluatePipelineRequest, EvaluatePipelineResponse,
     GenerateDitImageEvent, GenerateDitImageRequest, GenerateLtxVideoEvent, GenerateLtxVideoRequest,
     GenerateMotionVideoEvent, GenerateMotionVideoRequest,
@@ -1079,6 +1080,73 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             let mut lock = service.diffusion_workers.lock().await;
             lock.remove(&session_id);
             Ok(Response::new(TerminateDiffusionWorkerResponse { ok: true }))
+        })
+        .await
+    }
+
+    async fn decode_diffusion_vae(
+        &self,
+        request: Request<DecodeDiffusionVaeRequest>,
+    ) -> Result<Response<DecodeDiffusionVaeResponse>, Status> {
+        self.check_auth(&request)?;
+        let allowed_model_dirs = self.allowed_model_dirs.clone();
+        blocking_worker_rpc(async move {
+            let req = request.into_inner();
+            super::diffusion_worker::validate_vae_decode_payload(
+                req.latent_height,
+                req.latent_width,
+                &req.latent_f32,
+            )?;
+            let model_path =
+                resolve_worker_safetensors_path(&req.model_path, &allowed_model_dirs).ok_or_else(
+                    || {
+                        Status::not_found(format!(
+                            "Safetensors checkpoint '{}' not found in allowed worker directories {:?}",
+                            req.model_path, allowed_model_dirs
+                        ))
+                    },
+                )?;
+            let (device, _, device_label) = crate::inference::sd_pipeline::select_worker_device();
+            let vae = crate::inference::sd_pipeline::load_fp32_vae_public(
+                &model_path,
+                &device,
+                &None,
+            )
+            .map_err(|error| Status::internal(format!("Failed loading worker VAE: {error}")))?;
+            let latents = crate::inference::sd_pipeline::f32_le_bytes_to_tensor(
+                &req.latent_f32,
+                &[
+                    1,
+                    4,
+                    req.latent_height as usize,
+                    req.latent_width as usize,
+                ],
+                &device,
+                candle::DType::F32,
+            )
+            .map_err(Status::invalid_argument)?;
+            let decoded = crate::inference::sd_pipeline::vae_decode_fp32_auto(
+                &vae,
+                &latents,
+                &device,
+                &None,
+                |_, _| {},
+            )
+            .map_err(|error| Status::internal(format!("Worker VAE decode failed: {error}")))?;
+            let image = crate::inference::sd_pipeline::tensor_to_rgba_public(&decoded)
+                .map_err(|error| {
+                    Status::internal(format!("Worker VAE output conversion failed: {error}"))
+                })?;
+            Ok(Response::new(DecodeDiffusionVaeResponse {
+                width: image.width,
+                height: image.height,
+                rgba: image.rgba,
+                device_label: if device_label.contains("CUDA") {
+                    "NVIDIA CUDA (FP32 VAE)".into()
+                } else {
+                    "CPU (FP32 VAE)".into()
+                },
+            }))
         })
         .await
     }

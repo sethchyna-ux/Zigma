@@ -11,6 +11,7 @@ use crate::zgeneration::{
     CancelMotionVideoRequest, CancelMotionVideoResponse, CancelVideoLoraRequest,
     CancelVideoLoraResponse,
     CommitPipelineGradientsRequest, CommitPipelineGradientsResponse,
+    DecodeDiffusionVaeRequest, DecodeDiffusionVaeResponse,
     DiscardPipelineGradientsRequest, DiscardPipelineGradientsResponse, EvaluatePipelineRequest,
     GenerateDitImageEvent, GenerateDitImageRequest, GenerateLtxVideoEvent, GenerateLtxVideoRequest,
     GenerateMotionVideoEvent, GenerateMotionVideoRequest,
@@ -1236,6 +1237,23 @@ impl DistributedCoordinatorClient {
             .await?
             .into_inner();
         Ok(resp.ok)
+    }
+
+    pub async fn decode_diffusion_vae(
+        &mut self,
+        model_path: &str,
+        latent_height: u32,
+        latent_width: u32,
+        latent_f32: Vec<u8>,
+    ) -> Result<DecodeDiffusionVaeResponse, DistributedError> {
+        let req = self.authorized_request(DecodeDiffusionVaeRequest {
+            model_path: model_path.to_string(),
+            latent_height,
+            latent_width,
+            latent_f32,
+        })?;
+        let resp = self.client.decode_diffusion_vae(req).await?.into_inner();
+        Ok(resp)
     }
 
     pub async fn generate_ltx_video(

@@ -58,6 +58,7 @@ struct SdCacheKey {
     model_path: PathBuf,
     model_mtime_secs: u64,
     loras: Vec<(PathBuf, u64, i32)>,
+    local_vae_required: bool,
 }
 
 struct CachedSdModels {
@@ -71,7 +72,7 @@ struct CachedSdModels {
     clip2: Option<ClipTextTransformer>,
     clip2_text_projection: Option<Tensor>,
     unet: crate::inference::sdxl_unet::SdxlUNet2D,
-    vae: AutoEncoderKL,
+    vae: Option<AutoEncoderKL>,
 }
 
 static SD_MODEL_CACHE: OnceLock<Mutex<Option<CachedSdModels>>> = OnceLock::new();
@@ -359,6 +360,96 @@ where
     // Keep stitched output on CPU since `tensor_to_rgba` reads it immediately on CPU.
     Tensor::from_vec(acc, (1, 3, out_h, out_w), &Device::Cpu)
         .map_err(|e| format!("Tiled VAE decode output tensor error: {e}"))
+}
+
+fn validate_worker_vae_response(
+    response: crate::zgeneration::DecodeDiffusionVaeResponse,
+    latent_height: usize,
+    latent_width: usize,
+) -> Result<(SdImageBuffer, String), String> {
+    let expected_width = latent_width
+        .checked_mul(8)
+        .and_then(|width| u32::try_from(width).ok())
+        .ok_or_else(|| "Remote VAE output width overflow".to_string())?;
+    let expected_height = latent_height
+        .checked_mul(8)
+        .and_then(|height| u32::try_from(height).ok())
+        .ok_or_else(|| "Remote VAE output height overflow".to_string())?;
+    if response.width != expected_width || response.height != expected_height {
+        return Err(format!(
+            "Remote VAE returned {}x{}; expected {}x{}",
+            response.width, response.height, expected_width, expected_height
+        ));
+    }
+    let expected_rgba_len = (response.width as usize)
+        .checked_mul(response.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "Remote VAE RGBA output size overflow".to_string())?;
+    if response.rgba.len() != expected_rgba_len {
+        return Err(format!(
+            "Remote VAE returned {} RGBA bytes; expected {expected_rgba_len}",
+            response.rgba.len()
+        ));
+    }
+    Ok((
+        SdImageBuffer {
+            width: response.width,
+            height: response.height,
+            rgba: response.rgba,
+        },
+        response.device_label,
+    ))
+}
+
+fn decode_vae_on_worker(
+    endpoint: &str,
+    model_path: &Path,
+    session_id: &str,
+    scaled_latents_f32: &Tensor,
+    cancel_flag: &Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<(SdImageBuffer, String), String> {
+    check_cancelled(cancel_flag)?;
+    let (batch, channels, latent_height, latent_width) = scaled_latents_f32
+        .dims4()
+        .map_err(|e| format!("Remote VAE latent shape error: {e}"))?;
+    if batch != 1 || channels != 4 {
+        return Err(format!(
+            "Remote VAE decode expects shape [1, 4, height, width], got [{batch}, {channels}, {latent_height}, {latent_width}]"
+        ));
+    }
+    let latent_f32 = tensor_to_f32_le_bytes(scaled_latents_f32)?;
+    let model_reference =
+        crate::training::distributed::logical_worker_asset_reference(model_path);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Failed to build remote VAE runtime: {e}"))?;
+    let response = runtime.block_on(async {
+        let mut client =
+            crate::training::distributed::DistributedCoordinatorClient::connect(endpoint)
+                .await
+                .map_err(|e| format!("Failed to connect to VAE worker {endpoint}: {e}"))?;
+        let terminated = client
+            .terminate_diffusion_worker(session_id)
+            .await
+            .map_err(|e| format!("Failed to release remote UNet before VAE decode: {e}"))?;
+        if !terminated {
+            return Err(format!(
+                "Remote worker did not release diffusion session {session_id} before VAE decode"
+            ));
+        }
+        client
+            .decode_diffusion_vae(
+                &model_reference,
+                latent_height as u32,
+                latent_width as u32,
+                latent_f32,
+            )
+            .await
+            .map_err(|e| format!("Remote VAE decode failed on {endpoint}: {e}"))
+    })?;
+    check_cancelled(cancel_flag)?;
+    validate_worker_vae_response(response, latent_height, latent_width)
 }
 
 /// Encodes an F32 image tensor `(1, 3, H, W)` to unscaled latent `(1, 4, H/8, W/8)` using
@@ -2435,6 +2526,13 @@ where
     let mut stage_timings = SdStageTimings::default();
     let mut fallback_events = Vec::new();
 
+    let local_vae_required = params.worker_endpoint.is_none()
+        || params.init_image.is_some()
+        || (params.control_strength > 1e-3
+            && params
+                .control_image
+                .as_ref()
+                .is_some_and(|path| path.is_file()));
     let cache_key = SdCacheKey {
         model_path: params.model_path.clone(),
         model_mtime_secs: file_mtime_secs(&params.model_path),
@@ -2442,6 +2540,7 @@ where
             .iter()
             .map(|(p, s)| (p.clone(), file_mtime_secs(p), (*s * 1000.0).round() as i32))
             .collect(),
+        local_vae_required,
     };
 
     let cache_lock = SD_MODEL_CACHE.get_or_init(|| Mutex::new(None));
@@ -2663,33 +2762,39 @@ where
             elapsed_ms: stage_timings.unet_load_ms,
         });
 
-        // Always build AutoEncoderKL in F32 to prevent SDXL FP16 NaN/black-image overflow.
-        let mut vae_map = HashMap::new();
-        for (i, name) in all_names.iter().enumerate() {
-            if i % 16 == 0 {
-                check_cancelled(&params.cancel_flag)?;
+        let vae = if local_vae_required {
+            let mut vae_map = HashMap::new();
+            for (i, name) in all_names.iter().enumerate() {
+                if i % 16 == 0 {
+                    check_cancelled(&params.cancel_flag)?;
+                }
+                if name.starts_with("first_stage_model.") {
+                    let tensor = mmap.load(name, &device).map_err(|e| e.to_string())?;
+                    let t = if tensor.dtype() != DType::F32 {
+                        tensor.to_dtype(DType::F32).map_err(|e| e.to_string())?
+                    } else {
+                        tensor
+                    };
+                    vae_map.insert(remap_vae_key(name), t);
+                }
             }
-            if name.starts_with("first_stage_model.") {
-                let tensor = mmap.load(name, &device).map_err(|e| e.to_string())?;
-                let t = if tensor.dtype() != DType::F32 {
-                    tensor.to_dtype(DType::F32).map_err(|e| e.to_string())?
-                } else {
-                    tensor
+            let vae_cfg =
+                candle_transformers::models::stable_diffusion::vae::AutoEncoderKLConfig {
+                    block_out_channels: vec![128, 256, 512, 512],
+                    layers_per_block: 2,
+                    latent_channels: 4,
+                    norm_num_groups: 32,
+                    use_quant_conv: true,
+                    use_post_quant_conv: true,
                 };
-                vae_map.insert(remap_vae_key(name), t);
-            }
-        }
-        let vae_cfg = candle_transformers::models::stable_diffusion::vae::AutoEncoderKLConfig {
-            block_out_channels: vec![128, 256, 512, 512],
-            layers_per_block: 2,
-            latent_channels: 4,
-            norm_num_groups: 32,
-            use_quant_conv: true,
-            use_post_quant_conv: true,
+            let vs_vae = VarBuilder::from_tensors(vae_map, DType::F32, &device);
+            Some(
+                AutoEncoderKL::new(vs_vae, 3, 3, vae_cfg)
+                    .map_err(|e| format!("Failed to build VAE: {e}"))?,
+            )
+        } else {
+            None
         };
-        let vs_vae = VarBuilder::from_tensors(vae_map, DType::F32, &device);
-        let vae = AutoEncoderKL::new(vs_vae, 3, 3, vae_cfg)
-            .map_err(|e| format!("Failed to build VAE: {e}"))?;
 
         *cache_guard = Some(CachedSdModels {
             key: cache_key,
@@ -2705,9 +2810,14 @@ where
             vae,
         });
     } else {
+        let cache_contents = if local_vae_required {
+            "CLIP, UNet & VAE"
+        } else {
+            "CLIP & UNet"
+        };
         on_event(SdPipelineEvent::StageStarted {
             stage: SdPipelineStage::CheckpointLoad,
-            status: "GPU cache hit — reusing resident CLIP, UNet & VAE!".into(),
+            status: format!("GPU cache hit — reusing resident {cache_contents}!"),
         });
         on_event(SdPipelineEvent::StageCompleted {
             stage: SdPipelineStage::CheckpointLoad,
@@ -3000,9 +3110,12 @@ where
         let active_steps = ((total as f32 * denoise).round() as usize).clamp(1, total);
         let start_idx = total.saturating_sub(active_steps);
         let sliced = all_timesteps[start_idx..].to_vec();
+        let vae = cached.vae.as_ref().ok_or_else(|| {
+            "Local VAE is required to encode an init image, but it is not loaded".to_string()
+        })?;
         let init_lat = encode_init_image_latent(
             init_path,
-            &cached.vae,
+            vae,
             width,
             height,
             vae_scale,
@@ -3039,10 +3152,13 @@ where
 
     let control_latent_opt = if let Some(ref ctrl_path) = params.control_image {
         if params.control_strength > 1e-3 && ctrl_path.is_file() {
+            let vae = cached.vae.as_ref().ok_or_else(|| {
+                "Local VAE is required to encode a control image, but it is not loaded".to_string()
+            })?;
             Some(encode_control_image_latent(
                 ctrl_path,
                 &params.control_mode,
-                &cached.vae,
+                vae,
                 width,
                 height,
                 vae_scale,
@@ -3224,36 +3340,55 @@ where
         stage: SdPipelineStage::Denoise,
         elapsed_ms: stage_timings.denoise_ms,
     });
-    if let (Some((mut client, sid)), Some(runtime)) = (remote_session, &rt) {
-        let _ = runtime.block_on(client.terminate_diffusion_worker(&sid));
-    }
+    drop(remote_session);
 
-    // 5. Decode via cached F32 VAE
+    // 5. Decode via the remote worker when configured, otherwise use the local FP32 VAE.
     check_cancelled(&params.cancel_flag)?;
     on_event(SdPipelineEvent::StageStarted {
         stage: SdPipelineStage::VaeDecode,
-        status: format!("Decoding latent via FP32 VAE on {final_device_label}..."),
+        status: if let Some(endpoint) = params.worker_endpoint.as_deref() {
+            format!("Offloading FP32 VAE decode to {endpoint}...")
+        } else {
+            format!("Decoding latent via FP32 VAE on {final_device_label}...")
+        },
     });
     let t_vae = std::time::Instant::now();
     let scaled_latents = scale_tensor_f32(&latents, vae_scale.recip())
         .and_then(|t| t.to_dtype(DType::F32).map_err(|e| e.to_string()))?;
-    let decoded = vae_decode_fp32_auto(
-        &cached.vae,
-        &scaled_latents,
-        &device,
-        &params.cancel_flag,
-        |tile_idx, total_tiles| {
-            if total_tiles > 1 {
-                on_event(SdPipelineEvent::StageStarted {
-                    stage: SdPipelineStage::VaeDecode,
-                    status: format!(
-                        "Decoding FP32 VAE tile {tile_idx}/{total_tiles} on {final_device_label}..."
-                    ),
-                });
-            }
-        },
-    )?;
-    let image = tensor_to_rgba(&decoded)?;
+    let image = if let Some(endpoint) = params.worker_endpoint.as_deref() {
+        let session_id = format!("diff_{}", params.seed);
+        let (image, worker_label) = decode_vae_on_worker(
+            endpoint,
+            &params.model_path,
+            &session_id,
+            &scaled_latents,
+            &params.cancel_flag,
+        )?;
+        final_device_label = format!("{final_device_label} + {worker_label}");
+        image
+    } else {
+        let vae = cached
+            .vae
+            .as_ref()
+            .ok_or_else(|| "Local VAE is not loaded for local decode".to_string())?;
+        let decoded = vae_decode_fp32_auto(
+            vae,
+            &scaled_latents,
+            &device,
+            &params.cancel_flag,
+            |tile_idx, total_tiles| {
+                if total_tiles > 1 {
+                    on_event(SdPipelineEvent::StageStarted {
+                        stage: SdPipelineStage::VaeDecode,
+                        status: format!(
+                            "Decoding FP32 VAE tile {tile_idx}/{total_tiles} on {final_device_label}..."
+                        ),
+                    });
+                }
+            },
+        )?;
+        tensor_to_rgba(&decoded)?
+    };
     stage_timings.vae_decode_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
     on_event(SdPipelineEvent::StageCompleted {
         stage: SdPipelineStage::VaeDecode,
@@ -3897,9 +4032,7 @@ where
             stage: SdPipelineStage::Denoise,
             elapsed_ms: stage_timings.denoise_ms,
         });
-        if let (Some((mut client, sid)), Some(ref runtime)) = (remote_session, &rt) {
-            let _ = runtime.block_on(client.terminate_diffusion_worker(&sid));
-        }
+        drop(remote_session);
         // unet drops here (~5.1 GB freed before FP32 VAE decode!)
     }
     // Synchronize Metal so dropped UNet buffers are reclaimed before allocating FP32 VAE.
@@ -3911,32 +4044,51 @@ where
     check_cancelled(&params.cancel_flag)?;
     on_event(SdPipelineEvent::StageStarted {
         stage: SdPipelineStage::VaeDecode,
-        status: format!("Stage 3/3: Loading FP32 VAE on {final_device_label}..."),
+        status: if let Some(endpoint) = params.worker_endpoint.as_deref() {
+            format!("Stage 3/3: Offloading FP32 VAE decode to {endpoint}...")
+        } else {
+            format!("Stage 3/3: Loading FP32 VAE on {final_device_label}...")
+        },
     });
     let t_vae = std::time::Instant::now();
     let image = {
-        let vae = load_fp32_vae(&params.model_path, &device, &params.cancel_flag)?;
         let scaled_latents = scale_tensor_f32(&latents, vae_scale.recip())
             .and_then(|t| t.to_dtype(DType::F32).map_err(|e| e.to_string()))?;
-        let decoded = vae_decode_fp32_auto(
-            &vae,
-            &scaled_latents,
-            &device,
-            &params.cancel_flag,
-            |tile_idx, total_tiles| {
-                on_event(SdPipelineEvent::StageStarted {
-                    stage: SdPipelineStage::VaeDecode,
-                    status: if total_tiles > 1 {
-                        format!(
-                            "Stage 3/3: Decoding FP32 VAE tile {tile_idx}/{total_tiles} on {final_device_label}..."
-                        )
-                    } else {
-                        format!("Stage 3/3: Decoding latent via FP32 VAE on {final_device_label}...")
-                    },
-                });
-            },
-        )?;
-        tensor_to_rgba(&decoded)?
+        if let Some(endpoint) = params.worker_endpoint.as_deref() {
+            let session_id = format!("sdxl_diff_{}", params.seed);
+            let (image, worker_label) = decode_vae_on_worker(
+                endpoint,
+                &params.model_path,
+                &session_id,
+                &scaled_latents,
+                &params.cancel_flag,
+            )?;
+            final_device_label = format!("{final_device_label} + {worker_label}");
+            image
+        } else {
+            let vae = load_fp32_vae(&params.model_path, &device, &params.cancel_flag)?;
+            let decoded = vae_decode_fp32_auto(
+                &vae,
+                &scaled_latents,
+                &device,
+                &params.cancel_flag,
+                |tile_idx, total_tiles| {
+                    on_event(SdPipelineEvent::StageStarted {
+                        stage: SdPipelineStage::VaeDecode,
+                        status: if total_tiles > 1 {
+                            format!(
+                                "Stage 3/3: Decoding FP32 VAE tile {tile_idx}/{total_tiles} on {final_device_label}..."
+                            )
+                        } else {
+                            format!(
+                                "Stage 3/3: Decoding latent via FP32 VAE on {final_device_label}..."
+                            )
+                        },
+                    });
+                },
+            )?;
+            tensor_to_rgba(&decoded)?
+        }
     };
     let _ = device.synchronize();
     stage_timings.vae_decode_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
@@ -4005,6 +4157,28 @@ fn load_fp32_vae(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_vae_response_requires_expected_dimensions_and_rgba_length() {
+        let valid = crate::zgeneration::DecodeDiffusionVaeResponse {
+            width: 8,
+            height: 16,
+            rgba: vec![255; 8 * 16 * 4],
+            device_label: "NVIDIA CUDA (FP32 VAE)".into(),
+        };
+        let (image, device) = validate_worker_vae_response(valid, 2, 1).unwrap();
+        assert_eq!((image.width, image.height), (8, 16));
+        assert_eq!(image.rgba.len(), 8 * 16 * 4);
+        assert_eq!(device, "NVIDIA CUDA (FP32 VAE)");
+
+        let malformed = crate::zgeneration::DecodeDiffusionVaeResponse {
+            width: 8,
+            height: 16,
+            rgba: vec![255; 12],
+            device_label: "worker".into(),
+        };
+        assert!(validate_worker_vae_response(malformed, 2, 1).is_err());
+    }
 
     #[test]
     fn scheduler_factory_propagates_distinct_schedules_and_rejects_unsupported() {

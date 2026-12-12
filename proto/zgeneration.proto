@@ -26,6 +26,7 @@ service DistributedTrainingService {
   rpc InitDiffusionWorker (InitDiffusionWorkerRequest) returns (InitDiffusionWorkerResponse);
   rpc StepDiffusionUnet (StepDiffusionUnetRequest) returns (StepDiffusionUnetResponse);
   rpc TerminateDiffusionWorker (TerminateDiffusionWorkerRequest) returns (TerminateDiffusionWorkerResponse);
+  rpc DecodeDiffusionVae (DecodeDiffusionVaeRequest) returns (DecodeDiffusionVaeResponse);
   rpc GenerateLtxVideo (GenerateLtxVideoRequest) returns (stream GenerateLtxVideoEvent);
   rpc CancelLtxVideo (CancelLtxVideoRequest) returns (CancelLtxVideoResponse);
   rpc GenerateDitImage (GenerateDitImageRequest) returns (stream GenerateDitImageEvent);
@@ -309,6 +310,20 @@ message TerminateDiffusionWorkerRequest {
 
 message TerminateDiffusionWorkerResponse {
   bool ok = 1;
+}
+
+message DecodeDiffusionVaeRequest {
+  string model_path = 1;
+  uint32 latent_height = 2;
+  uint32 latent_width = 3;
+  bytes latent_f32 = 4;
+}
+
+message DecodeDiffusionVaeResponse {
+  uint32 width = 1;
+  uint32 height = 2;
+  bytes rgba = 3;
+  string device_label = 4;
 }
 
 message GenerateLtxVideoRequest {
