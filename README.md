@@ -8,7 +8,8 @@ remote GPUs join as explicit `zigma-node` workers over gRPC.
 
 The project is local-first: a Mac or Linux machine can run the coordinator, and
 additional GPUs can join as explicit worker nodes over gRPC. The same model and
-checkpoint formats work for CPU, WGPU/Metal, and WGPU/Vulkan execution.
+checkpoint formats work across the CPU, WGPU (Metal/Vulkan), native Metal, and
+native CUDA backends.
 
 ## Mission Statement
 
@@ -19,9 +20,11 @@ checkpoint formats work for CPU, WGPU/Metal, and WGPU/Vulkan execution.
 - **From-scratch Transformer training.** Burn autodiff implements embeddings,
   rotary positional embeddings, causal attention, RMSNorm, SwiGLU, and a
   language-model head.
-- **CPU and WGPU backends.** Use Burn Flex for CPU training or Burn WGPU
-  autodiff for Metal/Vulkan GPU training. Custom inference kernels are kept
-  separate from autodiff training.
+- **Four training backends.** Burn Flex CPU, Burn WGPU (Metal/Vulkan), native
+  Metal with MPS, and native CUDA with fused FlashAttention-2. Long runs support
+  `--amp fp16`, automatic gradient checkpointing, INT8 inter-stage boundaries,
+  and per-step JSONL telemetry. Custom inference kernels are kept separate from
+  autodiff training.
 - **Heterogeneous distributed training.** A coordinator owns the first layer
   stage and streams boundary activations to a worker that owns later layers,
   returning loss and activation gradients over gRPC.
@@ -32,6 +35,11 @@ checkpoint formats work for CPU, WGPU/Metal, and WGPU/Vulkan execution.
 - **Multiple token/data paths.** Byte-level streaming is the default, with
   character and GPT-2 BPE tokenizers plus binary token streams and file-backed
   datasets.
+- **Vision, audio, and video.** CLIP-pretrained ViT vision-language stages, a
+  frozen-Whisper audio-language model, image-LoRA and video-LoRA adapters, DiT
+  image generation, LTX video generation, and GGUF model loading/export.
+- **Speech.** Worker-side text-to-speech (kokoro-onnx) and Whisper transcription,
+  exposed through the desktop Voice view and worker RPC.
 - **Inference and generation.** Generate text from a checkpoint with the
   existing WGPU inference path or explicitly select the custom WGSL path.
 - **Custom WGSL compiler.** Zigma builder IR emits WGSL, validates it with
@@ -49,9 +57,11 @@ checkpoint formats work for CPU, WGPU/Metal, and WGPU/Vulkan execution.
 - **Zigma Desktop Studio (`zigma-ui` / `Zigma.app`).** Unified macOS & Linux
   desktop workbench with app-wide profiles (`.zigma/zigma_profiles.json`),
   Training Studio, Datasets & Corpus Manager, Inference / WGSL playground,
-  experimental Image Studio, Compute Planner, Security Center, and a single
-  collapsible bottom Terminal & CLI Sync drawer. The Image Studio graph
-  validator currently rejects neural motion-module execution.
+  Image Studio, Voice (TTS and transcription), cluster Nodes, Agent, Model
+  Export, Compute Planner, Security Center, and a single collapsible bottom
+  Terminal & CLI Sync drawer. The app can also host the training worker gRPC
+  service. The Image Studio graph validator currently rejects neural
+  motion-module execution.
 - **VRAM-efficient autodiff & WGPU flushing.** Balanced gradient checkpointing,
   per-micro-batch graph scoping, and explicit device/WGPU buffer reclamation
   prevent VRAM stacking across training and diffusion sessions.
@@ -65,8 +75,9 @@ checkpoint formats work for CPU, WGPU/Metal, and WGPU/Vulkan execution.
 | `zigma-db` | Local SQLite persistence for training runs, telemetry metrics, checkpoints, and security audit rows |
 | `zigma-cli` | Command-line entry point for planning, training, generation, probes, and checkpoint workflows |
 | `zigma-node` | gRPC worker process for distributed pipeline stages |
+| `zigma-node-android` | JNI cdylib that embeds the worker in the Android node app (`scripts/build-android-node.sh`) |
 | `zigma-cubecl-macros` | Compile-time helpers for the CubeCL/WGSL experimentation layer |
-| `zigma-ui` | Native desktop UI crate (`Zigma.app`) for Training, Datasets, Inference, Image/Video Studio, Planner, and Security |
+| `zigma-ui` | Native desktop UI crate (`Zigma.app`) for Training, Datasets, Inference, Image/Video Studio, Voice, Nodes, Agent, and Security |
 | `proto/` | Protobuf definitions used by distributed training services |
 | `docs/architecture/` | Design records for training, custom kernels, placement, security, and runtime behavior |
 | `docs/testing/` | Deterministic evaluation and test guidance |
@@ -80,10 +91,12 @@ mistaken for shipped behavior.
 ## Requirements
 
 - Rust stable with Cargo
-- A WGPU-capable adapter for GPU execution
+- A WGPU-capable adapter for GPU execution; native Metal (`--training-backend
+  metal`) or CUDA (`native-cuda`) for the native engines
 - Linux NVIDIA workers should have a working NVIDIA driver, Vulkan ICD, and
   `vulkaninfo --summary`
-- macOS GPU runs use Metal through WGPU
+- macOS GPU runs use Metal through WGPU or the native Metal backend
+- The Android node needs the Android SDK/NDK and `cargo-ndk`
 - A direct Ethernet link is recommended for distributed training; verify the
   worker address and TCP port before starting the coordinator
 
@@ -91,6 +104,14 @@ Build the workspace:
 
 ```sh
 cargo build --workspace
+```
+
+On macOS, exclude the Android cdylib from host builds and tests; it only links
+for its device target:
+
+```sh
+cargo build --workspace --exclude zigma-node-android
+cargo test --workspace --exclude zigma-node-android
 ```
 
 On macOS, build and populate `Zigma.app` from your local Cargo release build and
@@ -141,11 +162,11 @@ cargo run -p zigma-cli -- \
 ## Desktop workflow
 
 `zigma-ui` exposes the same training and inference paths through Training,
-Checkpoints, Datasets & Corpus, Inference / WGSL, Image Studio, Compute
-Planner, and Security Center surfaces. The compact Runtime header holds
-workspace, CLI, worker, and token settings; the bottom drawer contains the
-Terminal and CLI Sync tools. On macOS the native View menu provides Zoom In,
-Zoom Out, Reset Zoom, and Full Screen (`⌘+`, `⌘−`, `⌘0`).
+Checkpoints, Datasets & Corpus, Inference / WGSL, Image Studio, Voice, Nodes,
+Agent, Model Export, Compute Planner, and Security Center surfaces. The compact
+Runtime header holds workspace, CLI, worker, and token settings; the bottom
+drawer contains the Terminal and CLI Sync tools. On macOS the native View menu
+provides Zoom In, Zoom Out, Reset Zoom, and Full Screen (`⌘+`, `⌘−`, `⌘0`).
 
 See the [Desktop UI guide](docs/ui/desktop-ui.md) for the bundle layout,
 credential discovery, graph limitations, and UI verification commands.
