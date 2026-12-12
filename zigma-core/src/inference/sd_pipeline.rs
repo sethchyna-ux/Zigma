@@ -4427,7 +4427,7 @@ mod tests {
             assert_eq!(scaled.dtype(), DType::F32);
             let vals = scaled.to_vec1::<f32>().unwrap();
             assert!((vals[0] - 0.13025).abs() < 1e-5, "{vals:?}");
-            assert!((vals[1] + 0.261).abs() < 1e-5, "{vals:?}");
+            assert!((vals[1] + 0.2605).abs() < 1e-5, "{vals:?}");
             // F16 Metal latents, as produced by the FP16 UNet before VAE decode.
             let t16 = t.to_dtype(DType::F16).unwrap();
             let scaled16 = scale_tensor_f32(&t16, 0.13025).unwrap();
