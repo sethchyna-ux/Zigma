@@ -727,3 +727,27 @@ async fn device_resident_stage_matches_cpu_multi_microbatch_clip_and_eval() {
         assert_close(act_v, ref_v, name);
     }
 }
+
+#[test]
+fn local_worker_capability_and_cuda_vision_selector_work_cross_platform() {
+    let cap = crate::training::distributed::detect_local_worker_capability();
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(cap.gpu_arch, "metal");
+        assert!(cap.supports_native_bf16);
+        assert!(
+            cap.vram_bytes > 0,
+            "macOS worker capability should report non-zero Metal working-set budget"
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(!cap.gpu_arch.is_empty());
+    }
+
+    assert!(crate::training::select_vision_device("cpu").is_ok());
+    assert!(crate::training::select_vision_device("wgpu").is_ok());
+    assert!(crate::training::select_vision_device("metal").is_ok());
+    assert!(crate::training::select_vision_device("cuda").is_ok());
+    assert!(crate::training::select_vision_device("native-cuda").is_ok());
+}

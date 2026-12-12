@@ -33,7 +33,7 @@ pub(super) fn fingerprint(path: &Path) -> Result<String, Box<dyn std::error::Err
 pub(super) fn workspace_root() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for rel in ["../../..", "../../../.."] {
+            for rel in ["../..", "../../..", "../../../.."] {
                 let ws = dir.join(rel);
                 if ws.join("Cargo.toml").is_file() {
                     if let Ok(canon) = std::fs::canonicalize(&ws) {

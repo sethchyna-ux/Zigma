@@ -249,18 +249,33 @@ fn default_cluster_node_role() -> String {
 }
 
 pub fn default_cluster_nodes() -> Vec<ClusterNodeEntry> {
-    vec![
-        ClusterNodeEntry::new(
-            "Arch Linux GTX 1070",
-            "http://10.77.0.2:50051",
-            "CUDA Worker (sm_61)",
-        ),
-        ClusterNodeEntry::new(
-            "Pixel 10 Pro (USB)",
-            "http://127.0.0.1:50052",
-            "Android Tensor G5",
-        ),
-    ]
+    if cfg!(target_os = "macos") {
+        vec![
+            ClusterNodeEntry::new(
+                "Arch Linux GTX 1070",
+                "http://10.77.0.2:50051",
+                "CUDA Worker (sm_61)",
+            ),
+            ClusterNodeEntry::new(
+                "Pixel 10 Pro (USB)",
+                "http://127.0.0.1:50052",
+                "Android Tensor G5",
+            ),
+        ]
+    } else {
+        vec![
+            ClusterNodeEntry::new(
+                "Mac M4 Metal Worker",
+                "http://10.77.0.3:50051",
+                "Apple Silicon Metal Worker",
+            ),
+            ClusterNodeEntry::new(
+                "Pixel 10 Pro (USB)",
+                "http://127.0.0.1:50052",
+                "Android Tensor G5",
+            ),
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -309,10 +324,21 @@ fn default_worker_endpoint() -> String {
 fn default_recent_worker_endpoints() -> Vec<String> {
     let primary = default_worker_endpoint();
     let mut eps = vec![primary];
-    for ep in [
-        "http://10.77.0.2:50051".to_string(),
-        "http://127.0.0.1:50051".to_string(),
-    ] {
+    let peer_defaults: [&str; 3] = if cfg!(target_os = "macos") {
+        [
+            "http://10.77.0.2:50051",
+            "http://10.77.0.3:50051",
+            "http://127.0.0.1:50051",
+        ]
+    } else {
+        [
+            "http://10.77.0.3:50051",
+            "http://10.77.0.2:50051",
+            "http://127.0.0.1:50051",
+        ]
+    };
+    for ep in peer_defaults {
+        let ep = ep.to_string();
         if !eps.contains(&ep) {
             eps.push(ep);
         }

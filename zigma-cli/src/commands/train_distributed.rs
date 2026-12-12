@@ -293,11 +293,20 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         ctx.trainer.config.backend
     );
     println!("Worker endpoint: {}", arch_addr);
-    let mac = NodeHardwareProfile::mac_apple_silicon("coordinator", 0);
-    let arch = NodeHardwareProfile::arch_linux_nvidia("worker", 0);
+    let (coord_profile, worker_profile) = if cfg!(target_os = "macos") {
+        (
+            NodeHardwareProfile::mac_apple_silicon("coordinator", 0),
+            NodeHardwareProfile::arch_linux_nvidia("worker", 0),
+        )
+    } else {
+        (
+            NodeHardwareProfile::arch_linux_nvidia("coordinator", 0),
+            NodeHardwareProfile::mac_apple_silicon("worker", 0),
+        )
+    };
     let mut dist_spec = DistributedTrainingSpec::new_mac_and_arch_nvidia(
-        mac,
-        arch,
+        coord_profile,
+        worker_profile,
         ctx.trainer.model.config.num_layers,
         arch_addr,
     );
@@ -318,16 +327,21 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         dist_spec.stage_split_layer,
         ctx.trainer.model.config.num_layers
     );
+    let coord_label = if cfg!(target_os = "macos") {
+        "Mac Coordinator"
+    } else {
+        "Linux Coordinator"
+    };
     println!(
-        "  Pipeline Partition:   Mac (Layers 0..{}) <---> Arch Linux (Layers {}..{})",
-        dist_spec.stage_split_layer, dist_spec.stage_split_layer, dist_spec.total_layers
+        "  Pipeline Partition:   {} (Layers 0..{}) <---> Remote Worker (Layers {}..{})",
+        coord_label, dist_spec.stage_split_layer, dist_spec.stage_split_layer, dist_spec.total_layers
     );
     println!(
         "  Boundary Transport:   {} (pipeline depth: {})",
         ctx.args.boundary_dtype, ctx.args.pipeline_depth
     );
 
-    println!("Connecting to Arch Linux NVIDIA worker at {}...", arch_addr);
+    println!("Connecting to remote worker at {}...", arch_addr);
     let mut client = DistributedCoordinatorClient::connect(arch_addr.to_string()).await?;
     let probe_payload = if ctx.loaded_plan.is_some() {
         vec![0x5a_u8; 64 * 1024]

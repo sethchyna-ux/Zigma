@@ -1707,8 +1707,18 @@ pub fn select_vision_device(backend: &str) -> Result<Device, String> {
     match backend.to_ascii_lowercase().as_str() {
         "cpu" | "flex" | "" => Ok(Device::flex()),
         "wgpu" | "metal" | "vulkan" => Ok(Device::wgpu(Default::default())),
+        "cuda" | "native-cuda" => {
+            #[cfg(feature = "burn-cuda")]
+            {
+                Ok(Device::cuda(0))
+            }
+            #[cfg(not(feature = "burn-cuda"))]
+            {
+                Ok(Device::wgpu(Default::default()))
+            }
+        }
         other => Err(format!(
-            "Unsupported vision execution backend '{other}'; expected 'cpu' or 'wgpu'"
+            "Unsupported vision execution backend '{other}'; expected 'cpu', 'wgpu', 'metal', or 'native-cuda'"
         )),
     }
 }

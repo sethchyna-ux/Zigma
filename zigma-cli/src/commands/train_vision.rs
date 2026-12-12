@@ -973,6 +973,9 @@ pub(crate) async fn execute_vlm_training_distributed(
     let mut worker_trainer_cfg = trainer.config.clone();
     if args.worker_backend != "auto" {
         worker_trainer_cfg.backend = args.worker_backend.clone();
+    } else if matches!(trainer.config.backend.as_str(), "metal" | "native-cuda") {
+        // Let the remote worker pick its own optimal compiled GPU backend (e.g. Metal on Mac, native-cuda on Arch).
+        worker_trainer_cfg.backend = "auto".into();
     }
     let init_resp = client
         .init_session_state_with_options(

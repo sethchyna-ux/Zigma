@@ -17,9 +17,15 @@ pub enum VoiceTtsBackend {
 impl VoiceTtsBackend {
     pub fn label(self) -> &'static str {
         match self {
-            Self::MacOsNative => "macOS Native (say + afplay)",
+            Self::MacOsNative => {
+                if cfg!(target_os = "macos") {
+                    "macOS Native (say + afplay)"
+                } else {
+                    "System Native (espeak-ng)"
+                }
+            }
             Self::CandleKokoro => "Kokoro-82M Neural (Remote/Local)",
-            Self::RemoteClusterNode => "Remote Voice Clone (Arch CUDA gRPC)",
+            Self::RemoteClusterNode => "Remote Voice Clone (Cluster gRPC)",
         }
     }
 }
@@ -33,7 +39,13 @@ pub enum VoiceLlmTarget {
 impl VoiceLlmTarget {
     pub fn label(self) -> &'static str {
         match self {
-            Self::LocalGguf => "Local Metal GGUF (Cora)",
+            Self::LocalGguf => {
+                if cfg!(target_os = "macos") {
+                    "Local Metal GGUF (Cora)"
+                } else {
+                    "Local GGUF (Cora)"
+                }
+            }
             Self::RemoteNode => "Remote Cluster Node (gRPC)",
         }
     }
@@ -154,7 +166,11 @@ impl Default for VoiceStudioState {
             status_line: "Ready — click 🎙 Record to talk to Cora or type below.".into(),
             error_line: None,
 
-            tts_worker_endpoint: "http://10.77.0.2:50051".into(),
+            tts_worker_endpoint: if cfg!(target_os = "macos") {
+                "http://10.77.0.2:50051".into()
+            } else {
+                "http://10.77.0.3:50051".into()
+            },
             reference_wav_path: "models/voice/refs/cora_irish_aussie_sultry_ref.wav".into(),
             reference_text: String::new(),
             clone_script_text: "Hello! This is Cora speaking with my custom Celtic neural voice on Zigma.".into(),
@@ -166,7 +182,11 @@ impl Default for VoiceStudioState {
             transcribe_output_path: "data/transcribed_audio.jsonl".into(),
             transcribe_as_jsonl: true,
             transcribe_use_remote: false,
-            transcribe_remote_endpoint: "http://10.77.0.2:50051".into(),
+            transcribe_remote_endpoint: if cfg!(target_os = "macos") {
+                "http://10.77.0.2:50051".into()
+            } else {
+                "http://10.77.0.3:50051".into()
+            },
             transcribe_split_silence: false,
             transcribe_busy: false,
             transcribe_preview: String::new(),
