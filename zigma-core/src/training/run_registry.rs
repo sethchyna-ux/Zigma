@@ -122,6 +122,7 @@ impl RunRegistryWriter {
         plan_path: Option<&Path>,
         max_steps: usize,
     ) -> io::Result<Self> {
+        validate_run_id(&run_id)?;
         let dir = run_dir.as_ref();
         fs::create_dir_all(dir)?;
 
@@ -138,11 +139,13 @@ impl RunRegistryWriter {
             .append(true)
             .open(&telemetry_path)?;
 
+        let redacted_argv = redact_argv(argv);
+
         let manifest = ActiveRunManifest {
             pid,
             run_id,
             started_at_unix_ms,
-            argv,
+            argv: redacted_argv,
             checkpoint_dir: checkpoint_dir.display().to_string(),
             plan_path: plan_path.map(|path| path.display().to_string()),
             telemetry_jsonl: telemetry_path.display().to_string(),
@@ -308,6 +311,74 @@ pub fn unix_timestamp_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn validate_run_id(run_id: &str) -> io::Result<()> {
+    if run_id.is_empty()
+        || run_id == "."
+        || run_id.contains('/')
+        || run_id.contains('\\')
+        || run_id.contains("..")
+        || run_id.contains('\0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid run_id: must be non-empty and must not contain '/', '\\', '..', or NUL",
+        ));
+    }
+    Ok(())
+}
+
+fn is_sensitive_cli_flag(flag: &str) -> bool {
+    matches!(
+        flag.to_ascii_lowercase().as_str(),
+        "--rpc-token"
+            | "--auth-token"
+            | "--api-key"
+            | "--token"
+            | "--secret"
+            | "--password"
+            | "--access-token"
+            | "--client-secret"
+            | "--bearer-token"
+            | "--private-token"
+            | "--hf-token"
+    )
+}
+
+fn argv_secret_guardrail() -> &'static crate::security::guardrail::SecretGuardrail {
+    static GUARDRAIL: std::sync::OnceLock<crate::security::guardrail::SecretGuardrail> =
+        std::sync::OnceLock::new();
+    GUARDRAIL.get_or_init(crate::security::guardrail::SecretGuardrail::new)
+}
+
+/// Redacts sensitive CLI flag values (`--flag val` and `--flag=val`) and detected
+/// secret patterns before persisting `argv` to `.zigma/runs/*.json`.
+pub fn redact_argv(argv: Vec<String>) -> Vec<String> {
+    let guardrail = argv_secret_guardrail();
+    let mut out = Vec::with_capacity(argv.len());
+    let mut redact_next = false;
+
+    for arg in argv {
+        if redact_next {
+            out.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        if let Some((flag, _value)) = arg.split_once('=') {
+            if is_sensitive_cli_flag(flag) {
+                out.push(format!("{flag}=[REDACTED]"));
+                continue;
+            }
+        } else if is_sensitive_cli_flag(&arg) {
+            out.push(arg);
+            redact_next = true;
+            continue;
+        }
+        out.push(guardrail.redact_secrets(&arg));
+    }
+
+    out
+}
+
 fn write_manifest_atomic(path: &Path, manifest: &ActiveRunManifest) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(manifest).map_err(io::Error::other)?;
     let tmp_path = path.with_extension("json.tmp");
@@ -464,6 +535,101 @@ mod tests {
             manifest.recovery_checkpoint.as_deref(),
             Some(recovery.display().to_string().as_str())
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redacts_sensitive_cli_flags_and_secret_patterns_before_persisting() {
+        let dir = temp_run_dir("redacted-argv");
+        let ckpt_dir = dir.join("checkpoints");
+        let fake_gh = concat!("gh", "p_123456789012345678901234567890123456");
+        let fake_aws = concat!("AK", "IA1234567890ABCDEF");
+        let raw_argv = vec![
+            "zigma-cli".into(),
+            "--train".into(),
+            "--rpc-token".into(),
+            "rpc-secret-val".into(),
+            "--auth-token=auth-secret-val".into(),
+            "--api-key".into(),
+            "my-api-key-val".into(),
+            "--token=bare-token-val".into(),
+            "--secret".into(),
+            "my-secret-val".into(),
+            "--password=my-password-val".into(),
+            "--max-tokens".into(),
+            "2048".into(),
+            format!("--note={fake_gh}"),
+            format!("postgres://admin:superpass@db.internal/prod"),
+            fake_aws.into(),
+        ];
+
+        let writer =
+            RunRegistryWriter::start_in(&dir, raw_argv, &ckpt_dir, None, 10).expect("start writer");
+        let manifest_json =
+            std::fs::read_to_string(writer.manifest_path()).expect("read persisted manifest");
+
+        for secret in [
+            "rpc-secret-val",
+            "auth-secret-val",
+            "my-api-key-val",
+            "bare-token-val",
+            "my-secret-val",
+            "my-password-val",
+            fake_gh,
+            "superpass",
+            fake_aws,
+        ] {
+            assert!(
+                !manifest_json.contains(secret),
+                "persisted manifest must not contain secret {secret:?}"
+            );
+        }
+
+        let manifest: super::ActiveRunManifest =
+            serde_json::from_str(&manifest_json).expect("parse manifest");
+        assert!(manifest.argv.contains(&"--auth-token=[REDACTED]".to_string()));
+        assert!(manifest.argv.contains(&"--token=[REDACTED]".to_string()));
+        assert!(manifest.argv.contains(&"--password=[REDACTED]".to_string()));
+        assert!(manifest.argv.contains(&"--max-tokens".to_string()));
+        assert!(manifest.argv.contains(&"2048".to_string()));
+        let rpc_pos = manifest
+            .argv
+            .iter()
+            .position(|a| a == "--rpc-token")
+            .expect("--rpc-token preserved");
+        assert_eq!(manifest.argv.get(rpc_pos + 1).map(String::as_str), Some("[REDACTED]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_unsafe_run_ids_with_path_separators_traversal_or_nul() {
+        let dir = temp_run_dir("bad-run-id");
+        let ckpt_dir = dir.join("checkpoints");
+
+        for bad_id in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "sub/run",
+            "sub\\run",
+            "run..id",
+            "run\0id",
+        ] {
+            let err = RunRegistryWriter::start_in_with_run_id(
+                &dir,
+                bad_id.to_string(),
+                vec!["zigma-cli".into()],
+                &ckpt_dir,
+                None,
+                5,
+            )
+            .err()
+            .expect(&format!("must reject run_id {bad_id:?}"));
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

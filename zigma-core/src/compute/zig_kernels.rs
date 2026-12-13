@@ -133,7 +133,7 @@ pub fn check_grad_sq_finite_f32(gs: &[f32]) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub fn adamw_step_f32(
+pub fn try_adamw_step_f32(
     w: &mut [f32],
     g: &[f32],
     m: &mut [f32],
@@ -147,11 +147,19 @@ pub fn adamw_step_f32(
     lr: f32,
     wd: f32,
     eps: f32,
-) {
+) -> Result<(), String> {
     let len = w.len();
-    assert!(g.len() == len && m.len() == len && v.len() == len);
+    if g.len() != len || m.len() != len || v.len() != len {
+        return Err(format!(
+            "adamw_step_f32 length mismatch: w={}, g={}, m={}, v={}",
+            len,
+            g.len(),
+            m.len(),
+            v.len()
+        ));
+    }
     if len == 0 {
-        return;
+        return Ok(());
     }
     #[cfg(has_zig_kernels)]
     unsafe {
@@ -190,6 +198,41 @@ pub fn adamw_step_f32(
             eps,
         );
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn adamw_step_f32(
+    w: &mut [f32],
+    g: &[f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    b1: f32,
+    one_minus_b1: f32,
+    b2: f32,
+    one_minus_b2: f32,
+    inv_c1: f32,
+    inv_c2: f32,
+    lr: f32,
+    wd: f32,
+    eps: f32,
+) {
+    let _ = try_adamw_step_f32(
+        w,
+        g,
+        m,
+        v,
+        b1,
+        one_minus_b1,
+        b2,
+        one_minus_b2,
+        inv_c1,
+        inv_c2,
+        lr,
+        wd,
+        eps,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -254,14 +297,30 @@ pub fn scale_f32(g: &mut [f32], scale: f32) {
 }
 
 #[inline]
-pub fn gemv_row_major_f32(x: &[f32], w: &[f32], k: usize, n: usize, out: &mut [f32]) {
-    assert!(x.len() >= k && w.len() >= k * n && out.len() >= n);
+pub fn try_gemv_row_major_f32(
+    x: &[f32],
+    w: &[f32],
+    k: usize,
+    n: usize,
+    out: &mut [f32],
+) -> Result<(), String> {
+    let w_required = k
+        .checked_mul(n)
+        .ok_or_else(|| format!("gemv_row_major_f32 dimension overflow: {k} * {n}"))?;
+    if x.len() < k || w.len() < w_required || out.len() < n {
+        return Err(format!(
+            "gemv_row_major_f32 buffer too small: x={}, w={}, out={}, k={k}, n={n}",
+            x.len(),
+            w.len(),
+            out.len()
+        ));
+    }
     if n == 0 {
-        return;
+        return Ok(());
     }
     if k == 0 {
         out[..n].fill(0.0);
-        return;
+        return Ok(());
     }
     #[cfg(has_zig_kernels)]
     unsafe {
@@ -271,6 +330,12 @@ pub fn gemv_row_major_f32(x: &[f32], w: &[f32], k: usize, n: usize, out: &mut [f
     {
         gemv_row_major_scalar_ref(x, w, k, n, out);
     }
+    Ok(())
+}
+
+#[inline]
+pub fn gemv_row_major_f32(x: &[f32], w: &[f32], k: usize, n: usize, out: &mut [f32]) {
+    let _ = try_gemv_row_major_f32(x, w, k, n, out);
 }
 
 #[inline]
@@ -288,25 +353,44 @@ pub(crate) fn gemv_row_major_scalar_ref(x: &[f32], w: &[f32], k: usize, n: usize
 }
 
 #[inline]
-pub fn accumulate_weighted_v_f32(
+pub fn try_accumulate_weighted_v_f32(
     scores: &[f32],
     v: &[f32],
     d_model: usize,
     head_offset: usize,
     head_dim: usize,
     out: &mut [f32],
-) {
-    assert!(out.len() >= head_dim);
+) -> Result<(), String> {
+    if out.len() < head_dim {
+        return Err(format!(
+            "accumulate_weighted_v_f32 output too small: out={}, head_dim={head_dim}",
+            out.len()
+        ));
+    }
     if !scores.is_empty() {
-        let max_idx = (scores.len() - 1) * d_model + head_offset + head_dim;
-        assert!(v.len() >= max_idx);
+        let max_idx = (scores.len() - 1)
+            .checked_mul(d_model)
+            .and_then(|base| base.checked_add(head_offset))
+            .and_then(|end| end.checked_add(head_dim))
+            .ok_or_else(|| {
+                format!(
+                    "accumulate_weighted_v_f32 index overflow: scores={}, d_model={d_model}, head_offset={head_offset}, head_dim={head_dim}",
+                    scores.len()
+                )
+            })?;
+        if v.len() < max_idx {
+            return Err(format!(
+                "accumulate_weighted_v_f32 value buffer too small: v={}, required={max_idx}",
+                v.len()
+            ));
+        }
     }
     if head_dim == 0 {
-        return;
+        return Ok(());
     }
     if scores.is_empty() {
         out[..head_dim].fill(0.0);
-        return;
+        return Ok(());
     }
     #[cfg(has_zig_kernels)]
     unsafe {
@@ -334,21 +418,46 @@ pub fn accumulate_weighted_v_f32(
             }
         }
     }
+    Ok(())
 }
 
 #[inline]
-pub fn rmsnorm_f32(
+pub fn accumulate_weighted_v_f32(
+    scores: &[f32],
+    v: &[f32],
+    d_model: usize,
+    head_offset: usize,
+    head_dim: usize,
+    out: &mut [f32],
+) {
+    let _ = try_accumulate_weighted_v_f32(scores, v, d_model, head_offset, head_dim, out);
+}
+
+#[inline]
+pub fn try_rmsnorm_f32(
     x: &[f32],
     gamma: &[f32],
     seq_len: usize,
     d_model: usize,
     eps: f32,
     out: &mut [f32],
-) {
-    assert!(seq_len > 0 && d_model > 0);
-    assert!(
-        x.len() >= seq_len * d_model && gamma.len() >= d_model && out.len() >= seq_len * d_model
-    );
+) -> Result<(), String> {
+    if seq_len == 0 || d_model == 0 {
+        return Err(format!(
+            "rmsnorm_f32 dimensions must be positive: seq_len={seq_len}, d_model={d_model}"
+        ));
+    }
+    let total = seq_len
+        .checked_mul(d_model)
+        .ok_or_else(|| format!("rmsnorm_f32 dimension overflow: {seq_len} * {d_model}"))?;
+    if x.len() < total || gamma.len() < d_model || out.len() < total {
+        return Err(format!(
+            "rmsnorm_f32 buffer too small: x={}, gamma={}, out={}, required={total}, d_model={d_model}",
+            x.len(),
+            gamma.len(),
+            out.len()
+        ));
+    }
     #[cfg(has_zig_kernels)]
     unsafe {
         zigma_rmsnorm_f32(
@@ -364,6 +473,19 @@ pub fn rmsnorm_f32(
     {
         rmsnorm_scalar_ref(x, gamma, seq_len, d_model, eps, out);
     }
+    Ok(())
+}
+
+#[inline]
+pub fn rmsnorm_f32(
+    x: &[f32],
+    gamma: &[f32],
+    seq_len: usize,
+    d_model: usize,
+    eps: f32,
+    out: &mut [f32],
+) {
+    let _ = try_rmsnorm_f32(x, gamma, seq_len, d_model, eps, out);
 }
 
 #[inline]
@@ -387,11 +509,18 @@ pub(crate) fn rmsnorm_scalar_ref(
 }
 
 #[inline]
-pub fn swiglu_f32(gate: &[f32], up: &[f32], out: &mut [f32]) {
+pub fn try_swiglu_f32(gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<(), String> {
     let len = gate.len();
-    assert!(up.len() == len && out.len() == len);
+    if up.len() != len || out.len() != len {
+        return Err(format!(
+            "swiglu_f32 length mismatch: gate={}, up={}, out={}",
+            len,
+            up.len(),
+            out.len()
+        ));
+    }
     if len == 0 {
-        return;
+        return Ok(());
     }
     #[cfg(has_zig_kernels)]
     unsafe {
@@ -401,6 +530,12 @@ pub fn swiglu_f32(gate: &[f32], up: &[f32], out: &mut [f32]) {
     {
         swiglu_scalar_ref(gate, up, out);
     }
+    Ok(())
+}
+
+#[inline]
+pub fn swiglu_f32(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    let _ = try_swiglu_f32(gate, up, out);
 }
 
 #[inline]
@@ -412,27 +547,40 @@ pub(crate) fn swiglu_scalar_ref(gate: &[f32], up: &[f32], out: &mut [f32]) {
 }
 
 #[inline]
-pub fn pack_bf16_bytes(src: &[f32]) -> Vec<u8> {
+pub fn try_pack_bf16_bytes(src: &[f32]) -> Result<Vec<u8>, String> {
     if src.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    let out_len = src
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| "BF16 output byte length overflow".to_string())?;
     #[cfg(has_zig_kernels)]
     {
-        let mut out = vec![0u8; src.len() * 2];
+        let mut out = vec![0u8; out_len];
         unsafe {
             zigma_pack_bf16(src.as_ptr(), src.len(), out.as_mut_ptr());
         }
-        out
+        Ok(out)
     }
     #[cfg(not(has_zig_kernels))]
     {
-        pack_bf16_scalar_ref(src)
+        let _ = out_len;
+        Ok(pack_bf16_scalar_ref(src))
     }
 }
 
 #[inline]
+pub fn pack_bf16_bytes(src: &[f32]) -> Vec<u8> {
+    try_pack_bf16_bytes(src).unwrap_or_default()
+}
+
+#[inline]
 pub(crate) fn pack_bf16_scalar_ref(src: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(src.len() * 2);
+    let Some(cap) = src.len().checked_mul(2) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(cap);
     for &val in src {
         let bits = val.to_bits();
         let bf16_bits = if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
@@ -484,9 +632,13 @@ pub fn pack_fp16_bytes(src: &[f32]) -> Result<Vec<u8>, String> {
     if src.is_empty() {
         return Ok(Vec::new());
     }
+    let out_len = src
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| "FP16 output byte length overflow".to_string())?;
     #[cfg(has_zig_kernels)]
     {
-        let mut out = vec![0u8; src.len() * 2];
+        let mut out = vec![0u8; out_len];
         let ok = unsafe { zigma_pack_fp16_le(src.as_ptr(), src.len(), out.as_mut_ptr()) };
         if ok == 0 {
             return Err("non-finite f32 value encountered while packing FP16 wire tensor".into());
@@ -495,6 +647,7 @@ pub fn pack_fp16_bytes(src: &[f32]) -> Result<Vec<u8>, String> {
     }
     #[cfg(not(has_zig_kernels))]
     {
+        let _ = out_len;
         pack_fp16_scalar_ref(src)
     }
 }
@@ -502,7 +655,11 @@ pub fn pack_fp16_bytes(src: &[f32]) -> Result<Vec<u8>, String> {
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn pack_fp16_scalar_ref(src: &[f32]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(src.len() * 2);
+    let out_len = src
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| "FP16 output byte length overflow".to_string())?;
+    let mut out = Vec::with_capacity(out_len);
     for &val in src {
         if !val.is_finite() {
             return Err("non-finite f32 value encountered while packing FP16 wire tensor".into());
@@ -551,17 +708,25 @@ pub(crate) fn unpack_fp16_scalar_ref(bytes: &[u8]) -> Result<Vec<f32>, String> {
 }
 
 pub fn hwc_u8_to_chw_f32(rgb: &[u8], w: usize, h: usize) -> Result<Vec<f32>, String> {
-    if rgb.len() != w * h * 3 {
+    let plane = w
+        .checked_mul(h)
+        .ok_or_else(|| format!("RGB image dimensions overflow: {w}x{h}"))?;
+    let expected_bytes = plane
+        .checked_mul(3)
+        .ok_or_else(|| format!("RGB buffer byte count overflow: {w}x{h}x3"))?;
+    if rgb.len() != expected_bytes {
         return Err(format!(
             "RGB buffer size mismatch: expected {} bytes ({}x{}x3), got {}",
-            w * h * 3,
+            expected_bytes,
             w,
             h,
             rgb.len()
         ));
     }
-    let plane = w * h;
-    let mut chw = vec![0.0f32; 3 * plane];
+    if plane == 0 {
+        return Ok(Vec::new());
+    }
+    let mut chw = vec![0.0f32; expected_bytes];
     #[cfg(has_zig_kernels)]
     {
         unsafe {
@@ -601,13 +766,24 @@ pub fn patchify_rgb_bytes(
         return Err("Invalid image dimensions for patchification".into());
     }
     let grid = image_size / patch_size;
-    let num_patches = grid * grid;
-    let patch_dim = patch_size * patch_size * in_channels;
-    let total_elems = num_patches * patch_dim;
-    if rgb.len() != image_size * image_size * in_channels {
+    let num_patches = grid
+        .checked_mul(grid)
+        .ok_or_else(|| "Image patch grid overflow".to_string())?;
+    let patch_dim = patch_size
+        .checked_mul(patch_size)
+        .and_then(|area| area.checked_mul(in_channels))
+        .ok_or_else(|| "Image patch dimension overflow".to_string())?;
+    let total_elems = num_patches
+        .checked_mul(patch_dim)
+        .ok_or_else(|| "Image patch element count overflow".to_string())?;
+    let expected_bytes = image_size
+        .checked_mul(image_size)
+        .and_then(|pixels| pixels.checked_mul(in_channels))
+        .ok_or_else(|| "RGB buffer byte count overflow".to_string())?;
+    if rgb.len() != expected_bytes {
         return Err(format!(
             "RGB buffer size mismatch: expected {} bytes, got {}",
-            image_size * image_size * in_channels,
+            expected_bytes,
             rgb.len()
         ));
     }
@@ -824,11 +1000,14 @@ pub fn benchmark_zig_vs_scalar() -> String {
     let zig_bf_s = t_zig_bf.elapsed().as_secs_f64();
     let packed_ref = pack_bf16_scalar_ref(&x_rms);
     let unpacked_ref = unpack_bf16_scalar_ref(&packed_ref);
-    assert_eq!(packed_zig, packed_ref);
-    assert_eq!(unpacked_zig.len(), unpacked_ref.len());
+    let bf16_status = if packed_zig == packed_ref && unpacked_zig.len() == unpacked_ref.len() {
+        "bit-exact parity verified"
+    } else {
+        "PARITY MISMATCH"
+    };
     let _ = writeln!(
         report,
-        "  BF16 Pack+Unpack [204,800 floats]: Zig={:.2}ms (bit-exact parity verified)",
+        "  BF16 Pack+Unpack [204,800 floats]: Zig={:.2}ms ({bf16_status})",
         zig_bf_s * 1000.0
     );
 
@@ -1044,5 +1223,71 @@ mod tests {
         for (a, b) in patches_z.iter().zip(&patches_r) {
             assert!((a - b).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn zig_ffi_wrappers_reject_overflow_and_mismatches_without_panicking() {
+        // 1. AdamW length mismatch
+        let mut w = vec![1.0f32; 4];
+        let g = vec![0.1f32; 3];
+        let mut m = vec![0.0f32; 4];
+        let mut v = vec![0.0f32; 4];
+        assert!(try_adamw_step_f32(
+            &mut w, &g, &mut m, &mut v, 0.9, 0.1, 0.95, 0.05, 10.0, 20.0, 1e-3, 0.01, 1e-8
+        )
+        .is_err());
+        adamw_step_f32(
+            &mut w, &g, &mut m, &mut v, 0.9, 0.1, 0.95, 0.05, 10.0, 20.0, 1e-3, 0.01, 1e-8,
+        );
+        assert_eq!(w, vec![1.0f32; 4]);
+
+        // 2. GEMV overflow (k * n wraps) and short buffers
+        let mut out = vec![7.0f32; 2];
+        assert!(try_gemv_row_major_f32(&[1.0], &[1.0], usize::MAX, 2, &mut out).is_err());
+        gemv_row_major_f32(&[1.0], &[1.0], usize::MAX, 2, &mut out);
+        assert_eq!(out, vec![7.0f32; 2]);
+        assert!(try_gemv_row_major_f32(&[1.0], &[1.0], 2, 2, &mut out).is_err());
+
+        // 3. accumulate_weighted_v_f32 mul and add overflow
+        let mut acc_out = vec![3.0f32; 4];
+        assert!(
+            try_accumulate_weighted_v_f32(&[1.0, 1.0], &[0.0; 4], usize::MAX, 0, 4, &mut acc_out)
+                .is_err()
+        );
+        assert!(
+            try_accumulate_weighted_v_f32(&[1.0, 1.0], &[0.0; 4], 4, usize::MAX, 4, &mut acc_out)
+                .is_err()
+        );
+        assert!(
+            try_accumulate_weighted_v_f32(&[1.0], &[0.0; 2], 4, 0, 8, &mut acc_out).is_err()
+        );
+        accumulate_weighted_v_f32(&[1.0, 1.0], &[0.0; 4], usize::MAX, 0, 4, &mut acc_out);
+        assert_eq!(acc_out, vec![3.0f32; 4]);
+
+        // 4. rmsnorm_f32 zero dims and seq_len * d_model overflow
+        let mut rms_out = vec![5.0f32; 4];
+        assert!(try_rmsnorm_f32(&[1.0; 4], &[1.0; 4], 0, 4, 1e-5, &mut rms_out).is_err());
+        assert!(try_rmsnorm_f32(&[1.0; 4], &[1.0; 4], 4, 0, 1e-5, &mut rms_out).is_err());
+        assert!(
+            try_rmsnorm_f32(&[1.0; 4], &[1.0; 4], usize::MAX, 2, 1e-5, &mut rms_out).is_err()
+        );
+        rmsnorm_f32(&[1.0; 4], &[1.0; 4], usize::MAX, 2, 1e-5, &mut rms_out);
+        assert_eq!(rms_out, vec![5.0f32; 4]);
+
+        // 5. swiglu_f32 mismatch
+        let mut sw_out = vec![9.0f32; 4];
+        assert!(try_swiglu_f32(&[1.0; 4], &[1.0; 3], &mut sw_out).is_err());
+        swiglu_f32(&[1.0; 4], &[1.0; 3], &mut sw_out);
+        assert_eq!(sw_out, vec![9.0f32; 4]);
+
+        // 6. hwc_u8_to_chw_f32 overflow (w * h wraps and w * h * 3 wraps)
+        assert!(hwc_u8_to_chw_f32(&[], usize::MAX, 2).is_err());
+        assert!(hwc_u8_to_chw_f32(&[], (usize::MAX / 3) + 1, 1).is_err());
+
+        // 7. patchify_rgb_bytes overflow (on 64-bit, (1<<32)*(1<<32) wraps to 0!)
+        let half_shift = usize::BITS / 2;
+        let overflow_side = 1usize << half_shift;
+        assert!(patchify_rgb_bytes(&[], overflow_side, overflow_side, 1).is_err());
+        assert!(patchify_rgb_bytes(&[], 4, 4, usize::MAX).is_err());
     }
 }

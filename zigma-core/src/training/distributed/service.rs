@@ -146,7 +146,7 @@ impl DistributedTrainingWorkerService {
                 .or_else(|| auth_str.strip_prefix("bearer "))
                 .unwrap_or(auth_str)
                 .trim();
-            if token != expected {
+            if !constant_time_eq(token.as_bytes(), expected.as_bytes()) {
                 return Err(Status::permission_denied(
                     "Authentication failed: ZIGMA_RPC_TOKEN mismatch between coordinator and worker",
                 ));
@@ -933,14 +933,21 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     "checkpoint session/step mismatch",
                 ));
             }
+            let worker_checkpoint_dir =
+                resolve_worker_checkpoint_dir(&req.checkpoint_dir, &service.allowed_model_dirs)
+                    .ok_or_else(|| {
+                        Status::invalid_argument(format!(
+                            "Checkpoint directory '{}' must reside inside allowed worker directories (see --allowed-model-dir / ZIGMA_ALLOWED_MODEL_DIRS)",
+                            req.checkpoint_dir
+                        ))
+                    })?;
             let snapshot = worker
                 .try_snapshot()
                 .map_err(|e| Status::internal(e.to_string()))?;
             let snapshot_json = encode_snapshot(&snapshot).map_err(Status::internal)?;
-            let manager = crate::training::checkpoint::CheckpointManager::new(
-                std::path::Path::new(&req.checkpoint_dir).join("worker"),
-            )
-            .map_err(|e| Status::internal(e.to_string()))?;
+            let manager =
+                crate::training::checkpoint::CheckpointManager::new(worker_checkpoint_dir)
+                    .map_err(|e| Status::internal(e.to_string()))?;
             let checkpoint = crate::training::checkpoint::TrainingCheckpoint {
                 resume: crate::training::checkpoint::ResumeState {
                     version: 2,
@@ -2056,11 +2063,25 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         let resp = tokio::task::spawn_blocking(move || -> Result<SynthesizeSpeechResponse, Status> {
             let started = std::time::Instant::now();
             let text = req.text.trim().to_string();
-            if text.is_empty() {
-                return Err(Status::invalid_argument("SynthesizeSpeech text is empty"));
+            if text.is_empty() || text.contains('\0') {
+                return Err(Status::invalid_argument(
+                    "SynthesizeSpeech text is empty or contains NUL bytes",
+                ));
             }
             let engine = req.engine.trim().to_ascii_lowercase();
+            if !engine.is_empty() {
+                validate_cli_token(&engine, "engine")?;
+            }
             let voice = req.voice.trim().to_string();
+            if !voice.is_empty() {
+                validate_cli_token(&voice, "voice")?;
+            }
+            let reference_text = req.reference_text.trim().to_string();
+            if reference_text.contains('\0') {
+                return Err(Status::invalid_argument(
+                    "SynthesizeSpeech reference_text contains NUL bytes",
+                ));
+            }
             let speed = if req.speed <= 0.1 || !req.speed.is_finite() {
                 1.0f32
             } else {
@@ -2104,24 +2125,16 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     .find(|p| p.is_file())
                     .unwrap_or_else(|| PathBuf::from("python3"));
                     let mut cmd = std::process::Command::new(python_bin);
-                    cmd.arg(&script)
-                        .arg("--text")
-                        .arg(&text)
-                        .arg("--out")
-                        .arg(&out_wav)
-                        .arg("--engine")
-                        .arg(if engine.is_empty() { "auto" } else { &engine })
-                        .arg("--speed")
-                        .arg(format!("{speed:.2}"));
-                    if !voice.is_empty() {
-                        cmd.arg("--voice").arg(&voice);
-                    }
-                    if let Some(ref rp) = ref_wav_path {
-                        cmd.arg("--reference-wav").arg(rp);
-                    }
-                    if !req.reference_text.trim().is_empty() {
-                        cmd.arg("--reference-text").arg(req.reference_text.trim());
-                    }
+                    cmd.args(build_neural_tts_args(
+                        &script,
+                        &text,
+                        &out_wav,
+                        &engine,
+                        speed,
+                        &voice,
+                        ref_wav_path.as_deref(),
+                        &reference_text,
+                    ));
                     match cmd.output() {
                         Ok(out) if out.status.success() && out_wav.is_file() => {
                             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -2152,15 +2165,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 if Path::new("/usr/bin/say").is_file() {
                     let wpm = (190.0 * speed).round().clamp(90.0, 360.0) as u32;
                     let mut cmd = std::process::Command::new("/usr/bin/say");
-                    if !voice.is_empty() {
-                        cmd.arg("-v").arg(&voice);
-                    }
-                    cmd.arg("-r")
-                        .arg(wpm.to_string())
-                        .arg("-o")
-                        .arg(&out_wav)
-                        .arg("--data-format=LEI16@24000")
-                        .arg(&text);
+                    cmd.args(build_say_args(&voice, wpm, &out_wav, &text));
                     match cmd.output() {
                         Ok(o) if o.status.success() => {
                             engine_used = "macos-say".into();
@@ -2172,11 +2177,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 } else if Path::new("/usr/bin/espeak-ng").is_file() {
                     let wpm = (165.0 * speed).round().clamp(80.0, 320.0) as u32;
                     let mut cmd = std::process::Command::new("/usr/bin/espeak-ng");
-                    cmd.arg("-s")
-                        .arg(wpm.to_string())
-                        .arg("-w")
-                        .arg(&out_wav)
-                        .arg(&text);
+                    cmd.args(build_espeak_args(wpm, &out_wav, &text));
                     match cmd.output() {
                         Ok(o) if o.status.success() => {
                             engine_used = "espeak-ng".into();
@@ -2235,6 +2236,10 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                         "TranscribeAudio wav_bytes is empty",
                     ));
                 }
+                let language = req.language.trim();
+                if !language.is_empty() {
+                    validate_cli_token(language, "language")?;
+                }
                 let whisper_bin = [
                     "/opt/homebrew/bin/whisper-cli",
                     "/usr/local/bin/whisper-cli",
@@ -2248,21 +2253,20 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 })?;
 
                 let model_path = if !req.model_path.trim().is_empty() {
-                    resolve_worker_llm_path(&req.model_path, &allowed_dirs).or_else(|| {
-                        let p = PathBuf::from(req.model_path.trim());
-                        p.is_file().then_some(p)
-                    })
+                    resolve_worker_whisper_model_path(&req.model_path, &allowed_dirs)
                 } else {
                     [
-                        PathBuf::from("models/whisper/ggml-base.en.bin"),
-                        PathBuf::from("models/ggml-base.en.bin"),
+                        "models/whisper/ggml-base.en.bin",
+                        "models/ggml-base.en.bin",
+                        "whisper/ggml-base.en.bin",
+                        "ggml-base.en.bin",
                     ]
                     .into_iter()
-                    .find(|p| p.is_file())
+                    .find_map(|cand| resolve_worker_whisper_model_path(cand, &allowed_dirs))
                 }
                 .ok_or_else(|| {
                     Status::not_found(
-                        "Whisper GGML model not found on worker (models/whisper/ggml-base.en.bin)",
+                        "Whisper GGML model not found in allowed worker directories (see --allowed-model-dir / ZIGMA_ALLOWED_MODEL_DIRS)",
                     )
                 })?;
 
@@ -2280,8 +2284,8 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     .arg("-f")
                     .arg(&in_wav)
                     .args(["--no-timestamps", "-nt"]);
-                if !req.language.trim().is_empty() {
-                    cmd.arg("-l").arg(req.language.trim());
+                if !language.is_empty() {
+                    cmd.arg("-l").arg(language);
                 }
                 let out = cmd.output();
                 let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -3070,42 +3074,260 @@ fn resolve_worker_allowed_dir(raw: &str, allowed_dirs: &[PathBuf]) -> Option<Pat
     None
 }
 
-fn resolve_worker_output_safetensors_path(raw: &str, allowed_dirs: &[PathBuf]) -> Option<PathBuf> {
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(ba ^ bb);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn validate_cli_token(value: &str, field_name: &str) -> Result<(), Status> {
+    if value.is_empty()
+        || value.len() > 64
+        || value.starts_with('-')
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(Status::invalid_argument(format!(
+            "Invalid {field_name}: must match [A-Za-z0-9_-] without a leading '-'"
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_neural_tts_args(
+    script: &Path,
+    text: &str,
+    out_wav: &Path,
+    engine: &str,
+    speed: f32,
+    voice: &str,
+    ref_wav_path: Option<&Path>,
+    reference_text: &str,
+) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::with_capacity(14);
+    args.push(script.as_os_str().to_os_string());
+    args.push(std::ffi::OsString::from(format!("--text={text}")));
+    args.push(std::ffi::OsString::from("--out"));
+    args.push(out_wav.as_os_str().to_os_string());
+    args.push(std::ffi::OsString::from("--engine"));
+    args.push(std::ffi::OsString::from(if engine.is_empty() {
+        "auto"
+    } else {
+        engine
+    }));
+    args.push(std::ffi::OsString::from("--speed"));
+    args.push(std::ffi::OsString::from(format!("{speed:.2}")));
+    if !voice.is_empty() {
+        args.push(std::ffi::OsString::from("--voice"));
+        args.push(std::ffi::OsString::from(voice));
+    }
+    if let Some(rp) = ref_wav_path {
+        args.push(std::ffi::OsString::from("--reference-wav"));
+        args.push(rp.as_os_str().to_os_string());
+    }
+    if !reference_text.is_empty() {
+        args.push(std::ffi::OsString::from(format!(
+            "--reference-text={reference_text}"
+        )));
+    }
+    args
+}
+
+fn build_say_args(voice: &str, wpm: u32, out_wav: &Path, text: &str) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::with_capacity(9);
+    if !voice.is_empty() {
+        args.push(std::ffi::OsString::from("-v"));
+        args.push(std::ffi::OsString::from(voice));
+    }
+    args.push(std::ffi::OsString::from("-r"));
+    args.push(std::ffi::OsString::from(wpm.to_string()));
+    args.push(std::ffi::OsString::from("-o"));
+    args.push(out_wav.as_os_str().to_os_string());
+    args.push(std::ffi::OsString::from("--data-format=LEI16@24000"));
+    args.push(std::ffi::OsString::from("--"));
+    args.push(std::ffi::OsString::from(text));
+    args
+}
+
+fn build_espeak_args(wpm: u32, out_wav: &Path, text: &str) -> Vec<std::ffi::OsString> {
+    vec![
+        std::ffi::OsString::from("-s"),
+        std::ffi::OsString::from(wpm.to_string()),
+        std::ffi::OsString::from("-w"),
+        out_wav.as_os_str().to_os_string(),
+        std::ffi::OsString::from("--"),
+        std::ffi::OsString::from(text),
+    ]
+}
+
+fn normalize_no_parent_dir(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
-    let raw_path = Path::new(trimmed);
-    if raw_path
+    let mut cleaned = PathBuf::new();
+    for component in Path::new(trimmed).components() {
+        match component {
+            std::path::Component::ParentDir => return None,
+            std::path::Component::CurDir => {}
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    if cleaned.as_os_str().is_empty() {
+        return None;
+    }
+    Some(cleaned)
+}
+
+fn canonical_allowed_roots(allowed_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    allowed_dirs
+        .iter()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok().filter(|p| p.is_dir()))
+        .collect()
+}
+
+/// Validates a writable directory path (which may not exist yet) against canonicalized
+/// `allowed_roots` without creating any directories. Rejects symlinks at or below the
+/// matched allowed root and rejects paths blocked by non-directory entries.
+fn validate_writable_dir_within_roots(
+    candidate: &Path,
+    allowed_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    if candidate
         .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
+        .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir))
     {
         return None;
     }
-    let is_st = raw_path
+    let mut cur = candidate;
+    let mut trailing = Vec::new();
+    let existing_meta = loop {
+        match std::fs::symlink_metadata(cur) {
+            Ok(meta) => break meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let name = cur.file_name()?.to_os_string();
+                trailing.push(name);
+                cur = cur.parent()?;
+            }
+            Err(_) => return None,
+        }
+    };
+    if existing_meta.file_type().is_symlink() || !existing_meta.file_type().is_dir() {
+        return None;
+    }
+    let canon_existing = std::fs::canonicalize(cur).ok()?;
+    if !canon_existing.is_dir() {
+        return None;
+    }
+    let has_clean_root = allowed_roots.iter().any(|root| {
+        if !canon_existing.starts_with(root) {
+            return false;
+        }
+        let mut step = Some(cur);
+        while let Some(path) = step {
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                return false;
+            };
+            if meta.file_type().is_symlink() {
+                return false;
+            }
+            let Ok(canon_step) = std::fs::canonicalize(path) else {
+                return false;
+            };
+            if canon_step == *root {
+                return true;
+            }
+            if !canon_step.starts_with(root) {
+                return false;
+            }
+            step = path.parent();
+        }
+        false
+    });
+    if !has_clean_root {
+        return None;
+    }
+    let mut resolved = canon_existing;
+    for part in trailing.into_iter().rev() {
+        resolved.push(part);
+    }
+    Some(resolved)
+}
+
+fn resolve_worker_checkpoint_dir(raw: &str, allowed_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let clean_raw = normalize_no_parent_dir(raw)?;
+    let allowed_roots = canonical_allowed_roots(allowed_dirs);
+    if allowed_roots.is_empty() {
+        return None;
+    }
+    if clean_raw.is_absolute() {
+        return validate_writable_dir_within_roots(&clean_raw.join("worker"), &allowed_roots);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(ok) =
+            validate_writable_dir_within_roots(&cwd.join(&clean_raw).join("worker"), &allowed_roots)
+        {
+            return Some(ok);
+        }
+    }
+    let preferred_root = allowed_roots
+        .iter()
+        .find(|root| root.file_name() == Some(std::ffi::OsStr::new("checkpoints")))
+        .or_else(|| allowed_roots.first())?;
+    validate_writable_dir_within_roots(&preferred_root.join(&clean_raw).join("worker"), &allowed_roots)
+}
+
+fn resolve_worker_output_safetensors_path(raw: &str, allowed_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let clean_raw = normalize_no_parent_dir(raw)?;
+    let is_st = clean_raw
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"));
     if !is_st {
         return None;
     }
-    let allowed_roots: Vec<PathBuf> = allowed_dirs
-        .iter()
-        .filter_map(|dir| std::fs::canonicalize(dir).ok().filter(|p| p.is_dir()))
-        .collect();
-    let target = if raw_path.is_absolute() {
-        raw_path.to_path_buf()
+    let file_name = clean_raw.file_name()?.to_os_string();
+    let allowed_roots = canonical_allowed_roots(allowed_dirs);
+    if allowed_roots.is_empty() {
+        return None;
+    }
+    let target = if clean_raw.is_absolute() {
+        clean_raw
+    } else if let Ok(cwd) = std::env::current_dir() {
+        let cwd_cand = cwd.join(&clean_raw);
+        if cwd_cand
+            .parent()
+            .and_then(|p| validate_writable_dir_within_roots(p, &allowed_roots))
+            .is_some()
+        {
+            cwd_cand
+        } else {
+            allowed_roots.first()?.join(&clean_raw)
+        }
     } else {
-        allowed_roots.first()?.join(raw_path)
+        allowed_roots.first()?.join(&clean_raw)
     };
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() || meta.file_type().is_dir() {
+            return None;
+        }
+    }
     let parent = target.parent()?;
-    let _ = std::fs::create_dir_all(parent);
-    let canon_parent = std::fs::canonicalize(parent).ok()?;
+    let validated_parent = validate_writable_dir_within_roots(parent, &allowed_roots)?;
+    std::fs::create_dir_all(&validated_parent).ok()?;
+    let canon_parent = std::fs::canonicalize(&validated_parent).ok()?;
     if allowed_roots
         .iter()
         .any(|root| canon_parent.starts_with(root))
     {
-        Some(canon_parent.join(target.file_name()?))
+        Some(canon_parent.join(file_name))
     } else {
         None
     }
@@ -3158,9 +3380,19 @@ fn has_allowed_llm_extension(path: &Path) -> bool {
     })
 }
 
-fn resolve_worker_llm_path(requested: &str, allowed_model_dirs: &[PathBuf]) -> Option<PathBuf> {
+fn has_allowed_whisper_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bin") || e.eq_ignore_ascii_case("gguf"))
+}
+
+fn resolve_worker_file_with_ext(
+    requested: &str,
+    allowed_model_dirs: &[PathBuf],
+    ext_allowed: fn(&Path) -> bool,
+) -> Option<PathBuf> {
     let trimmed = requested.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
     let raw = Path::new(trimmed);
@@ -3170,18 +3402,18 @@ fn resolve_worker_llm_path(requested: &str, allowed_model_dirs: &[PathBuf]) -> O
     {
         return None;
     }
-    let allowed_roots: Vec<PathBuf> = allowed_model_dirs
-        .iter()
-        .filter_map(|d| d.canonicalize().ok())
-        .collect();
+    let allowed_roots = canonical_allowed_roots(allowed_model_dirs);
     if allowed_roots.is_empty() {
         return None;
     }
     let validate = |cand: &Path| -> Option<PathBuf> {
-        if !cand.is_file() || !has_allowed_llm_extension(cand) {
+        if !cand.is_file() || !ext_allowed(cand) {
             return None;
         }
         let canon = cand.canonicalize().ok()?;
+        if !canon.is_file() || !ext_allowed(&canon) {
+            return None;
+        }
         allowed_roots
             .iter()
             .any(|root| canon.starts_with(root))
@@ -3208,6 +3440,17 @@ fn resolve_worker_llm_path(requested: &str, allowed_model_dirs: &[PathBuf]) -> O
     None
 }
 
+fn resolve_worker_llm_path(requested: &str, allowed_model_dirs: &[PathBuf]) -> Option<PathBuf> {
+    resolve_worker_file_with_ext(requested, allowed_model_dirs, has_allowed_llm_extension)
+}
+
+fn resolve_worker_whisper_model_path(
+    requested: &str,
+    allowed_model_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    resolve_worker_file_with_ext(requested, allowed_model_dirs, has_allowed_whisper_extension)
+}
+
 fn remote_tokenizer_cache(
 ) -> &'static std::sync::Mutex<HashMap<String, Arc<dyn crate::training::Tokenizer>>> {
     static CACHE: std::sync::OnceLock<
@@ -3231,4 +3474,312 @@ fn parse_wav_header_meta(bytes: &[u8]) -> (u32, f64) {
         0.0
     };
     (sample_rate, dur)
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zigma-service-sec-{label}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn constant_time_eq_checks_equality_and_lengths() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"secret-token-123", b"secret-token-123"));
+        assert!(!constant_time_eq(b"secret-token-123", b"secret-token-124"));
+        assert!(!constant_time_eq(b"secret-token-123", b"secret-token-12"));
+        assert!(!constant_time_eq(b"a", b"ab"));
+        assert!(!constant_time_eq(b"", b"x"));
+    }
+
+    #[test]
+    fn validate_cli_token_enforces_allowlist_and_blocks_leading_dash() {
+        for valid in ["Samantha", "af_heart", "cora_warm", "en-us", "espeak-ng", "kokoro", "voice_clone"] {
+            assert!(validate_cli_token(valid, "test").is_ok(), "should allow {valid}");
+        }
+        for invalid in [
+            "",
+            "-f",
+            "--version",
+            "-v",
+            "../evil",
+            "a/b",
+            "a b",
+            "en;id",
+            "voice.npy",
+            "a\0b",
+            &"a".repeat(65),
+        ] {
+            let err = validate_cli_token(invalid, "test").expect_err(&format!("must reject {invalid:?}"));
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+    }
+
+    #[test]
+    fn tts_arg_builders_delimit_untrusted_text() {
+        let out = Path::new("/tmp/out.wav");
+        let payload = "-f /etc/passwd";
+
+        let say_args = build_say_args("Samantha", 190, out, payload);
+        let dd_idx = say_args
+            .iter()
+            .position(|a| a == "--")
+            .expect("say args must contain --");
+        assert_eq!(say_args.get(dd_idx + 1).and_then(|s| s.to_str()), Some(payload));
+
+        let espeak_args = build_espeak_args(165, out, payload);
+        let espeak_dd = espeak_args
+            .iter()
+            .position(|a| a == "--")
+            .expect("espeak args must contain --");
+        assert_eq!(
+            espeak_args.get(espeak_dd + 1).and_then(|s| s.to_str()),
+            Some(payload)
+        );
+
+        let neural_args = build_neural_tts_args(
+            Path::new("scripts/tts_worker.py"),
+            payload,
+            out,
+            "kokoro",
+            1.0,
+            "af_heart",
+            None,
+            "--evil-ref",
+        );
+        assert!(neural_args
+            .iter()
+            .any(|a| a.to_str() == Some("--text=-f /etc/passwd")));
+        assert!(neural_args
+            .iter()
+            .any(|a| a.to_str() == Some("--reference-text=--evil-ref")));
+    }
+
+    #[tokio::test]
+    async fn synthesize_speech_and_transcribe_audio_reject_injected_flags() {
+        let service = DistributedTrainingWorkerService::new("sec-test");
+
+        let bad_voice = service
+            .synthesize_speech(Request::new(SynthesizeSpeechRequest {
+                text: "hello".into(),
+                voice: "-f".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("leading dash voice must be rejected");
+        assert_eq!(bad_voice.code(), tonic::Code::InvalidArgument);
+
+        let bad_engine = service
+            .synthesize_speech(Request::new(SynthesizeSpeechRequest {
+                text: "hello".into(),
+                engine: "--evil".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("leading dash engine must be rejected");
+        assert_eq!(bad_engine.code(), tonic::Code::InvalidArgument);
+
+        let bad_lang = service
+            .transcribe_audio(Request::new(TranscribeAudioRequest {
+                wav_bytes: vec![0u8; 44],
+                model_path: String::new(),
+                language: "-f".into(),
+            }))
+            .await
+            .expect_err("leading dash language must be rejected");
+        assert_eq!(bad_lang.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[test]
+    fn resolve_worker_checkpoint_dir_blocks_traversal_escape_and_symlinks() {
+        let root = make_temp_dir("ckpt-root");
+        let outside = make_temp_dir("ckpt-outside");
+        let allowed = vec![root.clone()];
+        let canon_root = std::fs::canonicalize(&root).expect("canon root");
+
+        // Valid absolute path inside allowed root
+        let valid_abs = root.join("run_1");
+        let resolved = resolve_worker_checkpoint_dir(
+            valid_abs.to_str().expect("utf8"),
+            &allowed,
+        )
+        .expect("valid dir inside root");
+        assert_eq!(resolved, canon_root.join("run_1").join("worker"));
+
+        // Valid relative path inside allowed root
+        let resolved_rel = resolve_worker_checkpoint_dir("run_rel", &allowed)
+            .expect("valid relative dir");
+        assert_eq!(resolved_rel, canon_root.join("run_rel").join("worker"));
+
+        // Reject `..` traversal
+        assert!(resolve_worker_checkpoint_dir("../escape", &allowed).is_none());
+        let dotted = format!("{}/sub/../../escape", root.display());
+        assert!(resolve_worker_checkpoint_dir(&dotted, &allowed).is_none());
+
+        // Reject outside absolute path
+        assert!(
+            resolve_worker_checkpoint_dir(outside.to_str().expect("utf8"), &allowed).is_none()
+        );
+
+        // Reject existing regular file
+        let file_path = root.join("not_a_dir");
+        std::fs::write(&file_path, b"data").expect("write file");
+        assert!(
+            resolve_worker_checkpoint_dir(file_path.to_str().expect("utf8"), &allowed).is_none()
+        );
+
+        // Reject symlinks (escape, internal, broken, and pre-planted worker symlink)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let escape_link = root.join("escape_link");
+            symlink(&outside, &escape_link).expect("symlink outside");
+            assert!(
+                resolve_worker_checkpoint_dir(escape_link.to_str().expect("utf8"), &allowed)
+                    .is_none()
+            );
+
+            let real_sub = root.join("real_sub");
+            std::fs::create_dir_all(&real_sub).expect("create real_sub");
+            let internal_link = root.join("internal_link");
+            symlink(&real_sub, &internal_link).expect("symlink internal");
+            assert!(
+                resolve_worker_checkpoint_dir(internal_link.to_str().expect("utf8"), &allowed)
+                    .is_none()
+            );
+
+            let broken_link = root.join("broken_link");
+            symlink(outside.join("does_not_exist"), &broken_link).expect("broken symlink");
+            assert!(
+                resolve_worker_checkpoint_dir(broken_link.to_str().expect("utf8"), &allowed)
+                    .is_none()
+            );
+
+            let host_dir = root.join("with_symlink_worker");
+            std::fs::create_dir_all(&host_dir).expect("create host_dir");
+            symlink(&outside, host_dir.join("worker")).expect("symlink worker");
+            assert!(
+                resolve_worker_checkpoint_dir(host_dir.to_str().expect("utf8"), &allowed)
+                    .is_none()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn resolve_worker_output_safetensors_does_not_create_dirs_outside_allowed_roots() {
+        let root = make_temp_dir("st-root");
+        let outside = make_temp_dir("st-outside");
+        let allowed = vec![root.clone()];
+
+        let forbidden_parent = outside.join("should_never_be_created");
+        let forbidden_target = forbidden_parent.join("lora.safetensors");
+        assert!(
+            resolve_worker_output_safetensors_path(
+                forbidden_target.to_str().expect("utf8"),
+                &allowed
+            )
+            .is_none()
+        );
+        assert!(
+            !forbidden_parent.exists(),
+            "rejected output path must not create directories outside allowed roots"
+        );
+
+        // Valid nested output inside allowed root succeeds and creates its parent
+        let ok_target = root.join("nested/out/model.safetensors");
+        let resolved = resolve_worker_output_safetensors_path(
+            ok_target.to_str().expect("utf8"),
+            &allowed,
+        )
+        .expect("allowed safetensors output should succeed");
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&root)
+                .expect("canon root")
+                .join("nested/out/model.safetensors")
+        );
+
+        // Symlink parent inside root pointing outside must be rejected without creating dirs
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = root.join("link_out");
+            symlink(&outside, &link).expect("symlink outside");
+            let escaped_dir = link.join("sneaky_dir");
+            let escaped_file = escaped_dir.join("bad.safetensors");
+            assert!(
+                resolve_worker_output_safetensors_path(
+                    escaped_file.to_str().expect("utf8"),
+                    &allowed
+                )
+                .is_none()
+            );
+            assert!(
+                !outside.join("sneaky_dir").exists(),
+                "symlink escape must not create directories outside allowed roots"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn resolve_worker_whisper_model_path_enforces_allowlist() {
+        let root = make_temp_dir("whisper-root");
+        let outside = make_temp_dir("whisper-outside");
+        let allowed = vec![root.clone()];
+
+        let allowed_model = root.join("ggml-base.en.bin");
+        std::fs::write(&allowed_model, b"ggml").expect("write allowed model");
+        let outside_model = outside.join("ggml-base.en.bin");
+        std::fs::write(&outside_model, b"ggml").expect("write outside model");
+        let disallowed_ext = root.join("secret.txt");
+        std::fs::write(&disallowed_ext, b"nope").expect("write txt");
+
+        assert!(
+            resolve_worker_whisper_model_path(allowed_model.to_str().expect("utf8"), &allowed)
+                .is_some()
+        );
+        assert!(resolve_worker_whisper_model_path("ggml-base.en.bin", &allowed).is_some());
+        assert!(
+            resolve_worker_whisper_model_path(outside_model.to_str().expect("utf8"), &allowed)
+                .is_none(),
+            "outside whisper model must be rejected"
+        );
+        assert!(
+            resolve_worker_whisper_model_path(disallowed_ext.to_str().expect("utf8"), &allowed)
+                .is_none(),
+            "non-model extension must be rejected"
+        );
+        assert!(
+            resolve_worker_whisper_model_path("../ggml-base.en.bin", &allowed).is_none()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let escape_link = root.join("link.bin");
+            symlink(&outside_model, &escape_link).expect("symlink outside model");
+            assert!(
+                resolve_worker_whisper_model_path(escape_link.to_str().expect("utf8"), &allowed)
+                    .is_none(),
+                "symlink escaping allowed dir must be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
 }

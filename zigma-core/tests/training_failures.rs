@@ -39,7 +39,10 @@ fn step() -> PipelineStepRequest {
 }
 #[tokio::test]
 async fn worker_rejects_bad_requests_and_restores_complete_snapshot() {
-    let service = DistributedTrainingWorkerService::new("test");
+    let dir = std::env::temp_dir().join(format!("zigma-worker-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let service = DistributedTrainingWorkerService::new("test")
+        .with_allowed_model_dirs(vec![dir.clone()]);
     service
         .init_training_session(Request::new(request()))
         .await
@@ -59,17 +62,28 @@ async fn worker_rejects_bad_requests_and_restores_complete_snapshot() {
     assert!(service.step_pipeline(Request::new(stale)).await.is_err());
     service.step_pipeline(Request::new(step())).await.unwrap();
     assert!(service.step_pipeline(Request::new(step())).await.is_err());
-    let dir = std::env::temp_dir().join(format!("zigma-worker-{}", uuid::Uuid::new_v4()));
+    let ckpt_subdir = dir.join("run");
     let response = service
         .save_checkpoint(Request::new(WorkerSaveCheckpointRequest {
             session_id: "s".into(),
             step: 1,
-            checkpoint_dir: dir.display().to_string(),
+            checkpoint_dir: ckpt_subdir.display().to_string(),
             keep_checkpoints: 3,
         }))
         .await
         .unwrap()
         .into_inner();
+    // Path traversal / escape outside allowed root must be rejected
+    let escape_err = service
+        .save_checkpoint(Request::new(WorkerSaveCheckpointRequest {
+            session_id: "s".into(),
+            step: 1,
+            checkpoint_dir: format!("{}/../outside", dir.display()),
+            keep_checkpoints: 3,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(escape_err.code(), tonic::Code::InvalidArgument);
     assert!(std::path::Path::new(&response.checkpoint_path).is_file());
     let snapshot: checkpoint::WorkerSnapshot =
         zigma_core::training::distributed::decode_snapshot(&response.snapshot_json).unwrap();
@@ -96,7 +110,8 @@ async fn worker_rejects_bad_requests_and_restores_complete_snapshot() {
     }
     let streamed_snapshot = zigma_core::training::distributed::decode_snapshot(&streamed).unwrap();
     assert_eq!(streamed_snapshot.step, 1);
-    let restored = DistributedTrainingWorkerService::new("restored");
+    let restored = DistributedTrainingWorkerService::new("restored")
+        .with_allowed_model_dirs(vec![dir.clone()]);
     let mut init = request();
     init.resume_snapshot_json = response.snapshot_json;
     restored

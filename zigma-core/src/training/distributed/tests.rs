@@ -79,8 +79,13 @@ async fn test_grpc_distributed_training_handshake_and_step() {
     let local_addr = listener.local_addr().expect("Get local addr");
     drop(listener);
 
+    let test_checkpoint_dir =
+        std::env::temp_dir().join(format!("zigma-rpc-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&test_checkpoint_dir).expect("Create temp checkpoint root");
+
     let server_endpoint = format!("http://{}", local_addr);
-    let worker_service = DistributedTrainingWorkerService::new("arch-test-node");
+    let worker_service = DistributedTrainingWorkerService::new("arch-test-node")
+        .with_allowed_model_dirs(vec![test_checkpoint_dir.clone()]);
 
     tokio::spawn(async move {
         let _ = Server::builder()
@@ -192,8 +197,6 @@ async fn test_grpc_distributed_training_handshake_and_step() {
         .expect("Distributed evaluation");
     assert!(eval_loss.is_finite() && eval_loss > 0.0);
 
-    let test_checkpoint_dir =
-        std::env::temp_dir().join(format!("zigma-rpc-{}", uuid::Uuid::new_v4()));
     // Checkpoint
     let ckpt_resp = client
         .save_checkpoint("test-session-1", 1, test_checkpoint_dir.to_str().unwrap())

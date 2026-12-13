@@ -1616,7 +1616,7 @@ pub fn adamw(
         };
         let ms = m.entry(name.clone()).or_insert_with(|| vec![0.0; w.len()]);
         let vs = v.entry(name.clone()).or_insert_with(|| vec![0.0; w.len()]);
-        crate::compute::zig_kernels::adamw_step_f32(
+        crate::compute::zig_kernels::try_adamw_step_f32(
             w,
             g,
             ms,
@@ -1630,7 +1630,7 @@ pub fn adamw(
             lr,
             wd,
             eps,
-        );
+        )?;
     }
     Ok(())
 }
