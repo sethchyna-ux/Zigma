@@ -8,18 +8,31 @@ mod telemetry;
 #[cfg(test)]
 mod tests;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+fn main() -> anyhow::Result<()> {
     let matches = Args::command().get_matches();
-    let mut args = Args::from_arg_matches(&matches)?;
-    let rpc_token = args
+    let args = Args::from_arg_matches(&matches)?;
+
+    // Propagate an explicit `--rpc-token` into `ZIGMA_RPC_TOKEN` while the process is still
+    // strictly single-threaded (before initializing tracing or constructing the multi-threaded
+    // Tokio runtime) to avoid concurrent `setenv`/`getenv` undefined behavior.
+    if let Some(token) = args
         .rpc_token
-        .clone()
-        .or_else(|| std::env::var("ZIGMA_RPC_TOKEN").ok());
-    if let Some(ref token) = rpc_token {
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
         std::env::set_var("ZIGMA_RPC_TOKEN", token);
     }
+
+    tracing_subscriber::fmt::init();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async_main(args, matches))
+}
+
+async fn async_main(mut args: Args, matches: clap::ArgMatches) -> anyhow::Result<()> {
     validate_execution_modes(&args)?;
     if args.kernel_backend == "existing" {
         eprintln!(

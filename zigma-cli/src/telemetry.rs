@@ -4,6 +4,172 @@ use zigma_core::{
     training::{RunRegistryWriter, TelemetryRecord},
 };
 
+const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
+
+const SENSITIVE_VALUE_FLAGS: &[&str] = &[
+    "--rpc-token",
+    "--rpc_token",
+    "--auth-token",
+    "--auth_token",
+    "--api-key",
+    "--api_key",
+    "--token",
+    "--secret",
+    "--password",
+];
+
+fn is_sensitive_flag(flag: &str) -> bool {
+    SENSITIVE_VALUE_FLAGS
+        .iter()
+        .any(|candidate| flag.eq_ignore_ascii_case(candidate))
+}
+
+fn is_valid_url_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn redact_url_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel_sep) = input[cursor..].find("://") {
+        let sep_pos = cursor + rel_sep;
+        let prefix = &input[cursor..sep_pos];
+        let scheme_start = prefix
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map(|(idx, c)| idx + c.len_utf8())
+            .unwrap_or(0);
+        let scheme = &prefix[scheme_start..];
+        let authority_start = sep_pos + 3;
+
+        if !is_valid_url_scheme(scheme) {
+            out.push_str(&input[cursor..authority_start]);
+            cursor = authority_start;
+            continue;
+        }
+
+        let rest = &input[authority_start..];
+        let authority_len = rest
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ',' | ')' | '}')
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_len];
+
+        if let Some(at_pos) = authority.rfind('@') {
+            if at_pos > 0 {
+                out.push_str(&input[cursor..authority_start]);
+                out.push_str(REDACTED_PLACEHOLDER);
+                out.push_str(&authority[at_pos..]);
+                cursor = authority_start + authority_len;
+                continue;
+            }
+        }
+
+        out.push_str(&input[cursor..authority_start]);
+        cursor = authority_start;
+    }
+
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    const PREFIX: &str = "bearer";
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+
+    while i + PREFIX.len() <= bytes.len() {
+        let is_word_start =
+            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if is_word_start
+            && input.is_char_boundary(i)
+            && input.is_char_boundary(i + PREFIX.len())
+            && input[i..i + PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+        {
+            let after_word = i + PREFIX.len();
+            let mut ws_end = after_word;
+            while ws_end < bytes.len() && matches!(bytes[ws_end], b' ' | b'\t') {
+                ws_end += 1;
+            }
+            if ws_end > after_word && ws_end < bytes.len() {
+                let rest = &input[ws_end..];
+                if rest.starts_with(REDACTED_PLACEHOLDER) {
+                    let end = ws_end + REDACTED_PLACEHOLDER.len();
+                    out.push_str(&input[cursor..end]);
+                    cursor = end;
+                    i = cursor;
+                    continue;
+                }
+                let tok_len = rest
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+                    })
+                    .unwrap_or(rest.len());
+                if tok_len > 0 {
+                    out.push_str(&input[cursor..ws_end]);
+                    out.push_str(REDACTED_PLACEHOLDER);
+                    cursor = ws_end + tok_len;
+                    i = cursor;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    out.push_str(&input[cursor..]);
+    out
+}
+
+pub(crate) fn redact_inline_secrets(input: &str) -> String {
+    let after_urls = redact_url_credentials(input);
+    redact_bearer_tokens(&after_urls)
+}
+
+/// Redacts sensitive CLI flag values (`--rpc-token`, `--auth-token`, `--api-key`, `--token`,
+/// `--secret`, `--password` in both `--flag <val>` and `--flag=<val>` forms, case-insensitive),
+/// embedded URL credentials (`scheme://user:pass@host`), and `Bearer <token>` values before
+/// persisting `argv` to telemetry ledgers or run manifests.
+pub(crate) fn redact_cli_argv(argv: &[String]) -> Vec<String> {
+    let mut redacted = Vec::with_capacity(argv.len());
+    let mut redact_next = false;
+
+    for arg in argv {
+        if redact_next {
+            redacted.push(REDACTED_PLACEHOLDER.to_string());
+            redact_next = false;
+            continue;
+        }
+
+        if is_sensitive_flag(arg) {
+            redacted.push(arg.clone());
+            redact_next = true;
+            continue;
+        }
+
+        if let Some((flag, _value)) = arg.split_once('=') {
+            if is_sensitive_flag(flag) {
+                redacted.push(format!("{flag}={REDACTED_PLACEHOLDER}"));
+                continue;
+            }
+        }
+
+        redacted.push(redact_inline_secrets(arg));
+    }
+
+    redacted
+}
+
 pub(crate) struct StepTelemetryInput {
     pub(crate) step: usize,
     pub(crate) max_steps: usize,
@@ -75,7 +241,8 @@ impl CliTelemetrySink {
     ) -> Self {
         let gpu_active =
             !meta.backend.eq_ignore_ascii_case("cpu") && !meta.backend.eq_ignore_ascii_case("flex");
-        let argv: Vec<String> = std::env::args().collect();
+        let raw_argv: Vec<String> = std::env::args().collect();
+        let argv = redact_cli_argv(&raw_argv);
         let run_id = format!("run_{}_{}", std::process::id(), zigma_core::db::now_ms());
         let registry = match RunRegistryWriter::start_with_run_id(
             run_id.clone(),
@@ -108,7 +275,7 @@ impl CliTelemetrySink {
                     preset: meta.preset.to_string(),
                     backend: meta.backend.to_string(),
                     split_mode: meta.split_mode.to_string(),
-                    worker_endpoint: args.arch_worker.clone(),
+                    worker_endpoint: args.arch_worker.as_deref().map(redact_inline_secrets),
                     data_path: meta.data_path.to_string(),
                     val_data_path: meta.val_data_path.map(str::to_string),
                     checkpoint_dir: ckpt_dir.display().to_string(),

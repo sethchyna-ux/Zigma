@@ -612,3 +612,271 @@ fn growth_cli_verifies_wider_deeper_logit_parity() {
         .expect("verify tampered");
     assert!(broken.max_logit_diff > 1e-4);
 }
+
+#[test]
+fn redact_cli_argv_redacts_sensitive_flags_and_preserves_non_secret_flags() {
+    use crate::telemetry::redact_cli_argv;
+
+    let to_vec = |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+    // All sensitive flags in both `--flag value` and `--flag=value` forms, including mixed case.
+    let raw = to_vec(&[
+        "zigma-cli",
+        "--train",
+        "--rpc-token",
+        "rpc-secret-1",
+        "--RPC-TOKEN=rpc-secret-2",
+        "--auth-token",
+        "auth-secret-3",
+        "--Auth-Token=auth-secret-4",
+        "--api-key",
+        "api-secret-5",
+        "--API-KEY=api-secret-6",
+        "--token",
+        "tok-secret-7",
+        "--TOKEN=tok-secret-8",
+        "--secret",
+        "sec-secret-9",
+        "--SeCrEt=sec-secret-10",
+        "--password",
+        "pw-secret-11",
+        "--PASSWORD=pw-secret-12",
+        "--rpc_token",
+        "underscore-secret-13",
+        "--api_key=underscore-secret-14",
+        // Non-secret flags containing "token" must remain intact.
+        "--tokenizer",
+        "corpus-bpe",
+        "--tokenizer-path",
+        "/tmp/tokenizer.json",
+        "--tokenize-dataset",
+        "/tmp/corpus.txt",
+        "--max-new-tokens",
+        "128",
+        "--steps",
+        "50",
+    ]);
+
+    let redacted = redact_cli_argv(&raw);
+    assert_eq!(
+        redacted,
+        to_vec(&[
+            "zigma-cli",
+            "--train",
+            "--rpc-token",
+            "[REDACTED]",
+            "--RPC-TOKEN=[REDACTED]",
+            "--auth-token",
+            "[REDACTED]",
+            "--Auth-Token=[REDACTED]",
+            "--api-key",
+            "[REDACTED]",
+            "--API-KEY=[REDACTED]",
+            "--token",
+            "[REDACTED]",
+            "--TOKEN=[REDACTED]",
+            "--secret",
+            "[REDACTED]",
+            "--SeCrEt=[REDACTED]",
+            "--password",
+            "[REDACTED]",
+            "--PASSWORD=[REDACTED]",
+            "--rpc_token",
+            "[REDACTED]",
+            "--api_key=[REDACTED]",
+            "--tokenizer",
+            "corpus-bpe",
+            "--tokenizer-path",
+            "/tmp/tokenizer.json",
+            "--tokenize-dataset",
+            "/tmp/corpus.txt",
+            "--max-new-tokens",
+            "128",
+            "--steps",
+            "50",
+        ])
+    );
+
+    let serialized = serde_json::to_string(&redacted).expect("serialize redacted argv");
+    for secret in [
+        "rpc-secret-1",
+        "rpc-secret-2",
+        "auth-secret-3",
+        "auth-secret-4",
+        "api-secret-5",
+        "api-secret-6",
+        "tok-secret-7",
+        "tok-secret-8",
+        "sec-secret-9",
+        "sec-secret-10",
+        "pw-secret-11",
+        "pw-secret-12",
+        "underscore-secret-13",
+        "underscore-secret-14",
+    ] {
+        assert!(
+            !serialized.contains(secret),
+            "serialized argv must not contain secret '{secret}': {serialized}"
+        );
+    }
+
+    // Edge cases: empty argv, trailing sensitive flag with no value, empty `=` value,
+    // value containing `=`, and value starting with `-`.
+    assert!(redact_cli_argv(&[]).is_empty());
+    assert_eq!(
+        redact_cli_argv(&to_vec(&["zigma-cli", "--train", "--rpc-token"])),
+        to_vec(&["zigma-cli", "--train", "--rpc-token"])
+    );
+    assert_eq!(
+        redact_cli_argv(&to_vec(&[
+            "zigma-cli",
+            "--rpc-token=",
+            "--api-key=part1=part2==",
+            "--token",
+            "-leading-dash-secret",
+            "--steps",
+            "5",
+        ])),
+        to_vec(&[
+            "zigma-cli",
+            "--rpc-token=[REDACTED]",
+            "--api-key=[REDACTED]",
+            "--token",
+            "[REDACTED]",
+            "--steps",
+            "5",
+        ])
+    );
+}
+
+#[test]
+fn redact_cli_argv_redacts_embedded_url_credentials_and_bearer_tokens() {
+    use crate::telemetry::redact_cli_argv;
+
+    let to_vec = |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+    let raw = to_vec(&[
+        "zigma-cli",
+        "--arch-worker",
+        "http://admin:s3cr3t@10.77.0.2:50052",
+        "--arch-worker=https://ghp_pat_token@worker.local:50052/v1",
+        "http://user:p@ssword@10.77.0.2:50052/rpc",
+        "http://user:pass@[::1]:50052/rpc",
+        // Non-credential URLs and `@` outside authority must stay untouched.
+        "http://10.77.0.2:50052",
+        "https://example.com/users/alice@example.com",
+        "https://example.com?email=alice@example.com",
+        // Bearer tokens (mixed case, tabs, JSON, `--flag=...`).
+        "--header",
+        "Authorization: Bearer top.secret.jwt",
+        "--header=authorization: bearer\tlower_secret_tok",
+        r#"{"Authorization":"BEARER json_secret_tok"}"#,
+        // Edge cases: trailing Bearer, non-word-boundary, and multi-byte UTF-8.
+        "Bearer ",
+        "myBearer not_a_header",
+        "café http://u:p@host:8080 Bearer utf8_tok",
+    ]);
+
+    let redacted = redact_cli_argv(&raw);
+    assert_eq!(
+        redacted,
+        to_vec(&[
+            "zigma-cli",
+            "--arch-worker",
+            "http://[REDACTED]@10.77.0.2:50052",
+            "--arch-worker=https://[REDACTED]@worker.local:50052/v1",
+            "http://[REDACTED]@10.77.0.2:50052/rpc",
+            "http://[REDACTED]@[::1]:50052/rpc",
+            "http://10.77.0.2:50052",
+            "https://example.com/users/alice@example.com",
+            "https://example.com?email=alice@example.com",
+            "--header",
+            "Authorization: Bearer [REDACTED]",
+            "--header=authorization: bearer\t[REDACTED]",
+            r#"{"Authorization":"BEARER [REDACTED]"}"#,
+            "Bearer ",
+            "myBearer not_a_header",
+            "café http://[REDACTED]@host:8080 Bearer [REDACTED]",
+        ])
+    );
+
+    // Redaction must be idempotent.
+    assert_eq!(redact_cli_argv(&redacted), redacted);
+}
+
+#[test]
+fn discover_rpc_token_follows_unified_precedence_and_fallbacks() {
+    use crate::commands::discover_rpc_token_from;
+
+    let root = std::env::temp_dir().join(format!("zigma_cli_token_disc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let home = root.join("home");
+    let cwd = root.join("cwd");
+    std::fs::create_dir_all(home.join(".zigma")).unwrap();
+    std::fs::create_dir_all(home.join(".config/zigma")).unwrap();
+    std::fs::create_dir_all(cwd.join(".zigma")).unwrap();
+
+    // No token anywhere -> None.
+    assert_eq!(
+        discover_rpc_token_from(None, None, Some(&home), &cwd),
+        None
+    );
+
+    // 5. Fallback to `<cwd>/.zigma/rpc_token` (works even without HOME).
+    std::fs::write(cwd.join(".zigma/rpc_token"), "  cwd-token \n").unwrap();
+    assert_eq!(
+        discover_rpc_token_from(None, None, None, &cwd).as_deref(),
+        Some("cwd-token")
+    );
+    assert_eq!(
+        discover_rpc_token_from(None, None, Some(std::path::Path::new("")), &cwd).as_deref(),
+        Some("cwd-token")
+    );
+    assert_eq!(
+        discover_rpc_token_from(None, None, Some(&home), &cwd).as_deref(),
+        Some("cwd-token")
+    );
+
+    // 4. `$HOME/.config/zigma/rpc_token` takes precedence over `<cwd>/.zigma/rpc_token`.
+    std::fs::write(home.join(".config/zigma/rpc_token"), "\tconfig-token\n").unwrap();
+    assert_eq!(
+        discover_rpc_token_from(None, None, Some(&home), &cwd).as_deref(),
+        Some("config-token")
+    );
+
+    // 3. `$HOME/.zigma/rpc_token` takes precedence over `$HOME/.config/zigma/rpc_token`.
+    // Whitespace-only `$HOME/.zigma/rpc_token` should fall through cleanly.
+    std::fs::write(home.join(".zigma/rpc_token"), "   \n").unwrap();
+    assert_eq!(
+        discover_rpc_token_from(None, None, Some(&home), &cwd).as_deref(),
+        Some("config-token")
+    );
+    std::fs::write(home.join(".zigma/rpc_token"), "home-token\n").unwrap();
+    assert_eq!(
+        discover_rpc_token_from(None, None, Some(&home), &cwd).as_deref(),
+        Some("home-token")
+    );
+
+    // 2. `ZIGMA_RPC_TOKEN` env takes precedence over files; whitespace-only env falls through.
+    assert_eq!(
+        discover_rpc_token_from(None, Some("   "), Some(&home), &cwd).as_deref(),
+        Some("home-token")
+    );
+    assert_eq!(
+        discover_rpc_token_from(None, Some(" env-token "), Some(&home), &cwd).as_deref(),
+        Some("env-token")
+    );
+
+    // 1. Explicit `--rpc-token` takes precedence over env & files; whitespace falls through.
+    assert_eq!(
+        discover_rpc_token_from(Some("  "), Some("env-token"), Some(&home), &cwd).as_deref(),
+        Some("env-token")
+    );
+    assert_eq!(
+        discover_rpc_token_from(Some(" cli-token "), Some("env-token"), Some(&home), &cwd)
+            .as_deref(),
+        Some("cli-token")
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

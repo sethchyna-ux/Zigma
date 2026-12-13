@@ -26,6 +26,58 @@ pub(crate) fn cli_provided(matches: &ArgMatches, id: &str) -> bool {
     matches.value_source(id) == Some(ValueSource::CommandLine)
 }
 
+/// Discovers the RPC bearer token using the same fallback order as
+/// `zigma_core::training::distributed::DistributedCoordinatorClient::connect`:
+/// 1. Explicit CLI `--rpc-token` (when non-empty)
+/// 2. `ZIGMA_RPC_TOKEN` environment variable
+/// 3. `$HOME/.zigma/rpc_token`
+/// 4. `$HOME/.config/zigma/rpc_token`
+/// 5. `.zigma/rpc_token` (current working directory)
+pub(crate) fn discover_rpc_token(explicit: Option<&str>) -> Option<String> {
+    let env_token = std::env::var("ZIGMA_RPC_TOKEN").ok();
+    let home_dir = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    discover_rpc_token_from(
+        explicit,
+        env_token.as_deref(),
+        home_dir.as_deref(),
+        std::path::Path::new("."),
+    )
+}
+
+pub(crate) fn discover_rpc_token_from(
+    explicit: Option<&str>,
+    env_token: Option<&str>,
+    home_dir: Option<&std::path::Path>,
+    cwd: &std::path::Path,
+) -> Option<String> {
+    let clean = |s: &str| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+
+    if let Some(token) = explicit.and_then(clean) {
+        return Some(token);
+    }
+    if let Some(token) = env_token.and_then(clean) {
+        return Some(token);
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(3);
+    if let Some(home) = home_dir.filter(|h| !h.as_os_str().is_empty()) {
+        candidates.push(home.join(".zigma/rpc_token"));
+        candidates.push(home.join(".config/zigma/rpc_token"));
+    }
+    candidates.push(cwd.join(".zigma/rpc_token"));
+
+    candidates.into_iter().find_map(|path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|contents| clean(&contents))
+    })
+}
+
 pub(crate) fn open_token_stream(
     path: &std::path::Path,
     tokenizer: Option<&Arc<dyn Tokenizer>>,

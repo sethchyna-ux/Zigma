@@ -106,19 +106,7 @@ pub(crate) fn run(args: &Args, matches: &ArgMatches) -> anyhow::Result<bool> {
             cli_provided(matches, "tokenizer").then_some(args.tokenizer.as_str());
         use std::io::Write;
         if let Some(ref worker_url) = args.tokenizer_worker {
-            let auth_token = std::env::var("ZIGMA_RPC_TOKEN")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    std::env::var("HOME")
-                        .ok()
-                        .and_then(|h| {
-                            std::fs::read_to_string(PathBuf::from(h).join(".zigma/rpc_token")).ok()
-                        })
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                });
+            let auth_token = crate::commands::discover_rpc_token(args.rpc_token.as_deref());
             println!(
                 "Remote pre-tokenizing {} -> {} on worker {}...",
                 input.display(),

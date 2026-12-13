@@ -8,10 +8,11 @@ use zigma_core::agent::{
 use zigma_core::db::ZirconDb;
 use zigma_core::training::distributed::DistributedCoordinatorClient;
 
-async fn probe_worker_snapshot(worker: Option<&str>) -> WorkerCapabilitySnapshot {
-    let rpc_token = std::env::var("ZIGMA_RPC_TOKEN")
-        .ok()
-        .filter(|t| !t.trim().is_empty());
+async fn probe_worker_snapshot(
+    worker: Option<&str>,
+    explicit_token: Option<&str>,
+) -> WorkerCapabilitySnapshot {
+    let rpc_token = crate::commands::discover_rpc_token(explicit_token);
     let Some(raw_ep) = worker.filter(|w| !w.trim().is_empty()) else {
         return WorkerCapabilitySnapshot {
             endpoint: None,
@@ -66,7 +67,11 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
 
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let db = ZirconDb::open_default().ok();
-    let worker_snap = probe_worker_snapshot(args.arch_worker.as_deref()).await;
+    let worker_snap = probe_worker_snapshot(
+        args.arch_worker.as_deref(),
+        args.rpc_token.as_deref(),
+    )
+    .await;
 
     if args.agent_preflight {
         let dataset_path = args

@@ -490,9 +490,9 @@ async fn run_remote_video_lora(
         (cfg.micro_batches * cfg.num_frames) as u64,
     );
 
+    let rpc_token = crate::commands::discover_rpc_token(args.rpc_token.as_deref());
     let mut client =
-        DistributedCoordinatorClient::connect_with_token(worker_addr, args.rpc_token.clone())
-            .await?;
+        DistributedCoordinatorClient::connect_with_token(worker_addr, rpc_token).await?;
 
     let max_msg_bytes = configured_grpc_max_message_bytes();
     let inline_samples = if cfg.video_dir.is_dir() {
