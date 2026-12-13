@@ -390,6 +390,23 @@ fn dir_has_shared_lib(dir: &Path, stem: &str) -> bool {
     false
 }
 
+fn dir_has_versioned_shared_lib(dir: &Path, stem: &str) -> bool {
+    let versioned_prefix = format!("{stem}.so.");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name.starts_with(&versioned_prefix) && entry.path().is_file() {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ToolkitCompleteness {
     has_cuda_runtime_h: bool,
@@ -475,15 +492,18 @@ fn collect_cuda_include_dirs(root: &Path) -> Vec<PathBuf> {
 
 /// Returns CUDA library directories under `root`, prioritizing
 /// `targets/x86_64-linux/lib`, then `lib64`, then `lib`, and only adding
-/// directories that supply `libcudart.so*`/`libcublas.so*`/`libcublasLt.so*`
-/// not already supplied by an earlier directory (preventing `$CONDA_PREFIX/lib`
-/// from shadowing Arch's system `libstdc++.so.6` when `targets/x86_64-linux/lib`
-/// already supplies the CUDA libraries).
+/// directories that supply link-time (`libcudart.so`, `libcublas.so`) or runtime
+/// (`libcudart.so.*`, `libcublas.so.*`, `libcublasLt.so*`) libraries not already
+/// supplied by an earlier directory (preventing `$CONDA_PREFIX/lib` from
+/// shadowing Arch's system `libstdc++.so.6` when `targets/x86_64-linux/lib`
+/// already supplies both link-time and runtime CUDA libraries).
 fn collect_cuda_lib_dirs(root: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut seen_canonical = HashSet::new();
-    let mut found_cudart = false;
-    let mut found_cublas = false;
+    let mut found_cudart_link = false;
+    let mut found_cublas_link = false;
+    let mut found_cudart_rt = false;
+    let mut found_cublas_rt = false;
     let mut found_cublas_lt = false;
 
     for sub in ["targets/x86_64-linux/lib", "lib64", "lib"] {
@@ -495,16 +515,22 @@ fn collect_cuda_lib_dirs(root: &Path) -> Vec<PathBuf> {
         if !seen_canonical.insert(canon) {
             continue;
         }
-        let has_cudart = dir_has_shared_lib(&dir, "libcudart");
-        let has_cublas = dir_has_shared_lib(&dir, "libcublas");
+        let has_cudart_link = dir.join("libcudart.so").is_file();
+        let has_cublas_link = dir.join("libcublas.so").is_file();
+        let has_cudart_rt = dir_has_versioned_shared_lib(&dir, "libcudart");
+        let has_cublas_rt = dir_has_versioned_shared_lib(&dir, "libcublas");
         let has_cublas_lt = dir_has_shared_lib(&dir, "libcublasLt");
 
-        let adds_needed = (!found_cudart && has_cudart)
-            || (!found_cublas && has_cublas)
+        let adds_needed = (!found_cudart_link && has_cudart_link)
+            || (!found_cublas_link && has_cublas_link)
+            || (!found_cudart_rt && has_cudart_rt)
+            || (!found_cublas_rt && has_cublas_rt)
             || (!found_cublas_lt && has_cublas_lt);
         if adds_needed {
-            found_cudart |= has_cudart;
-            found_cublas |= has_cublas;
+            found_cudart_link |= has_cudart_link;
+            found_cublas_link |= has_cublas_link;
+            found_cudart_rt |= has_cudart_rt;
+            found_cublas_rt |= has_cublas_rt;
             found_cublas_lt |= has_cublas_lt;
             dirs.push(dir);
         }
@@ -647,15 +673,43 @@ fn push_cuda_root_candidate(
     push_cuda_candidate(candidates, seen, root, nvcc_bin, source);
 }
 
-fn resolve_nvcc_candidate(nvcc_raw: &str, path_dirs: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_nvcc_candidate_with_cwd(
+    nvcc_raw: &str,
+    path_dirs: &[PathBuf],
+    cwd: Option<&Path>,
+) -> Option<(PathBuf, PathBuf)> {
     let trimmed = nvcc_raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     let path = PathBuf::from(trimmed);
-    let resolved_nvcc = if path.components().count() > 1 {
-        if path.is_file() {
+    let mut resolved_nvcc = if path.components().count() > 1 {
+        let candidate = if path.is_relative() {
+            match cwd {
+                Some(base) => base.join(&path),
+                None => path,
+            }
+        } else {
             path
+        };
+        if candidate.is_file() {
+            candidate
         } else {
             return None;
         }
@@ -666,9 +720,27 @@ fn resolve_nvcc_candidate(nvcc_raw: &str, path_dirs: &[PathBuf]) -> Option<(Path
             .find(|candidate| candidate.is_file())?
     };
 
-    let bin_dir = resolved_nvcc.parent()?;
-    let root = bin_dir.parent().unwrap_or(bin_dir).to_path_buf();
+    if resolved_nvcc.is_relative() {
+        if let Some(base) = cwd {
+            resolved_nvcc = base.join(&resolved_nvcc);
+        }
+    }
+    resolved_nvcc = normalize_lexical_path(&resolved_nvcc);
+
+    let bin_dir = resolved_nvcc
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())?;
+    let root = bin_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(bin_dir)
+        .to_path_buf();
     Some((root, resolved_nvcc))
+}
+
+fn resolve_nvcc_candidate(nvcc_raw: &str, path_dirs: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
+    let cwd = std::env::current_dir().ok();
+    resolve_nvcc_candidate_with_cwd(nvcc_raw, path_dirs, cwd.as_deref())
 }
 
 fn collect_cuda_candidates(env: &CudaDiscoveryEnv) -> Vec<CudaCandidate> {
@@ -1268,7 +1340,9 @@ mod tests {
             touch_file(&root.join("targets/x86_64-linux/include/cuda_runtime.h"));
             touch_file(&root.join("targets/x86_64-linux/include/cublas_v2.h"));
             touch_file(&root.join("targets/x86_64-linux/include/cuda_fp16.h"));
+            touch_file(&root.join("targets/x86_64-linux/lib/libcudart.so"));
             touch_file(&root.join("targets/x86_64-linux/lib/libcudart.so.12"));
+            touch_file(&root.join("targets/x86_64-linux/lib/libcublas.so"));
             touch_file(&root.join("targets/x86_64-linux/lib/libcublas.so.12"));
             touch_file(&root.join("targets/x86_64-linux/lib/libcublasLt.so.12"));
         } else {
@@ -1472,9 +1546,12 @@ mod tests {
         let tmp = TempDir::new("conda_ordering");
         let root = tmp.path().join("conda_cuda12");
 
-        // Conda env has CUDA libs in targets/x86_64-linux/lib AND duplicates + libstdc++ in lib/.
+        // Conda env has both link-time (.so) and runtime (.so.12) CUDA libs in
+        // targets/x86_64-linux/lib AND duplicates + libstdc++ in lib/.
         make_complete_cuda_root(&root, true);
+        touch_file(&root.join("lib/libcudart.so"));
         touch_file(&root.join("lib/libcudart.so.12"));
+        touch_file(&root.join("lib/libcublas.so"));
         touch_file(&root.join("lib/libcublas.so.12"));
         touch_file(&root.join("lib/libcublasLt.so.12"));
         touch_file(&root.join("lib/libstdc++.so.6"));
@@ -1482,7 +1559,7 @@ mod tests {
         touch_file(&root.join("include/cublas_v2.h"));
         touch_file(&root.join("include/cuda_fp16.h"));
 
-        // Because targets/x86_64-linux/lib already supplies all 3 CUDA libs, lib/ is NOT added.
+        // Because targets/x86_64-linux/lib already supplies link-time & runtime CUDA libs, lib/ is NOT added.
         let lib_dirs = collect_cuda_lib_dirs(&root);
         assert_eq!(lib_dirs, vec![root.join("targets/x86_64-linux/lib")]);
 
@@ -1492,7 +1569,9 @@ mod tests {
 
         // Split layout: targets/x86_64-linux/lib has cudart, lib/ has cublas + cublasLt.
         let split_root = tmp.path().join("split_cuda12");
+        touch_file(&split_root.join("targets/x86_64-linux/lib/libcudart.so"));
         touch_file(&split_root.join("targets/x86_64-linux/lib/libcudart.so.12"));
+        touch_file(&split_root.join("lib/libcublas.so"));
         touch_file(&split_root.join("lib/libcublas.so.12"));
         touch_file(&split_root.join("lib/libcublasLt.so.12"));
         let split_libs = collect_cuda_lib_dirs(&split_root);
@@ -1501,6 +1580,23 @@ mod tests {
             vec![
                 split_root.join("targets/x86_64-linux/lib"),
                 split_root.join("lib"),
+            ]
+        );
+
+        // Split link-time vs runtime layout: targets/x86_64-linux/lib has versioned .so.12,
+        // while unversioned libcudart.so / libcublas.so symlinks live in lib/.
+        let split_link_rt = tmp.path().join("split_link_vs_rt");
+        touch_file(&split_link_rt.join("targets/x86_64-linux/lib/libcudart.so.12"));
+        touch_file(&split_link_rt.join("targets/x86_64-linux/lib/libcublas.so.12"));
+        touch_file(&split_link_rt.join("targets/x86_64-linux/lib/libcublasLt.so.12"));
+        touch_file(&split_link_rt.join("lib/libcudart.so"));
+        touch_file(&split_link_rt.join("lib/libcublas.so"));
+        let split_link_rt_libs = collect_cuda_lib_dirs(&split_link_rt);
+        assert_eq!(
+            split_link_rt_libs,
+            vec![
+                split_link_rt.join("targets/x86_64-linux/lib"),
+                split_link_rt.join("lib"),
             ]
         );
     }
@@ -1565,6 +1661,21 @@ mod tests {
         let selected_fallback = select_cuda_toolkit(&env_empty_nvcc, true, |_| Some((12, 6)))
             .expect("empty NVCC should fall back to CUDA_PATH");
         assert_eq!(selected_fallback.root, conda_cuda);
+
+        // Relative NVCC paths ("bin/nvcc" and "./nvcc") must resolve to a non-empty absolute root.
+        let (rel_root, rel_nvcc) =
+            resolve_nvcc_candidate_with_cwd("bin/nvcc", &[], Some(&custom_cuda))
+                .expect("relative bin/nvcc should resolve");
+        assert_eq!(rel_root, custom_cuda);
+        assert!(!rel_root.as_os_str().is_empty());
+        assert_eq!(rel_nvcc, custom_cuda.join("bin/nvcc"));
+
+        let bin_dir = custom_cuda.join("bin");
+        let (dot_root, dot_nvcc) = resolve_nvcc_candidate_with_cwd("./nvcc", &[], Some(&bin_dir))
+            .expect("relative ./nvcc should resolve");
+        assert_eq!(dot_root, custom_cuda);
+        assert!(!dot_root.as_os_str().is_empty());
+        assert_eq!(dot_nvcc, custom_cuda.join("bin/nvcc"));
     }
 
     #[test]
