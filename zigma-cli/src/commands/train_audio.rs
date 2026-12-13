@@ -14,8 +14,8 @@ use zigma_core::training::{
     resolve_training_tokenizer, save_audio_checkpoint_state, select_vision_device,
     AlmAccumulatedStepConfig, AlmMicroBatch, AlmTrainState, AudioCaptionDataset,
     AudioCheckpointState, AudioConfig, AudioEncoderModel, CheckpointManager, DifferentiableModel,
-    PretrainedWhisperAudioTower, Tokenizer, Trainer, TrainerConfig,
-    TransformerConfig, TransformerLm, Weights,
+    PretrainedWhisperAudioTower, Tokenizer, Trainer, TrainerConfig, TransformerConfig,
+    TransformerLm, Weights,
 };
 
 fn default_whisper_model_path() -> PathBuf {
@@ -567,11 +567,7 @@ pub(crate) async fn run(args: &Args, matches: &ArgMatches) -> anyhow::Result<boo
             trainer.step = completed_step;
             trainer.last_loss = final_loss;
             trainer.validation_loss = latest_val_loss;
-            trainer.save_state_with_retention(
-                cursor as u64,
-                final_loss,
-                args.keep_checkpoints,
-            )?;
+            trainer.save_state_with_retention(cursor as u64, final_loss, args.keep_checkpoints)?;
             save_audio_checkpoint_state(
                 &audio_output_dir,
                 &AudioCheckpointState {

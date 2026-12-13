@@ -113,7 +113,9 @@ pub(crate) fn run(args: &Args, matches: &ArgMatches) -> anyhow::Result<bool> {
                 .or_else(|| {
                     std::env::var("HOME")
                         .ok()
-                        .and_then(|h| std::fs::read_to_string(PathBuf::from(h).join(".zigma/rpc_token")).ok())
+                        .and_then(|h| {
+                            std::fs::read_to_string(PathBuf::from(h).join(".zigma/rpc_token")).ok()
+                        })
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                 });

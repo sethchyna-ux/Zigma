@@ -1311,6 +1311,58 @@ impl DatasetManager {
         }
     }
 
+    fn is_ignored_scan_dir(name: &str) -> bool {
+        let n = name.to_lowercase();
+        n.starts_with('.')
+            || n.starts_with("zigma-")
+            || matches!(
+                n.as_str(),
+                "target"
+                    | "src"
+                    | "vendor"
+                    | "node_modules"
+                    | "scripts"
+                    | "docs"
+                    | "checkpoints"
+                    | "models"
+                    | "android"
+                    | "proto"
+            )
+    }
+
+    fn is_ignored_scan_file(path: &Path) -> bool {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if name.starts_with('.') || name.ends_with(".meta.json") {
+            return true;
+        }
+        if matches!(
+            name.as_str(),
+            "agents.md"
+                | "readme.md"
+                | "claude.md"
+                | "copilot-instructions.md"
+                | "license"
+                | "license.md"
+                | "cargo.toml"
+                | "cargo.lock"
+                | "package.json"
+                | "package-lock.json"
+                | "checkpoint.json"
+                | "manifest.sha256"
+        ) {
+            return true;
+        }
+        const BAD: [&str; 18] = [
+            ".rs", ".py", ".sh", ".toml", ".lock", ".mm", ".cu", ".zig", ".kt", ".kts", ".xml",
+            ".plist", ".proto", ".png", ".jpg", ".jpeg", ".webp", ".dmg",
+        ];
+        BAD.iter().any(|e| name.ends_with(e)) || name.ends_with(".icns")
+    }
+
     /// Scans a directory for datasets (txt, bin, jsonl, json, safetensors, vocab).
     pub fn scan_directory<P: AsRef<Path>>(dir: P) -> Vec<DatasetMetadata> {
         let dir_ref = dir.as_ref();
@@ -1327,33 +1379,24 @@ impl DatasetManager {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_file() {
+                if Self::is_ignored_scan_file(&path) {
+                    continue;
+                }
                 if let Ok(meta) = Self::inspect_file(&path, false) {
-                    let name = meta.file_name.to_lowercase();
-                    if !name.starts_with('.')
-                        && !name.ends_with(".rs")
-                        && !name.ends_with(".py")
-                        && !name.ends_with(".sh")
-                    {
-                        results.push(meta);
-                    }
+                    results.push(meta);
                 }
             } else if path.is_dir() {
                 // Scan 1 level of subdirectories (e.g. data/bpe8k/...)
                 let dir_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if !dir_name.starts_with('.') && dir_name != "target" && dir_name != "src" {
-                    if let Ok(sub_entries) = std::fs::read_dir(&path) {
-                        for sub in sub_entries.flatten() {
-                            let sub_path = sub.path();
-                            if sub_path.is_file() {
-                                if let Ok(meta) = Self::inspect_file(&sub_path, false) {
-                                    let name = meta.file_name.to_lowercase();
-                                    if !name.starts_with('.')
-                                        && !name.ends_with(".rs")
-                                        && !name.ends_with(".py")
-                                    {
-                                        results.push(meta);
-                                    }
-                                }
+                if Self::is_ignored_scan_dir(dir_name) {
+                    continue;
+                }
+                if let Ok(sub_entries) = std::fs::read_dir(&path) {
+                    for sub in sub_entries.flatten() {
+                        let sub_path = sub.path();
+                        if sub_path.is_file() && !Self::is_ignored_scan_file(&sub_path) {
+                            if let Ok(meta) = Self::inspect_file(&sub_path, false) {
+                                results.push(meta);
                             }
                         }
                     }
@@ -1732,32 +1775,34 @@ impl DatasetManager {
             ));
         }
 
-        let (tokenizer_id, tokenizer_json, remote_strategy, tokenizer_kind) =
-            if let Some(tok_path) = tokenizer_path {
-                let bytes = std::fs::read(tok_path)?;
-                let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
-                (digest, bytes, String::new(), "hf".to_string())
-            } else {
-                let strat = match (strategy, vocab_size_hint) {
-                    (Some(s), _) if !s.trim().is_empty() => s.trim().to_ascii_lowercase(),
-                    (_, Some(256)) => "byte".to_string(),
-                    (_, None | Some(50257)) => "gpt2".to_string(),
-                    (_, Some(other)) => {
-                        return Err(std::io::Error::new(
+        let (tokenizer_id, tokenizer_json, remote_strategy, tokenizer_kind) = if let Some(
+            tok_path,
+        ) = tokenizer_path
+        {
+            let bytes = std::fs::read(tok_path)?;
+            let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+            (digest, bytes, String::new(), "hf".to_string())
+        } else {
+            let strat = match (strategy, vocab_size_hint) {
+                (Some(s), _) if !s.trim().is_empty() => s.trim().to_ascii_lowercase(),
+                (_, Some(256)) => "byte".to_string(),
+                (_, None | Some(50257)) => "gpt2".to_string(),
+                (_, Some(other)) => {
+                    return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
                             format!(
                                 "Cannot remotely pre-tokenize for vocab_size={other} without a tokenizer.json path"
                             ),
                         ));
-                    }
-                };
-                (
-                    format!("strategy:{strat}"),
-                    Vec::new(),
-                    strat.clone(),
-                    strat,
-                )
+                }
             };
+            (
+                format!("strategy:{strat}"),
+                Vec::new(),
+                strat.clone(),
+                strat,
+            )
+        };
 
         let is_jsonl = in_ref
             .extension()
@@ -1838,7 +1883,9 @@ impl DatasetManager {
                 let _ = grpc_thread.join();
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::NotConnected,
-                    format!("Remote tokenizer client thread terminated while connecting to {endpoint}"),
+                    format!(
+                        "Remote tokenizer client thread terminated while connecting to {endpoint}"
+                    ),
                 ));
             }
         }
@@ -1866,170 +1913,170 @@ impl DatasetManager {
         const BATCH_TARGET_BYTES: usize = 256 * 1024;
         const BATCH_MAX_LINES: usize = 512;
 
-        let write_result: Result<(usize, usize, usize, String, usize, String, String), std::io::Error> =
-            (|| {
-                let out_file = std::fs::File::create(&temp_path)?;
-                let mut writer = BufWriter::with_capacity(512 * 1024, out_file);
-                let mut bin_hasher = Sha256::new();
+        let write_result: Result<
+            (usize, usize, usize, String, usize, String, String),
+            std::io::Error,
+        > = (|| {
+            let out_file = std::fs::File::create(&temp_path)?;
+            let mut writer = BufWriter::with_capacity(512 * 1024, out_file);
+            let mut bin_hasher = Sha256::new();
 
-                let mut line = String::new();
-                let mut batch: Vec<String> = Vec::with_capacity(BATCH_MAX_LINES);
-                let mut batch_bytes = 0usize;
-                let mut bytes_read = 0usize;
-                let mut line_number = 0usize;
-                let mut total_tokens = 0usize;
-                let mut skipped_lines = 0usize;
-                let mut sent_json_once = false;
-                let mut reported_vocab = 0usize;
-                let mut reported_identity = String::new();
-                let mut device_label = endpoint.clone();
+            let mut line = String::new();
+            let mut batch: Vec<String> = Vec::with_capacity(BATCH_MAX_LINES);
+            let mut batch_bytes = 0usize;
+            let mut bytes_read = 0usize;
+            let mut line_number = 0usize;
+            let mut total_tokens = 0usize;
+            let mut skipped_lines = 0usize;
+            let mut sent_json_once = false;
+            let mut reported_vocab = 0usize;
+            let mut reported_identity = String::new();
+            let mut device_label = endpoint.clone();
 
-                let mut flush_batch = |texts: &mut Vec<String>| -> Result<(), std::io::Error> {
-                    if texts.is_empty() {
-                        return Ok(());
+            let mut flush_batch = |texts: &mut Vec<String>| -> Result<(), std::io::Error> {
+                if texts.is_empty() {
+                    return Ok(());
+                }
+                let payload_texts = std::mem::take(texts);
+                let first_send = !sent_json_once && !tokenizer_json.is_empty();
+                let make_req = |include_json: bool, texts_vec: Vec<String>| {
+                    crate::zgeneration::TokenizeBatchRequest {
+                        tokenizer_id: tokenizer_id.clone(),
+                        tokenizer_json: if include_json {
+                            tokenizer_json.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        tokenizer_path: String::new(),
+                        strategy: remote_strategy.clone(),
+                        texts: texts_vec,
                     }
-                    let payload_texts = std::mem::take(texts);
-                    let first_send = !sent_json_once && !tokenizer_json.is_empty();
-                    let make_req = |include_json: bool, texts_vec: Vec<String>| {
-                        crate::zgeneration::TokenizeBatchRequest {
-                            tokenizer_id: tokenizer_id.clone(),
-                            tokenizer_json: if include_json {
-                                tokenizer_json.clone()
-                            } else {
-                                Vec::new()
-                            },
-                            tokenizer_path: String::new(),
-                            strategy: remote_strategy.clone(),
-                            texts: texts_vec,
-                        }
-                    };
-
-                    let resp = match send_rpc(make_req(first_send, payload_texts.clone())) {
-                        Ok(r) => {
-                            if first_send {
-                                sent_json_once = true;
-                            }
-                            r
-                        }
-                        Err(err)
-                            if !tokenizer_json.is_empty()
-                                && err.contains("TOKENIZER_CACHE_MISS") =>
-                        {
-                            let r = send_rpc(make_req(true, payload_texts)).map_err(|e| {
-                                std::io::Error::other(format!(
-                                    "Remote TokenizeBatch retry failed on {endpoint}: {e}"
-                                ))
-                            })?;
-                            sent_json_once = true;
-                            r
-                        }
-                        Err(err) => {
-                            return Err(std::io::Error::other(format!(
-                                "Remote TokenizeBatch failed on {endpoint}: {err}"
-                            )));
-                        }
-                    };
-
-                    if reported_vocab == 0 && resp.vocab_size > 0 {
-                        reported_vocab = resp.vocab_size as usize;
-                    }
-                    if reported_identity.is_empty() && !resp.tokenizer_identity.is_empty() {
-                        reported_identity = resp.tokenizer_identity;
-                    }
-                    if !resp.device_label.is_empty() {
-                        device_label = resp.device_label;
-                    }
-
-                    for tok in resp.token_ids {
-                        if tok > 65535 {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                format!(
-                                    "Token ID {tok} exceeds u16 range (max 65535) for binary stream"
-                                ),
-                            ));
-                        }
-                        let bytes = (tok as u16).to_le_bytes();
-                        writer.write_all(&bytes)?;
-                        bin_hasher.update(bytes);
-                        total_tokens += 1;
-                    }
-                    Ok(())
                 };
 
-                loop {
-                    line.clear();
-                    let n = reader.read_line(&mut line)?;
-                    if n == 0 {
-                        break;
-                    }
-                    bytes_read += n;
-                    line_number += 1;
-
-                    let text_to_encode = if is_jsonl {
-                        if line.trim().is_empty() {
-                            continue;
+                let resp = match send_rpc(make_req(first_send, payload_texts.clone())) {
+                    Ok(r) => {
+                        if first_send {
+                            sent_json_once = true;
                         }
-                        let value: serde_json::Value =
-                            serde_json::from_str(&line).map_err(|err| {
-                                std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    format!(
-                                        "Malformed JSONL record at line {} in {}: {err}",
-                                        line_number,
-                                        in_ref.display()
-                                    ),
-                                )
-                            })?;
-                        match extract_text_from_json_value(&value) {
-                            Some(clean) => format!("{clean}\n\n"),
-                            None => {
-                                skipped_lines += 1;
-                                continue;
-                            }
-                        }
-                    } else {
-                        line.clone()
-                    };
-
-                    batch_bytes += text_to_encode.len();
-                    batch.push(text_to_encode);
-
-                    if batch_bytes >= BATCH_TARGET_BYTES || batch.len() >= BATCH_MAX_LINES {
-                        flush_batch(&mut batch)?;
-                        batch_bytes = 0;
-                        progress(bytes_read, total_bytes);
+                        r
                     }
+                    Err(err)
+                        if !tokenizer_json.is_empty() && err.contains("TOKENIZER_CACHE_MISS") =>
+                    {
+                        let r = send_rpc(make_req(true, payload_texts)).map_err(|e| {
+                            std::io::Error::other(format!(
+                                "Remote TokenizeBatch retry failed on {endpoint}: {e}"
+                            ))
+                        })?;
+                        sent_json_once = true;
+                        r
+                    }
+                    Err(err) => {
+                        return Err(std::io::Error::other(format!(
+                            "Remote TokenizeBatch failed on {endpoint}: {err}"
+                        )));
+                    }
+                };
+
+                if reported_vocab == 0 && resp.vocab_size > 0 {
+                    reported_vocab = resp.vocab_size as usize;
+                }
+                if reported_identity.is_empty() && !resp.tokenizer_identity.is_empty() {
+                    reported_identity = resp.tokenizer_identity;
+                }
+                if !resp.device_label.is_empty() {
+                    device_label = resp.device_label;
                 }
 
-                flush_batch(&mut batch)?;
+                for tok in resp.token_ids {
+                    if tok > 65535 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "Token ID {tok} exceeds u16 range (max 65535) for binary stream"
+                            ),
+                        ));
+                    }
+                    let bytes = (tok as u16).to_le_bytes();
+                    writer.write_all(&bytes)?;
+                    bin_hasher.update(bytes);
+                    total_tokens += 1;
+                }
+                Ok(())
+            };
 
-                if total_tokens == 0 {
-                    return Err(std::io::Error::new(
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line)?;
+                if n == 0 {
+                    break;
+                }
+                bytes_read += n;
+                line_number += 1;
+
+                let text_to_encode = if is_jsonl {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let value: serde_json::Value = serde_json::from_str(&line).map_err(|err| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "Malformed JSONL record at line {} in {}: {err}",
+                                line_number,
+                                in_ref.display()
+                            ),
+                        )
+                    })?;
+                    match extract_text_from_json_value(&value) {
+                        Some(clean) => format!("{clean}\n\n"),
+                        None => {
+                            skipped_lines += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    line.clone()
+                };
+
+                batch_bytes += text_to_encode.len();
+                batch.push(text_to_encode);
+
+                if batch_bytes >= BATCH_TARGET_BYTES || batch.len() >= BATCH_MAX_LINES {
+                    flush_batch(&mut batch)?;
+                    batch_bytes = 0;
+                    progress(bytes_read, total_bytes);
+                }
+            }
+
+            flush_batch(&mut batch)?;
+
+            if total_tokens == 0 {
+                return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         format!(
                             "Remote tokenization produced zero tokens from {} (skipped_lines={skipped_lines}); refusing to create empty binary dataset",
                             in_ref.display()
                         ),
                     ));
-                }
+            }
 
-                writer.flush()?;
-                let handle = writer
-                    .into_inner()
-                    .map_err(std::io::IntoInnerError::into_error)?;
-                handle.sync_all()?;
-                progress(total_bytes, total_bytes);
-                Ok((
-                    total_tokens,
-                    bytes_read,
-                    skipped_lines,
-                    format!("sha256:{:x}", bin_hasher.finalize()),
-                    reported_vocab,
-                    reported_identity,
-                    device_label,
-                ))
-            })();
+            writer.flush()?;
+            let handle = writer
+                .into_inner()
+                .map_err(std::io::IntoInnerError::into_error)?;
+            handle.sync_all()?;
+            progress(total_bytes, total_bytes);
+            Ok((
+                total_tokens,
+                bytes_read,
+                skipped_lines,
+                format!("sha256:{:x}", bin_hasher.finalize()),
+                reported_vocab,
+                reported_identity,
+                device_label,
+            ))
+        })();
 
         drop(req_tx);
         let _ = grpc_thread.join();
@@ -2583,7 +2630,8 @@ impl DatasetManager {
             let first_trimmed = first_line.trim_start_matches('\u{feff}').trim();
             let parse_whole_json_doc = first_trimmed.starts_with('[')
                 || (first_trimmed.starts_with('{')
-                    && (is_json_ext || serde_json::from_str::<serde_json::Value>(first_trimmed).is_err()));
+                    && (is_json_ext
+                        || serde_json::from_str::<serde_json::Value>(first_trimmed).is_err()));
 
             if parse_whole_json_doc {
                 // Reconstruct full JSON document from first line + remainder.
@@ -2591,24 +2639,19 @@ impl DatasetManager {
                 full_json.push_str(first_line.trim_start_matches('\u{feff}'));
                 use std::io::Read;
                 reader.read_to_string(&mut full_json)?;
-                let root: serde_json::Value = serde_json::from_str(full_json.trim()).map_err(|err| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("Failed to parse JSON document {}: {err}", in_ref.display()),
-                    )
-                })?;
+                let root: serde_json::Value =
+                    serde_json::from_str(full_json.trim()).map_err(|err| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("Failed to parse JSON document {}: {err}", in_ref.display()),
+                        )
+                    })?;
 
                 let items_opt: Option<&[serde_json::Value]> = if let Some(arr) = root.as_array() {
                     Some(arr.as_slice())
                 } else if let Some(obj) = root.as_object() {
                     [
-                        "data",
-                        "records",
-                        "examples",
-                        "items",
-                        "rows",
-                        "samples",
-                        "train",
+                        "data", "records", "examples", "items", "rows", "samples", "train",
                         "dataset",
                     ]
                     .iter()
@@ -2661,15 +2704,16 @@ impl DatasetManager {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "Malformed JSONL record at line {line_number} in {}: {err}",
-                                in_ref.display()
-                            ),
-                        )
-                    })?;
+                    let value: serde_json::Value =
+                        serde_json::from_str(trimmed).map_err(|err| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "Malformed JSONL record at line {line_number} in {}: {err}",
+                                    in_ref.display()
+                                ),
+                            )
+                        })?;
                     emit_value(&value)?;
 
                     if bytes_read.saturating_sub(last_reported) >= 512 * 1024 {
@@ -3853,5 +3897,33 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+}
+
+#[cfg(test)]
+mod scan_ignore_tests {
+    use super::*;
+
+    #[test]
+    fn scan_directory_ignores_repo_docs_and_sidecars() {
+        let dir = std::env::temp_dir().join(format!("zigma_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap_or(());
+        for f in [
+            "AGENTS.md",
+            "README.md",
+            "Cargo.toml",
+            "x.bin.meta.json",
+            "a.rs",
+        ] {
+            std::fs::write(dir.join(f), "x").unwrap_or(());
+        }
+        std::fs::write(dir.join("corpus.txt"), "hello world").unwrap_or(());
+        let names: Vec<String> = DatasetManager::scan_directory(&dir)
+            .into_iter()
+            .map(|m| m.file_name)
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names, vec!["corpus.txt".to_string()]);
     }
 }

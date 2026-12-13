@@ -6,6 +6,7 @@ pub mod ltx_vae;
 pub mod model_exporter;
 pub mod model_loader;
 pub mod motion_module;
+pub mod remote_llm;
 pub mod samplers;
 pub mod sd_pipeline;
 pub mod sdxl_unet;

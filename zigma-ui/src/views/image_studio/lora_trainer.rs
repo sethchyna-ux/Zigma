@@ -162,8 +162,8 @@ pub fn draw(
 
     egui::Panel::left("lora_trainer_config_pane")
         .resizable(true)
-        .default_size((avail.x * 0.48).clamp(360.0, 560.0))
-        .size_range(320.0..=(avail.x - 280.0).max(360.0))
+        .default_size((avail.x * 0.48).clamp(420.0, 600.0))
+        .size_range(380.0..=(avail.x - 280.0).max(400.0))
         .show(ui, |ui| {
             fill_available_width(ui);
             egui::ScrollArea::vertical()
@@ -172,17 +172,20 @@ pub fn draw(
                     egui::Frame::group(ui.style())
                         .inner_margin(10.0)
                         .show(ui, |ui| {
+                            fill_available_width(ui);
+                            let field_w = (ui.available_width() - 215.0).clamp(210.0, 360.0);
                             ui.label(RichText::new("Dataset & Checkpoint Paths").strong());
                             egui::Grid::new("lora_paths_grid")
                                 .num_columns(3)
                                 .spacing([8.0, 6.0])
                                 .show(ui, |ui| {
                                     ui.label("Base Checkpoint");
-                                    ui.add(
-                                        TextEdit::singleline(
-                                            &mut state.image_studio.lora_trainer.model_path,
-                                        )
-                                        .desired_width(240.0),
+                                    crate::views::grid_text_edit(
+                                        ui,
+                                        &mut state.image_studio.lora_trainer.model_path,
+                                        210.0,
+                                        field_w,
+                                        "models/checkpoint.safetensors",
                                     );
                                     ui.horizontal(|ui| {
                                         if ui.button("📂").clicked() {
@@ -222,11 +225,12 @@ pub fn draw(
                                     } else {
                                         "Dataset Folder"
                                     });
-                                    ui.add(
-                                        TextEdit::singleline(
-                                            &mut state.image_studio.lora_trainer.image_dir,
-                                        )
-                                        .desired_width(240.0),
+                                    crate::views::grid_text_edit(
+                                        ui,
+                                        &mut state.image_studio.lora_trainer.image_dir,
+                                        210.0,
+                                        field_w,
+                                        "data/lora_images",
                                     );
                                     if ui.button("📂 Folder…").clicked() {
                                         file_dialog::pick_folder(
@@ -243,15 +247,12 @@ pub fn draw(
 
                                     if is_video_mode {
                                         ui.label("Motion Module");
-                                        ui.add(
-                                            TextEdit::singleline(
-                                                &mut state
-                                                    .image_studio
-                                                    .lora_trainer
-                                                    .motion_module_path,
-                                            )
-                                            .desired_width(240.0)
-                                            .hint_text("optional mm_sd_v15_v2.safetensors"),
+                                        crate::views::grid_text_edit(
+                                            ui,
+                                            &mut state.image_studio.lora_trainer.motion_module_path,
+                                            210.0,
+                                            field_w,
+                                            "optional mm_sd_v15_v2.safetensors",
                                         );
                                         if ui.button("📂").clicked() {
                                             file_dialog::pick_file(
@@ -307,11 +308,12 @@ pub fn draw(
                                     }
 
                                     ui.label("Output LoRA");
-                                    ui.add(
-                                        TextEdit::singleline(
-                                            &mut state.image_studio.lora_trainer.output_path,
-                                        )
-                                        .desired_width(240.0),
+                                    crate::views::grid_text_edit(
+                                        ui,
+                                        &mut state.image_studio.lora_trainer.output_path,
+                                        210.0,
+                                        field_w,
+                                        "models/trained_image_lora.safetensors",
                                     );
                                     if ui.button("📂").clicked() {
                                         file_dialog::pick_file(
@@ -324,11 +326,12 @@ pub fn draw(
                                     ui.end_row();
 
                                     ui.label("Default Caption");
-                                    ui.add(
-                                        TextEdit::singleline(
-                                            &mut state.image_studio.lora_trainer.default_caption,
-                                        )
-                                        .desired_width(240.0),
+                                    crate::views::grid_text_edit(
+                                        ui,
+                                        &mut state.image_studio.lora_trainer.default_caption,
+                                        210.0,
+                                        field_w,
+                                        "photo of subject",
                                     );
                                     ui.label("fallback .txt");
                                     ui.end_row();

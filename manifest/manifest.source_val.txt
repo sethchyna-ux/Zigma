@@ -1,0 +1,4 @@
+def replace_substrings(string1, string2, common_substring):
+    updated_string1 = string1.replace(common_substring, '').replace('-', '')
+    updated_string2 = string2.replace(common_substring, '').replace('-', '')
+

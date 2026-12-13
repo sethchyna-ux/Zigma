@@ -74,7 +74,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     egui::ScrollArea::vertical()
         .id_salt("nodes_roster_scroll")
         .auto_shrink([false, false])
-        .max_height((ui.available_height() - 125.0).max(200.0))
+        .max_height((ui.available_height() - 255.0).max(160.0))
         .show(ui, |ui| {
             if state.cluster_nodes.is_empty() {
                 ui.label(
@@ -255,6 +255,29 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         fill_available_width(ui);
         ui.label(RichText::new("Add Remote Compute Node").strong());
+        let presets = [
+            ("Arch CUDA", "http://10.77.0.2:50051", "Linux / CUDA Worker"),
+            ("Pixel 10 Pro (USB)", "http://127.0.0.1:50052", "Android / Compute Worker"),
+        ];
+        ui.horizontal_wrapped(|ui| {
+            for (label, ep, role) in presets {
+                if state.cluster_nodes.iter().any(|n| n.endpoint == ep) {
+                    continue;
+                }
+                if ui.button(format!("+ {label} ({})", ep.trim_start_matches("http://"))).clicked() {
+                    let mut entry = ClusterNodeEntry::new(label.to_string(), ep.to_string(), role.to_string());
+                    entry.probing = true;
+                    entry.status_detail = "Probing…".into();
+                    let new_idx = state.cluster_nodes.len();
+                    state.cluster_nodes.push(entry);
+                    state.to_persisted().save();
+                    bridge.send(BridgeCommand::ProbeClusterNode {
+                        index: new_idx,
+                        endpoint: ep.to_string(),
+                    });
+                }
+            }
+        });
         ui.horizontal_wrapped(|ui| {
             ui.label("Label:");
             ui.add(

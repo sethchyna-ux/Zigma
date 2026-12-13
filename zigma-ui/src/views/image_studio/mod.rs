@@ -701,8 +701,8 @@ pub(super) fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
         .parse::<f32>()
         .unwrap_or(0.7)
         .clamp(0.0, 2.0);
-    let has_active_mask = state.image_studio.inpaint_mode
-        && state.image_studio.inpaint_mask.iter().any(|&p| p > 0);
+    let has_active_mask =
+        state.image_studio.inpaint_mode && state.image_studio.inpaint_mask.iter().any(|&p| p > 0);
     let init_image_path = if has_active_mask {
         if !state.image_studio.init_image_path.trim().is_empty() {
             Some(PathBuf::from(state.image_studio.init_image_path.trim()))

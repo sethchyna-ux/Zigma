@@ -14,10 +14,7 @@ fn draw_terminal_surface(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge
             ui.colored_label(Color32::from_rgb(255, 170, 0), "● RUNNING");
             ui.spinner();
             if ui
-                .button(
-                    RichText::new("⏹ Ctrl+C")
-                        .color(Color32::from_rgb(255, 100, 100)),
-                )
+                .button(RichText::new("⏹ Ctrl+C").color(Color32::from_rgb(255, 100, 100)))
                 .on_hover_text("Send Ctrl+C (SIGINT / ETX) to the running PTY process")
                 .clicked()
             {

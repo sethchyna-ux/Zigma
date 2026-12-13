@@ -337,8 +337,7 @@ fn write_tensor_map<W: Write, V: AsRef<[f32]>>(
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "tensor map exceeds u32")
     })?;
     w.write_all(&count.to_le_bytes())?;
-    let mut entries: Vec<(&String, &[f32])> =
-        map.iter().map(|(k, v)| (k, v.as_ref())).collect();
+    let mut entries: Vec<(&String, &[f32])> = map.iter().map(|(k, v)| (k, v.as_ref())).collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
     for (name, values) in entries {
         let name_bytes = name.as_bytes();
@@ -625,11 +624,9 @@ impl CheckpointManager {
             } else if let Some(worker) = ckpt.worker {
                 hashing_writer.write_all(&[1u8])?;
                 hashing_writer.write_all(&worker_bytes.to_le_bytes())?;
-                let written = super::distributed::encode_snapshot_to_writer(
-                    &mut hashing_writer,
-                    worker,
-                )
-                .map_err(CheckpointError::CorruptedCheckpoint)?;
+                let written =
+                    super::distributed::encode_snapshot_to_writer(&mut hashing_writer, worker)
+                        .map_err(CheckpointError::CorruptedCheckpoint)?;
                 if written != worker_bytes {
                     return Err(CheckpointError::CorruptedCheckpoint(format!(
                         "worker snapshot byte length mismatch (expected {worker_bytes}, wrote {written})"
@@ -1175,10 +1172,8 @@ impl CheckpointManager {
                 ))
             })?;
             let file_len = bin_file.metadata()?.len();
-            let mut reader = HashingReader::new(BufReader::with_capacity(
-                CHECKPOINT_IO_BUF_BYTES,
-                bin_file,
-            ));
+            let mut reader =
+                HashingReader::new(BufReader::with_capacity(CHECKPOINT_IO_BUF_BYTES, bin_file));
 
             let parse_result: Result<(), CheckpointError> = (|| {
                 let mut magic = [0u8; ZCKP_MAGIC.len()];
@@ -1216,9 +1211,8 @@ impl CheckpointManager {
                             ));
                         }
                         let mut limited = (&mut reader).take(worker_len);
-                        let worker =
-                            super::distributed::decode_snapshot_from_reader(&mut limited)
-                                .map_err(CheckpointError::CorruptedCheckpoint)?;
+                        let worker = super::distributed::decode_snapshot_from_reader(&mut limited)
+                            .map_err(CheckpointError::CorruptedCheckpoint)?;
                         if limited.limit() != 0 {
                             return Err(CheckpointError::CorruptedCheckpoint(
                                 "truncated binary tensor payload".into(),
@@ -1919,10 +1913,8 @@ mod tests {
 
     #[test]
     fn worker_file_streaming_save_matches_in_memory_and_roundtrips() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "test_ckpt_worker_stream_{}",
-            uuid::Uuid::new_v4()
-        ));
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_ckpt_worker_stream_{}", uuid::Uuid::new_v4()));
         let mem_dir = temp_dir.join("in_memory");
         let file_dir = temp_dir.join("from_file");
         let mem_mgr = CheckpointManager::new(&mem_dir).expect("mem manager");
@@ -1953,8 +1945,8 @@ mod tests {
         };
         let encoded_snap = crate::training::distributed::encode_snapshot(&worker_snap)
             .expect("encode worker snap");
-        let snap_hash = crate::training::distributed::hash_snapshot(&worker_snap)
-            .expect("hash worker snap");
+        let snap_hash =
+            crate::training::distributed::hash_snapshot(&worker_snap).expect("hash worker snap");
         assert_eq!(
             snap_hash,
             format!("sha256:{:x}", Sha256::digest(&encoded_snap))

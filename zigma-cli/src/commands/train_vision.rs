@@ -176,7 +176,8 @@ fn build_vision_config(
             rms_norm_eps,
             pretrained_clip_path: args
                 .clip_vision_model
-                .as_ref()
+                .as_deref()
+                .map(PretrainedClipVisionTower::resolve_clip_safetensors_path)
                 .map(|p| p.display().to_string()),
         }
     } else {

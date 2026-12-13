@@ -61,6 +61,13 @@ message ProbeWorkerResponse {
   uint64 vram_bytes = 8;
   // Image routes currently implemented by the worker-side diffusion service.
   repeated string supported_image_routes = 9;
+  // Live host resource stats (zero / false from older workers).
+  float cpu_percent = 10;
+  uint64 ram_used_bytes = 11;
+  uint64 ram_total_bytes = 12;
+  bool has_gpu_stats = 13;
+  float gpu_util_percent = 14;
+  uint64 vram_used_bytes = 15;
 }
 
 message GenerateRequest {

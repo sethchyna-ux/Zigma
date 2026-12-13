@@ -58,7 +58,8 @@ impl VtScreen {
         let mut scrolled_out = Vec::new();
         for ch in text.chars() {
             if self.in_esc {
-                self.esc_buf.extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes());
+                self.esc_buf
+                    .extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes());
                 if self.try_finish_escape() {
                     self.in_esc = false;
                     self.esc_buf.clear();
@@ -136,8 +137,8 @@ impl VtScreen {
                 if !(0x40..=0x7e).contains(&last) {
                     return false;
                 }
-                let seq = String::from_utf8_lossy(&self.esc_buf[1..self.esc_buf.len() - 1])
-                    .to_string();
+                let seq =
+                    String::from_utf8_lossy(&self.esc_buf[1..self.esc_buf.len() - 1]).to_string();
                 self.handle_csi(&seq, last as char);
                 true
             }

@@ -17,9 +17,7 @@ use burn::tensor::{activation, Device, Tensor, TensorData};
 use candle::{DType as CandleDType, Device as CandleDevice, IndexOp, Tensor as CandleTensor};
 use candle_nn::VarBuilder as CandleVarBuilder;
 use candle_transformers::models::clip::text_model::Activation as ClipActivation;
-use candle_transformers::models::clip::vision_model::{
-    ClipVisionConfig, ClipVisionTransformer,
-};
+use candle_transformers::models::clip::vision_model::{ClipVisionConfig, ClipVisionTransformer};
 use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -221,7 +219,23 @@ pub struct PretrainedClipVisionTower {
 }
 
 impl PretrainedClipVisionTower {
+    /// Resolves either a `.safetensors` file or a directory containing
+    /// `vision_model.safetensors` / `model.safetensors`.
+    pub fn resolve_clip_safetensors_path(path: &Path) -> PathBuf {
+        if path.is_dir() {
+            for candidate in ["vision_model.safetensors", "model.safetensors"] {
+                let p = path.join(candidate);
+                if p.is_file() {
+                    return p;
+                }
+            }
+        }
+        path.to_path_buf()
+    }
+
     pub fn load(safetensors_path: &Path) -> Result<Self, String> {
+        let resolved = Self::resolve_clip_safetensors_path(safetensors_path);
+        let safetensors_path = resolved.as_path();
         if !safetensors_path.is_file() {
             return Err(format!(
                 "Pretrained CLIP vision weights not found: {}",
@@ -232,13 +246,17 @@ impl PretrainedClipVisionTower {
         let config = load_clip_vision_config(safetensors_path);
         // SAFETY: The safetensors file is opened read-only and stays immutable for the session.
         let vb = unsafe {
-            CandleVarBuilder::from_mmaped_safetensors(&[safetensors_path], CandleDType::F32, &device)
-                .map_err(|e| {
-                    format!(
-                        "Failed to mmap CLIP safetensors {}: {e}",
-                        safetensors_path.display()
-                    )
-                })?
+            CandleVarBuilder::from_mmaped_safetensors(
+                &[safetensors_path],
+                CandleDType::F32,
+                &device,
+            )
+            .map_err(|e| {
+                format!(
+                    "Failed to mmap CLIP safetensors {}: {e}",
+                    safetensors_path.display()
+                )
+            })?
         };
         let scoped_vb = if vb.contains_tensor("vision_model.embeddings.patch_embedding.weight") {
             vb.pp("vision_model")
@@ -802,7 +820,10 @@ impl VisionEncoderModel {
                 clip_features.len()
             ));
         }
-        let x = Tensor::from_data(TensorData::new(clip_features.to_vec(), [n, d]), &self.device);
+        let x = Tensor::from_data(
+            TensorData::new(clip_features.to_vec(), [n, d]),
+            &self.device,
+        );
         let normed = self.norm(x, "vision.norm.gamma")?;
         let h = normed.matmul(self.p("vision.mm_proj_1")?);
         let act = activation::gelu(h);
@@ -2182,9 +2203,14 @@ mod tests {
         let llm = TransformerLm::new_seeded(llm_cfg.clone(), 11);
         let mut l_weights = llm.export_weights();
         let dev = Device::flex();
-        let mut v_model =
-            VisionEncoderModel::new_with_checkpointing(&v_cfg, &v_weights, dev.clone(), true, false)
-                .unwrap();
+        let mut v_model = VisionEncoderModel::new_with_checkpointing(
+            &v_cfg,
+            &v_weights,
+            dev.clone(),
+            true,
+            false,
+        )
+        .unwrap();
         let mut l_graph = DifferentiableModel::new_for_stage_with_checkpointing(
             &llm_cfg,
             &l_weights,

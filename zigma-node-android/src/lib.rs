@@ -93,21 +93,27 @@ pub fn start_worker_inner(
     if cap.gpu_arch.is_empty() || cap.gpu_arch == "cpu" {
         cap.gpu_arch = "android-arm64-neon".to_string();
     }
-    let backend_label = format!(
-        "{} ({} threads)",
-        cap.gpu_arch,
-        worker_threads.max(1)
-    );
+    let backend_label = format!("{} ({} threads)", cap.gpu_arch, worker_threads.max(1));
+
+    let app_model_dirs = vec![
+        std::path::PathBuf::from("/data/user/0/com.zigma.node/files/models"),
+        std::path::PathBuf::from("/storage/emulated/0/Android/data/com.zigma.node/files/models"),
+        std::path::PathBuf::from("/sdcard/Android/data/com.zigma.node/files/models"),
+        std::path::PathBuf::from("/sdcard/Download/zigma-models"),
+        std::path::PathBuf::from("/storage/emulated/0/Download/zigma-models"),
+        std::path::PathBuf::from("models"),
+    ];
+    for dir in &app_model_dirs[..2] {
+        let _ = std::fs::create_dir_all(dir);
+    }
 
     let mut worker_service = DistributedTrainingWorkerService::new(&node_id)
         .with_hardware_capability(cap)
-        .with_allowed_model_dirs(vec![
-            std::path::PathBuf::from("/sdcard/Download/zigma-models"),
-            std::path::PathBuf::from("/data/user/0/com.zigma.node/files/models"),
-            std::path::PathBuf::from("/storage/emulated/0/Download/zigma-models"),
-            std::path::PathBuf::from("models"),
-        ]);
-    if let Some(tok) = auth_token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        .with_allowed_model_dirs(app_model_dirs);
+    if let Some(tok) = auth_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
         worker_service = worker_service.with_auth_token(&tok);
     }
 
@@ -249,9 +255,7 @@ fn read_jstring(env: &mut JNIEnv, input: JString) -> String {
     if input.is_null() {
         return String::new();
     }
-    env.get_string(&input)
-        .map(|s| s.into())
-        .unwrap_or_default()
+    env.get_string(&input).map(|s| s.into()).unwrap_or_default()
 }
 
 #[no_mangle]

@@ -74,6 +74,7 @@ pub struct TrainingLaunch {
     pub vision_data: Option<PathBuf>,
     pub val_vision_data: Option<PathBuf>,
     pub vision_checkpoint: Option<PathBuf>,
+    pub clip_vision_model: Option<PathBuf>,
     pub freeze_llm: bool,
     pub vision_lr: Option<f64>,
     pub llm_lr: Option<f64>,
@@ -129,8 +130,10 @@ pub struct GenerationLaunch {
     pub temperature: f32,
     pub top_k: usize,
     pub top_p: f32,
+    pub repeat_penalty: f32,
     pub seed: u64,
     pub stop_sequence: Option<String>,
+    pub worker_endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +147,7 @@ pub struct ArenaLaunch {
     pub temperature: f32,
     pub top_k: usize,
     pub top_p: f32,
+    pub repeat_penalty: f32,
     pub seed: u64,
 }
 
@@ -180,11 +184,14 @@ pub struct PlanLaunch {
 pub enum BridgeCommand {
     ProbeHardware,
     ProbeNode(String),
+    PollWorkerStats(String),
     ProbeClusterNode {
         index: usize,
         endpoint: String,
     },
-    StartWorkerHost { listen: String },
+    StartWorkerHost {
+        listen: String,
+    },
     StopWorkerHost,
     ScanExternalRuns,
     AttachExternalRun(DiscoveredRun),
@@ -470,6 +477,7 @@ pub enum UiEvent {
         detail: String,
     },
     WorkerHostStatus(String),
+    WorkerStats(Option<WorkerStatsSnapshot>),
     ImageNodeProgress {
         node_id: Option<usize>,
         step: usize,
@@ -769,6 +777,7 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
     match command {
         BridgeCommand::ProbeHardware => probes::handle_probe_hardware(tx),
         BridgeCommand::ProbeNode(endpoint) => probes::handle_probe_node(endpoint, tx),
+        BridgeCommand::PollWorkerStats(endpoint) => probes::handle_poll_worker_stats(endpoint, tx),
         BridgeCommand::ProbeClusterNode { index, endpoint } => {
             probes::handle_probe_cluster_node(index, endpoint, tx)
         }
@@ -1113,4 +1122,15 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
             voice::handle_stop_audio(&ctx.voice_play_slot, &tx);
         }
     }
+}
+
+/// Live resource stats reported by a remote worker via `ProbeWorker`.
+#[derive(Debug, Clone)]
+pub struct WorkerStatsSnapshot {
+    pub node_id: String,
+    pub cpu_percent: f32,
+    pub ram_used_bytes: u64,
+    pub ram_total_bytes: u64,
+    /// `(util %, vram used bytes, vram total bytes)` when the worker reports a GPU.
+    pub gpu: Option<(f32, u64, u64)>,
 }

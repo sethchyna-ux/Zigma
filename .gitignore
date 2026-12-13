@@ -64,3 +64,6 @@ android/**/jniLibs/
 *.apk
 *.aab
 *.dex
+
+# Large generated training corpora (never commit)
+/multitrain-new/

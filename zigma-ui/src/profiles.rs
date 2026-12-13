@@ -33,6 +33,8 @@ pub struct AppProfile {
     pub inference_temperature: String,
     pub inference_top_k: String,
     pub inference_top_p: String,
+    #[serde(default = "default_repeat_penalty")]
+    pub inference_repeat_penalty: String,
     pub inference_seed: String,
     pub inference_stop_on_double_newline: bool,
     pub inference_stop_sequence: String,
@@ -88,6 +90,7 @@ impl AppProfile {
             inference_temperature: state.inference_temperature.clone(),
             inference_top_k: state.inference_top_k.clone(),
             inference_top_p: state.inference_top_p.clone(),
+            inference_repeat_penalty: state.inference_repeat_penalty.clone(),
             inference_seed: state.inference_seed.clone(),
             inference_stop_on_double_newline: state.inference_stop_on_double_newline,
             inference_stop_sequence: state.inference_stop_sequence.clone(),
@@ -142,6 +145,7 @@ impl AppProfile {
         state.inference_temperature = self.inference_temperature.clone();
         state.inference_top_k = self.inference_top_k.clone();
         state.inference_top_p = self.inference_top_p.clone();
+        state.inference_repeat_penalty = self.inference_repeat_penalty.clone();
         state.inference_seed = self.inference_seed.clone();
         state.inference_stop_on_double_newline = self.inference_stop_on_double_newline;
         state.inference_stop_sequence = self.inference_stop_sequence.clone();
@@ -423,4 +427,8 @@ pub fn draw_global_profile_bar(
     if let Some(p) = profile_to_apply {
         p.apply_to_state(state, bridge);
     }
+}
+
+fn default_repeat_penalty() -> String {
+    "1.12".into()
 }

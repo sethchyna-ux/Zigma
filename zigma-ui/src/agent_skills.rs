@@ -22,7 +22,10 @@ pub fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, Strin
     let mut name = fallback_name.to_string();
     let mut description = String::new();
 
-    if let Some(rest) = trimmed.strip_prefix("---\n").or_else(|| trimmed.strip_prefix("---\r\n")) {
+    if let Some(rest) = trimmed
+        .strip_prefix("---\n")
+        .or_else(|| trimmed.strip_prefix("---\r\n"))
+    {
         if let Some(end_idx) = rest.find("\n---") {
             let header = &rest[..end_idx];
             let after = &rest[end_idx + 4..];
@@ -105,10 +108,7 @@ pub fn discover_skills(workspace: &Path) -> Vec<AgentSkillSummary> {
             let Ok(raw) = std::fs::read_to_string(&skill_md) else {
                 continue;
             };
-            let fallback = dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("skill");
+            let fallback = dir.file_name().and_then(|n| n.to_str()).unwrap_or("skill");
             let (name, description, _body) = parse_skill_frontmatter(&raw, fallback);
             let key = name.to_ascii_lowercase();
             if !seen.insert(key) {
@@ -141,7 +141,11 @@ pub fn discover_skills(workspace: &Path) -> Vec<AgentSkillSummary> {
         }
     }
 
-    found.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    found.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+    });
     found
 }
 
@@ -178,7 +182,10 @@ pub fn format_progressive_disclosure_catalog(skills: &[AgentSkillSummary]) -> St
         } else {
             format!(" [scripts: {}]", s.scripts.join(", "))
         };
-        out.push_str(&format!("- {}: {}{}\n", s.name, s.description, scripts_note));
+        out.push_str(&format!(
+            "- {}: {}{}\n",
+            s.name, s.description, scripts_note
+        ));
     }
     out.push_str("</available_skills>\n");
     out
@@ -212,7 +219,11 @@ pub fn scaffold_new_skill(
         .map_err(|e| format!("Failed creating skill dir {}: {e}", dir.display()))?;
     let skill_md = dir.join("SKILL.md");
     if skill_md.is_file() {
-        return Err(format!("Skill '{}' already exists at {}", slug, skill_md.display()));
+        return Err(format!(
+            "Skill '{}' already exists at {}",
+            slug,
+            skill_md.display()
+        ));
     }
     let desc = if description.trim().is_empty() {
         format!("Reusable procedural workflow for {slug}")
@@ -249,7 +260,8 @@ mod tests {
             enabled: true,
         }]);
         assert!(catalog.contains("<available_skills>"));
-        assert!(catalog.contains("cluster-ops: Monitor 4-node Zigma cluster & training [scripts: check.sh]"));
+        assert!(catalog
+            .contains("cluster-ops: Monitor 4-node Zigma cluster & training [scripts: check.sh]"));
         assert!(!catalog.contains("Run probe_cluster_nodes"));
     }
 }

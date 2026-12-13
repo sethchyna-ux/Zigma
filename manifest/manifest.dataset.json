@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "dataset_id": "manifest",
+  "label": "manifest",
+  "created_unix_ms": 1797140947186,
+  "original_source": "/Volumes/remove/Zigma/data/cora_sdxl_train_images/train.txt",
+  "imported_source": "manifest.source.txt",
+  "source_format": "txt",
+  "source_size_bytes": 7523521,
+  "source_sha256": "sha256:a91ac5068beafcc372df1371b0d5863dd8103f4e8bca5a79e6a8e2b821f918a6",
+  "tokenizer_strategy": "byte",
+  "tokenizer_kind": "byte",
+  "tokenizer_id": "byte:v1:256",
+  "tokenizer_vocab_size": 256,
+  "tokenized_file": "manifest.tokens.bin",
+  "tokenized_meta_file": "manifest.tokens.bin.meta.json",
+  "tokenized_sha256": "sha256:bcf2c23c6bd494f7d058bdb0179ec61386e21715c73564a02f8657129a2661eb",
+  "token_count": 7523521
+}

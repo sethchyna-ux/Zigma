@@ -526,7 +526,9 @@ pub(super) fn run_planner(req: PlanLaunch, tx: mpsc::Sender<UiEvent>) {
             .cloned()
             .unwrap_or_else(|| "Local Coordinator GPU".to_string());
         if req.worker_adapter.trim().is_empty() {
-            let _ = tx.send(UiEvent::Error("planner: worker adapter identity is required".into()));
+            let _ = tx.send(UiEvent::Error(
+                "planner: worker adapter identity is required".into(),
+            ));
             return;
         }
         if req.heads == 0
@@ -556,120 +558,120 @@ pub(super) fn run_planner(req: PlanLaunch, tx: mpsc::Sender<UiEvent>) {
                 req.worker_free_mib.saturating_mul(mib),
             ),
         ];
-    // Token embeddings + LM head + final RMSNorm (in FP32 = 4 bytes/param).
-    let non_layer_weights_bytes = ((2u64
-        .saturating_mul(req.vocab_size as u64)
-        .saturating_mul(req.hidden as u64))
-    .saturating_add(req.hidden as u64))
-    .saturating_mul(4);
-    let spec = ModelSpec::new_transformer(
-        req.model,
-        req.layers,
-        req.hidden,
-        req.ff,
-        req.heads,
-        req.kv_heads,
-        4.0,
-        non_layer_weights_bytes,
-    )
-    .with_vocab_size(req.vocab_size);
-    let mut topology =
-        InterconnectTopology::homogeneous_mesh(&[0, 1], InterconnectType::HostBridge);
-    let link = InterconnectLink::new(0, 1, InterconnectType::HostBridge)
-        .with_bandwidth(req.link_bandwidth_gbps)
-        .with_latency_us(req.link_latency_us)
-        .with_p2p(req.link_p2p);
-    topology.insert_link(link);
-    topology.insert_link(
-        InterconnectLink::new(1, 0, InterconnectType::HostBridge)
+        // Token embeddings + LM head + final RMSNorm (in FP32 = 4 bytes/param).
+        let non_layer_weights_bytes = ((2u64
+            .saturating_mul(req.vocab_size as u64)
+            .saturating_mul(req.hidden as u64))
+        .saturating_add(req.hidden as u64))
+        .saturating_mul(4);
+        let spec = ModelSpec::new_transformer(
+            req.model,
+            req.layers,
+            req.hidden,
+            req.ff,
+            req.heads,
+            req.kv_heads,
+            4.0,
+            non_layer_weights_bytes,
+        )
+        .with_vocab_size(req.vocab_size);
+        let mut topology =
+            InterconnectTopology::homogeneous_mesh(&[0, 1], InterconnectType::HostBridge);
+        let link = InterconnectLink::new(0, 1, InterconnectType::HostBridge)
             .with_bandwidth(req.link_bandwidth_gbps)
             .with_latency_us(req.link_latency_us)
-            .with_p2p(req.link_p2p),
-    );
-    let lora_adapter = (req.lora_rank > 0).then(|| {
-        LoraAdapter::new(
-            "zircon-planner-lora",
-            req.lora_rank,
-            req.lora_alpha,
-            req.lora_targets
-                .split(',')
-                .map(str::trim)
-                .filter(|target| !target.is_empty())
-                .map(str::to_owned)
-                .collect(),
-        )
-    });
-    let requested_lora_mode = match req.lora_mode.as_str() {
-        "immediately" => Some(LoraApplyMode::Immediately),
-        "runtime" => Some(LoraApplyMode::Runtime),
-        _ => None,
-    };
-    let tensor_split_slice = req.tensor_split.as_deref();
-    let stage_split_layer = if req.split_mode == SplitMode::Layer {
-        req.stage_split_layer
-    } else {
-        None
-    };
-    match MultiGpuPlanner::plan_with_layer_split(
-        req.split_mode,
-        &devices,
-        &topology,
-        &spec,
-        req.batch,
-        req.seq,
-        tensor_split_slice,
-        lora_adapter.as_ref(),
-        requested_lora_mode,
-        stage_split_layer,
-    ) {
-        Ok(plan) => {
-            let mut report = plan.to_string();
-            let mut saved_path: Option<PathBuf> = None;
-            let mut save_error: Option<String> = None;
-            if let Some(raw_path) = req.output {
-                let resolved = resolve_workspace_path(&raw_path);
-                let write_res = serde_json::to_vec_pretty(&plan)
-                    .map_err(|error| error.to_string())
-                    .and_then(|bytes| {
-                        if let Some(parent) = resolved.parent() {
-                            if !parent.as_os_str().is_empty() {
-                                std::fs::create_dir_all(parent)
-                                    .map_err(|error| error.to_string())?;
+            .with_p2p(req.link_p2p);
+        topology.insert_link(link);
+        topology.insert_link(
+            InterconnectLink::new(1, 0, InterconnectType::HostBridge)
+                .with_bandwidth(req.link_bandwidth_gbps)
+                .with_latency_us(req.link_latency_us)
+                .with_p2p(req.link_p2p),
+        );
+        let lora_adapter = (req.lora_rank > 0).then(|| {
+            LoraAdapter::new(
+                "zircon-planner-lora",
+                req.lora_rank,
+                req.lora_alpha,
+                req.lora_targets
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|target| !target.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        });
+        let requested_lora_mode = match req.lora_mode.as_str() {
+            "immediately" => Some(LoraApplyMode::Immediately),
+            "runtime" => Some(LoraApplyMode::Runtime),
+            _ => None,
+        };
+        let tensor_split_slice = req.tensor_split.as_deref();
+        let stage_split_layer = if req.split_mode == SplitMode::Layer {
+            req.stage_split_layer
+        } else {
+            None
+        };
+        match MultiGpuPlanner::plan_with_layer_split(
+            req.split_mode,
+            &devices,
+            &topology,
+            &spec,
+            req.batch,
+            req.seq,
+            tensor_split_slice,
+            lora_adapter.as_ref(),
+            requested_lora_mode,
+            stage_split_layer,
+        ) {
+            Ok(plan) => {
+                let mut report = plan.to_string();
+                let mut saved_path: Option<PathBuf> = None;
+                let mut save_error: Option<String> = None;
+                if let Some(raw_path) = req.output {
+                    let resolved = resolve_workspace_path(&raw_path);
+                    let write_res = serde_json::to_vec_pretty(&plan)
+                        .map_err(|error| error.to_string())
+                        .and_then(|bytes| {
+                            if let Some(parent) = resolved.parent() {
+                                if !parent.as_os_str().is_empty() {
+                                    std::fs::create_dir_all(parent)
+                                        .map_err(|error| error.to_string())?;
+                                }
                             }
+                            std::fs::write(&resolved, bytes).map_err(|error| error.to_string())
+                        });
+                    match write_res {
+                        Ok(()) => {
+                            report.push_str(&format!(
+                                "\n\nExecutable plan saved to {}",
+                                resolved.display()
+                            ));
+                            saved_path = Some(resolved);
                         }
-                        std::fs::write(&resolved, bytes).map_err(|error| error.to_string())
-                    });
-                match write_res {
-                    Ok(()) => {
-                        report.push_str(&format!(
-                            "\n\nExecutable plan saved to {}",
-                            resolved.display()
-                        ));
-                        saved_path = Some(resolved);
-                    }
-                    Err(error) => {
-                        report.push_str(&format!(
-                            "\n\nFailed to save executable plan to {}: {error}",
-                            resolved.display()
-                        ));
-                        save_error =
-                            Some(format!("save planner JSON {}: {error}", resolved.display()));
+                        Err(error) => {
+                            report.push_str(&format!(
+                                "\n\nFailed to save executable plan to {}: {error}",
+                                resolved.display()
+                            ));
+                            save_error =
+                                Some(format!("save planner JSON {}: {error}", resolved.display()));
+                        }
                     }
                 }
+                if let Some(err) = save_error {
+                    let _ = tx.send(UiEvent::Error(err));
+                }
+                let _ = tx.send(UiEvent::Planner {
+                    report,
+                    plan: Box::new(Some(plan)),
+                    source_path: saved_path,
+                });
             }
-            if let Some(err) = save_error {
-                let _ = tx.send(UiEvent::Error(err));
+            Err(error) => {
+                let _ = tx.send(UiEvent::Error(format!("planner: {error}")));
             }
-            let _ = tx.send(UiEvent::Planner {
-                report,
-                plan: Box::new(Some(plan)),
-                source_path: saved_path,
-            });
         }
-        Err(error) => {
-            let _ = tx.send(UiEvent::Error(format!("planner: {error}")));
-        }
-    }
     });
 }
 
@@ -706,6 +708,9 @@ pub(super) fn run_cli(
         }
         if let Some(ref vckpt) = launch.vision_checkpoint {
             command.arg("--vision-checkpoint").arg(vckpt);
+        }
+        if let Some(ref clip_path) = launch.clip_vision_model {
+            command.arg("--clip-vision-model").arg(clip_path);
         }
         if launch.freeze_llm {
             command.arg("--freeze-llm");

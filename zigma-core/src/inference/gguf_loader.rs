@@ -546,8 +546,9 @@ where
                     .map_err(|e| format!("Failed loading Gemma GGUF weights: {e}"))?,
             ),
             _ => GgufModelBackend::Llama(
-                quantized_llama::ModelWeights::from_gguf(content, &mut reader, &device)
-                    .map_err(|e| format!("Failed loading Llama-family ({arch}) GGUF weights: {e}"))?,
+                quantized_llama::ModelWeights::from_gguf(content, &mut reader, &device).map_err(
+                    |e| format!("Failed loading Llama-family ({arch}) GGUF weights: {e}"),
+                )?,
             ),
         };
 
@@ -580,7 +581,11 @@ where
             Some(sys)
                 if !sys.trim().is_empty() && !params.prompt.contains("<|im_start|>system") =>
             {
-                format!("<|im_start|>system\n{}<|im_end|>\n{}", sys.trim(), params.prompt)
+                format!(
+                    "<|im_start|>system\n{}<|im_end|>\n{}",
+                    sys.trim(),
+                    params.prompt
+                )
             }
             _ => params.prompt.clone(),
         }
@@ -891,6 +896,9 @@ mod tests {
         };
         let out = run_gguf_llm_generation(&params).expect("cora gguf should run");
         println!("CORA_OUT: {:?}", out.text);
-        println!("TOP5_PREFILL: {:?}", out.samples.first().map(|s| &s.top_candidates));
+        println!(
+            "TOP5_PREFILL: {:?}",
+            out.samples.first().map(|s| &s.top_candidates)
+        );
     }
 }

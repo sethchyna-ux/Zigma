@@ -66,7 +66,9 @@ impl AudioConfig {
             return Err("sample_rate, n_mels, and audio_dim must be positive".into());
         }
         if self.downsample_stride == 0 || self.max_audio_tokens == 0 || self.llm_d_model == 0 {
-            return Err("downsample_stride, max_audio_tokens, and llm_d_model must be positive".into());
+            return Err(
+                "downsample_stride, max_audio_tokens, and llm_d_model must be positive".into(),
+            );
         }
         Ok(())
     }
@@ -235,16 +237,16 @@ pub fn load_audio_mono_16khz(path: &Path) -> Result<Vec<f32>, String> {
     if let Some(samples) = try_read_pcm16_wav_mono_16k(path) {
         return Ok(samples);
     }
-    let ffmpeg = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
-        .into_iter()
-        .find(|p| Path::new(p).is_file())
-        .unwrap_or("ffmpeg");
+    let ffmpeg = [
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/usr/bin/ffmpeg",
+    ]
+    .into_iter()
+    .find(|p| Path::new(p).is_file())
+    .unwrap_or("ffmpeg");
     let out = Command::new(ffmpeg)
-        .args([
-            "-v",
-            "error",
-            "-i",
-        ])
+        .args(["-v", "error", "-i"])
         .arg(path)
         .args(["-ar", "16000", "-ac", "1", "-f", "f32le", "-"])
         .output()
@@ -444,8 +446,8 @@ impl PretrainedWhisperAudioTower {
             .map_err(|e| format!("Failed reading Whisper features from device: {e}"))?;
 
         // Trim trailing zero-padding frames to the clip's true duration, then average-pool by `stride`.
-        let active_enc_frames = ((active_samples / (candle_whisper::HOP_LENGTH * 2)).max(stride))
-            .min(enc_frames);
+        let active_enc_frames =
+            ((active_samples / (candle_whisper::HOP_LENGTH * 2)).max(stride)).min(enc_frames);
         let pooled_tokens = active_enc_frames.div_ceil(stride).min(max_tok).max(1);
         let mut pooled = vec![0.0f32; pooled_tokens * d];
         for t in 0..pooled_tokens {
@@ -530,7 +532,10 @@ impl AudioCaptionDataset {
                     continue;
                 }
                 let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
-                    format!("Malformed audio manifest JSON on line {}: {e}", line_idx + 1)
+                    format!(
+                        "Malformed audio manifest JSON on line {}: {e}",
+                        line_idx + 1
+                    )
                 })?;
                 let audio_str = val
                     .get("audio")
@@ -799,7 +804,10 @@ impl AudioEncoderModel {
                 features.len()
             ));
         }
-        let x = Tensor::from_data(TensorData::new(features.to_vec(), [num_tokens, d]), &self.device);
+        let x = Tensor::from_data(
+            TensorData::new(features.to_vec(), [num_tokens, d]),
+            &self.device,
+        );
         let normed = self.norm(x, "audio.norm.gamma")?;
         let h = normed.matmul(self.p("audio.mm_proj_1")?);
         let act = activation::gelu(h);
@@ -869,7 +877,10 @@ fn prepare_alm_batch(
     if text_tokens.len() < 2 {
         return Err("Audio target text must tokenize to at least 2 tokens".into());
     }
-    let max_text = llm_graph.config.max_seq_len.saturating_sub(num_audio_tokens);
+    let max_text = llm_graph
+        .config
+        .max_seq_len
+        .saturating_sub(num_audio_tokens);
     if max_text < 2 {
         return Err(format!(
             "max_seq_len ({}) is too small for {} audio tokens",
@@ -977,7 +988,9 @@ pub fn audio_train_step_accumulated(
             .copied()
             .ok_or_else(|| "Missing scalar ALM loss".to_string())?;
         if !loss_val.is_finite() {
-            return Err("Non-finite ALM loss detected; step aborted without mutating weights".into());
+            return Err(
+                "Non-finite ALM loss detected; step aborted without mutating weights".into(),
+            );
         }
         loss_sum += f64::from(loss_val);
 
@@ -1325,14 +1338,9 @@ mod tests {
         let llm = TransformerLm::new_seeded(llm_cfg.clone(), 9);
         let mut l_weights = llm.export_weights();
         let dev = Device::flex();
-        let mut a_model = AudioEncoderModel::new_with_checkpointing(
-            &a_cfg,
-            &a_weights,
-            dev.clone(),
-            true,
-            false,
-        )
-        .unwrap();
+        let mut a_model =
+            AudioEncoderModel::new_with_checkpointing(&a_cfg, &a_weights, dev.clone(), true, false)
+                .unwrap();
         let mut l_graph = DifferentiableModel::new_for_stage_with_checkpointing(
             &llm_cfg,
             &l_weights,

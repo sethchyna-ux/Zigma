@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "vocab_size": 256,
+  "tokenizer_id": "byte:v1:256",
+  "tokenizer_kind": "byte",
+  "token_count": 7523521,
+  "bin_sha256": "sha256:bcf2c23c6bd494f7d058bdb0179ec61386e21715c73564a02f8657129a2661eb"
+}

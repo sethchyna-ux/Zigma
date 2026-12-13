@@ -39,10 +39,7 @@ fn checked_packed_weights_bin_len(map: &HashMap<String, Vec<f32>>) -> Result<usi
     Ok(total)
 }
 
-fn write_weights_bin<W: Write>(
-    w: &mut W,
-    map: &HashMap<String, Vec<f32>>,
-) -> std::io::Result<()> {
+fn write_weights_bin<W: Write>(w: &mut W, map: &HashMap<String, Vec<f32>>) -> std::io::Result<()> {
     let count = u32::try_from(map.len()).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -58,10 +55,7 @@ fn write_weights_bin<W: Write>(
         let tensor = &map[name];
         let name_bytes = name.as_bytes();
         let name_len = u16::try_from(name_bytes.len()).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "tensor name exceeds u16",
-            )
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "tensor name exceeds u16")
         })?;
         let tensor_len = u32::try_from(tensor.len()).map_err(|_| {
             std::io::Error::new(
@@ -212,8 +206,7 @@ fn prepare_zgs2_header_and_sizes(
     let mut section_u32 = [0u32; 4];
     let mut total_len: u64 = 4; // "ZGS2"
     for (idx, len) in section_lens.into_iter().enumerate() {
-        let size =
-            u32::try_from(len).map_err(|_| "snapshot section exceeds u32".to_string())?;
+        let size = u32::try_from(len).map_err(|_| "snapshot section exceeds u32".to_string())?;
         section_u32[idx] = size;
         total_len = total_len
             .checked_add(4)
@@ -224,7 +217,9 @@ fn prepare_zgs2_header_and_sizes(
 }
 
 /// Computes the exact byte length of the `ZGS2` encoding for `s` without allocating tensor buffers.
-pub fn encoded_snapshot_len(s: &crate::training::checkpoint::WorkerSnapshot) -> Result<u64, String> {
+pub fn encoded_snapshot_len(
+    s: &crate::training::checkpoint::WorkerSnapshot,
+) -> Result<u64, String> {
     let (_, _, total_len) = prepare_zgs2_header_and_sizes(s)?;
     Ok(total_len)
 }
@@ -385,8 +380,8 @@ fn skip_and_validate_weights_bin_exact<R: Read + Seek>(
         if section_len.saturating_sub(consumed) < byte_len {
             return Err("malformed snapshot tensor map".into());
         }
-        let seek_delta = i64::try_from(byte_len)
-            .map_err(|_| "malformed snapshot tensor map".to_string())?;
+        let seek_delta =
+            i64::try_from(byte_len).map_err(|_| "malformed snapshot tensor map".to_string())?;
         r.seek(SeekFrom::Current(seek_delta))
             .map_err(|_| "truncated snapshot data".to_string())?;
         consumed += byte_len;
@@ -408,7 +403,9 @@ pub fn decode_snapshot_from_reader<R: Read>(
     let mut magic = [0u8; 4];
     let mut magic_read = 0usize;
     while magic_read < 4 {
-        let n = r.read(&mut magic[magic_read..]).map_err(|e| e.to_string())?;
+        let n = r
+            .read(&mut magic[magic_read..])
+            .map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }
@@ -489,8 +486,8 @@ pub fn read_snapshot_header_and_weights_from_file(
     if header_len > MAX_SNAPSHOT_HEADER_BYTES {
         return Err("snapshot header exceeds maximum size".into());
     }
-    let remaining_after_hdr_len = file_len
-        .saturating_sub(reader.stream_position().map_err(|e| e.to_string())?);
+    let remaining_after_hdr_len =
+        file_len.saturating_sub(reader.stream_position().map_err(|e| e.to_string())?);
     if (header_len as u64) > remaining_after_hdr_len {
         return Err("truncated snapshot data".into());
     }

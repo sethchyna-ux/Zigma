@@ -75,8 +75,12 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
             .spacing([10.0, 6.0])
             .show(ui, |ui| {
                 ui.label("Model (.safetensors / .gguf)");
-                ui.add(
-                    TextEdit::singleline(&mut state.image_studio.model_path).desired_width(185.0),
+                crate::views::grid_text_edit(
+                    ui,
+                    &mut state.image_studio.model_path,
+                    230.0,
+                    260.0,
+                    "models/checkpoint.safetensors",
                 );
                 ui.horizontal(|ui| {
                     if ui.button("Browse…").clicked() {
@@ -116,10 +120,12 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                     });
                 });
                 ui.label("LoRA Adapter");
-                ui.add(
-                    TextEdit::singleline(&mut state.image_studio.lora_path)
-                        .desired_width(155.0)
-                        .hint_text("optional style_lora.safetensors"),
+                crate::views::grid_text_edit(
+                    ui,
+                    &mut state.image_studio.lora_path,
+                    200.0,
+                    230.0,
+                    "optional style_lora.safetensors",
                 );
                 ui.horizontal(|ui| {
                     if ui.small_button("…").clicked() {
@@ -172,10 +178,12 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                 let mut remove_lora_idx: Option<usize> = None;
                 for idx in 0..state.image_studio.extra_loras.len() {
                     ui.label(format!("LoRA #{}", idx + 2));
-                    ui.add(
-                        TextEdit::singleline(&mut state.image_studio.extra_loras[idx].0)
-                            .desired_width(155.0)
-                            .hint_text("stacked_lora.safetensors"),
+                    crate::views::grid_text_edit(
+                        ui,
+                        &mut state.image_studio.extra_loras[idx].0,
+                        200.0,
+                        230.0,
+                        "stacked_lora.safetensors",
                     );
                     ui.horizontal(|ui| {
                         let dialog_key = format!("image_studio.extra_lora_{idx}");
@@ -214,10 +222,12 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
 
                 ui.label("Control / Ref")
                     .on_hover_text("Optional ControlNet / Reference guide image (Canny, SoftEdge, Depth, or Reference)");
-                ui.add(
-                    TextEdit::singleline(&mut state.image_studio.control_image_path)
-                        .desired_width(155.0)
-                        .hint_text("optional guide.png (canny/depth/ref)"),
+                crate::views::grid_text_edit(
+                    ui,
+                    &mut state.image_studio.control_image_path,
+                    200.0,
+                    230.0,
+                    "optional guide.png (canny/depth/ref)",
                 );
                 ui.horizontal(|ui| {
                     if ui.small_button("…").clicked() {
@@ -260,10 +270,12 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                 ui.end_row();
 
                 ui.label("Motion Module");
-                ui.add(
-                    TextEdit::singleline(&mut state.image_studio.motion_module_path)
-                        .desired_width(185.0)
-                        .hint_text("mm_sd_v15_v2.safetensors (or empty = zero-init)"),
+                crate::views::grid_text_edit(
+                    ui,
+                    &mut state.image_studio.motion_module_path,
+                    230.0,
+                    260.0,
+                    "mm_sd_v15_v2.safetensors (or empty = zero-init)",
                 );
                 ui.horizontal(|ui| {
                     if ui.small_button("Browse…").clicked() {

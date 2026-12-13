@@ -549,10 +549,7 @@ fn draw_and_edit_inpaint_mask_overlay(
         } else {
             Color32::from_rgb(255, 110, 110)
         };
-        ui.painter().circle_stroke(
-            hover,
-            radius_px,
-            egui::Stroke::new(1.5, stroke_color),
-        );
+        ui.painter()
+            .circle_stroke(hover, radius_px, egui::Stroke::new(1.5, stroke_color));
     }
 }

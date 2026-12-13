@@ -9,6 +9,7 @@ pub mod zgeneration {
 
 pub mod agent;
 pub mod compute;
+pub mod host_stats;
 pub use zigma_db as db;
 pub use zigma_governance::{evaluation, governance, mcp, security};
 pub mod inference;

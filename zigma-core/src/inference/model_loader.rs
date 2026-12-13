@@ -641,15 +641,9 @@ where
         let input_tensor = Tensor::new(chunk, &cached.device)
             .and_then(|t| t.unsqueeze(0))
             .map_err(|e| format_candle_err("Failed creating prompt chunk tensor", e))?;
-        let out = cached
-            .model
-            .forward(&input_tensor, offset)
-            .map_err(|e| {
-                format_candle_err(
-                    &format!("Qwen2 prefill chunk [{offset}..{end}] failed"),
-                    e,
-                )
-            })?;
+        let out = cached.model.forward(&input_tensor, offset).map_err(|e| {
+            format_candle_err(&format!("Qwen2 prefill chunk [{offset}..{end}] failed"), e)
+        })?;
         let _ = cached.device.synchronize();
         last_logits_tensor = Some(out);
         offset = end;

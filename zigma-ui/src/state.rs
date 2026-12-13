@@ -227,7 +227,11 @@ pub struct ClusterNodeEntry {
 }
 
 impl ClusterNodeEntry {
-    pub fn new(label: impl Into<String>, endpoint: impl Into<String>, role: impl Into<String>) -> Self {
+    pub fn new(
+        label: impl Into<String>,
+        endpoint: impl Into<String>,
+        role: impl Into<String>,
+    ) -> Self {
         Self {
             label: label.into(),
             endpoint: endpoint.into(),
@@ -297,6 +301,14 @@ pub struct PersistedWorkspaceState {
     pub lock_x_to_max_steps: bool,
     pub circuit_breaker_enabled: bool,
     pub preflight_security_gate: bool,
+    #[serde(default = "default_inference_worker_endpoint")]
+    pub inference_worker_endpoint: String,
+    #[serde(default)]
+    pub clip_vision_model: String,
+}
+
+fn default_inference_worker_endpoint() -> String {
+    "http://127.0.0.1:50052".into()
 }
 
 fn default_worker_endpoint() -> String {
@@ -394,6 +406,8 @@ impl Default for PersistedWorkspaceState {
             lock_x_to_max_steps: false,
             circuit_breaker_enabled: true,
             preflight_security_gate: false,
+            inference_worker_endpoint: default_inference_worker_endpoint(),
+            clip_vision_model: String::new(),
         }
     }
 }
@@ -514,6 +528,8 @@ pub struct TrainingForm {
     pub val_vision_data: String,
     #[serde(default)]
     pub vision_checkpoint: String,
+    #[serde(default)]
+    pub clip_vision_model: String,
     #[serde(default = "default_true")]
     pub freeze_llm: bool,
     #[serde(default)]
@@ -580,6 +596,7 @@ impl Default for TrainingForm {
             vision_data: String::new(),
             val_vision_data: String::new(),
             vision_checkpoint: String::new(),
+            clip_vision_model: String::new(),
             freeze_llm: true,
             vision_lr: String::new(),
             llm_lr: String::new(),
@@ -715,6 +732,7 @@ pub struct UiState {
     pub inference_output: String,
     pub inference_custom: bool,
     pub inference_kernel_backend: String,
+    pub inference_worker_endpoint: String,
     pub inference_compare_kernels: bool,
     pub inference_kernel_tile: String,
     pub inference_show_shader_viewer: bool,
@@ -723,6 +741,7 @@ pub struct UiState {
     pub inference_temperature: String,
     pub inference_top_k: String,
     pub inference_top_p: String,
+    pub inference_repeat_penalty: String,
     pub inference_seed: String,
     pub inference_stop_on_double_newline: bool,
     pub inference_stop_sequence: String,
@@ -884,6 +903,7 @@ impl Default for UiState {
             inference_output: String::new(),
             inference_custom: true,
             inference_kernel_backend: "custom".into(),
+            inference_worker_endpoint: default_inference_worker_endpoint(),
             inference_compare_kernels: false,
             inference_kernel_tile: "16".into(),
             inference_show_shader_viewer: false,
@@ -892,6 +912,7 @@ impl Default for UiState {
             inference_temperature: "0.8".into(),
             inference_top_k: "40".into(),
             inference_top_p: "0.95".into(),
+            inference_repeat_penalty: default_inference_repeat_penalty(),
             inference_seed: "42".into(),
             inference_stop_on_double_newline: false,
             inference_stop_sequence: r"\n\n".into(),
@@ -1031,6 +1052,10 @@ impl UiState {
         self.lock_x_to_max_steps = persisted.lock_x_to_max_steps;
         self.circuit_breaker_enabled = persisted.circuit_breaker_enabled;
         self.preflight_security_gate = persisted.preflight_security_gate;
+        if !persisted.inference_worker_endpoint.trim().is_empty() {
+            self.inference_worker_endpoint = persisted.inference_worker_endpoint;
+        }
+        self.training.clip_vision_model = persisted.clip_vision_model;
     }
 
     pub fn to_persisted(&self) -> PersistedWorkspaceState {
@@ -1056,6 +1081,8 @@ impl UiState {
             lock_x_to_max_steps: self.lock_x_to_max_steps,
             circuit_breaker_enabled: self.circuit_breaker_enabled,
             preflight_security_gate: self.preflight_security_gate,
+            inference_worker_endpoint: self.inference_worker_endpoint.clone(),
+            clip_vision_model: self.training.clip_vision_model.clone(),
         }
     }
 
@@ -1363,6 +1390,11 @@ impl UiState {
                 }
                 "--vision-checkpoint" => {
                     self.training.vision_checkpoint = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--clip-vision-model" => {
+                    self.training.clip_vision_model = take_val(&mut index)?;
+                    self.training.training_mode = "vlm".into();
                     applied_flags += 1;
                 }
                 "--freeze-llm" => {
@@ -2043,7 +2075,7 @@ pub struct ImageStudioState {
     pub inpaint_mask: Vec<u8>,
     // --- ControlNet / Reference Conditioning State ---
     pub control_image_path: String,
-    pub control_mode: String,     // "canny", "softedge", "depth", "reference"
+    pub control_mode: String, // "canny", "softedge", "depth", "reference"
     pub control_strength: String, // "0.65" default
 }
 
@@ -2106,7 +2138,8 @@ impl Default for ImageStudioState {
             current_step: 0,
             total_steps: 20,
             ms_per_step: 0.0,
-            status_line: "Graph ready — 9 nodes linked (execution target is capability-selected)".into(),
+            status_line: "Graph ready — 9 nodes linked (execution target is capability-selected)"
+                .into(),
             latest_png_bytes: None,
             latest_output_path: None,
             history: Vec::new(),
@@ -2889,4 +2922,8 @@ mod tests {
         // Should drop the 44.0 and average 600, 610, 590 = 600.0
         assert_eq!(state.rolling_avg_tok_per_sec(), 600.0);
     }
+}
+
+fn default_inference_repeat_penalty() -> String {
+    "1.12".into()
 }

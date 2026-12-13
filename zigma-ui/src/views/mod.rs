@@ -30,6 +30,23 @@ pub fn responsive_field_width(ui: &egui::Ui, minimum: f32, reserved: f32) -> f32
     (ui.available_width() - reserved).max(minimum)
 }
 
+/// Single-line `TextEdit` with an explicit minimum width so `egui::Grid` columns never collapse to ~40px.
+pub fn grid_text_edit(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    min_width: f32,
+    desired_width: f32,
+    hint: &str,
+) -> egui::Response {
+    let h = ui.spacing().interact_size.y;
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .min_size(egui::vec2(min_width, h))
+            .desired_width(desired_width.max(min_width))
+            .hint_text(hint),
+    )
+}
+
 /// Renders a compact numeric control with step decrement (-) and increment (+) buttons and an editable `DragValue`.
 pub fn drag_num<T>(
     ui: &mut egui::Ui,

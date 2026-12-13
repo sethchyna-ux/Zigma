@@ -131,11 +131,7 @@ pub(super) fn handle_probe_node(endpoint: String, tx: mpsc::Sender<UiEvent>) {
     let _ = tx.send(UiEvent::ProbeFinished);
 }
 
-pub(super) fn handle_probe_cluster_node(
-    index: usize,
-    endpoint: String,
-    tx: mpsc::Sender<UiEvent>,
-) {
+pub(super) fn handle_probe_cluster_node(index: usize, endpoint: String, tx: mpsc::Sender<UiEvent>) {
     let (normalized_url, target) = normalize_worker_endpoint(&endpoint);
     let started = Instant::now();
     let link_class = endpoint_link_class(&target);
@@ -377,4 +373,41 @@ pub(super) fn endpoint_link_class(endpoint: &str) -> &'static str {
     } else {
         "non-private endpoint"
     }
+}
+
+pub(super) fn handle_poll_worker_stats(endpoint: String, tx: mpsc::Sender<UiEvent>) {
+    let (normalized_url, target) = normalize_worker_endpoint(&endpoint);
+    let reachable = target
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+        .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok())
+        .is_some();
+    let snapshot = if reachable {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .and_then(|runtime| {
+                runtime.block_on(async {
+                    let mut client = DistributedCoordinatorClient::connect(normalized_url)
+                        .await
+                        .ok()?;
+                    client.probe_worker().await.ok()
+                })
+            })
+            .filter(|info| info.ram_total_bytes > 0)
+            .map(|info| super::WorkerStatsSnapshot {
+                node_id: info.node_id,
+                cpu_percent: info.cpu_percent,
+                ram_used_bytes: info.ram_used_bytes,
+                ram_total_bytes: info.ram_total_bytes,
+                gpu: info
+                    .has_gpu_stats
+                    .then_some((info.gpu_util_percent, info.vram_used_bytes, info.vram_bytes)),
+            })
+    } else {
+        None
+    };
+    let _ = tx.send(UiEvent::WorkerStats(snapshot));
 }

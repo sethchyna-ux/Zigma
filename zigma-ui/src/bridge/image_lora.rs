@@ -8,8 +8,8 @@ use std::sync::{
 use zigma_core::db::{now_ms, MetricPoint, RunRow, ZirconDb};
 use zigma_core::training::video_dataset::collect_video_samples;
 use zigma_core::training::{
-    collect_image_samples, train_sd15_image_lora, train_video_lora, ChunkedBlobAssembler,
-    logical_worker_asset_reference, DistributedCoordinatorClient, ImageLoraConfig, ImageLoraEvent,
+    collect_image_samples, logical_worker_asset_reference, train_sd15_image_lora, train_video_lora,
+    ChunkedBlobAssembler, DistributedCoordinatorClient, ImageLoraConfig, ImageLoraEvent,
     VideoLoraConfig, VideoLoraEvent, VideoTrainTarget,
 };
 use zigma_core::zgeneration::{

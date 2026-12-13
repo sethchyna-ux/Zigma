@@ -1,7 +1,7 @@
 use super::fill_available_width;
 use crate::bridge::{Bridge, BridgeCommand};
 use crate::state::{CheckpointInfo, UiState, View};
-use eframe::egui::{self, Color32, RichText, TextEdit};
+use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
@@ -15,10 +15,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         .show(ui, |ui| {
             fill_available_width(ui);
             ui.label("Directory");
-            let dir_resp = ui.add(
-                TextEdit::singleline(&mut state.checkpoints_dir)
-                    .desired_width(340.0)
-                    .hint_text("./checkpoints"),
+            let dir_resp = crate::views::grid_text_edit(
+                ui,
+                &mut state.checkpoints_dir,
+                320.0,
+                420.0,
+                "./checkpoints",
             );
             let dir_committed =
                 dir_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -95,10 +97,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             ui.end_row();
 
             ui.label("Dataset");
-            ui.add(
-                TextEdit::singleline(&mut state.training.data)
-                    .desired_width(340.0)
-                    .hint_text("path/to/dataset.txt for SHA-256 verification gate"),
+            crate::views::grid_text_edit(
+                ui,
+                &mut state.training.data,
+                320.0,
+                420.0,
+                "path/to/dataset.txt for SHA-256 verification gate",
             )
             .on_hover_text(
                 "Dataset file used to verify exact SHA-256 identity before resuming a checkpoint",
@@ -189,17 +193,16 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         .min_by(f32::total_cmp);
     let latest_idx = state.checkpoints.len().saturating_sub(1);
 
-    egui::ScrollArea::vertical()
+    egui::ScrollArea::both()
         .id_salt("checkpoints-table-scroll")
-        .max_height(270.0)
+        .auto_shrink([false, false])
+        .max_height((ui.available_height() * 0.56).max(280.0))
         .show(ui, |ui| {
             fill_available_width(ui);
-            let table_min_col_width = ((ui.available_width() - 7.0 * 14.0) / 8.0).max(70.0);
             egui::Grid::new("checkpoints_table_grid")
                 .num_columns(8)
                 .striped(true)
                 .spacing([14.0, 6.0])
-                .min_col_width(table_min_col_width)
                 .show(ui, |ui| {
                     ui.strong("Checkpoint");
                     ui.strong("Step");
@@ -279,19 +282,41 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             "local".into()
                         });
 
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.selectable_label(is_diff_b, "Diff B").clicked() {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(is_diff_b, "Diff B")
+                                .on_hover_text("Compare against selected checkpoint A")
+                                .clicked()
+                            {
                                 state.compare_checkpoint =
                                     if is_diff_b { None } else { Some(index) };
                             }
-                            if ui.small_button("↻ Resume in Studio").clicked() {
+                            if ui
+                                .small_button("↻ Resume")
+                                .on_hover_text(
+                                    "Load this checkpoint into Training Studio for exact resume",
+                                )
+                                .clicked()
+                            {
                                 handoff_resume_in_studio(state, &checkpoint);
                             }
-                            if ui.small_button("🧪 Open in Inference").clicked() {
+                            if ui
+                                .small_button("🧪 Infer")
+                                .on_hover_text(
+                                    "Open this checkpoint in Inference / WGSL Playground",
+                                )
+                                .clicked()
+                            {
                                 state.inference_checkpoint = checkpoint.path.display().to_string();
                                 state.view = View::Inference;
                             }
-                            if ui.small_button("🔐 Audit").clicked() {
+                            if ui
+                                .small_button("🔐 Audit")
+                                .on_hover_text(
+                                    "Inspect SHA-256 manifest & integrity in Security Center",
+                                )
+                                .clicked()
+                            {
                                 bridge.send(BridgeCommand::InspectCheckpoint(
                                     checkpoint.path.clone(),
                                 ));

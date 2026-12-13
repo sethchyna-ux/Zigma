@@ -551,7 +551,10 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 } else {
                     format!(" [scripts: {}]", s.scripts.join(", "))
                 };
-                out.push_str(&format!("- {} ({}): {}{}\n", s.name, s.source, s.description, sc));
+                out.push_str(&format!(
+                    "- {} ({}): {}{}\n",
+                    s.name, s.source, s.description, sc
+                ));
             }
             Ok(McpToolResult::success(vec![McpContent::text(out)]))
         },
@@ -646,7 +649,9 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 .iter()
                 .find(|s| s.name.eq_ignore_ascii_case(skill_name))
             else {
-                return Ok(McpToolResult::error(format!("Skill '{skill_name}' not found")));
+                return Ok(McpToolResult::error(format!(
+                    "Skill '{skill_name}' not found"
+                )));
             };
             let script_path = skill.skill_dir.join("scripts").join(script_name);
             if !script_path.is_file() {
@@ -854,8 +859,14 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                             .filter(|n| n.starts_with("step_"))
                             .collect();
                         steps.sort();
-                        let latest = steps.last().cloned().unwrap_or_else(|| "(no step_* dirs)".into());
-                        lines.push(format!("- checkpoints/{name} -> latest: {latest} ({} saved)", steps.len()));
+                        let latest = steps
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| "(no step_* dirs)".into());
+                        lines.push(format!(
+                            "- checkpoints/{name} -> latest: {latest} ({} saved)",
+                            steps.len()
+                        ));
                     }
                 }
             }
@@ -1374,10 +1385,11 @@ async fn call_remote_node_llm(
         status: format!("Streaming '{model_name}' from {endpoint}…"),
     });
     let prompt = format_chat_prompt(system, history);
-    let mut client =
-        zigma_core::training::distributed::DistributedCoordinatorClient::connect(endpoint.to_string())
-            .await
-            .map_err(|e| format!("Failed connecting to remote node {endpoint}: {e}"))?;
+    let mut client = zigma_core::training::distributed::DistributedCoordinatorClient::connect(
+        endpoint.to_string(),
+    )
+    .await
+    .map_err(|e| format!("Failed connecting to remote node {endpoint}: {e}"))?;
     let payload = zigma_core::zgeneration::GenerateTextRequest {
         model_path: model_name.to_string(),
         tokenizer_path: launch
@@ -1529,6 +1541,7 @@ fn call_local_llm(
         temperature: launch.temperature.clamp(0.0, 2.0),
         top_k: 40,
         top_p: 0.9,
+        repeat_penalty: 1.1,
         seed: 42,
     };
     let out = execute_model_generation(

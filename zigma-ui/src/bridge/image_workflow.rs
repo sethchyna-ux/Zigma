@@ -104,21 +104,22 @@ fn run_remote_ltx_video(
     cancel_flag: &Arc<AtomicBool>,
     total_steps: usize,
 ) -> Result<zigma_core::inference::video_pipeline::VideoGenerationOutput, String> {
-    let endpoint = if worker_endpoint.starts_with("http://")
-        || worker_endpoint.starts_with("https://")
-    {
-        worker_endpoint.to_string()
-    } else {
-        format!("http://{worker_endpoint}")
-    };
+    let endpoint =
+        if worker_endpoint.starts_with("http://") || worker_endpoint.starts_with("https://") {
+            worker_endpoint.to_string()
+        } else {
+            format!("http://{worker_endpoint}")
+        };
     let inline_i2v_image = if let Some(path) = launch.i2v_source_image_path.as_ref() {
         if !path.is_file() {
             return Err(format!("I2V source image not found: {}", path.display()));
         }
-        Some(
-            std::fs::read(path)
-                .map_err(|error| format!("Failed reading I2V source image {}: {error}", path.display()))?,
-        )
+        Some(std::fs::read(path).map_err(|error| {
+            format!(
+                "Failed reading I2V source image {}: {error}",
+                path.display()
+            )
+        })?)
     } else {
         None
     };
@@ -206,9 +207,7 @@ fn run_remote_ltx_video(
                     expanded_prompt: None,
                     preview_png: None,
                 });
-            } else if kind
-                == zigma_core::zgeneration::LtxVideoEventKind::LtxVideoEventStep as i32
-            {
+            } else if kind == zigma_core::zgeneration::LtxVideoEventKind::LtxVideoEventStep as i32 {
                 let _ = tx.send(UiEvent::ImageNodeProgress {
                     node_id: None,
                     step: event.step as usize,
@@ -221,8 +220,7 @@ fn run_remote_ltx_video(
                     expanded_prompt: None,
                     preview_png: None,
                 });
-            } else if kind
-                == zigma_core::zgeneration::LtxVideoEventKind::LtxVideoEventFrame as i32
+            } else if kind == zigma_core::zgeneration::LtxVideoEventKind::LtxVideoEventFrame as i32
             {
                 let image = image::load_from_memory(&event.frame_png)
                     .map_err(|error| format!("Remote LTX frame decode failed: {error}"))?
@@ -248,8 +246,7 @@ fn run_remote_ltx_video(
                 if !event.architecture.is_empty() {
                     architecture = event.architecture;
                 }
-            } else if kind
-                == zigma_core::zgeneration::LtxVideoEventKind::LtxVideoEventError as i32
+            } else if kind == zigma_core::zgeneration::LtxVideoEventKind::LtxVideoEventError as i32
             {
                 return Err(event.status);
             }
@@ -258,13 +255,15 @@ fn run_remote_ltx_video(
         if frames.is_empty() {
             return Err("Remote LTX worker returned no frames".into());
         }
-        Ok(zigma_core::inference::video_pipeline::VideoGenerationOutput {
-            frames,
-            frames_png,
-            device_label,
-            architecture,
-            stage_timings: zigma_core::inference::sd_pipeline::SdStageTimings::default(),
-        })
+        Ok(
+            zigma_core::inference::video_pipeline::VideoGenerationOutput {
+                frames,
+                frames_png,
+                device_label,
+                architecture,
+                stage_timings: zigma_core::inference::sd_pipeline::SdStageTimings::default(),
+            },
+        )
     })
 }
 
@@ -277,13 +276,12 @@ fn run_remote_dit_image(
     cancel_flag: &Arc<AtomicBool>,
     total_steps: usize,
 ) -> Result<zigma_core::inference::sd_pipeline::SdGenerationOutput, String> {
-    let endpoint = if worker_endpoint.starts_with("http://")
-        || worker_endpoint.starts_with("https://")
-    {
-        worker_endpoint.to_string()
-    } else {
-        format!("http://{worker_endpoint}")
-    };
+    let endpoint =
+        if worker_endpoint.starts_with("http://") || worker_endpoint.starts_with("https://") {
+            worker_endpoint.to_string()
+        } else {
+            format!("http://{worker_endpoint}")
+        };
     let job_id = format!("ui-dit-{}-{}", zigma_core::db::now_ms(), launch.seed);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -352,9 +350,7 @@ fn run_remote_dit_image(
                     expanded_prompt: None,
                     preview_png: None,
                 });
-            } else if kind
-                == zigma_core::zgeneration::DitImageEventKind::DitImageEventStep as i32
-            {
+            } else if kind == zigma_core::zgeneration::DitImageEventKind::DitImageEventStep as i32 {
                 let _ = tx.send(UiEvent::ImageNodeProgress {
                     node_id: None,
                     step: event.step as usize,
@@ -384,8 +380,7 @@ fn run_remote_dit_image(
                 if !event.architecture.is_empty() {
                     architecture = event.architecture;
                 }
-            } else if kind
-                == zigma_core::zgeneration::DitImageEventKind::DitImageEventError as i32
+            } else if kind == zigma_core::zgeneration::DitImageEventKind::DitImageEventError as i32
             {
                 return Err(event.status);
             }
@@ -412,20 +407,22 @@ fn run_remote_motion_video(
     cancel_flag: &Arc<AtomicBool>,
     total_steps: usize,
 ) -> Result<zigma_core::inference::video_pipeline::VideoGenerationOutput, String> {
-    let endpoint = if worker_endpoint.starts_with("http://")
-        || worker_endpoint.starts_with("https://")
-    {
-        worker_endpoint.to_string()
-    } else {
-        format!("http://{worker_endpoint}")
-    };
+    let endpoint =
+        if worker_endpoint.starts_with("http://") || worker_endpoint.starts_with("https://") {
+            worker_endpoint.to_string()
+        } else {
+            format!("http://{worker_endpoint}")
+        };
     let inline_i2v_image = if launch.compiled.i2v_anchor_mode {
         if let Some(path) = launch.i2v_source_image_path.as_ref() {
             if !path.is_file() {
                 return Err(format!("I2V source image not found: {}", path.display()));
             }
             Some(std::fs::read(path).map_err(|error| {
-                format!("Failed reading I2V source image {}: {error}", path.display())
+                format!(
+                    "Failed reading I2V source image {}: {error}",
+                    path.display()
+                )
             })?)
         } else {
             None
@@ -450,7 +447,9 @@ fn run_remote_motion_video(
     runtime.block_on(async move {
         let mut client = DistributedCoordinatorClient::connect(endpoint.clone())
             .await
-            .map_err(|error| format!("Failed connecting to motion-video worker {endpoint}: {error}"))?;
+            .map_err(|error| {
+                format!("Failed connecting to motion-video worker {endpoint}: {error}")
+            })?;
         let mut cancel_client = client.clone();
         let cancel_job_id = job_id.clone();
         let cancel_watch = Arc::clone(&cancel_flag);
@@ -469,8 +468,9 @@ fn run_remote_motion_video(
             .generate_motion_video(zigma_core::zgeneration::GenerateMotionVideoRequest {
                 job_id: job_id.clone(),
                 model_path: zigma_core::training::logical_worker_asset_reference(model_path),
-                motion_module_path:
-                    zigma_core::training::logical_worker_asset_reference(motion_module_path),
+                motion_module_path: zigma_core::training::logical_worker_asset_reference(
+                    motion_module_path,
+                ),
                 lora_path: launch
                     .lora_path
                     .as_ref()
@@ -570,13 +570,15 @@ fn run_remote_motion_video(
         if frames.is_empty() {
             return Err("Remote MotionModule worker returned no frames".into());
         }
-        Ok(zigma_core::inference::video_pipeline::VideoGenerationOutput {
-            frames,
-            frames_png,
-            device_label,
-            architecture,
-            stage_timings: zigma_core::inference::sd_pipeline::SdStageTimings::default(),
-        })
+        Ok(
+            zigma_core::inference::video_pipeline::VideoGenerationOutput {
+                frames,
+                frames_png,
+                device_label,
+                architecture,
+                stage_timings: zigma_core::inference::sd_pipeline::SdStageTimings::default(),
+            },
+        )
     })
 }
 
@@ -643,8 +645,7 @@ pub(super) fn run_image_workflow(
     let explicit_remote = is_explicit_remote_target(&launch.backend);
     if explicit_remote && launch.worker_endpoint.is_none() {
         let _ = tx.send(UiEvent::Error(
-            "Remote image generation was selected, but no worker endpoint is configured."
-                .into(),
+            "Remote image generation was selected, but no worker endpoint is configured.".into(),
         ));
         return false;
     }
@@ -682,9 +683,8 @@ pub(super) fn run_image_workflow(
             }
             Err(error) => {
                 let category = classify_remote_preflight_error(&error);
-                let detail = format!(
-                    "Remote worker preflight failed ({category}) for {endpoint}: {error}"
-                );
+                let detail =
+                    format!("Remote worker preflight failed ({category}) for {endpoint}: {error}");
                 if explicit_remote {
                     let _ = tx.send(UiEvent::Error(format!(
                         "{detail}. Remote target was selected, so local fallback is disabled."
@@ -696,9 +696,7 @@ pub(super) fn run_image_workflow(
                     step: 0,
                     total_steps: launch.steps,
                     ms_per_step: 0.0,
-                    status: format!(
-                        "{detail}; Auto mode will continue locally."
-                    ),
+                    status: format!("{detail}; Auto mode will continue locally."),
                     expanded_prompt: None,
                     preview_png: None,
                 });
@@ -778,6 +776,7 @@ pub(super) fn run_image_workflow(
                             temperature: launch.temperature,
                             top_k: 30,
                             top_p: 0.9,
+                            repeat_penalty: 1.1,
                             seed: launch.seed,
                         };
                         if let Ok(out) = execute_model_generation(
@@ -819,7 +818,8 @@ pub(super) fn run_image_workflow(
     let mut neural_video_rgba_frames: Option<
         Vec<zigma_core::inference::sd_pipeline::SdImageBuffer>,
     > = None;
-    let (base_rgba, sampler_ms, device_label) = if launch.workflow_mode.eq_ignore_ascii_case("ltx") {
+    let (base_rgba, sampler_ms, device_label) = if launch.workflow_mode.eq_ignore_ascii_case("ltx")
+    {
         let model_file = PathBuf::from(launch.model_path.trim());
         if !model_file.is_file() {
             let _ = tx.send(UiEvent::Error(format!(
@@ -984,35 +984,35 @@ pub(super) fn run_image_workflow(
                 }
             }
         } else {
-        let vid_params = zigma_core::inference::video_pipeline::VideoGenerationParams {
-            model_path: model_file,
-            motion_module_path,
-            lora_path: compiled
-                .lora_node_id
-                .and(launch.lora_path.as_ref())
-                .map(PathBuf::from),
-            lora_scale: launch.lora_scale,
-            i2v_source_image: compiled
-                .i2v_anchor_mode
-                .then(|| launch.i2v_source_image_path.clone())
-                .flatten(),
-            i2v_noise_aug: launch.i2v_noise_aug,
-            prompt: final_prompt.clone(),
-            negative_prompt: launch.negative_prompt.clone(),
-            width: launch.width as usize,
-            height: launch.height as usize,
-            num_frames: (launch.num_frames as usize).clamp(2, 64),
-            fps: launch.fps.clamp(1, 30),
-            motion_scale: launch.motion_scale,
-            temporal_noise_alpha: 0.1,
-            steps: total_steps,
-            cfg_scale: f64::from(launch.cfg_scale),
-            sampler: launch.sampler.clone(),
-            scheduler: launch.scheduler.clone(),
-            seed: launch.seed,
-            cancel_flag: Some(Arc::clone(&cancel_flag)),
-        };
-        let local_vid_out =
+            let vid_params = zigma_core::inference::video_pipeline::VideoGenerationParams {
+                model_path: model_file,
+                motion_module_path,
+                lora_path: compiled
+                    .lora_node_id
+                    .and(launch.lora_path.as_ref())
+                    .map(PathBuf::from),
+                lora_scale: launch.lora_scale,
+                i2v_source_image: compiled
+                    .i2v_anchor_mode
+                    .then(|| launch.i2v_source_image_path.clone())
+                    .flatten(),
+                i2v_noise_aug: launch.i2v_noise_aug,
+                prompt: final_prompt.clone(),
+                negative_prompt: launch.negative_prompt.clone(),
+                width: launch.width as usize,
+                height: launch.height as usize,
+                num_frames: (launch.num_frames as usize).clamp(2, 64),
+                fps: launch.fps.clamp(1, 30),
+                motion_scale: launch.motion_scale,
+                temporal_noise_alpha: 0.1,
+                steps: total_steps,
+                cfg_scale: f64::from(launch.cfg_scale),
+                sampler: launch.sampler.clone(),
+                scheduler: launch.scheduler.clone(),
+                seed: launch.seed,
+                cancel_flag: Some(Arc::clone(&cancel_flag)),
+            };
+            let local_vid_out =
             match zigma_core::inference::video_pipeline::run_safetensors_video_pipeline_with_events(
                 &vid_params,
                 |event| {
@@ -1094,7 +1094,7 @@ pub(super) fn run_image_workflow(
                     return false;
                 }
             };
-        local_vid_out
+            local_vid_out
         };
         let first = match vid_out.frames.first() {
             Some(f) => match image::RgbaImage::from_raw(f.width, f.height, f.rgba.clone()) {
@@ -1353,23 +1353,23 @@ pub(super) fn run_image_workflow(
                     total_steps,
                 )
             } else {
-            let dit_params = zigma_core::inference::dit_gguf_pipeline::DitGgufParams {
-                model_path: sd_params.model_path.clone(),
-                text_encoder_path: launch.ltx_t5_path.clone(),
-                vae_path: launch.ltx_vae_path.clone(),
-                prompt: sd_params.prompt.clone(),
-                negative_prompt: sd_params.negative_prompt.clone(),
-                width: sd_params.width,
-                height: sd_params.height,
-                steps: sd_params.steps,
-                cfg_scale: sd_params.cfg_scale,
-                seed: sd_params.seed,
-                cancel_flag: sd_params.cancel_flag.clone(),
-            };
-            zigma_core::inference::dit_gguf_pipeline::run_dit_gguf_pipeline(
-                &dit_params,
-                &mut dispatch_event,
-            )
+                let dit_params = zigma_core::inference::dit_gguf_pipeline::DitGgufParams {
+                    model_path: sd_params.model_path.clone(),
+                    text_encoder_path: launch.ltx_t5_path.clone(),
+                    vae_path: launch.ltx_vae_path.clone(),
+                    prompt: sd_params.prompt.clone(),
+                    negative_prompt: sd_params.negative_prompt.clone(),
+                    width: sd_params.width,
+                    height: sd_params.height,
+                    steps: sd_params.steps,
+                    cfg_scale: sd_params.cfg_scale,
+                    seed: sd_params.seed,
+                    cancel_flag: sd_params.cancel_flag.clone(),
+                };
+                zigma_core::inference::dit_gguf_pipeline::run_dit_gguf_pipeline(
+                    &dit_params,
+                    &mut dispatch_event,
+                )
             }
         } else {
             zigma_core::inference::sd_pipeline::run_safetensors_sd_pipeline_with_events(
@@ -1379,16 +1379,16 @@ pub(super) fn run_image_workflow(
         };
 
         let sd_out = match pipeline_result {
-                Ok(out) => out,
-                Err(err) => {
-                    if !cancel_flag.load(Ordering::SeqCst) {
-                        let _ = tx.send(UiEvent::Error(format!(
-                            "Image generation pipeline error: {err}"
-                        )));
-                    }
-                    return false;
+            Ok(out) => out,
+            Err(err) => {
+                if !cancel_flag.load(Ordering::SeqCst) {
+                    let _ = tx.send(UiEvent::Error(format!(
+                        "Image generation pipeline error: {err}"
+                    )));
                 }
-            };
+                return false;
+            }
+        };
 
         if explicit_remote && !sd_out.fallback_events.is_empty() {
             let details = sd_out.fallback_events.join("; ");

@@ -250,6 +250,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             .add(
                 TextEdit::singleline(&mut state.datasets_dir)
                     .desired_width(280.0)
+                    .min_size(egui::vec2(260.0, ui.spacing().interact_size.y))
                     .hint_text("./data"),
             )
             .changed();
@@ -266,6 +267,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 "datasets.root_dir",
                 Some("Choose dataset directory"),
             );
+        }
+        if ui
+            .button("🏠 ./data")
+            .on_hover_text("Reset to the repo's ./data folder")
+            .clicked()
+        {
+            state.datasets_dir = "./data".to_string();
+            state.to_persisted().save();
+            bridge.send(BridgeCommand::ScanDatasets(PathBuf::from("./data")));
         }
         if let Some(path) = crate::file_dialog::take("datasets.root_dir") {
             state.datasets_dir = path.display().to_string();
@@ -354,16 +364,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         .collect();
 
     // --- TOP TABLE SCROLL AREA ---
-    egui::ScrollArea::vertical()
+    egui::ScrollArea::both()
         .id_salt("datasets_table_scroll_area")
-        .max_height(250.0)
+        .auto_shrink([false, true])
+        .max_height(260.0)
         .show(ui, |ui| {
             fill_available_width(ui);
-            let table_min_col_width = ((ui.available_width() - 6.0 * 12.0) / 7.0).max(50.0);
             egui::Grid::new("datasets_table_header")
                 .striped(true)
                 .spacing([12.0, 6.0])
-                .min_col_width(table_min_col_width)
                 .show(ui, |ui| {
                     ui.strong("Status");
                     ui.strong("File Name");

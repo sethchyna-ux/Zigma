@@ -194,12 +194,31 @@ fn sample_with_telemetry(
     }
 }
 
+/// Applies a CTRL-style repetition penalty over the last 64 tokens.
+/// Raw prefill logits used for WGSL/CPU parity are never modified.
+fn apply_repetition_penalty(logits: &mut [f32], tokens: &[u32], penalty: f32) {
+    if penalty <= 1.0 {
+        return;
+    }
+    let start = tokens.len().saturating_sub(64);
+    let mut seen = std::collections::HashSet::new();
+    for &t in &tokens[start..] {
+        if !seen.insert(t) {
+            continue;
+        }
+        if let Some(l) = logits.get_mut(t as usize) {
+            *l = if *l > 0.0 { *l / penalty } else { *l * penalty };
+        }
+    }
+}
+
 pub(super) struct SamplingParams<'a> {
     pub(super) prompt: &'a str,
     pub(super) tokens: usize,
     pub(super) temperature: f32,
     pub(super) top_k: usize,
     pub(super) top_p: f32,
+    pub(super) repeat_penalty: f32,
     pub(super) seed: u64,
 }
 
@@ -274,8 +293,10 @@ pub(super) fn execute_model_generation<F: FnMut(&str)>(
         logits
     };
     let prefill_logits = last_logits.clone();
+    let mut first_logits = last_logits.clone();
+    apply_repetition_penalty(&mut first_logits, &prompt_tokens, params.repeat_penalty);
     let first_sample = sample_with_telemetry(
-        &last_logits,
+        &first_logits,
         params.temperature,
         params.top_k,
         params.top_p,
@@ -339,8 +360,15 @@ pub(super) fn execute_model_generation<F: FnMut(&str)>(
                     model.forward_one_token(prev_tok, pos, c)
                 }
             };
+            let mut penalized = step_logits.clone();
+            let recent: Vec<u32> = prompt_tokens
+                .iter()
+                .chain(generated_ids.iter())
+                .copied()
+                .collect();
+            apply_repetition_penalty(&mut penalized, &recent, params.repeat_penalty);
             let sampled = sample_with_telemetry(
-                &step_logits,
+                &penalized,
                 params.temperature,
                 params.top_k,
                 params.top_p,
@@ -395,6 +423,92 @@ pub(super) fn execute_model_generation<F: FnMut(&str)>(
 }
 
 pub(super) fn run_generation(launch: GenerationLaunch, tx: mpsc::Sender<UiEvent>) {
+    if let Some(endpoint) = launch
+        .worker_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if launch.image_path.is_some() {
+            let _ = tx.send(UiEvent::Error(
+                "Remote worker text offload does not support attached VLM images yet; switch Kernel Backend to local."
+                    .into(),
+            ));
+            let _ = tx.send(UiEvent::GenerationFinished);
+            return;
+        }
+        let endpoint_owned = endpoint.to_string();
+        let result = (|| -> Result<(), String> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("Failed creating Tokio runtime for remote inference: {e}"))?;
+            let _ = tx.send(UiEvent::Generation(format!(
+                "=== Remote Worker Generation ({endpoint_owned} | {}, seed {}) ===\nPrompt: {}\n\n",
+                launch.checkpoint.display(),
+                launch.seed,
+                launch.prompt
+            )));
+            let params = zigma_core::inference::remote_llm::RemoteLlmParams {
+                endpoint: endpoint_owned.clone(),
+                model_or_checkpoint_path: launch.checkpoint.clone(),
+                tokenizer_path: launch.tokenizer_path.clone(),
+                prompt: launch.prompt.clone(),
+                system_prompt: None,
+                max_new_tokens: launch.tokens,
+                temperature: launch.temperature,
+                top_k: launch.top_k,
+                top_p: launch.top_p,
+                seed: launch.seed,
+                stop_sequence: launch.stop_sequence.clone(),
+                adb_auto_stage: true,
+            };
+            let outcome = rt.block_on(
+                zigma_core::inference::remote_llm::run_remote_llm_generation(
+                    &params,
+                    |status| {
+                        let _ = tx.send(UiEvent::Generation(format!("[remote] {status}\n")));
+                    },
+                    |chunk| {
+                        let _ = tx.send(UiEvent::Generation(chunk.to_string()));
+                    },
+                ),
+            )?;
+            let stop_note = outcome
+                .stop_reason
+                .as_deref()
+                .map(|r| format!(" | {r}"))
+                .unwrap_or_default();
+            let _ = tx.send(UiEvent::Generation(format!(
+                "\n\n[{} on {} ({}) | {} tok | TTFT {:.1} ms | {:.1} tok/s{stop_note}]\n",
+                outcome.model_label,
+                outcome.node_id,
+                outcome.device_label,
+                outcome.tokens_generated,
+                outcome.ttft_ms,
+                outcome.tok_per_sec
+            )));
+            if let Ok(db) = ZirconDb::open_default() {
+                let prompt_hash = format!("sha256:{:x}", Sha256::digest(launch.prompt.as_bytes()));
+                let _ = db.record_inference_benchmark(
+                    &launch.checkpoint.display().to_string(),
+                    0,
+                    &format!("{} ({})", outcome.node_id, outcome.device_label),
+                    &prompt_hash,
+                    outcome.ttft_ms,
+                    outcome.tok_per_sec,
+                    0.0,
+                );
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = tx.send(UiEvent::Error(format!("remote generation: {error}")));
+        }
+        let _ = tx.send(UiEvent::GenerationFinished);
+        return;
+    }
+
     if let Some(ref image_path) = launch.image_path {
         let started = Instant::now();
         let result = (|| -> Result<(), String> {
@@ -682,6 +796,7 @@ pub(super) fn run_generation(launch: GenerationLaunch, tx: mpsc::Sender<UiEvent>
             temperature: launch.temperature,
             top_k: launch.top_k,
             top_p: launch.top_p,
+            repeat_penalty: launch.repeat_penalty,
             seed: launch.seed,
         };
         let active_session = if launch.custom {
@@ -759,6 +874,7 @@ pub(super) fn run_arena_comparison(launch: ArenaLaunch, tx: mpsc::Sender<UiEvent
             temperature: launch.temperature,
             top_k: launch.top_k,
             top_p: launch.top_p,
+            repeat_penalty: launch.repeat_penalty,
             seed: launch.seed,
         };
 

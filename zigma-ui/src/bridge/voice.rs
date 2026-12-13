@@ -93,13 +93,11 @@ pub(super) fn handle_probe_voice_env(tx: mpsc::Sender<UiEvent>) {
             Some(whisper_model)
         } else {
             let dir = resolve_workspace_path(Path::new("models/whisper"));
-            std::fs::read_dir(&dir)
-                .ok()
-                .and_then(|entries| {
-                    entries
-                        .filter_map(|e| e.ok().map(|x| x.path()))
-                        .find(|p| p.extension().is_some_and(|e| e == "bin"))
-                })
+            std::fs::read_dir(&dir).ok().and_then(|entries| {
+                entries
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .find(|p| p.extension().is_some_and(|e| e == "bin"))
+            })
         };
 
         let _ = tx.send(UiEvent::VoiceEnvProbed {
@@ -323,7 +321,12 @@ fn play_wav_file(
     let _ = tx.send(UiEvent::VoicePlaybackFinished);
 }
 
-fn synthesize_macos_wav(text: &str, voice: &str, rate_wpm: u32, out_wav: &Path) -> Result<f64, String> {
+fn synthesize_macos_wav(
+    text: &str,
+    voice: &str,
+    rate_wpm: u32,
+    out_wav: &Path,
+) -> Result<f64, String> {
     let say = find_tool("say").ok_or_else(|| "macOS `say` command not found".to_string())?;
     let started = Instant::now();
     let cleaned = text
@@ -363,7 +366,9 @@ fn resolve_rpc_token() -> Option<String> {
         .or_else(|| {
             std::env::var("HOME")
                 .ok()
-                .and_then(|h| std::fs::read_to_string(PathBuf::from(h).join(".zigma/rpc_token")).ok())
+                .and_then(|h| {
+                    std::fs::read_to_string(PathBuf::from(h).join(".zigma/rpc_token")).ok()
+                })
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         })
@@ -455,12 +460,13 @@ fn synthesize_remote_wav(
         reference_text: reference_text.to_string(),
     };
     let resp = rt.block_on(async move {
-        let mut client = zigma_core::training::distributed::DistributedCoordinatorClient::connect_with_token(
-            ep.clone(),
-            token,
-        )
-        .await
-        .map_err(|e| format!("Failed connecting to TTS node {ep}: {e}"))?;
+        let mut client =
+            zigma_core::training::distributed::DistributedCoordinatorClient::connect_with_token(
+                ep.clone(),
+                token,
+            )
+            .await
+            .map_err(|e| format!("Failed connecting to TTS node {ep}: {e}"))?;
         client
             .synthesize_speech(payload)
             .await
@@ -574,10 +580,7 @@ pub(super) fn handle_stop_reference_recording(
     });
 }
 
-pub(super) fn handle_transcribe_file(
-    req: VoiceTranscribeFileRequest,
-    tx: mpsc::Sender<UiEvent>,
-) {
+pub(super) fn handle_transcribe_file(req: VoiceTranscribeFileRequest, tx: mpsc::Sender<UiEvent>) {
     std::thread::spawn(move || {
         let in_path = resolve_workspace_path(&req.input_path);
         let out_path = resolve_workspace_path(&req.output_path);
@@ -598,7 +601,9 @@ pub(super) fn handle_transcribe_file(
         let tmp_dir = resolve_workspace_path(Path::new(".zigma/voice"))
             .join(format!("transcribe_{}", unique_stamp()));
         if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
-            let _ = tx.send(UiEvent::VoiceError(format!("Failed creating temp dir: {e}")));
+            let _ = tx.send(UiEvent::VoiceError(format!(
+                "Failed creating temp dir: {e}"
+            )));
             return;
         }
 
@@ -662,18 +667,17 @@ pub(super) fn handle_transcribe_file(
                 segment_paths.len()
             )));
             let (_, dur) = compute_wav_waveform(seg, 16);
-            let transcript_res: Result<String, String> =
-                if let Some(ref ep) = req.remote_endpoint {
-                    (|| -> Result<String, String> {
-                        let wav_bytes = std::fs::read(seg)
-                            .map_err(|e| format!("Failed reading segment WAV: {e}"))?;
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .map_err(|e| format!("Tokio runtime error: {e}"))?;
-                        let ep_str = ep.clone();
-                        let tok = resolve_rpc_token();
-                        rt.block_on(async move {
+            let transcript_res: Result<String, String> = if let Some(ref ep) = req.remote_endpoint {
+                (|| -> Result<String, String> {
+                    let wav_bytes = std::fs::read(seg)
+                        .map_err(|e| format!("Failed reading segment WAV: {e}"))?;
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| format!("Tokio runtime error: {e}"))?;
+                    let ep_str = ep.clone();
+                    let tok = resolve_rpc_token();
+                    rt.block_on(async move {
                             let mut client = zigma_core::training::distributed::DistributedCoordinatorClient::connect_with_token(
                                 ep_str.clone(),
                                 tok,
@@ -690,45 +694,45 @@ pub(super) fn handle_transcribe_file(
                                 .map_err(|e| format!("Remote TranscribeAudio failed: {e}"))?;
                             Ok(resp.text)
                         })
-                    })()
-                } else {
-                    let Some(whisper_cli) = find_tool("whisper-cli") else {
-                        let _ = std::fs::remove_dir_all(&tmp_dir);
-                        let _ = tx.send(UiEvent::VoiceError(
-                            "whisper-cli not found (install via `brew install whisper-cpp`)".into(),
-                        ));
-                        return;
-                    };
-                    let model = resolve_workspace_path(&req.whisper_model_path);
-                    if !model.is_file() {
-                        let _ = std::fs::remove_dir_all(&tmp_dir);
-                        let _ = tx.send(UiEvent::VoiceError(format!(
-                            "Whisper model not found at {} — download Base.en first.",
-                            model.display()
-                        )));
-                        return;
-                    }
-                    match Command::new(whisper_cli)
-                        .args(["-m"])
-                        .arg(&model)
-                        .args(["-f"])
-                        .arg(seg)
-                        .args(["--no-timestamps", "-nt"])
-                        .output()
-                    {
-                        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout)
-                            .lines()
-                            .map(str::trim)
-                            .filter(|l| !l.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" ")),
-                        Ok(o) => Err(format!(
-                            "whisper-cli failed: {}",
-                            String::from_utf8_lossy(&o.stderr).trim()
-                        )),
-                        Err(e) => Err(format!("Failed running whisper-cli: {e}")),
-                    }
+                })()
+            } else {
+                let Some(whisper_cli) = find_tool("whisper-cli") else {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    let _ = tx.send(UiEvent::VoiceError(
+                        "whisper-cli not found (install via `brew install whisper-cpp`)".into(),
+                    ));
+                    return;
                 };
+                let model = resolve_workspace_path(&req.whisper_model_path);
+                if !model.is_file() {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    let _ = tx.send(UiEvent::VoiceError(format!(
+                        "Whisper model not found at {} — download Base.en first.",
+                        model.display()
+                    )));
+                    return;
+                }
+                match Command::new(whisper_cli)
+                    .args(["-m"])
+                    .arg(&model)
+                    .args(["-f"])
+                    .arg(seg)
+                    .args(["--no-timestamps", "-nt"])
+                    .output()
+                {
+                    Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")),
+                    Ok(o) => Err(format!(
+                        "whisper-cli failed: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    )),
+                    Err(e) => Err(format!("Failed running whisper-cli: {e}")),
+                }
+            };
             match transcript_res {
                 Ok(t) if !t.trim().is_empty() => records.push((t.trim().to_string(), dur)),
                 Ok(_) => {}
@@ -793,74 +797,80 @@ pub(super) fn handle_voice_turn(
         // Ensure active recording is cleanly finalized before reading WAV.
         stop_recording_and_wait(&record_slot);
 
-        let (user_text, user_wav, user_waveform, user_duration, stt_ms) =
-            if let Some(typed) = req.typed_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                (typed.to_string(), None, Vec::new(), 0.0f32, 0.0f64)
-            } else if let Some(wav_path) = req.recorded_wav.clone() {
-                if !wav_path.is_file() {
-                    let _ = tx.send(UiEvent::VoiceError(
-                        "No recorded audio file found — check microphone permissions for Zigma.".into(),
-                    ));
-                    return;
-                }
-                let (wf, dur) = compute_wav_waveform(&wav_path, 96);
-                let Some(whisper_cli) = find_tool("whisper-cli") else {
-                    let _ = tx.send(UiEvent::VoiceError(
-                        "whisper-cli not found (install via `brew install whisper-cpp`)".into(),
-                    ));
-                    return;
-                };
-                let model_path = resolve_workspace_path(&req.whisper_model_path);
-                if !model_path.is_file() {
+        let (user_text, user_wav, user_waveform, user_duration, stt_ms) = if let Some(typed) = req
+            .typed_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            (typed.to_string(), None, Vec::new(), 0.0f32, 0.0f64)
+        } else if let Some(wav_path) = req.recorded_wav.clone() {
+            if !wav_path.is_file() {
+                let _ = tx.send(UiEvent::VoiceError(
+                    "No recorded audio file found — check microphone permissions for Zigma.".into(),
+                ));
+                return;
+            }
+            let (wf, dur) = compute_wav_waveform(&wav_path, 96);
+            let Some(whisper_cli) = find_tool("whisper-cli") else {
+                let _ = tx.send(UiEvent::VoiceError(
+                    "whisper-cli not found (install via `brew install whisper-cpp`)".into(),
+                ));
+                return;
+            };
+            let model_path = resolve_workspace_path(&req.whisper_model_path);
+            if !model_path.is_file() {
+                let _ = tx.send(UiEvent::VoiceError(format!(
+                    "Whisper model not found at {} — click '⬇ Download Whisper Base.en' first.",
+                    model_path.display()
+                )));
+                return;
+            }
+            let _ = tx.send(UiEvent::VoiceStatus(
+                "Transcribing speech with Whisper…".into(),
+            ));
+            let stt_start = Instant::now();
+            let out = Command::new(whisper_cli)
+                .args(["-m"])
+                .arg(&model_path)
+                .args(["-f"])
+                .arg(&wav_path)
+                .args(["--no-timestamps", "-nt"])
+                .output();
+            let transcript = match out {
+                Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                Ok(o) => {
+                    let err = String::from_utf8_lossy(&o.stderr);
                     let _ = tx.send(UiEvent::VoiceError(format!(
-                        "Whisper model not found at {} — click '⬇ Download Whisper Base.en' first.",
-                        model_path.display()
+                        "Whisper transcription failed: {}",
+                        err.trim()
                     )));
                     return;
                 }
-                let _ = tx.send(UiEvent::VoiceStatus("Transcribing speech with Whisper…".into()));
-                let stt_start = Instant::now();
-                let out = Command::new(whisper_cli)
-                    .args(["-m"])
-                    .arg(&model_path)
-                    .args(["-f"])
-                    .arg(&wav_path)
-                    .args(["--no-timestamps", "-nt"])
-                    .output();
-                let transcript = match out {
-                    Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    Ok(o) => {
-                        let err = String::from_utf8_lossy(&o.stderr);
-                        let _ = tx.send(UiEvent::VoiceError(format!(
-                            "Whisper transcription failed: {}",
-                            err.trim()
-                        )));
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = tx.send(UiEvent::VoiceError(format!(
-                            "Failed to launch whisper-cli: {e}"
-                        )));
-                        return;
-                    }
-                };
-                let stt_elapsed = stt_start.elapsed().as_secs_f64() * 1000.0;
-                if transcript.trim().is_empty() {
-                    let _ = tx.send(UiEvent::VoiceError(
-                        "Whisper heard silence — try speaking closer to the mic or check the selected audio input.".into(),
-                    ));
+                Err(e) => {
+                    let _ = tx.send(UiEvent::VoiceError(format!(
+                        "Failed to launch whisper-cli: {e}"
+                    )));
                     return;
                 }
-                (transcript, Some(wav_path), wf, dur, stt_elapsed)
-            } else {
-                let _ = tx.send(UiEvent::VoiceError("No audio or text provided.".into()));
-                return;
             };
+            let stt_elapsed = stt_start.elapsed().as_secs_f64() * 1000.0;
+            if transcript.trim().is_empty() {
+                let _ = tx.send(UiEvent::VoiceError(
+                        "Whisper heard silence — try speaking closer to the mic or check the selected audio input.".into(),
+                    ));
+                return;
+            }
+            (transcript, Some(wav_path), wf, dur, stt_elapsed)
+        } else {
+            let _ = tx.send(UiEvent::VoiceError("No audio or text provided.".into()));
+            return;
+        };
 
         let user_wav_for_log = user_wav.clone();
         let _ = tx.send(UiEvent::VoiceUserTurn {
@@ -1029,9 +1039,12 @@ pub(super) fn handle_voice_turn(
                 req.tts_backend.label()
             )));
             let synth_res = match req.tts_backend {
-                VoiceTtsBackend::MacOsNative => {
-                    synthesize_macos_wav(&reply_text, &req.voice_name, req.speech_rate_wpm, &out_wav)
-                }
+                VoiceTtsBackend::MacOsNative => synthesize_macos_wav(
+                    &reply_text,
+                    &req.voice_name,
+                    req.speech_rate_wpm,
+                    &out_wav,
+                ),
                 VoiceTtsBackend::CandleKokoro => {
                     let spd = (req.speech_rate_wpm as f32 / 195.0).clamp(0.6, 1.6);
                     if resolve_workspace_path(Path::new(".zigma/voice-venv/bin/python")).is_file() {
@@ -1188,17 +1201,14 @@ pub fn parse_avfoundation_audio_devices(stderr: &str) -> Vec<AudioInputDevice> {
 pub fn parse_macos_voices(stdout: &str) -> Vec<String> {
     let mut preferred = Vec::new();
     let mut others = Vec::new();
-    let top_picks = ["Samantha", "Zoe", "Ava", "Karen", "Moira", "Daniel", "Alex", "Tessa"];
+    let top_picks = [
+        "Samantha", "Zoe", "Ava", "Karen", "Moira", "Daniel", "Alex", "Tessa",
+    ];
     for line in stdout.lines() {
         if !line.contains("en_") {
             continue;
         }
-        let name = line
-            .split("en_")
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let name = line.split("en_").next().unwrap_or("").trim().to_string();
         if name.is_empty() {
             continue;
         }
@@ -1229,9 +1239,12 @@ pub fn compute_wav_waveform(path: &Path, max_bars: usize) -> (Vec<f32>, f32) {
     let mut data_slice: &[u8] = &[];
     while pos + 8 <= bytes.len() {
         let chunk_id = &bytes[pos..pos + 4];
-        let chunk_len =
-            u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
-                as usize;
+        let chunk_len = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
         pos += 8;
         if chunk_id == b"data" {
             let end = pos.saturating_add(chunk_len).min(bytes.len());

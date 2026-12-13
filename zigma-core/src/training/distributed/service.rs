@@ -12,6 +12,8 @@ use super::{
     detect_local_worker_capability, negotiate_wire_dtype, validate_remote_sdxl_policy,
     DistributedError, WorkerHardwareCapability,
 };
+use crate::inference::dit_gguf_pipeline::DitGgufParams;
+use crate::inference::ltx_pipeline::LtxGenerationParams;
 use crate::training::image_lora::{
     detect_safetensors_is_sdxl, train_sd15_image_lora, ImageLoraConfig, ImageLoraEvent,
     ImageLoraSummary,
@@ -20,33 +22,27 @@ use crate::training::model::TransformerConfig;
 use crate::training::video_lora::{
     train_video_lora as run_video_lora_training, VideoLoraConfig, VideoLoraEvent, VideoTrainTarget,
 };
-use crate::inference::ltx_pipeline::LtxGenerationParams;
-use crate::inference::dit_gguf_pipeline::DitGgufParams;
 use crate::zgeneration::distributed_training_service_server::DistributedTrainingService;
 use crate::zgeneration::{
     CancelDitImageRequest, CancelDitImageResponse, CancelImageLoraRequest, CancelImageLoraResponse,
-    CancelLtxVideoRequest,
-    CancelLtxVideoResponse, CancelVideoLoraRequest, CancelVideoLoraResponse, CheckpointChunk,
-    CancelMotionVideoRequest, CancelMotionVideoResponse,
-    CommitPipelineGradientsRequest, CommitPipelineGradientsResponse, DiscardPipelineGradientsRequest,
-    DecodeDiffusionVaeRequest, DecodeDiffusionVaeResponse,
-    DiscardPipelineGradientsResponse, EvaluatePipelineRequest, EvaluatePipelineResponse,
-    GenerateDitImageEvent, GenerateDitImageRequest, GenerateLtxVideoEvent, GenerateLtxVideoRequest,
-    GenerateMotionVideoEvent, GenerateMotionVideoRequest,
-    GenerateTextEvent, GenerateTextRequest, GenerateTextResponse, ImageLoraEventKind,
-    InitDiffusionWorkerRequest, InitDiffusionWorkerResponse,
-    InitSessionRequest, InitSessionResponse, PipelineStepRequest, PipelineStepResponse,
-    PreparePipelineCommitRequest, PreparePipelineCommitResponse, ProbeWorkerRequest,
-    ProbeWorkerResponse, StepDiffusionUnetRequest, StepDiffusionUnetResponse,
-    StreamCheckpointRequest, SynthesizeSpeechRequest, SynthesizeSpeechResponse,
-    TensorParallelMatmulRequest, TensorParallelMatmulResponse, TensorWireDtype,
-    TerminateDiffusionWorkerRequest, TerminateDiffusionWorkerResponse, TerminateSessionRequest,
-    TerminateSessionResponse, TokenizeBatchRequest, TokenizeBatchResponse, TrainImageLoraEvent,
-    TrainImageLoraRequest, TrainVideoLoraEvent, TrainVideoLoraRequest, TranscribeAudioRequest,
-    TranscribeAudioResponse, DitImageEventKind, LtxVideoEventKind, MotionVideoEventKind,
-    VideoLoraEventKind,
-    WorkerSaveCheckpointRequest,
-    WorkerSaveCheckpointResponse,
+    CancelLtxVideoRequest, CancelLtxVideoResponse, CancelMotionVideoRequest,
+    CancelMotionVideoResponse, CancelVideoLoraRequest, CancelVideoLoraResponse, CheckpointChunk,
+    CommitPipelineGradientsRequest, CommitPipelineGradientsResponse, DecodeDiffusionVaeRequest,
+    DecodeDiffusionVaeResponse, DiscardPipelineGradientsRequest, DiscardPipelineGradientsResponse,
+    DitImageEventKind, EvaluatePipelineRequest, EvaluatePipelineResponse, GenerateDitImageEvent,
+    GenerateDitImageRequest, GenerateLtxVideoEvent, GenerateLtxVideoRequest,
+    GenerateMotionVideoEvent, GenerateMotionVideoRequest, GenerateTextEvent, GenerateTextRequest,
+    GenerateTextResponse, ImageLoraEventKind, InitDiffusionWorkerRequest,
+    InitDiffusionWorkerResponse, InitSessionRequest, InitSessionResponse, LtxVideoEventKind,
+    MotionVideoEventKind, PipelineStepRequest, PipelineStepResponse, PreparePipelineCommitRequest,
+    PreparePipelineCommitResponse, ProbeWorkerRequest, ProbeWorkerResponse,
+    StepDiffusionUnetRequest, StepDiffusionUnetResponse, StreamCheckpointRequest,
+    SynthesizeSpeechRequest, SynthesizeSpeechResponse, TensorParallelMatmulRequest,
+    TensorParallelMatmulResponse, TensorWireDtype, TerminateDiffusionWorkerRequest,
+    TerminateDiffusionWorkerResponse, TerminateSessionRequest, TerminateSessionResponse,
+    TokenizeBatchRequest, TokenizeBatchResponse, TrainImageLoraEvent, TrainImageLoraRequest,
+    TrainVideoLoraEvent, TrainVideoLoraRequest, TranscribeAudioRequest, TranscribeAudioResponse,
+    VideoLoraEventKind, WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
 };
 use futures::Stream;
 use std::collections::HashMap;
@@ -73,8 +69,7 @@ pub struct DistributedTrainingWorkerService {
     pub node_id: String,
     pub worker: Arc<tokio::sync::Mutex<Option<DistributedStageWorker>>>,
     pub gpu: Option<Arc<crate::compute::WgpuEngine>>,
-    pub diffusion_workers:
-        Arc<tokio::sync::Mutex<HashMap<String, DiffusionWorkerSession>>>,
+    pub diffusion_workers: Arc<tokio::sync::Mutex<HashMap<String, DiffusionWorkerSession>>>,
     allowed_model_dirs: Vec<std::path::PathBuf>,
     hardware_capability: WorkerHardwareCapability,
     active_image_lora_jobs: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -195,7 +190,14 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         } else {
             (backend, session_active || diffusion_active)
         };
+        let host = crate::host_stats::sample();
         Ok(Response::new(ProbeWorkerResponse {
+            cpu_percent: host.cpu_percent,
+            ram_used_bytes: host.ram_used_bytes,
+            ram_total_bytes: host.ram_total_bytes,
+            has_gpu_stats: host.gpu.is_some(),
+            gpu_util_percent: host.gpu.map(|g| g.util_percent).unwrap_or(0.0),
+            vram_used_bytes: host.gpu.map(|g| g.vram_used_bytes).unwrap_or(0),
             node_id: self.node_id.clone(),
             backend,
             session_active,
@@ -204,7 +206,13 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             gpu_arch: self.hardware_capability.gpu_arch.clone(),
             supports_native_bf16: self.hardware_capability.supports_native_bf16,
             vram_bytes: self.hardware_capability.vram_bytes,
-            supported_image_routes: vec!["sd15".into(), "sdxl".into(), "ltx_video".into(), "dit_gguf".into(), "motion_video".into()],
+            supported_image_routes: vec![
+                "sd15".into(),
+                "sdxl".into(),
+                "ltx_video".into(),
+                "dit_gguf".into(),
+                "motion_video".into(),
+            ],
         }))
     }
 
@@ -1097,30 +1105,22 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 req.latent_width,
                 &req.latent_f32,
             )?;
-            let model_path =
-                resolve_worker_safetensors_path(&req.model_path, &allowed_model_dirs).ok_or_else(
-                    || {
-                        Status::not_found(format!(
-                            "Safetensors checkpoint '{}' not found in allowed worker directories {:?}",
-                            req.model_path, allowed_model_dirs
-                        ))
-                    },
-                )?;
+            let model_path = resolve_worker_safetensors_path(&req.model_path, &allowed_model_dirs)
+                .ok_or_else(|| {
+                    Status::not_found(format!(
+                        "Safetensors checkpoint '{}' not found in allowed worker directories {:?}",
+                        req.model_path, allowed_model_dirs
+                    ))
+                })?;
             let (device, _, device_label) = crate::inference::sd_pipeline::select_worker_device();
-            let vae = crate::inference::sd_pipeline::load_fp32_vae_public(
-                &model_path,
-                &device,
-                &None,
-            )
-            .map_err(|error| Status::internal(format!("Failed loading worker VAE: {error}")))?;
+            let vae =
+                crate::inference::sd_pipeline::load_fp32_vae_public(&model_path, &device, &None)
+                    .map_err(|error| {
+                        Status::internal(format!("Failed loading worker VAE: {error}"))
+                    })?;
             let latents = crate::inference::sd_pipeline::f32_le_bytes_to_tensor(
                 &req.latent_f32,
-                &[
-                    1,
-                    4,
-                    req.latent_height as usize,
-                    req.latent_width as usize,
-                ],
+                &[1, 4, req.latent_height as usize, req.latent_width as usize],
                 &device,
                 candle::DType::F32,
             )
@@ -1133,10 +1133,9 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 |_, _| {},
             )
             .map_err(|error| Status::internal(format!("Worker VAE decode failed: {error}")))?;
-            let image = crate::inference::sd_pipeline::tensor_to_rgba_public(&decoded)
-                .map_err(|error| {
-                    Status::internal(format!("Worker VAE output conversion failed: {error}"))
-                })?;
+            let image = crate::inference::sd_pipeline::tensor_to_rgba_public(&decoded).map_err(
+                |error| Status::internal(format!("Worker VAE output conversion failed: {error}")),
+            )?;
             Ok(Response::new(DecodeDiffusionVaeResponse {
                 width: image.width,
                 height: image.height,
@@ -1221,7 +1220,8 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         let inline_filename = req.inline_i2v_filename;
         let job_id_task = job_id.clone();
         tokio::task::spawn_blocking(move || {
-            let job_dir = std::env::temp_dir().join(format!("zigma_worker_ltx_{}", uuid::Uuid::new_v4()));
+            let job_dir =
+                std::env::temp_dir().join(format!("zigma_worker_ltx_{}", uuid::Uuid::new_v4()));
             let _ = std::fs::create_dir_all(&job_dir);
             let _cleanup = TempJobDirGuard(Some(job_dir.clone()));
             let i2v_source_image = if inline_image.is_empty() {
@@ -1271,7 +1271,9 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             let result = crate::inference::ltx_pipeline::run_ltx_video_pipeline_with_events(
                 &params,
                 |event| match event {
-                    crate::inference::sd_pipeline::SdPipelineEvent::StageStarted { status, .. } => {
+                    crate::inference::sd_pipeline::SdPipelineEvent::StageStarted {
+                        status, ..
+                    } => {
                         emit(GenerateLtxVideoEvent {
                             job_id: job_id_task.clone(),
                             kind: LtxVideoEventKind::LtxVideoEventStage as i32,
@@ -1440,35 +1442,38 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 seed: req.seed,
                 cancel_flag: Some(Arc::clone(&cancel_flag)),
             };
-            let result = crate::inference::dit_gguf_pipeline::run_dit_gguf_pipeline(
-                &params,
-                |event| match event {
-                    crate::inference::sd_pipeline::SdPipelineEvent::StageStarted { status, .. } => {
-                        emit(GenerateDitImageEvent {
-                            job_id: job_id_task.clone(),
-                            kind: DitImageEventKind::DitImageEventStage as i32,
+            let result =
+                crate::inference::dit_gguf_pipeline::run_dit_gguf_pipeline(&params, |event| {
+                    match event {
+                        crate::inference::sd_pipeline::SdPipelineEvent::StageStarted {
                             status,
-                            ..Default::default()
-                        });
-                    }
-                    crate::inference::sd_pipeline::SdPipelineEvent::DenoiseStep {
-                        step,
-                        total_steps,
-                        step_ms,
-                        ..
-                    } => {
-                        emit(GenerateDitImageEvent {
-                            job_id: job_id_task.clone(),
-                            kind: DitImageEventKind::DitImageEventStep as i32,
-                            step: step as u32,
-                            total_steps: total_steps as u32,
+                            ..
+                        } => {
+                            emit(GenerateDitImageEvent {
+                                job_id: job_id_task.clone(),
+                                kind: DitImageEventKind::DitImageEventStage as i32,
+                                status,
+                                ..Default::default()
+                            });
+                        }
+                        crate::inference::sd_pipeline::SdPipelineEvent::DenoiseStep {
+                            step,
+                            total_steps,
                             step_ms,
-                            ..Default::default()
-                        });
+                            ..
+                        } => {
+                            emit(GenerateDitImageEvent {
+                                job_id: job_id_task.clone(),
+                                kind: DitImageEventKind::DitImageEventStep as i32,
+                                step: step as u32,
+                                total_steps: total_steps as u32,
+                                step_ms,
+                                ..Default::default()
+                            });
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                },
-            );
+                });
             match result {
                 Ok(output) => {
                     let mut image_png = Vec::new();
@@ -1593,8 +1598,8 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         let inline_filename = req.inline_i2v_filename;
         let job_id_task = job_id.clone();
         tokio::task::spawn_blocking(move || {
-            let job_dir = std::env::temp_dir()
-                .join(format!("zigma_worker_motion_{}", uuid::Uuid::new_v4()));
+            let job_dir =
+                std::env::temp_dir().join(format!("zigma_worker_motion_{}", uuid::Uuid::new_v4()));
             let _ = std::fs::create_dir_all(&job_dir);
             let _cleanup = TempJobDirGuard(Some(job_dir.clone()));
             let i2v_source_image = if inline_image.is_empty() {
@@ -1645,35 +1650,39 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 seed: req.seed,
                 cancel_flag: Some(Arc::clone(&cancel_flag)),
             };
-            let result = crate::inference::video_pipeline::run_safetensors_video_pipeline_with_events(
-                &params,
-                |event| match event {
-                    crate::inference::sd_pipeline::SdPipelineEvent::StageStarted { status, .. } => {
-                        emit(GenerateMotionVideoEvent {
-                            job_id: job_id_task.clone(),
-                            kind: MotionVideoEventKind::MotionVideoEventStage as i32,
+            let result =
+                crate::inference::video_pipeline::run_safetensors_video_pipeline_with_events(
+                    &params,
+                    |event| match event {
+                        crate::inference::sd_pipeline::SdPipelineEvent::StageStarted {
                             status,
-                            ..Default::default()
-                        });
-                    }
-                    crate::inference::sd_pipeline::SdPipelineEvent::DenoiseStep {
-                        step,
-                        total_steps,
-                        step_ms,
-                        ..
-                    } => {
-                        emit(GenerateMotionVideoEvent {
-                            job_id: job_id_task.clone(),
-                            kind: MotionVideoEventKind::MotionVideoEventStep as i32,
-                            step: step as u32,
-                            total_steps: total_steps as u32,
+                            ..
+                        } => {
+                            emit(GenerateMotionVideoEvent {
+                                job_id: job_id_task.clone(),
+                                kind: MotionVideoEventKind::MotionVideoEventStage as i32,
+                                status,
+                                ..Default::default()
+                            });
+                        }
+                        crate::inference::sd_pipeline::SdPipelineEvent::DenoiseStep {
+                            step,
+                            total_steps,
                             step_ms,
-                            ..Default::default()
-                        });
-                    }
-                    _ => {}
-                },
-            );
+                            ..
+                        } => {
+                            emit(GenerateMotionVideoEvent {
+                                job_id: job_id_task.clone(),
+                                kind: MotionVideoEventKind::MotionVideoEventStep as i32,
+                                step: step as u32,
+                                total_steps: total_steps as u32,
+                                step_ms,
+                                ..Default::default()
+                            });
+                        }
+                        _ => {}
+                    },
+                );
             match result {
                 Ok(output) => {
                     let total_frames = output.frames_png.len() as u32;
@@ -1835,22 +1844,19 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<GenerateTextEvent, Status>>(64);
         tokio::task::spawn_blocking(move || {
             let res = if crate::inference::gguf_loader::is_gguf_file(&params.model_path) {
-                crate::inference::gguf_loader::run_gguf_llm_generation_streaming(
-                    &params,
-                    |piece| {
-                        tx.blocking_send(Ok(GenerateTextEvent {
-                            token: piece.to_string(),
-                            done: false,
-                            tokens_generated: 0,
-                            ttft_ms: 0.0,
-                            tok_per_sec: 0.0,
-                            device_label: String::new(),
-                            model_label: String::new(),
-                            stop_reason: String::new(),
-                        }))
-                        .is_ok()
-                    },
-                )
+                crate::inference::gguf_loader::run_gguf_llm_generation_streaming(&params, |piece| {
+                    tx.blocking_send(Ok(GenerateTextEvent {
+                        token: piece.to_string(),
+                        done: false,
+                        tokens_generated: 0,
+                        ttft_ms: 0.0,
+                        tok_per_sec: 0.0,
+                        device_label: String::new(),
+                        model_label: String::new(),
+                        stop_reason: String::new(),
+                    }))
+                    .is_ok()
+                })
             } else {
                 crate::inference::model_loader::run_safetensors_llm_generation(&params, |piece| {
                     let _ = tx.blocking_send(Ok(GenerateTextEvent {
@@ -1944,14 +1950,18 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                             ))
                         })?;
                     crate::training::resolve_converter_tokenizer(Some(&resolved), None, None)
-                        .map_err(|e| Status::invalid_argument(format!("Tokenizer load failed: {e}")))?
+                        .map_err(|e| {
+                            Status::invalid_argument(format!("Tokenizer load failed: {e}"))
+                        })?
                 } else if !req.strategy.trim().is_empty() {
                     crate::training::resolve_converter_tokenizer(
                         None,
                         Some(req.strategy.trim()),
                         None,
                     )
-                    .map_err(|e| Status::invalid_argument(format!("Tokenizer strategy failed: {e}")))?
+                    .map_err(|e| {
+                        Status::invalid_argument(format!("Tokenizer strategy failed: {e}"))
+                    })?
                 } else {
                     return Err(Status::failed_precondition("TOKENIZER_CACHE_MISS"));
                 };
@@ -2217,77 +2227,88 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         let node_id = self.node_id.clone();
         let allowed_dirs = self.allowed_model_dirs.clone();
 
-        let resp = tokio::task::spawn_blocking(move || -> Result<TranscribeAudioResponse, Status> {
-            let started = std::time::Instant::now();
-            if req.wav_bytes.is_empty() {
-                return Err(Status::invalid_argument("TranscribeAudio wav_bytes is empty"));
-            }
-            let whisper_bin = ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli", "/usr/bin/whisper-cli"]
+        let resp =
+            tokio::task::spawn_blocking(move || -> Result<TranscribeAudioResponse, Status> {
+                let started = std::time::Instant::now();
+                if req.wav_bytes.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "TranscribeAudio wav_bytes is empty",
+                    ));
+                }
+                let whisper_bin = [
+                    "/opt/homebrew/bin/whisper-cli",
+                    "/usr/local/bin/whisper-cli",
+                    "/usr/bin/whisper-cli",
+                ]
                 .iter()
                 .map(PathBuf::from)
                 .find(|p| p.is_file())
-                .ok_or_else(|| Status::failed_precondition("whisper-cli not installed on worker"))?;
+                .ok_or_else(|| {
+                    Status::failed_precondition("whisper-cli not installed on worker")
+                })?;
 
-            let model_path = if !req.model_path.trim().is_empty() {
-                resolve_worker_llm_path(&req.model_path, &allowed_dirs)
-                    .or_else(|| {
+                let model_path = if !req.model_path.trim().is_empty() {
+                    resolve_worker_llm_path(&req.model_path, &allowed_dirs).or_else(|| {
                         let p = PathBuf::from(req.model_path.trim());
                         p.is_file().then_some(p)
                     })
-            } else {
-                [
-                    PathBuf::from("models/whisper/ggml-base.en.bin"),
-                    PathBuf::from("models/ggml-base.en.bin"),
-                ]
-                .into_iter()
-                .find(|p| p.is_file())
-            }
-            .ok_or_else(|| {
-                Status::not_found("Whisper GGML model not found on worker (models/whisper/ggml-base.en.bin)")
-            })?;
-
-            let tmp_dir = std::env::temp_dir().join(format!("zigma_stt_{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&tmp_dir)
-                .map_err(|e| Status::internal(format!("Failed creating temp STT dir: {e}")))?;
-            let in_wav = tmp_dir.join("in.wav");
-            std::fs::write(&in_wav, &req.wav_bytes)
-                .map_err(|e| Status::internal(format!("Failed writing temp wav: {e}")))?;
-
-            let mut cmd = std::process::Command::new(whisper_bin);
-            cmd.arg("-m")
-                .arg(&model_path)
-                .arg("-f")
-                .arg(&in_wav)
-                .args(["--no-timestamps", "-nt"]);
-            if !req.language.trim().is_empty() {
-                cmd.arg("-l").arg(req.language.trim());
-            }
-            let out = cmd.output();
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-
-            match out {
-                Ok(o) if o.status.success() => {
-                    let text = String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    Ok(TranscribeAudioResponse {
-                        text,
-                        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-                        device_label: node_id,
-                    })
+                } else {
+                    [
+                        PathBuf::from("models/whisper/ggml-base.en.bin"),
+                        PathBuf::from("models/ggml-base.en.bin"),
+                    ]
+                    .into_iter()
+                    .find(|p| p.is_file())
                 }
-                Ok(o) => Err(Status::internal(format!(
-                    "whisper-cli failed: {}",
-                    String::from_utf8_lossy(&o.stderr).trim()
-                ))),
-                Err(e) => Err(Status::internal(format!("Failed running whisper-cli: {e}"))),
-            }
-        })
-        .await
-        .map_err(|e| Status::internal(format!("TranscribeAudio task failed: {e}")))??;
+                .ok_or_else(|| {
+                    Status::not_found(
+                        "Whisper GGML model not found on worker (models/whisper/ggml-base.en.bin)",
+                    )
+                })?;
+
+                let tmp_dir =
+                    std::env::temp_dir().join(format!("zigma_stt_{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&tmp_dir)
+                    .map_err(|e| Status::internal(format!("Failed creating temp STT dir: {e}")))?;
+                let in_wav = tmp_dir.join("in.wav");
+                std::fs::write(&in_wav, &req.wav_bytes)
+                    .map_err(|e| Status::internal(format!("Failed writing temp wav: {e}")))?;
+
+                let mut cmd = std::process::Command::new(whisper_bin);
+                cmd.arg("-m")
+                    .arg(&model_path)
+                    .arg("-f")
+                    .arg(&in_wav)
+                    .args(["--no-timestamps", "-nt"]);
+                if !req.language.trim().is_empty() {
+                    cmd.arg("-l").arg(req.language.trim());
+                }
+                let out = cmd.output();
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+
+                match out {
+                    Ok(o) if o.status.success() => {
+                        let text = String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        Ok(TranscribeAudioResponse {
+                            text,
+                            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            device_label: node_id,
+                        })
+                    }
+                    Ok(o) => Err(Status::internal(format!(
+                        "whisper-cli failed: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ))),
+                    Err(e) => Err(Status::internal(format!("Failed running whisper-cli: {e}"))),
+                }
+            })
+            .await
+            .map_err(|e| Status::internal(format!("TranscribeAudio task failed: {e}")))??;
 
         Ok(Response::new(resp))
     }
@@ -3130,13 +3151,11 @@ pub(super) async fn blocking_worker_rpc<T: Send + 'static>(
 }
 
 fn has_allowed_llm_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| {
-            e.eq_ignore_ascii_case("gguf")
-                || e.eq_ignore_ascii_case("safetensors")
-                || e.eq_ignore_ascii_case("json")
-        })
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("gguf")
+            || e.eq_ignore_ascii_case("safetensors")
+            || e.eq_ignore_ascii_case("json")
+    })
 }
 
 fn resolve_worker_llm_path(requested: &str, allowed_model_dirs: &[PathBuf]) -> Option<PathBuf> {

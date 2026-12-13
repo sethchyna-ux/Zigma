@@ -8,9 +8,7 @@ use candle_transformers::models::stable_diffusion::{
     ddim::DDIMSchedulerConfig,
     schedulers::{BetaSchedule, Scheduler, SchedulerConfig, TimestepSpacing},
     unet_2d::UNet2DConditionModel,
-    uni_pc::{
-        KarrasSigmaSchedule, SigmaSchedule, TimestepSchedule, UniPCSchedulerConfig,
-    },
+    uni_pc::{KarrasSigmaSchedule, SigmaSchedule, TimestepSchedule, UniPCSchedulerConfig},
     vae::AutoEncoderKL,
     StableDiffusionConfig,
 };
@@ -179,8 +177,7 @@ fn encode_init_image_latent(
     // automatically switches to overlapped tiled encoding above 1024px to prevent M4 OOM.
     let img_t = Tensor::from_vec(chw, (1, 3, height, width), device).map_err(|e| e.to_string())?;
     let z = vae_encode_fp32_auto(vae, &img_t, device)?;
-    let z = scale_tensor_f32(&z, vae_scale)
-        .map_err(|e| format!("VAE latent scale error: {e}"))?;
+    let z = scale_tensor_f32(&z, vae_scale).map_err(|e| format!("VAE latent scale error: {e}"))?;
     z.to_dtype(dtype)
         .map_err(|e| format!("VAE latent scale error: {e}"))
 }
@@ -418,8 +415,7 @@ fn decode_vae_on_worker(
         ));
     }
     let latent_f32 = tensor_to_f32_le_bytes(scaled_latents_f32)?;
-    let model_reference =
-        crate::training::distributed::logical_worker_asset_reference(model_path);
+    let model_reference = crate::training::distributed::logical_worker_asset_reference(model_path);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -692,7 +688,11 @@ pub(crate) fn extract_control_map_chw(
                     let gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
                     let mag = (gx * gx + gy * gy).sqrt().min(1.0);
                     let edge = if is_canny {
-                        if mag > 0.24 { 1.0 } else { 0.0 }
+                        if mag > 0.24 {
+                            1.0
+                        } else {
+                            0.0
+                        }
                     } else {
                         mag
                     };
@@ -1232,9 +1232,7 @@ pub(crate) fn remap_sdxl_unet_key(ldm_key: &str) -> String {
                             // In SDXL, up_blocks.0 (idx 0..=2) and up_blocks.1 (idx 3..=5)
                             // carry attentions on sub-module 1 for all 3 layers (including
                             // layer_id == 2, where the upsampler sits on sub-module 2).
-                            return format!(
-                                "up_blocks.{block_id}.attentions.{layer_id}.{tail}"
-                            );
+                            return format!("up_blocks.{block_id}.attentions.{layer_id}.{tail}");
                         } else if sub_str == "2" {
                             return format!("up_blocks.{block_id}.upsamplers.0.{tail}");
                         }
@@ -1502,10 +1500,7 @@ pub(crate) fn load_clip_tokenizer() -> Result<tokenizers::Tokenizer, String> {
             }
         }
     }
-    let searched: Vec<String> = candidates
-        .iter()
-        .map(|d| d.display().to_string())
-        .collect();
+    let searched: Vec<String> = candidates.iter().map(|d| d.display().to_string()).collect();
     let dir = candidates
         .into_iter()
         .find(|d| d.join("vocab.json").is_file() && d.join("merges.txt").is_file())
@@ -1724,7 +1719,10 @@ fn tokenize_weighted_chunks(
     Ok(chunks)
 }
 
-pub(crate) fn prompt_chunk_count(tok: &tokenizers::Tokenizer, prompt: &str) -> Result<usize, String> {
+pub(crate) fn prompt_chunk_count(
+    tok: &tokenizers::Tokenizer,
+    prompt: &str,
+) -> Result<usize, String> {
     Ok(tokenize_weighted_chunks(tok, prompt, 49407, 1)?.len())
 }
 
@@ -1834,7 +1832,11 @@ pub(crate) fn encode_sdxl_clip_prompt_chunked(
                 .map_err(|e| format!("SDXL CLIP pooled EOS slice error: {e}"))?;
             first_eos = Some(eos_vec);
         }
-        encoded.push(apply_chunk_token_weights(&penultimate, &chunk.weights, device)?);
+        encoded.push(apply_chunk_token_weights(
+            &penultimate,
+            &chunk.weights,
+            device,
+        )?);
     }
 
     let hidden = if encoded.len() == 1 {
@@ -2363,16 +2365,18 @@ where
             });
             match run_safetensors_sd_pipeline_on_device(
                 params,
-                Some((Device::Cpu, DType::F32, "CPU (Metal OOM fallback, Candle FP32)")),
+                Some((
+                    Device::Cpu,
+                    DType::F32,
+                    "CPU (Metal OOM fallback, Candle FP32)",
+                )),
                 &mut on_event,
             ) {
                 Ok(mut output) => {
                     output.fallback_events.insert(0, reason);
                     Ok(output)
                 }
-                Err(retry_err) => Err(format!(
-                    "{err}; CPU fallback also failed: {retry_err}"
-                )),
+                Err(retry_err) => Err(format!("{err}; CPU fallback also failed: {retry_err}")),
             }
         }
         result => result,
@@ -2555,8 +2559,7 @@ where
     if !cache_hit {
         // Drop any previous cached model first to free GPU memory before allocating new weights
         *cache_guard = None;
-        let (device, dtype, device_label) =
-            device_override.unwrap_or_else(select_candle_device);
+        let (device, dtype, device_label) = device_override.unwrap_or_else(select_candle_device);
 
         on_event(SdPipelineEvent::StageStarted {
             stage: SdPipelineStage::CheckpointLoad,
@@ -2778,15 +2781,14 @@ where
                     vae_map.insert(remap_vae_key(name), t);
                 }
             }
-            let vae_cfg =
-                candle_transformers::models::stable_diffusion::vae::AutoEncoderKLConfig {
-                    block_out_channels: vec![128, 256, 512, 512],
-                    layers_per_block: 2,
-                    latent_channels: 4,
-                    norm_num_groups: 32,
-                    use_quant_conv: true,
-                    use_post_quant_conv: true,
-                };
+            let vae_cfg = candle_transformers::models::stable_diffusion::vae::AutoEncoderKLConfig {
+                block_out_channels: vec![128, 256, 512, 512],
+                layers_per_block: 2,
+                latent_channels: 4,
+                norm_num_groups: 32,
+                use_quant_conv: true,
+                use_post_quant_conv: true,
+            };
             let vs_vae = VarBuilder::from_tensors(vae_map, DType::F32, &device);
             Some(
                 AutoEncoderKL::new(vs_vae, 3, 3, vae_cfg)
@@ -2838,8 +2840,9 @@ where
     // SDXL requires penultimate (-2) unnormalized hidden states for both CLIP-1 and OpenCLIP-2,
     // 0-padding after EOS for OpenCLIP-2, and pooled text_projection + time_ids for add_embedding.
     check_cancelled(&params.cancel_flag)?;
-    let target_chunks = prompt_chunk_count(&cached.tokenizer, &params.prompt)?
-        .max(prompt_chunk_count(&cached.tokenizer, &params.negative_prompt)?);
+    let target_chunks = prompt_chunk_count(&cached.tokenizer, &params.prompt)?.max(
+        prompt_chunk_count(&cached.tokenizer, &params.negative_prompt)?,
+    );
     on_event(SdPipelineEvent::StageStarted {
         stage: SdPipelineStage::ClipPositive,
         status: if target_chunks > 1 {
@@ -3007,9 +3010,8 @@ where
             let neg_bytes = tensor_to_f32_le_bytes(&neg_emb)?;
             let (_, neg_seq, neg_dim) = neg_emb.dims3().unwrap_or((1, 77, 768));
             let sid = format!("diff_{}", params.seed);
-            let model_str = crate::training::distributed::logical_worker_asset_reference(
-                &params.model_path,
-            );
+            let model_str =
+                crate::training::distributed::logical_worker_asset_reference(&params.model_path);
             let lora_str = params
                 .lora_path
                 .as_ref()
@@ -3113,15 +3115,8 @@ where
         let vae = cached.vae.as_ref().ok_or_else(|| {
             "Local VAE is required to encode an init image, but it is not loaded".to_string()
         })?;
-        let init_lat = encode_init_image_latent(
-            init_path,
-            vae,
-            width,
-            height,
-            vae_scale,
-            dtype,
-            &device,
-        )?;
+        let init_lat =
+            encode_init_image_latent(init_path, vae, width, height, vae_scale, dtype, &device)?;
         let first_t = sliced.first().copied().unwrap_or(0);
         let noise_cast = base_noise.to_dtype(dtype).map_err(|e| e.to_string())?;
         let noisy = scheduler
@@ -3206,7 +3201,9 @@ where
                             sid, t as f64, 1, 4, lh as u32, lw as u32, lat_bytes,
                         ))
                     });
-                let l_res = cached.unet.forward(&scaled_single, t as f64, &pos_emb, None);
+                let l_res = cached
+                    .unet
+                    .forward(&scaled_single, t as f64, &pos_emb, None);
                 let r_res = r_handle.join().unwrap_or_else(|_| {
                     Err(crate::training::distributed::DistributedError::Worker(
                         "remote thread panicked".into(),
@@ -3303,7 +3300,9 @@ where
                 init_lat.clone()
             };
             let masked_gen = latents.broadcast_mul(mask_t).map_err(|e| e.to_string())?;
-            let masked_orig = ref_lat.broadcast_mul(inv_mask_t).map_err(|e| e.to_string())?;
+            let masked_orig = ref_lat
+                .broadcast_mul(inv_mask_t)
+                .map_err(|e| e.to_string())?;
             latents = (&masked_gen + &masked_orig).map_err(|e| e.to_string())?;
         }
         if let Some(ref ctrl_lat) = control_latent_opt {
@@ -3444,7 +3443,12 @@ where
     let t_ckpt = std::time::Instant::now();
     let (pos_emb, neg_emb, pos_pooled, neg_pooled) = {
         let mmap = unsafe { candle::safetensors::MmapedSafetensors::new(&params.model_path) }
-            .map_err(|e| format!("Failed to mmap safetensors {}: {e}", params.model_path.display()))?;
+            .map_err(|e| {
+                format!(
+                    "Failed to mmap safetensors {}: {e}",
+                    params.model_path.display()
+                )
+            })?;
         let all_names: Vec<String> = mmap.tensors().into_iter().map(|(n, _)| n).collect();
 
         let mut clip_map = HashMap::new();
@@ -3729,7 +3733,12 @@ where
         });
         let t_unet = std::time::Instant::now();
         let mmap = unsafe { candle::safetensors::MmapedSafetensors::new(&params.model_path) }
-            .map_err(|e| format!("Failed to mmap safetensors {}: {e}", params.model_path.display()))?;
+            .map_err(|e| {
+                format!(
+                    "Failed to mmap safetensors {}: {e}",
+                    params.model_path.display()
+                )
+            })?;
         let all_names: Vec<String> = mmap.tensors().into_iter().map(|(n, _)| n).collect();
         let mut unet_map = HashMap::new();
         for (i, name) in all_names.iter().enumerate() {
@@ -3821,9 +3830,8 @@ where
             let neg_pooled_bytes = tensor_to_f32_le_bytes(&neg_pooled)?;
             let time_ids_bytes = tensor_to_f32_le_bytes(&time_ids)?;
             let sid = format!("sdxl_diff_{}", params.seed);
-            let model_str = crate::training::distributed::logical_worker_asset_reference(
-                &params.model_path,
-            );
+            let model_str =
+                crate::training::distributed::logical_worker_asset_reference(&params.model_path);
             let lora_str = params
                 .lora_path
                 .as_ref()
@@ -3963,11 +3971,21 @@ where
                 }
             } else {
                 let noise_uncond = unet
-                    .forward(&scaled_single, t as f64, &neg_emb, Some((&neg_pooled, &time_ids)))
+                    .forward(
+                        &scaled_single,
+                        t as f64,
+                        &neg_emb,
+                        Some((&neg_pooled, &time_ids)),
+                    )
                     .map_err(|e| format!("SDXL UNet uncond forward error at step {idx}: {e}"))?;
                 check_cancelled(&params.cancel_flag)?;
                 let noise_text = unet
-                    .forward(&scaled_single, t as f64, &pos_emb, Some((&pos_pooled, &time_ids)))
+                    .forward(
+                        &scaled_single,
+                        t as f64,
+                        &pos_emb,
+                        Some((&pos_pooled, &time_ids)),
+                    )
                     .map_err(|e| format!("SDXL UNet cond forward error at step {idx}: {e}"))?;
                 (noise_uncond, noise_text)
             };
@@ -3995,7 +4013,9 @@ where
                     init_lat.clone()
                 };
                 let masked_gen = latents.broadcast_mul(mask_t).map_err(|e| e.to_string())?;
-                let masked_orig = ref_lat.broadcast_mul(inv_mask_t).map_err(|e| e.to_string())?;
+                let masked_orig = ref_lat
+                    .broadcast_mul(inv_mask_t)
+                    .map_err(|e| e.to_string())?;
                 latents = (&masked_gen + &masked_orig).map_err(|e| e.to_string())?;
             }
             if let Some(ref ctrl_lat) = control_latent_opt {
@@ -4356,9 +4376,7 @@ mod tests {
 
     #[test]
     fn prompt_weighting_parses_parens_brackets_explicit_weights_and_escapes() {
-        let segs = parse_prompt_weights(
-            r"a (cyberpunk:1.35) ((neon)) [foggy] city \(night\)",
-        );
+        let segs = parse_prompt_weights(r"a (cyberpunk:1.35) ((neon)) [foggy] city \(night\)");
         assert_eq!(segs.len(), 7);
         assert_eq!(segs[0].0, "a ");
         assert!((segs[0].1 - 1.0).abs() < 1e-5);

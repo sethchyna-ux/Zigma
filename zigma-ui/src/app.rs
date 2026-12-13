@@ -16,6 +16,9 @@ pub struct ZigmaApp {
     pub inference_image_texture: Option<egui::TextureHandle>,
     pub inference_image_loaded_key: Option<(String, usize)>,
     pub lora_preview_texture: Option<egui::TextureHandle>,
+    pub sysmon: crate::sysmon::SysMonitor,
+    pub worker_stats: Option<crate::bridge::WorkerStatsSnapshot>,
+    pub worker_stats_last_poll: Option<std::time::Instant>,
 }
 
 impl ZigmaApp {
@@ -50,6 +53,9 @@ impl ZigmaApp {
             inference_image_texture: None,
             inference_image_loaded_key: None,
             lora_preview_texture: None,
+            sysmon: crate::sysmon::SysMonitor::spawn(),
+            worker_stats: None,
+            worker_stats_last_poll: None,
         }
     }
 
@@ -318,6 +324,7 @@ impl ZigmaApp {
                 UiEvent::GenerationFinished => self.state.inference_running = false,
                 UiEvent::ArenaReport(report) => self.state.arena_report = Some(*report),
                 UiEvent::KernelReport(value) => self.state.inference_kernel_report = value,
+                UiEvent::WorkerStats(snapshot) => self.worker_stats = snapshot,
                 UiEvent::ClusterNodeProbed {
                     index,
                     online,
@@ -775,8 +782,11 @@ impl ZigmaApp {
                         duration_secs,
                         meta: format!("TTS {:.0}ms · {}", tts_ms, audio_path.display()),
                     });
-                    self.state.voice.status_line =
-                        format!("Synthesized ({:.1}s) -> {}", duration_secs, audio_path.display());
+                    self.state.voice.status_line = format!(
+                        "Synthesized ({:.1}s) -> {}",
+                        duration_secs,
+                        audio_path.display()
+                    );
                 }
                 UiEvent::VoiceReferenceReady {
                     wav_path,
@@ -830,7 +840,10 @@ impl ZigmaApp {
                 UiEvent::Error(value) => {
                     self.state.agent.invalidate_pending_approval(None);
                     let lower = value.to_ascii_lowercase();
-                    if lower.contains("planner") || lower.contains("plan json") || lower.contains("compute plan") {
+                    if lower.contains("planner")
+                        || lower.contains("plan json")
+                        || lower.contains("compute plan")
+                    {
                         self.state.planner_error = Some(value.clone());
                         self.state.planner_applied_status = None;
                         self.state.apply_loaded_plan_to_training = false;
@@ -951,8 +964,7 @@ impl ZigmaApp {
         let pulse = ((t * 4.0).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
 
         if let Some((label, rgb, _ts)) = self.state.completion_signal.clone() {
-            let (rect, resp) =
-                ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
             let center = rect.center();
             let halo_alpha = (60.0 + pulse * 120.0) as u8;
             ui.painter().circle_filled(
@@ -988,9 +1000,7 @@ impl ZigmaApp {
             );
             ui.painter()
                 .circle_filled(center, 3.8, egui::Color32::from_rgb(250, 185, 60));
-            ui.small(
-                egui::RichText::new("Working…").color(egui::Color32::from_rgb(250, 195, 90)),
-            );
+            ui.small(egui::RichText::new("Working…").color(egui::Color32::from_rgb(250, 195, 90)));
         } else {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
             ui.painter()
@@ -1168,6 +1178,16 @@ impl eframe::App for ZigmaApp {
         let repaint_ms = if is_active { 100 } else { 1000 };
         ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
 
+        let endpoint = self.state.worker_endpoint.trim().to_string();
+        let due = self
+            .worker_stats_last_poll
+            .map(|t| t.elapsed() >= std::time::Duration::from_secs(3))
+            .unwrap_or(true);
+        if due && !endpoint.is_empty() {
+            self.worker_stats_last_poll = Some(std::time::Instant::now());
+            self.bridge.send(BridgeCommand::PollWorkerStats(endpoint));
+        }
+
         let runtime_drawer_id = egui::Id::unique("runtime_controls_open");
         let mut runtime_controls_open = ctx
             .data(|d| d.get_temp::<bool>(runtime_drawer_id))
@@ -1209,6 +1229,89 @@ impl eframe::App for ZigmaApp {
                         egui::Color32::from_rgb(104, 220, 150),
                         format!("● {alive_count} active run{}", if alive_count == 1 { "" } else { "s" }),
                     );
+                }
+                {
+                    let sys = self.sysmon.snapshot();
+                    let tint = |pct: f32| {
+                        if pct >= 90.0 {
+                            egui::Color32::from_rgb(235, 100, 100)
+                        } else if pct >= 70.0 {
+                            egui::Color32::from_rgb(235, 190, 90)
+                        } else {
+                            egui::Color32::from_rgb(140, 200, 160)
+                        }
+                    };
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!("CPU {:>3.0}%", sys.cpu_percent))
+                            .monospace()
+                            .small()
+                            .color(tint(sys.cpu_percent)),
+                    );
+                    let ram_pct = if sys.ram_total_bytes > 0 {
+                        sys.ram_used_bytes as f32 / sys.ram_total_bytes as f32 * 100.0
+                    } else {
+                        0.0
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "RAM {}/{} GiB",
+                            crate::sysmon::fmt_gib(sys.ram_used_bytes),
+                            crate::sysmon::fmt_gib(sys.ram_total_bytes)
+                        ))
+                        .monospace()
+                        .small()
+                        .color(tint(ram_pct)),
+                    );
+                    if let Some(gpu) = sys.gpu_percent {
+                        let mem = match (sys.vram_used_bytes, sys.vram_total_bytes) {
+                            (Some(u), Some(t)) => format!(
+                                " · VRAM {}/{} GiB",
+                                crate::sysmon::fmt_gib(u),
+                                crate::sysmon::fmt_gib(t)
+                            ),
+                            (Some(u), None) => {
+                                format!(" · VRAM {} GiB", crate::sysmon::fmt_gib(u))
+                            }
+                            _ => String::new(),
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("GPU {gpu:>3.0}%{mem}"))
+                                .monospace()
+                                .small()
+                                .color(tint(gpu)),
+                        )
+                        .on_hover_text(format!(
+                            "{} (local). Apple GPUs use unified memory, so VRAM is the GPU's share of system RAM.",
+                            sys.gpu_name
+                        ));
+                    }
+                }
+                if let Some(w) = &self.worker_stats {
+                    ui.separator();
+                    let gpu = w
+                        .gpu
+                        .map(|(u, used, total)| {
+                            format!(
+                                " · GPU {u:.0}% VRAM {}/{} GiB",
+                                crate::sysmon::fmt_gib(used),
+                                crate::sysmon::fmt_gib(total)
+                            )
+                        })
+                        .unwrap_or_default();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "⛭ {} CPU {:.0}% RAM {}/{} GiB{gpu}",
+                            w.node_id,
+                            w.cpu_percent,
+                            crate::sysmon::fmt_gib(w.ram_used_bytes),
+                            crate::sysmon::fmt_gib(w.ram_total_bytes)
+                        ))
+                        .monospace()
+                        .small()
+                        .color(egui::Color32::from_rgb(150, 190, 235)),
+                    )
+                    .on_hover_text("Remote worker resource usage (reported via ProbeWorker)");
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let version_short = format!(
@@ -1467,8 +1570,8 @@ impl eframe::App for ZigmaApp {
 
         egui::Panel::left("navigation")
             .resizable(true)
-            .default_size(206.0)
-            .size_range(150.0..=360.0)
+            .default_size(214.0)
+            .size_range(196.0..=360.0)
             .show(root_ui, |ui| {
                 if let Some(ref logo) = self.logo_texture {
                     ui.add_space(4.0);
@@ -1477,34 +1580,37 @@ impl eframe::App for ZigmaApp {
                     ui.separator();
                 }
                 ui.heading("Surfaces");
-                ui.selectable_value(&mut self.state.view, View::Agent, "🤖 Agent Chat")
-                    .on_hover_text("Chat with Zigma Agent (local GGUF/LLM or Ollama/API) with built-in Zigma MCP tools");
-                ui.selectable_value(&mut self.state.view, View::Voice, "🎙 Voice Studio")
-                    .on_hover_text("Push-to-Talk voice chat with Cora (Whisper STT + Local/Remote Cora + TTS & WAV export)");
-                ui.selectable_value(&mut self.state.view, View::Training, "Training studio")
-                    .on_hover_text("Configure and run local or distributed Transformer training");
-                ui.selectable_value(&mut self.state.view, View::Nodes, "🖥 Nodes")
-                    .on_hover_text("Monitor & switch between Linux CUDA, Android Tensor, and local Metal compute nodes");
-                ui.selectable_value(&mut self.state.view, View::Checkpoints, "Checkpoints")
-                    .on_hover_text("Inspect, verify, compare, and resume atomic ZGS2 checkpoints");
-                ui.selectable_value(&mut self.state.view, View::ModelExport, "📦 Model Export")
-                    .on_hover_text("Convert .zigma training checkpoints into deployable GGUF, HuggingFace Safetensors, or clean inference models");
-                ui.selectable_value(&mut self.state.view, View::Datasets, "Datasets & Corpus")
-                    .on_hover_text("Scan corpora, pre-tokenize to .bin, split train/val, extract JSONL, and validate");
-                ui.selectable_value(&mut self.state.view, View::Tokenizers, "🏷 Tokenizers")
-                    .on_hover_text("Create, label, pin, test, and arm BPE / HF tokenizers across Training & Inference");
-                ui.selectable_value(&mut self.state.view, View::Inference, "Inference / WGSL")
-                    .on_hover_text("Run text generation, A/B model arena, and custom WGSL kernel benchmarks");
-                ui.selectable_value(
-                    &mut self.state.view,
-                    View::ImageStudio,
-                    "Image studio (Nodes)",
-                )
-                .on_hover_text("Node-graph diffusion & video studio (T2I, T2V, I2V) with Candle/Metal & GTX 1070 split");
-                ui.selectable_value(&mut self.state.view, View::Planner, "Compute planner")
-                    .on_hover_text("Model memory placement, layer/row splitting, and LoRA VRAM budgeting");
-                ui.selectable_value(&mut self.state.view, View::Security, "Security center")
-                    .on_hover_text("SecretGuardrail, PII DP redaction, HMAC audit verification, and envelope checks");
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    ui.selectable_value(&mut self.state.view, View::Agent, "🤖 Agent Chat")
+                        .on_hover_text("Chat with Zigma Agent (local GGUF/LLM or Ollama/API) with built-in Zigma MCP tools");
+                    ui.selectable_value(&mut self.state.view, View::Voice, "🎙 Voice Studio")
+                        .on_hover_text("Push-to-Talk voice chat with Cora (Whisper STT + Local/Remote Cora + TTS & WAV export)");
+                    ui.selectable_value(&mut self.state.view, View::Training, "Training studio")
+                        .on_hover_text("Configure and run local or distributed Transformer training");
+                    ui.selectable_value(&mut self.state.view, View::Nodes, "🖥 Nodes")
+                        .on_hover_text("Monitor & switch between Linux CUDA, Android Tensor, and local Metal compute nodes");
+                    ui.selectable_value(&mut self.state.view, View::Checkpoints, "Checkpoints")
+                        .on_hover_text("Inspect, verify, compare, and resume atomic ZGS2 checkpoints");
+                    ui.selectable_value(&mut self.state.view, View::ModelExport, "📦 Model Export")
+                        .on_hover_text("Convert .zigma training checkpoints into deployable GGUF, HuggingFace Safetensors, or clean inference models");
+                    ui.selectable_value(&mut self.state.view, View::Datasets, "Datasets & Corpus")
+                        .on_hover_text("Scan corpora, pre-tokenize to .bin, split train/val, extract JSONL, and validate");
+                    ui.selectable_value(&mut self.state.view, View::Tokenizers, "🏷 Tokenizers")
+                        .on_hover_text("Create, label, pin, test, and arm BPE / HF tokenizers across Training & Inference");
+                    ui.selectable_value(&mut self.state.view, View::Inference, "Inference / WGSL")
+                        .on_hover_text("Run text generation, A/B model arena, and custom WGSL kernel benchmarks");
+                    ui.selectable_value(
+                        &mut self.state.view,
+                        View::ImageStudio,
+                        "Image studio (Nodes)",
+                    )
+                    .on_hover_text("Node-graph diffusion & video studio (T2I, T2V, I2V) with Candle/Metal & GTX 1070 split");
+                    ui.selectable_value(&mut self.state.view, View::Planner, "Compute planner")
+                        .on_hover_text("Model memory placement, layer/row splitting, and LoRA VRAM budgeting");
+                    ui.selectable_value(&mut self.state.view, View::Security, "Security center")
+                        .on_hover_text("SecretGuardrail, PII DP redaction, HMAC audit verification, and envelope checks");
+                });
                 ui.separator();
                 ui.label("All operations run through background bridge workers.");
                 if let Some(ref attached) = self.state.attached_process {
@@ -1814,6 +1920,12 @@ fn command_line(state: &UiState) -> String {
                 t.vision_checkpoint.trim()
             ));
         }
+        if !t.clip_vision_model.trim().is_empty() {
+            command.push_str(&format!(
+                " --clip-vision-model {}",
+                t.clip_vision_model.trim()
+            ));
+        }
         if t.freeze_llm {
             command.push_str(" --freeze-llm");
         }
@@ -1969,6 +2081,8 @@ mod tests {
         let mut state = UiState::default();
         state.training.training_mode = "vlm".into();
         state.training.vision_data = "./data/vlm".into();
+        state.training.clip_vision_model =
+            "./models/vision/clip-vit-base-patch16/vision_model.safetensors".into();
         state.training.freeze_llm = true;
         state.training.vision_lr = "1e-4".into();
         state.training.distributed = true;
@@ -1978,6 +2092,9 @@ mod tests {
         let cmd = command_line(&state);
         assert!(cmd.contains("--train-vision"));
         assert!(cmd.contains("--vision-data ./data/vlm"));
+        assert!(cmd.contains(
+            "--clip-vision-model ./models/vision/clip-vit-base-patch16/vision_model.safetensors"
+        ));
         assert!(cmd.contains("--vocab-size 256"));
         assert!(cmd.contains("--freeze-llm"));
         assert!(cmd.contains("--vision-lr 1e-4"));
@@ -1989,6 +2106,8 @@ mod tests {
             "--train-vision".to_string(),
             "--vision-data".to_string(),
             "./data/vlm_cap".to_string(),
+            "--clip-vision-model".to_string(),
+            "./models/vision/clip-vit-base-patch16/vision_model.safetensors".to_string(),
             "--freeze-llm".to_string(),
             "--worker".to_string(),
             "http://192.168.1.9:50051".to_string(),
@@ -1998,6 +2117,10 @@ mod tests {
         hydrated.hydrate_from_argv(&argv).expect("hydrate vlm argv");
         assert_eq!(hydrated.training.training_mode, "vlm");
         assert_eq!(hydrated.training.vision_data, "./data/vlm_cap");
+        assert_eq!(
+            hydrated.training.clip_vision_model,
+            "./models/vision/clip-vit-base-patch16/vision_model.safetensors"
+        );
         assert!(hydrated.training.freeze_llm);
         assert_eq!(hydrated.training.worker, "http://192.168.1.9:50051");
         assert_eq!(hydrated.training.boundary_dtype, "fp16");

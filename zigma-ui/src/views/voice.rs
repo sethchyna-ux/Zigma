@@ -66,7 +66,6 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 }
 
 fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
-
     ui.columns(2, |cols| {
         // =====================================================================
         // LEFT COLUMN: Mic, Whisper STT, Cora Brain, & TTS Engine Setup
@@ -134,8 +133,7 @@ fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                let model_exists =
-                    PathBuf::from(state.voice.whisper_model_path.trim()).is_file();
+                let model_exists = PathBuf::from(state.voice.whisper_model_path.trim()).is_file();
                 if !model_exists {
                     let can_dl = !state.voice.downloading_whisper;
                     if ui
@@ -147,17 +145,13 @@ fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     {
                         state.voice.downloading_whisper = true;
                         state.voice.error_line = None;
-                        state.voice.status_line =
-                            "Downloading Whisper ggml-base.en.bin…".into();
+                        state.voice.status_line = "Downloading Whisper ggml-base.en.bin…".into();
                         bridge.send(BridgeCommand::DownloadWhisperModel(PathBuf::from(
                             state.voice.whisper_model_path.trim(),
                         )));
                     }
                 } else {
-                    ui.colored_label(
-                        Color32::from_rgb(90, 210, 140),
-                        "✓ Whisper model ready",
-                    );
+                    ui.colored_label(Color32::from_rgb(90, 210, 140), "✓ Whisper model ready");
                 }
                 let ff_badge = if state.voice.ffmpeg_available {
                     "✓ ffmpeg"
@@ -319,14 +313,21 @@ fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             .show_ui(ui, |ui| {
                                 let voices = state.voice.available_voices.clone();
                                 for v in voices {
-                                    ui.selectable_value(&mut state.voice.selected_voice, v.clone(), v);
+                                    ui.selectable_value(
+                                        &mut state.voice.selected_voice,
+                                        v.clone(),
+                                        v,
+                                    );
                                 }
                             });
                     }
                     ui.end_row();
 
                     ui.label("Rate (WPM):");
-                    ui.add(egui::Slider::new(&mut state.voice.speech_rate_wpm, 110..=300));
+                    ui.add(egui::Slider::new(
+                        &mut state.voice.speech_rate_wpm,
+                        110..=300,
+                    ));
                     ui.end_row();
                 });
 
@@ -368,8 +369,7 @@ fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             fill_available_width(ui);
             ui.horizontal_wrapped(|ui| {
                 if !state.voice.is_recording {
-                    let can_record =
-                        !state.voice.is_processing && state.voice.ffmpeg_available;
+                    let can_record = !state.voice.is_processing && state.voice.ffmpeg_available;
                     let rec_btn = egui::Button::new(
                         RichText::new("🎙 Record Voice Message")
                             .strong()
@@ -455,8 +455,10 @@ fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         ui.add_space(24.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new("Press 🎙 Record Voice Message or type below to talk to Cora.")
-                                    .weak(),
+                                RichText::new(
+                                    "Press 🎙 Record Voice Message or type below to talk to Cora.",
+                                )
+                                .weak(),
                             );
                         });
                         ui.add_space(24.0);
@@ -1008,11 +1010,7 @@ fn draw_waveform(ui: &mut egui::Ui, bars: &[f32], is_recording: bool, is_speakin
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let painter = ui.painter_at(rect);
 
-    painter.rect_filled(
-        rect,
-        CornerRadius::same(4),
-        Color32::from_rgb(18, 22, 30),
-    );
+    painter.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(18, 22, 30));
     painter.rect_stroke(
         rect,
         CornerRadius::same(4),
@@ -1041,7 +1039,10 @@ fn draw_waveform(ui: &mut egui::Ui, bars: &[f32], is_recording: bool, is_speakin
     if bars.is_empty() {
         let mid = rect.center().y;
         painter.line_segment(
-            [egui::pos2(rect.left() + 8.0, mid), egui::pos2(rect.right() - 8.0, mid)],
+            [
+                egui::pos2(rect.left() + 8.0, mid),
+                egui::pos2(rect.right() - 8.0, mid),
+            ],
             Stroke::new(1.0, Color32::from_rgb(55, 65, 85)),
         );
         return;

@@ -219,9 +219,8 @@ async fn test_grpc_distributed_training_handshake_and_step() {
         <sha2::Sha256 as sha2::Digest>::digest(&streamed_mem)
     );
     assert_eq!(streamed_hash, expected_hash);
-    let (hdr, extracted_w) =
-        read_snapshot_header_and_weights_from_file(&streamed_file_path)
-            .expect("Read header and weights from streamed snapshot");
+    let (hdr, extracted_w) = read_snapshot_header_and_weights_from_file(&streamed_file_path)
+        .expect("Read header and weights from streamed snapshot");
     assert_eq!(hdr.version, 2);
     assert_eq!(hdr.step, 1);
     assert!(!extracted_w.is_empty());
@@ -301,15 +300,13 @@ fn encoded_snapshots_are_stable_for_manifest_hashing() {
     );
 
     // Trailing bytes must be rejected by read_snapshot_header_and_weights_from_file
-    let tmp_path = std::env::temp_dir().join(format!(
-        "zigma-snap-trailing-{}.zgs2",
-        uuid::Uuid::new_v4()
-    ));
+    let tmp_path =
+        std::env::temp_dir().join(format!("zigma-snap-trailing-{}.zgs2", uuid::Uuid::new_v4()));
     let mut corrupted = expected;
     corrupted.push(0xAA);
     std::fs::write(&tmp_path, &corrupted).expect("write corrupted snap");
-    let err = read_snapshot_header_and_weights_from_file(&tmp_path)
-        .expect_err("trailing byte must fail");
+    let err =
+        read_snapshot_header_and_weights_from_file(&tmp_path).expect_err("trailing byte must fail");
     assert!(err.contains("trailing snapshot data"));
     let _ = std::fs::remove_file(&tmp_path);
 }
@@ -411,7 +408,10 @@ fn resolve_worker_safetensors_path_enforces_allowlist_and_extension() {
         Some(std::fs::canonicalize(&valid_file).unwrap())
     );
 
-    let absolute_reference = root.join("models").join("nested").join("adapter.safetensors");
+    let absolute_reference = root
+        .join("models")
+        .join("nested")
+        .join("adapter.safetensors");
     assert_eq!(
         logical_worker_asset_reference(&absolute_reference),
         "models/nested/adapter.safetensors"

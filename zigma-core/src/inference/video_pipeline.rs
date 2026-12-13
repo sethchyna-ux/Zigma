@@ -894,8 +894,8 @@ fn encode_i2v_anchor_latent(
     let lat_z = dist
         .sample()
         .map_err(|e| format!("VAE latent sample error: {e}"))?;
-    let lat = scale_tensor_f32(&lat_z, vae_scale)
-        .map_err(|e| format!("VAE latent sample error: {e}"))?;
+    let lat =
+        scale_tensor_f32(&lat_z, vae_scale).map_err(|e| format!("VAE latent sample error: {e}"))?;
     Ok(lat)
 }
 
@@ -1391,9 +1391,7 @@ where
     let mut frames = Vec::with_capacity(num_frames);
     let mut frames_png = Vec::with_capacity(num_frames);
     for f_idx in 0..num_frames {
-        let single_lat = latents
-            .narrow(0, f_idx, 1)
-            .map_err(|e| e.to_string())?;
+        let single_lat = latents.narrow(0, f_idx, 1).map_err(|e| e.to_string())?;
         let single_lat = scale_tensor_f32(&single_lat, vae_scale.recip())?;
         let decoded = vae
             .decode(&single_lat)

@@ -920,7 +920,10 @@ fn submit_user_message(state: &mut UiState, bridge: &Bridge) {
             .find(|s| s.name.eq_ignore_ascii_case(skill_name))
         {
             if let Ok(full) = crate::agent_skills::load_skill_full(skill) {
-                explicit_skill_body = format!("\n\n<active_skill name=\"{}\">\n{}\n</active_skill>\n", skill.name, full);
+                explicit_skill_body = format!(
+                    "\n\n<active_skill name=\"{}\">\n{}\n</active_skill>\n",
+                    skill.name, full
+                );
             }
         }
         if task.is_empty() {
@@ -1002,7 +1005,8 @@ fn submit_user_message(state: &mut UiState, bridge: &Bridge) {
         system_prompt
     };
     if state.agent.tools_enabled {
-        let catalog = crate::agent_skills::format_progressive_disclosure_catalog(&state.agent.skills);
+        let catalog =
+            crate::agent_skills::format_progressive_disclosure_catalog(&state.agent.skills);
         if !catalog.is_empty() {
             effective_system_prompt.push_str(&catalog);
         }

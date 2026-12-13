@@ -122,6 +122,7 @@ pub fn draw(
         egui::ComboBox::from_id_salt("inference-kernel-backend")
             .selected_text(match state.inference_kernel_backend.as_str() {
                 "cpu" => "🖥 CPU Reference (KV-Cache)",
+                "remote" => "📱 Remote Worker Node (Pixel 10 Pro / gRPC)",
                 _ => "⚡ Zigma Custom WGSL (Unified GPU)",
             })
             .show_ui(ui, |ui| {
@@ -145,9 +146,49 @@ pub fn draw(
                 {
                     state.inference_custom = false;
                 }
+                if ui
+                    .selectable_value(
+                        &mut state.inference_kernel_backend,
+                        "remote".into(),
+                        "📱 Remote Worker Node (Pixel 10 Pro / gRPC)",
+                    )
+                    .clicked()
+                {
+                    state.inference_custom = false;
+                }
             })
             .response
-            .on_hover_text("Run unified custom Naga-validated WGSL IR kernels on GPU or CPU reference KV-cache");
+            .on_hover_text("Run unified custom Naga-validated WGSL IR kernels on GPU, CPU reference KV-cache, or offload to a remote gRPC worker (e.g. Pixel 10 Pro over USB)");
+
+        if state.inference_kernel_backend == "remote" {
+            ui.label("Endpoint:");
+            ui.add(
+                TextEdit::singleline(&mut state.inference_worker_endpoint)
+                    .desired_width(190.0)
+                    .hint_text("http://127.0.0.1:50052"),
+            );
+            let mut picked_ep: Option<String> = None;
+            egui::ComboBox::from_id_salt("inference-remote-node-picker")
+                .selected_text("Nodes…")
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    for node in &state.cluster_nodes {
+                        let label = format!("{} ({})", node.label, node.endpoint);
+                        if ui
+                            .selectable_label(
+                                state.inference_worker_endpoint.trim() == node.endpoint.trim(),
+                                label,
+                            )
+                            .clicked()
+                        {
+                            picked_ep = Some(node.endpoint.clone());
+                        }
+                    }
+                });
+            if let Some(ep) = picked_ep {
+                state.inference_worker_endpoint = ep;
+            }
+        }
 
         let cb = ui.checkbox(
             &mut state.inference_compare_kernels,
@@ -208,6 +249,17 @@ pub fn draw(
         drag_num(ui, &mut state.inference_top_k, 0..=1000, 1.0, None, None);
 
         ui.separator();
+        ui.label("Rep penalty");
+        drag_num(
+            ui,
+            &mut state.inference_repeat_penalty,
+            1.0..=2.0,
+            0.02,
+            Some(2),
+            None,
+        );
+
+        ui.separator();
         ui.label("Top-p");
         drag_num(
             ui,
@@ -249,6 +301,13 @@ pub fn draw(
         .ok()
         .filter(|value: &f32| value.is_finite() && *value > 0.0 && *value <= 1.0)
         .unwrap_or(0.95);
+    let repeat_penalty = state
+        .inference_repeat_penalty
+        .parse()
+        .ok()
+        .filter(|value: &f32| value.is_finite())
+        .unwrap_or(1.12)
+        .clamp(1.0, 2.0);
     let seed = state.inference_seed.parse().unwrap_or(42);
 
     // --- MULTIMODAL VQA / IMAGE ATTACHMENT ---
@@ -382,8 +441,12 @@ pub fn draw(
                     temperature,
                     top_k,
                     top_p,
+                    repeat_penalty,
                     seed,
                     stop_sequence,
+                    worker_endpoint: (state.inference_kernel_backend == "remote")
+                        .then(|| state.inference_worker_endpoint.trim().to_string())
+                        .filter(|s| !s.is_empty()),
                 }));
             }
         }
@@ -481,6 +544,7 @@ pub fn draw(
                         temperature,
                         top_k,
                         top_p,
+                        repeat_penalty,
                         seed,
                     }));
                 }

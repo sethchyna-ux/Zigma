@@ -478,9 +478,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn spawn_with_pty_allocates_controlling_tty_for_ssh() {
-        let (mut child, _writer, mut reader) =
-            spawn_with_pty("/bin/sh", "test -t 0 && test -t 1 && echo PTY_READY", &PathBuf::from("."))
-                .expect("openpty should succeed");
+        let (mut child, _writer, mut reader) = spawn_with_pty(
+            "/bin/sh",
+            "test -t 0 && test -t 1 && echo PTY_READY",
+            &PathBuf::from("."),
+        )
+        .expect("openpty should succeed");
         let mut out = String::new();
         let mut buf = [0u8; 256];
         loop {

@@ -97,7 +97,9 @@ pub(super) fn stop(tx: mpsc::Sender<UiEvent>) {
             let _ = tx.send(UiEvent::WorkerHostStatus("Stopping worker service…".into()));
         }
         None => {
-            let _ = tx.send(UiEvent::WorkerHostStatus("Worker service is stopped".into()));
+            let _ = tx.send(UiEvent::WorkerHostStatus(
+                "Worker service is stopped".into(),
+            ));
         }
     }
 }

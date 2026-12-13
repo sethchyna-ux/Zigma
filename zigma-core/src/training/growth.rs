@@ -418,7 +418,7 @@ pub fn widen_weights(
     );
     grown.insert(
         "lm_head".into(),
-        grow_embedding_cols(tensor(weights, "lm_head")?, sd, dd, vocab),
+        grow_lm_head_rows(tensor(weights, "lm_head")?, sd, dd, vocab, &mut rng),
     );
     grown.insert(
         "final_norm.gamma".into(),
@@ -439,7 +439,7 @@ pub fn widen_weights(
             let name = format!("{prefix}.{suffix}");
             grown.insert(
                 format!("{prefix}.{suffix}"),
-                grow_square_matrix(tensor(weights, &name)?, sd, dd, 1.0),
+                grow_qkv_matrix(tensor(weights, &name)?, sd, dd, &mut rng),
             );
         }
         // The attention block output is written back into the residual stream, so it carries
@@ -618,11 +618,23 @@ fn grow_embedding_rows(src: &[f32], vocab: usize, sd: usize, dd: usize, scale: f
     out
 }
 
-fn grow_embedding_cols(src: &[f32], sd: usize, dd: usize, vocab: usize) -> Vec<f32> {
+fn grow_lm_head_rows(
+    src: &[f32],
+    sd: usize,
+    dd: usize,
+    vocab: usize,
+    rng: &mut StdRng,
+) -> Vec<f32> {
     let mut out = vec![0.0; dd * vocab];
     for row in 0..sd {
         out[row * vocab..row * vocab + vocab]
             .copy_from_slice(&src[row * vocab..row * vocab + vocab]);
+    }
+    if sd < dd {
+        let scale = (2.0 / dd as f32).sqrt();
+        for val in &mut out[sd * vocab..] {
+            *val = rng.random_range(-scale..scale);
+        }
     }
     out
 }
@@ -631,6 +643,24 @@ fn grow_norm_gamma(src: &[f32], sd: usize, dd: usize, scale: f32) -> Vec<f32> {
     let mut out = vec![1.0; dd];
     for (index, value) in src.iter().enumerate().take(sd) {
         out[index] = value * scale;
+    }
+    out
+}
+
+fn grow_qkv_matrix(src: &[f32], sd: usize, dd: usize, rng: &mut StdRng) -> Vec<f32> {
+    let mut out = vec![0.0; dd * dd];
+    for row in 0..sd {
+        for column in 0..sd {
+            out[row * dd + column] = src[row * sd + column];
+        }
+    }
+    if sd < dd {
+        let scale = (2.0 / dd as f32).sqrt();
+        for row in 0..dd {
+            for column in sd..dd {
+                out[row * dd + column] = rng.random_range(-scale..scale);
+            }
+        }
     }
     out
 }
@@ -1011,5 +1041,115 @@ mod tests {
         )
         .expect("grow");
         assert!(grown.resume.worker.is_none());
+    }
+
+    #[test]
+    fn wide_and_combined_growth_unlock_new_channels_and_heads_in_training() {
+        let source = config();
+        let target = TransformerConfig {
+            num_layers: 3,
+            d_model: 96,
+            d_ff: 240,
+            num_heads: 3,
+            num_kv_heads: 3,
+            ..source.clone()
+        };
+        let weights = deterministic_weights(&source);
+        let options = GrowOptions {
+            target_layers: Some(target.num_layers),
+            target_d_model: Some(target.d_model),
+            target_d_ff: Some(target.d_ff),
+            target_heads: Some(target.num_heads),
+            depth_mode: DepthMode::Interleave,
+            noise_std: 0.0,
+            seed: 42,
+        };
+        let grown = grow_weights(&weights, &source, &target, &options).expect("grow");
+        let mut old_model = TransformerLm::new_seeded(source.clone(), 11);
+        old_model.load_weights(&weights);
+        let mut new_model = TransformerLm::new_seeded(target.clone(), 11);
+        new_model.load_weights(&grown);
+        let probe_tokens: Vec<u32> = (0..16)
+            .map(|i| ((i * 7 + 3) % source.vocab_size) as u32)
+            .collect();
+        let diff = max_abs_diff(
+            &old_model.forward(&probe_tokens),
+            &new_model.forward(&probe_tokens),
+        );
+        assert!(diff < 1e-4, "step-0 logits diverged by {diff}");
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_growth_grad_unlock_{}", uuid::Uuid::new_v4()));
+        let train_cfg = crate::training::TrainerConfig {
+            backend: "cpu".into(),
+            learning_rate: 1e-3,
+            max_steps: 2,
+            checkpoint_interval_steps: 100,
+            seq_len: 16,
+            batch_size: 1,
+            gradient_accumulation_steps: 1,
+            grad_clip_norm: 1.0,
+            ..Default::default()
+        };
+        let mut trainer =
+            crate::training::Trainer::new(new_model, train_cfg, &temp_dir).expect("create trainer");
+        let corpus: Vec<u32> = (0..256)
+            .map(|i| ((i * 13 + 5) % source.vocab_size) as u32)
+            .collect();
+        struct SliceStream {
+            tokens: Vec<u32>,
+            cursor: usize,
+        }
+        impl crate::training::TokenStream for SliceStream {
+            fn cursor(&self) -> u64 {
+                self.cursor as u64
+            }
+            fn seek(&mut self, cursor: u64) -> Result<(), crate::training::DatasetError> {
+                self.cursor = (cursor as usize) % self.tokens.len().max(1);
+                Ok(())
+            }
+            fn next_batch(
+                &mut self,
+                seq_len: usize,
+            ) -> Result<(Vec<u32>, Vec<u32>), crate::training::DatasetError> {
+                let mut x = Vec::with_capacity(seq_len);
+                let mut y = Vec::with_capacity(seq_len);
+                for i in 0..seq_len {
+                    let pos = (self.cursor + i) % self.tokens.len();
+                    let next = (pos + 1) % self.tokens.len();
+                    x.push(self.tokens[pos]);
+                    y.push(self.tokens[next]);
+                }
+                self.cursor = (self.cursor + seq_len) % self.tokens.len();
+                Ok((x, y))
+            }
+        }
+        let mut stream = SliceStream {
+            tokens: corpus,
+            cursor: 0,
+        };
+        let _status = trainer.train(&mut stream);
+
+        let trained = trainer.model.export_weights();
+        let sd = source.d_model;
+        let dd = target.d_model;
+        let emb = &trained["token_embeddings"];
+        let new_emb_active = (0..target.vocab_size).any(|row| {
+            emb[row * dd + sd..row * dd + dd]
+                .iter()
+                .any(|v| v.abs() > 0.0)
+        });
+        assert!(
+            new_emb_active,
+            "new residual channels {sd}..{dd} in token_embeddings must receive non-zero gradients"
+        );
+        let w_out = &trained["layer_0.attn.w_out"];
+        let new_head_active =
+            (sd..dd).any(|row| w_out[row * dd..row * dd + dd].iter().any(|v| v.abs() > 0.0));
+        assert!(
+            new_head_active,
+            "new attention head rows {sd}..{dd} in layer_0.attn.w_out must receive non-zero gradients"
+        );
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

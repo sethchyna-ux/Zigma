@@ -278,11 +278,7 @@ fn detect_cuda_root() -> Option<PathBuf> {
         }
     }
 
-    for fixed in [
-        "/usr/local/cuda-12.6",
-        "/usr/local/cuda-12",
-        "/opt/cuda-12",
-    ] {
+    for fixed in ["/usr/local/cuda-12.6", "/usr/local/cuda-12", "/opt/cuda-12"] {
         push_cuda_candidate(&mut candidates, PathBuf::from(fixed));
     }
 

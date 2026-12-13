@@ -604,40 +604,119 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                 });
                 ui.end_row();
 
-                ui.label("ViT geometry");
+                ui.label("CLIP vision tower");
+                path_with_browse(
+                    ui,
+                    &mut state.training.clip_vision_model,
+                    275.0,
+                    "optional CLIP .safetensors (blank = scratch ViT)",
+                    "Choose pretrained CLIP vision .safetensors",
+                    false,
+                );
+
+                ui.label("CLIP preset");
                 ui.horizontal(|ui| {
-                    ui.label("img");
-                    ui.add(
-                        TextEdit::singleline(&mut state.training.vision_image_size)
-                            .desired_width(44.0),
-                    );
-                    ui.label("patch");
-                    ui.add(
-                        TextEdit::singleline(&mut state.training.vision_patch_size)
-                            .desired_width(36.0),
-                    );
-                    ui.label("dim");
-                    ui.add(
-                        TextEdit::singleline(&mut state.training.vision_dim).desired_width(48.0),
-                    );
-                    ui.label("L");
-                    ui.add(
-                        TextEdit::singleline(&mut state.training.vision_layers).desired_width(32.0),
-                    );
-                    ui.label("H");
-                    ui.add(
-                        TextEdit::singleline(&mut state.training.vision_heads).desired_width(32.0),
-                    );
-                });
-                ui.label("");
-                ui.label(
-                    RichText::new(if state.training.freeze_llm {
-                        "Stage 1: ViT + mm_proj update; LLM weights frozen"
+                    let clip_models = discover_local_clip_vision_models();
+                    let current = state.training.clip_vision_model.trim().to_string();
+                    let selected_label = if current.is_empty() {
+                        "None (From-Scratch Burn ViT)".to_string()
                     } else {
-                        "Stage 2: Joint ViT + mm_proj + LLM fine-tuning"
-                    })
-                    .small()
-                    .color(Color32::from_gray(195)),
+                        clip_models
+                            .iter()
+                            .find(|(_, path)| path == &current)
+                            .map(|(label, _)| label.clone())
+                            .unwrap_or_else(|| {
+                                PathBuf::from(&current)
+                                    .parent()
+                                    .and_then(|p| p.file_name())
+                                    .and_then(|n| n.to_str())
+                                    .map(|s| format!("Custom ({s})"))
+                                    .unwrap_or_else(|| "Custom CLIP".to_string())
+                            })
+                    };
+                    egui::ComboBox::from_id_salt("vlm-clip-preset-picker")
+                        .width(210.0)
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(current.is_empty(), "None (From-Scratch Burn ViT)")
+                                .clicked()
+                            {
+                                state.training.clip_vision_model.clear();
+                                state.to_persisted().save();
+                            }
+                            for (label, path) in &clip_models {
+                                if ui.selectable_label(&current == path, label).clicked() {
+                                    state.training.clip_vision_model = path.clone();
+                                    state.to_persisted().save();
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "Select a local pretrained OpenAI CLIP vision safetensors tower under models/vision/ (freezes CLIP & trains a 2-layer GELU mm_proj)",
+                        );
+                    if !current.is_empty() && ui.small_button("Clear").clicked() {
+                        state.training.clip_vision_model.clear();
+                        state.to_persisted().save();
+                    }
+                });
+                ui.end_row();
+
+                let using_clip = !state.training.clip_vision_model.trim().is_empty();
+                ui.label("ViT geometry");
+                ui.add_enabled_ui(!using_clip, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("img");
+                        ui.add(
+                            TextEdit::singleline(&mut state.training.vision_image_size)
+                                .desired_width(44.0),
+                        );
+                        ui.label("patch");
+                        ui.add(
+                            TextEdit::singleline(&mut state.training.vision_patch_size)
+                                .desired_width(36.0),
+                        );
+                        ui.label("dim");
+                        ui.add(
+                            TextEdit::singleline(&mut state.training.vision_dim)
+                                .desired_width(48.0),
+                        );
+                        ui.label("L");
+                        ui.add(
+                            TextEdit::singleline(&mut state.training.vision_layers)
+                                .desired_width(32.0),
+                        );
+                        ui.label("H");
+                        ui.add(
+                            TextEdit::singleline(&mut state.training.vision_heads)
+                                .desired_width(32.0),
+                        );
+                    });
+                })
+                .response
+                .on_disabled_hover_text(
+                    "Geometry is read automatically from the selected CLIP tower's config.json",
+                );
+                ui.label("");
+                let stage_summary = match (using_clip, state.training.freeze_llm) {
+                    (true, true) => {
+                        "Stage 1: Frozen CLIP + 2-layer GELU mm_proj update; LLM frozen"
+                    }
+                    (true, false) => {
+                        "Stage 2: Frozen CLIP + joint mm_proj & LLM fine-tuning"
+                    }
+                    (false, true) => "Stage 1: ViT + mm_proj update; LLM weights frozen",
+                    (false, false) => "Stage 2: Joint ViT + mm_proj + LLM fine-tuning",
+                };
+                ui.label(
+                    RichText::new(stage_summary)
+                        .small()
+                        .color(if using_clip {
+                            Color32::from_rgb(134, 239, 172)
+                        } else {
+                            Color32::from_gray(195)
+                        }),
                 );
                 ui.end_row();
             } else {
@@ -1396,62 +1475,117 @@ fn draw_training_loss_plot(ui: &mut egui::Ui, state: &mut UiState, total_steps: 
         plot = plot.reset();
     }
     plot.show(ui, |plot_ui| {
-            let good_y = if state.plot_log_y {
-                targets.good_val_loss.max(1e-6).log10()
-            } else {
-                targets.good_val_loss
-            };
-            let great_y = if state.plot_log_y {
-                targets.great_val_loss.max(1e-6).log10()
-            } else {
-                targets.great_val_loss
-            };
-            plot_ui.hline(
-                HLine::new(
-                    format!("Target Good ({:.2} / PPL {:.1})", targets.good_val_loss, targets.good_val_loss.exp()),
-                    good_y,
+        let good_y = if state.plot_log_y {
+            targets.good_val_loss.max(1e-6).log10()
+        } else {
+            targets.good_val_loss
+        };
+        let great_y = if state.plot_log_y {
+            targets.great_val_loss.max(1e-6).log10()
+        } else {
+            targets.great_val_loss
+        };
+        plot_ui.hline(
+            HLine::new(
+                format!(
+                    "Target Good ({:.2} / PPL {:.1})",
+                    targets.good_val_loss,
+                    targets.good_val_loss.exp()
+                ),
+                good_y,
+            )
+            .color(Color32::from_rgba_unmultiplied(120, 215, 140, 150))
+            .style(LineStyle::dashed_dense()),
+        );
+        plot_ui.hline(
+            HLine::new(
+                format!(
+                    "Target Great ({:.2} / PPL {:.1})",
+                    targets.great_val_loss,
+                    targets.great_val_loss.exp()
+                ),
+                great_y,
+            )
+            .color(Color32::from_rgba_unmultiplied(70, 235, 165, 190))
+            .style(LineStyle::dashed_loose()),
+        );
+        if !state.cached_raw_plot.is_empty() {
+            plot_ui.line(
+                Line::new(
+                    "Train Loss (Raw)",
+                    PlotPoints::from(state.cached_raw_plot.clone()),
                 )
-                .color(Color32::from_rgba_unmultiplied(120, 215, 140, 150))
-                .style(LineStyle::dashed_dense()),
+                .color(Color32::from_rgba_unmultiplied(100, 160, 255, 95)),
             );
-            plot_ui.hline(
-                HLine::new(
-                    format!("Target Great ({:.2} / PPL {:.1})", targets.great_val_loss, targets.great_val_loss.exp()),
-                    great_y,
+        }
+        if !state.cached_ema_plot.is_empty() && state.ema_alpha > 0.0 {
+            plot_ui.line(
+                Line::new(
+                    format!("Train Loss (EMA {:.2})", state.ema_alpha),
+                    PlotPoints::from(state.cached_ema_plot.clone()),
                 )
-                .color(Color32::from_rgba_unmultiplied(70, 235, 165, 190))
-                .style(LineStyle::dashed_loose()),
+                .color(Color32::from_rgb(80, 200, 255))
+                .width(2.0_f32),
             );
-            if !state.cached_raw_plot.is_empty() {
-                plot_ui.line(
-                    Line::new(
-                        "Train Loss (Raw)",
-                        PlotPoints::from(state.cached_raw_plot.clone()),
-                    )
-                    .color(Color32::from_rgba_unmultiplied(100, 160, 255, 95)),
-                );
+        }
+        if !state.cached_val_plot.is_empty() {
+            plot_ui.line(
+                Line::new(
+                    "Validation Loss",
+                    PlotPoints::from(state.cached_val_plot.clone()),
+                )
+                .color(Color32::from_rgb(255, 165, 70))
+                .width(2.0_f32),
+            );
+        }
+    });
+}
+
+fn discover_local_clip_vision_models() -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    let root = PathBuf::from("models/vision");
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+            {
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("clip.safetensors")
+                    .to_string();
+                found.push((name, p.display().to_string()));
+            } else if p.is_dir() {
+                let dir_name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("clip")
+                    .to_string();
+                if let Ok(sub_entries) = std::fs::read_dir(&p) {
+                    for sub in sub_entries.flatten() {
+                        let sp = sub.path();
+                        if sp.is_file()
+                            && sp
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+                        {
+                            let fname = sp
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("vision_model.safetensors");
+                            found.push((format!("{dir_name} ({fname})"), sp.display().to_string()));
+                        }
+                    }
+                }
             }
-            if !state.cached_ema_plot.is_empty() && state.ema_alpha > 0.0 {
-                plot_ui.line(
-                    Line::new(
-                        format!("Train Loss (EMA {:.2})", state.ema_alpha),
-                        PlotPoints::from(state.cached_ema_plot.clone()),
-                    )
-                    .color(Color32::from_rgb(80, 200, 255))
-                    .width(2.0_f32),
-                );
-            }
-            if !state.cached_val_plot.is_empty() {
-                plot_ui.line(
-                    Line::new(
-                        "Validation Loss",
-                        PlotPoints::from(state.cached_val_plot.clone()),
-                    )
-                    .color(Color32::from_rgb(255, 165, 70))
-                    .width(2.0_f32),
-                );
-            }
-        });
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
 }
 
 fn path_with_browse(
@@ -1745,6 +1879,8 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
             .then(|| PathBuf::from(state.training.val_vision_data.trim())),
         vision_checkpoint: (!state.training.vision_checkpoint.trim().is_empty())
             .then(|| PathBuf::from(state.training.vision_checkpoint.trim())),
+        clip_vision_model: (!state.training.clip_vision_model.trim().is_empty())
+            .then(|| PathBuf::from(state.training.clip_vision_model.trim())),
         freeze_llm: state.training.freeze_llm,
         vision_lr,
         llm_lr,
@@ -1784,7 +1920,13 @@ struct ModelTargetMetrics {
 }
 
 fn compute_model_target_metrics(form: &crate::state::TrainingForm) -> ModelTargetMetrics {
-    let parse_u64 = |s: &str, fallback: u64| s.trim().parse::<u64>().ok().filter(|&v| v > 0).unwrap_or(fallback);
+    let parse_u64 = |s: &str, fallback: u64| {
+        s.trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .unwrap_or(fallback)
+    };
     let d_model = parse_u64(&form.d_model, 768);
     let layers = parse_u64(&form.layers, 12);
     let d_ff = parse_u64(&form.d_ff, d_model.saturating_mul(3));

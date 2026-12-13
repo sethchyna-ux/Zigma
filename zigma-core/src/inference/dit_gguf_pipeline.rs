@@ -86,7 +86,9 @@ pub fn classify_gguf_architecture(raw_arch: &str, tensor_names: &[&str]) -> DitG
     }
     if arch_lower.contains("qwen_image")
         || arch_lower.contains("qwen-image")
-        || (tensor_names.iter().any(|n| n.starts_with("transformer_blocks."))
+        || (tensor_names
+            .iter()
+            .any(|n| n.starts_with("transformer_blocks."))
             && tensor_names.iter().any(|n| n.contains("img_in")))
     {
         return DitGgufArch::QwenImageDit;
@@ -148,7 +150,13 @@ pub fn inspect_dit_gguf(path: &Path) -> Result<DitGgufManifest, String> {
             // Infer block count from numbered block prefixes when metadata omits block_count
             let mut max_idx = 0usize;
             for name in &tensor_names {
-                for prefix in ["double_blocks.", "single_blocks.", "transformer_blocks.", "joint_blocks.", "blk."] {
+                for prefix in [
+                    "double_blocks.",
+                    "single_blocks.",
+                    "transformer_blocks.",
+                    "joint_blocks.",
+                    "blk.",
+                ] {
                     if let Some(rest) = name.strip_prefix(prefix) {
                         if let Some((idx_s, _)) = rest.split_once('.') {
                             if let Ok(idx) = idx_s.parse::<usize>() {
@@ -302,8 +310,8 @@ where
     let t_unet = std::time::Instant::now();
     let mut gguf_file = std::fs::File::open(&params.model_path)
         .map_err(|e| format!("Failed reopening GGUF {}: {e}", params.model_path.display()))?;
-    let gguf_content = gguf_file::Content::read(&mut gguf_file)
-        .map_err(|e| format!("GGUF read error: {e}"))?;
+    let gguf_content =
+        gguf_file::Content::read(&mut gguf_file).map_err(|e| format!("GGUF read error: {e}"))?;
     // Verify quantized tensor readback on target device
     let probe_tensor_name = gguf_content
         .tensor_infos
@@ -377,10 +385,17 @@ where
     check_cancelled(&params.cancel_flag)?;
     on_event(SdPipelineEvent::StageStarted {
         stage: SdPipelineStage::VaeDecode,
-        status: format!("Decoding DiT latent via companion FP32 VAE ({})...", vae_path.display()),
+        status: format!(
+            "Decoding DiT latent via companion FP32 VAE ({})...",
+            vae_path.display()
+        ),
     });
     let t_vae = std::time::Instant::now();
-    let vae = crate::inference::sd_pipeline::load_fp32_vae_public(vae_path, &device, &params.cancel_flag)?;
+    let vae = crate::inference::sd_pipeline::load_fp32_vae_public(
+        vae_path,
+        &device,
+        &params.cancel_flag,
+    )?;
     let scaled_latents = (&latents / 0.13025)
         .and_then(|t| t.to_dtype(DType::F32))
         .map_err(|e| e.to_string())?;

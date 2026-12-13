@@ -44,6 +44,70 @@ pub(crate) async fn run(
     };
 
     println!("Loading checkpoint snapshot from: {}", ckpt_path.display());
+    if let Some(ref worker_url) = args.inference_worker {
+        anyhow::ensure!(
+            args.image.is_none() && args.audio.is_none(),
+            "--inference-worker currently offloads text LLM generation; omit --image/--audio"
+        );
+        println!("Remote Worker Endpoint: {}", worker_url.trim());
+        println!("Source Model/Checkpoint: {}", ckpt_path.display());
+        println!(
+            "Sampling Strategy:      Temp={:.2}, Top-K={}, Top-P={:.2}, Max-Tokens={}, Seed={}",
+            args.temperature, args.top_k, args.top_p, args.max_new_tokens, args.seed
+        );
+        println!("Prompt:                 \"{}\"", args.prompt);
+        println!(
+            "--------------------------------------------------------------------------------"
+        );
+        let params = zigma_core::inference::remote_llm::RemoteLlmParams {
+            endpoint: worker_url.trim().to_string(),
+            model_or_checkpoint_path: ckpt_path.clone(),
+            tokenizer_path: args.effective_tokenizer_path().map(PathBuf::from),
+            prompt: args.prompt.clone(),
+            system_prompt: None,
+            max_new_tokens: args.max_new_tokens,
+            temperature: args.temperature,
+            top_k: args.top_k,
+            top_p: args.top_p,
+            seed: args.seed,
+            stop_sequence: None,
+            adb_auto_stage: true,
+        };
+        use std::io::Write;
+        let outcome = zigma_core::inference::remote_llm::run_remote_llm_generation(
+            &params,
+            |status| {
+                eprintln!("[REMOTE STAGE] {status}");
+            },
+            |piece| {
+                print!("{piece}");
+                let _ = std::io::stdout().flush();
+            },
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        println!(
+            "\n--------------------------------------------------------------------------------"
+        );
+        println!(
+            "[{} on {} ({}) | {} tok | TTFT {:.1} ms | {:.1} tok/s{}]",
+            outcome.model_label,
+            outcome.node_id,
+            outcome.device_label,
+            outcome.tokens_generated,
+            outcome.ttft_ms,
+            outcome.tok_per_sec,
+            outcome
+                .stop_reason
+                .as_deref()
+                .map(|r| format!(" | {r}"))
+                .unwrap_or_default()
+        );
+        println!(
+            "================================================================================"
+        );
+        return Ok(true);
+    }
     if let Some(ref image_path) = args.image {
         let output = run_multimodal_generate(args, matches, &ckpt_dir, &ckpt_path, image_path)?;
         println!("\nGenerated Output:\n{output}");

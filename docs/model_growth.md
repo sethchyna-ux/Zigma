@@ -89,11 +89,15 @@ and compensate at every producer/consumer:
 * `token_embeddings`: preserved columns are multiplied by `c`; new columns are zero.
 * `norm1.gamma`, `norm2.gamma`, `final_norm.gamma`: preserved entries divided by `c`;
   new entries are `1` (they multiply zero activations).
-* `attn.w_q/k/v` and `mlp.w_gate/up`: copied unchanged (they consume the *normalized*
-  values, which are unchanged).
+* `attn.w_q/k/v`: preserved `[0..sd, 0..sd]` block copied unchanged; new-head columns
+  `sd..dd` are Kaiming-initialized (multiplied by zero `attn.w_out` rows at step 0, so
+  logits are exact while new heads immediately receive non-zero gradients at step 1).
+* `mlp.w_gate/up`: copied unchanged (they consume the *normalized* values, which are unchanged).
 * `attn.w_out` and `mlp.w_down`: preserved weights multiplied by `c` (the block output is
   written back into the scaled residual stream); new rows/columns are zero.
-* `lm_head`: preserved rows copied unchanged; new rows are zero.
+* `lm_head`: preserved rows `0..sd` copied unchanged; new rows `sd..dd` are Kaiming-initialized
+  (multiplied by zero `final_norm` channels at step 0 for exact step-0 logits while unlocking
+  non-zero step-1 gradients into the new residual channels).
 
 Because the residual channels are scaled by `c`, the new mean-square is exactly
 `c² · mean_old = mean_old · d_model_new / d_model_old`, i.e. the new RMS is exactly the

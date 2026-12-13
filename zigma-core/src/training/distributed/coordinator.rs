@@ -6,25 +6,22 @@ use super::{configured_grpc_max_message_bytes, DistributedError};
 use crate::training::model::TransformerConfig;
 use crate::zgeneration::distributed_training_service_client::DistributedTrainingServiceClient;
 use crate::zgeneration::{
-    CancelDitImageRequest, CancelDitImageResponse, CancelImageLoraRequest,
-    CancelImageLoraResponse, CancelLtxVideoRequest, CancelLtxVideoResponse,
-    CancelMotionVideoRequest, CancelMotionVideoResponse, CancelVideoLoraRequest,
-    CancelVideoLoraResponse,
-    CommitPipelineGradientsRequest, CommitPipelineGradientsResponse,
-    DecodeDiffusionVaeRequest, DecodeDiffusionVaeResponse,
-    DiscardPipelineGradientsRequest, DiscardPipelineGradientsResponse, EvaluatePipelineRequest,
-    GenerateDitImageEvent, GenerateDitImageRequest, GenerateLtxVideoEvent, GenerateLtxVideoRequest,
-    GenerateMotionVideoEvent, GenerateMotionVideoRequest,
-    GenerateTextEvent, GenerateTextRequest,
-    GenerateTextResponse, InitDiffusionWorkerRequest, InitDiffusionWorkerResponse, InitSessionRequest,
-    InitSessionResponse, PipelineStepRequest, PreparePipelineCommitRequest,
-    PreparePipelineCommitResponse, ProbeWorkerRequest, ProbeWorkerResponse,
-    StepDiffusionUnetRequest, StepDiffusionUnetResponse, StreamCheckpointRequest,
-    SynthesizeSpeechRequest, SynthesizeSpeechResponse, TensorParallelMatmulRequest,
-    TensorWireDtype, TerminateDiffusionWorkerRequest, TerminateSessionRequest,
-    TokenizeBatchRequest, TokenizeBatchResponse, TrainImageLoraEvent, TrainImageLoraRequest,
-    TrainVideoLoraEvent, TrainVideoLoraRequest, TranscribeAudioRequest, TranscribeAudioResponse,
-    WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
+    CancelDitImageRequest, CancelDitImageResponse, CancelImageLoraRequest, CancelImageLoraResponse,
+    CancelLtxVideoRequest, CancelLtxVideoResponse, CancelMotionVideoRequest,
+    CancelMotionVideoResponse, CancelVideoLoraRequest, CancelVideoLoraResponse,
+    CommitPipelineGradientsRequest, CommitPipelineGradientsResponse, DecodeDiffusionVaeRequest,
+    DecodeDiffusionVaeResponse, DiscardPipelineGradientsRequest, DiscardPipelineGradientsResponse,
+    EvaluatePipelineRequest, GenerateDitImageEvent, GenerateDitImageRequest, GenerateLtxVideoEvent,
+    GenerateLtxVideoRequest, GenerateMotionVideoEvent, GenerateMotionVideoRequest,
+    GenerateTextEvent, GenerateTextRequest, GenerateTextResponse, InitDiffusionWorkerRequest,
+    InitDiffusionWorkerResponse, InitSessionRequest, InitSessionResponse, PipelineStepRequest,
+    PreparePipelineCommitRequest, PreparePipelineCommitResponse, ProbeWorkerRequest,
+    ProbeWorkerResponse, StepDiffusionUnetRequest, StepDiffusionUnetResponse,
+    StreamCheckpointRequest, SynthesizeSpeechRequest, SynthesizeSpeechResponse,
+    TensorParallelMatmulRequest, TensorWireDtype, TerminateDiffusionWorkerRequest,
+    TerminateSessionRequest, TokenizeBatchRequest, TokenizeBatchResponse, TrainImageLoraEvent,
+    TrainImageLoraRequest, TrainVideoLoraEvent, TrainVideoLoraRequest, TranscribeAudioRequest,
+    TranscribeAudioResponse, WorkerSaveCheckpointRequest, WorkerSaveCheckpointResponse,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -1074,8 +1071,9 @@ impl DistributedCoordinatorClient {
             .stream_checkpoint_chunk(request)
             .await?
             .into_inner();
-        let file = std::fs::File::create(dest_path)
-            .map_err(|e| DistributedError::Session(format!("failed creating snapshot temp file: {e}")))?;
+        let file = std::fs::File::create(dest_path).map_err(|e| {
+            DistributedError::Session(format!("failed creating snapshot temp file: {e}"))
+        })?;
         let mut writer = BufWriter::with_capacity(CHECKPOINT_STREAM_IO_BUF_BYTES, file);
         let mut hasher = Sha256::new();
         let mut expected_offset = 0_u64;
