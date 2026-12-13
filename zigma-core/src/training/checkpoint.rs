@@ -264,6 +264,19 @@ fn format_prefixed_sha256(hex: &str) -> String {
     format!("sha256:{hex}")
 }
 
+/// Normalizes `target_file.parent()` so bare relative paths in CWD (where `Path::parent()`
+/// returns `Some("")`) resolve to `"."` instead of failing `fs::canonicalize("")`.
+fn checkpoint_parent_dir(target_file: &Path) -> Result<&Path, CheckpointError> {
+    let parent = target_file.parent().ok_or_else(|| {
+        CheckpointError::CorruptedCheckpoint("checkpoint file has no parent directory".into())
+    })?;
+    if parent.as_os_str().is_empty() {
+        Ok(Path::new("."))
+    } else {
+        Ok(parent)
+    }
+}
+
 /// Resolves `filename` directly inside `ckpt_dir`, blocking traversal, NUL bytes,
 /// non-regular files, and symlinks that escape `ckpt_dir`.
 fn resolve_contained_child_file(
@@ -276,8 +289,13 @@ fn resolve_contained_child_file(
             "invalid {label} path '{filename}'"
         )));
     }
-    let child_path = ckpt_dir.join(filename);
-    let canon_dir = fs::canonicalize(ckpt_dir)?;
+    let normalized_dir = if ckpt_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        ckpt_dir
+    };
+    let child_path = normalized_dir.join(filename);
+    let canon_dir = fs::canonicalize(normalized_dir)?;
     let canon_child = fs::canonicalize(&child_path).map_err(|e| {
         CheckpointError::CorruptedCheckpoint(format!(
             "missing or unreadable {label} {}: {e}",
@@ -753,7 +771,12 @@ fn parse_manifest_contents(contents: &str) -> Result<ParsedManifest, CheckpointE
 }
 
 fn load_optional_manifest(ckpt_dir: &Path) -> Result<Option<ParsedManifest>, CheckpointError> {
-    let manifest_path = ckpt_dir.join(MANIFEST_FILENAME);
+    let normalized_dir = if ckpt_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        ckpt_dir
+    };
+    let manifest_path = normalized_dir.join(MANIFEST_FILENAME);
     match fs::symlink_metadata(&manifest_path) {
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -761,7 +784,7 @@ fn load_optional_manifest(ckpt_dir: &Path) -> Result<Option<ParsedManifest>, Che
     }
 
     let canon_manifest =
-        resolve_contained_child_file(ckpt_dir, MANIFEST_FILENAME, MANIFEST_FILENAME)?;
+        resolve_contained_child_file(normalized_dir, MANIFEST_FILENAME, MANIFEST_FILENAME)?;
     let meta = fs::metadata(&canon_manifest)?;
     if meta.len() > MAX_MANIFEST_BYTES {
         return Err(CheckpointError::CorruptedCheckpoint(format!(
@@ -1841,9 +1864,7 @@ impl CheckpointManager {
             loaded_json.disk.learning_rate,
         )?;
         let meta = CheckpointMetadata::from_disk_format(&loaded_json.disk);
-        let ckpt_dir = target_file.parent().ok_or_else(|| {
-            CheckpointError::CorruptedCheckpoint("checkpoint file has no parent directory".into())
-        })?;
+        let ckpt_dir = checkpoint_parent_dir(&target_file)?;
 
         if let Some(rel) = meta.tensors_file.clone() {
             if !is_safe_relative_tensor_name(&rel) {
@@ -1874,7 +1895,8 @@ impl CheckpointManager {
                 }
             };
 
-            let outcome = match verify_binary_payload_streaming(&tensors_path, meta.has_worker) {
+            let outcome =
+                match verify_binary_payload_streaming(&tensors_path, loaded_json.disk.has_worker) {
                 Ok(outcome) => outcome,
                 Err(err) => {
                     return Ok(CheckpointIntegrityReport::from_metadata(
@@ -2068,9 +2090,7 @@ impl CheckpointManager {
             disk.learning_rate,
         )?;
 
-        let ckpt_dir = target_file.parent().ok_or_else(|| {
-            CheckpointError::CorruptedCheckpoint("checkpoint file has no parent directory".into())
-        })?;
+        let ckpt_dir = checkpoint_parent_dir(&target_file)?;
 
         if let Some(rel) = disk.tensors_file.clone() {
             if !is_safe_relative_tensor_name(&rel) {
@@ -3436,28 +3456,64 @@ mod tests {
             Err(CheckpointError::SerializationError(_))
         ));
 
-        // 2. Wrong JSON field dtypes (string where usize/f32 expected)
-        let bad_dtype_dir = guard.path().join("bad_dtype");
-        fs::create_dir_all(&bad_dtype_dir).expect("mkdir");
-        let bad_dtype_json = serde_json::json!({
-            "step": "not_an_integer",
-            "epoch": 1,
-            "loss": "NaN",
-            "learning_rate": 0.001,
-            "dataset_cursor": 0,
-            "config": TransformerConfig::micro_config(),
-            "weights": { "w": ["not_a_float"] },
-            "timestamp_utc": "2026-12-13T00:00:00Z",
-        });
-        fs::write(
-            bad_dtype_dir.join(CHECKPOINT_JSON_FILENAME),
-            serde_json::to_vec(&bad_dtype_json).expect("serialize"),
-        )
-        .expect("write bad dtype json");
-        assert!(matches!(
-            CheckpointManager::load(&bad_dtype_dir),
-            Err(CheckpointError::SerializationError(_))
-        ));
+        // 2. Wrong JSON field dtypes (tested individually so each field's deserialization error is exercised)
+        let bad_dtype_cases = [
+            (
+                "step_string",
+                serde_json::json!({
+                    "step": "not_an_integer",
+                    "epoch": 1,
+                    "loss": 1.0,
+                    "learning_rate": 0.001,
+                    "dataset_cursor": 0,
+                    "config": TransformerConfig::micro_config(),
+                    "weights": { "w": [1.0, 2.0] },
+                    "timestamp_utc": "2026-12-13T00:00:00Z",
+                }),
+            ),
+            (
+                "loss_nan_string",
+                serde_json::json!({
+                    "step": 1,
+                    "epoch": 1,
+                    "loss": "NaN",
+                    "learning_rate": 0.001,
+                    "dataset_cursor": 0,
+                    "config": TransformerConfig::micro_config(),
+                    "weights": { "w": [1.0, 2.0] },
+                    "timestamp_utc": "2026-12-13T00:00:00Z",
+                }),
+            ),
+            (
+                "weights_string_elements",
+                serde_json::json!({
+                    "step": 1,
+                    "epoch": 1,
+                    "loss": 1.0,
+                    "learning_rate": 0.001,
+                    "dataset_cursor": 0,
+                    "config": TransformerConfig::micro_config(),
+                    "weights": { "w": ["not_a_float"] },
+                    "timestamp_utc": "2026-12-13T00:00:00Z",
+                }),
+            ),
+        ];
+        for (label, bad_dtype_json) in bad_dtype_cases {
+            let bad_dtype_dir = guard.path().join(format!("bad_dtype_{label}"));
+            fs::create_dir_all(&bad_dtype_dir).expect("mkdir");
+            fs::write(
+                bad_dtype_dir.join(CHECKPOINT_JSON_FILENAME),
+                serde_json::to_vec(&bad_dtype_json).expect("serialize"),
+            )
+            .expect("write bad dtype json");
+            assert!(
+                matches!(
+                    CheckpointManager::load(&bad_dtype_dir),
+                    Err(CheckpointError::SerializationError(_))
+                ),
+                "bad dtype case '{label}' must fail with SerializationError"
+            );
+        }
 
         // 3. Trailing non-whitespace garbage after valid JSON object
         let trailing_dir = guard.path().join("trailing_json");
@@ -3802,5 +3858,76 @@ mod tests {
             !guard.path().join("step_00000077").exists(),
             "failed pre-flight save must not leave empty step directory"
         );
+    }
+
+    #[test]
+    fn worker_snapshot_hash_without_embedded_worker_passes_load_and_verify_integrity() {
+        let guard = TempDirGuard::new("test_ckpt_worker_hash_no_worker");
+        let manager = CheckpointManager::new(guard.path()).expect("create manager");
+        let mut ckpt = sample_checkpoint(19);
+        ckpt.resume.version = 2;
+        ckpt.resume.worker_snapshot_hash = Some(format!("sha256:{}", "c".repeat(64)));
+        ckpt.resume.worker = None;
+
+        let saved_json = manager.save(&ckpt).expect("save checkpoint");
+        let loaded = CheckpointManager::load(&saved_json).expect("load checkpoint");
+        assert!(loaded.resume.worker.is_none());
+        assert_eq!(
+            loaded.resume.worker_snapshot_hash,
+            ckpt.resume.worker_snapshot_hash
+        );
+
+        let report = CheckpointManager::verify_integrity(&saved_json)
+            .expect("verify_integrity should succeed");
+        assert!(
+            report.verified_ok,
+            "verify_integrity must agree with load() when worker_snapshot_hash is set without embedded worker (detail: {})",
+            report.verification_detail
+        );
+        assert!(report.has_worker);
+    }
+
+    #[test]
+    fn bare_relative_parent_path_normalizes_to_current_dir_for_containment() {
+        // Bare relative filenames have Path::parent() == Some(""), which must normalize to ".".
+        assert_eq!(
+            checkpoint_parent_dir(Path::new("checkpoint.json")).expect("bare json parent"),
+            Path::new(".")
+        );
+        assert_eq!(
+            checkpoint_parent_dir(Path::new("tensors.zbin")).expect("bare zbin parent"),
+            Path::new(".")
+        );
+        assert_eq!(
+            checkpoint_parent_dir(Path::new("/tmp/step_00000001/checkpoint.json"))
+                .expect("abs parent"),
+            Path::new("/tmp/step_00000001")
+        );
+
+        // Defensively passing Path::new("") into resolve_contained_child_file must canonicalize
+        // "." rather than failing fs::canonicalize("") with IoError(NotFound).
+        let missing_err = resolve_contained_child_file(
+            Path::new(""),
+            "definitely_missing_zigma_ckpt_test.zbin",
+            "tensor sidecar",
+        )
+        .expect_err("missing child in normalized CWD must return CorruptedCheckpoint");
+        assert!(
+            matches!(missing_err, CheckpointError::CorruptedCheckpoint(ref m) if m.contains("missing or unreadable")),
+            "expected CorruptedCheckpoint from child lookup, got {missing_err:?}"
+        );
+
+        // If Cargo.toml exists in CWD (true during cargo test), verify containment succeeds
+        // with empty parent path and still rejects parent traversal.
+        if Path::new("Cargo.toml").is_file() {
+            let resolved = resolve_contained_child_file(Path::new(""), "Cargo.toml", "test file")
+                .expect("Cargo.toml in CWD should resolve with normalized empty parent");
+            let canon_cwd = fs::canonicalize(Path::new(".")).expect("canon cwd");
+            assert_eq!(resolved.parent(), Some(canon_cwd.as_path()));
+        }
+        assert!(matches!(
+            resolve_contained_child_file(Path::new(""), "../Cargo.toml", "test file"),
+            Err(CheckpointError::CorruptedCheckpoint(_))
+        ));
     }
 }
