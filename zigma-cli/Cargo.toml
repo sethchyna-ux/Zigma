@@ -8,6 +8,7 @@ publish = false
 [features]
 default = []
 cuda = ["zigma-core/cuda"]
+native-cuda = ["zigma-core/native-cuda"]
 
 [dependencies]
 zigma-core = { path = "../zigma-core" }

@@ -70,27 +70,57 @@ CPU, stop and repair the environment before using the worker.
 ## Build and run the Rust worker
 
 The Rust CUDA worker is a separate path from the Python helper. On this Pascal
-host, build and run it against the Conda CUDA 12.6 toolkit/runtime. CUDA 13.5
-is present under `/opt/cuda`, but its cuBLAS path reports
-`CUBLAS_STATUS_ARCH_MISMATCH` on the GTX 1070; do not use it for this worker.
+host, build and run it against the Conda CUDA 12.6 toolkit/runtime (with
+`gxx_linux-64=13` providing `x86_64-conda-linux-gnu-g++` so Arch's GCC 14/15
+and glibc 2.41+ `mathcalls.h` do not conflict with CUDA 12.6). Arch's system
+`/opt/cuda` (CUDA 13.5) dropped `compute_61`/`sm_61` support and its cuBLAS path
+reports `CUBLAS_STATUS_ARCH_MISMATCH` on the GTX 1070; do not use it for this
+worker.
+
+### Distributed training worker (`--features native-cuda`)
+
+For heterogeneous pipeline-parallel training (`native-cuda` cuBLAS + FlashAttention-2
+stage), `zigma-core/build.rs` automatically skips CUDA 13+ toolkits (even when
+Arch's `/etc/profile.d/cuda.sh` exports `CUDA_PATH=/opt/cuda`), selects the
+complete Conda CUDA 12.6 toolkit and `x86_64-conda-linux-gnu-g++`, and propagates
+the CUDA 12 library rpath into `zigma-node` via `zigma-node/build.rs` so
+`LD_LIBRARY_PATH` is not required at runtime.
+
+You can either build directly from a default login shell or explicitly pin the
+Conda toolkit via `CUDA_PATH`:
 
 ```sh
 conda activate pytorch_3.11
+export CUDA_PATH="$CONDA_PREFIX"
 export CUDA_HOME="$CONDA_PREFIX"
-export PATH="$CUDA_HOME/bin:$PATH"
-export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$CONDA_PREFIX/targets/x86_64-linux/lib:${LD_LIBRARY_PATH:-}"
-export CUDARC_CUDA_VERSION=12060
+export PATH="$CUDA_PATH/bin:$PATH"
 ```
 
 Build and launch from the repository root so the bundled tokenizer assets are
 resolved correctly:
 
 ```sh
-cargo build --release -p zigma-node --features cuda
+cargo build --release -p zigma-node --features native-cuda
 ZIGMA_RPC_TOKEN="<matching-bearer-token>" \
-LD_LIBRARY_PATH="$LD_LIBRARY_PATH" \
 target/release/zigma-node --worker --listen 0.0.0.0:50051 \
   --node-id worker-gtx1070 --allowed-model-dir /home/chyna
+```
+
+### Candle CUDA image-LoRA path (`--features cuda`)
+
+If building the separate Candle CUDA path (`--features cuda`) instead of
+`--features native-cuda`, also export `CUDARC_CUDA_VERSION` and
+`LD_LIBRARY_PATH` (preferring `targets/x86_64-linux/lib` ahead of `lib` so
+Conda's `libstdc++` does not shadow Arch's system `libstdc++`):
+
+```sh
+conda activate pytorch_3.11
+export CUDA_PATH="$CONDA_PREFIX"
+export CUDA_HOME="$CONDA_PREFIX"
+export PATH="$CUDA_PATH/bin:$PATH"
+export LD_LIBRARY_PATH="$CONDA_PREFIX/targets/x86_64-linux/lib:$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}"
+export CUDARC_CUDA_VERSION=12060
+cargo build --release -p zigma-node --features cuda
 ```
 
 The GTX 1070 worker is expected at `10.77.0.2:50051`. Use that address from
