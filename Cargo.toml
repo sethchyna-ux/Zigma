@@ -1,6 +1,9 @@
 [workspace]
 members = ["zigma-governance", "zigma-db", "zigma-core", "zigma-cli", "zigma-ui", "zigma-node", "zigma-node-android", "zigma-cubecl-macros"]
 resolver = "2"
+# zigma-node-android is a cdylib for Android (built via cargo-ndk); linking it for
+# macOS fails on `__mh_execute_header`, so keep it out of plain `cargo build`.
+default-members = ["zigma-governance", "zigma-db", "zigma-core", "zigma-cli", "zigma-ui", "zigma-node", "zigma-cubecl-macros"]
 
 [profile.release]
 opt-level = 3
