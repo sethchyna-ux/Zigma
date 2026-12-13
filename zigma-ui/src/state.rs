@@ -1525,7 +1525,7 @@ impl UiState {
                 }
                 "--rpc-token" | "--auth-token" => {
                     let value = take_val(&mut index)?;
-                    std::env::set_var("ZIGMA_RPC_TOKEN", &value);
+                    crate::rpc_token::set(&value);
                     applied_flags += 1;
                 }
                 "--resume" => {

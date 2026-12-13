@@ -85,8 +85,8 @@ pub(super) fn handle_kill_all_cli_runs(
     for run in &runs {
         if run.is_alive {
             #[cfg(unix)]
-            unsafe {
-                let _ = libc::kill(run.pid as libc::pid_t, libc::SIGTERM);
+            {
+                let _ = super::send_unix_signal(run.pid, libc::SIGTERM);
             }
         }
     }
@@ -497,19 +497,13 @@ pub(super) fn tail_attached_run(proc_state: &mut AttachedProcess, tx: &mpsc::Sen
 }
 
 pub(super) fn signal_external_pause(pid: u32) -> Result<(), String> {
-    if !is_pid_alive(pid) {
-        return Err("process is no longer running".into());
-    }
     #[cfg(unix)]
     {
-        let native_pid =
-            libc::pid_t::try_from(pid).map_err(|_| "PID exceeds platform pid_t".to_string())?;
-        let rc = unsafe { libc::kill(native_pid, libc::SIGINT) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error().to_string())
+        let _ = super::validate_signal_pid(pid)?;
+        if !is_pid_alive(pid) {
+            return Err("process is no longer running".into());
         }
+        super::send_unix_signal(pid, libc::SIGINT)
     }
     #[cfg(not(unix))]
     {
@@ -679,9 +673,7 @@ pub(super) fn request_graceful_pause(child: &mut Child) {
     #[cfg(unix)]
     {
         // zigma-cli traps SIGINT and commits an atomic checkpoint before exit.
-        unsafe {
-            let _ = libc::kill(child.id() as libc::pid_t, libc::SIGINT);
-        }
+        let _ = super::send_unix_signal(child.id(), libc::SIGINT);
     }
     #[cfg(not(unix))]
     {
@@ -698,6 +690,7 @@ pub(super) fn run_cli(
     let cli = cli_path();
     let mut command = Command::new(&cli);
     command.current_dir(&ws);
+    crate::rpc_token::apply_to_command(&mut command);
     if launch.training_mode == "vlm" {
         command.arg("--train-vision");
         if let Some(ref vdata) = launch.vision_data {

@@ -69,7 +69,10 @@ fn preflight_remote_worker(endpoint: &str) -> Result<String, String> {
         .build()
         .map_err(|error| format!("failed creating probe runtime: {error}"))?;
     runtime.block_on(async {
-        let mut client = DistributedCoordinatorClient::connect(endpoint.clone())
+        let mut client = DistributedCoordinatorClient::connect_with_token(
+            endpoint.clone(),
+            crate::rpc_token::get(),
+        )
             .await
             .map_err(|error| error.to_string())?;
         let info = client
@@ -138,7 +141,10 @@ fn run_remote_ltx_video(
     let tx = tx.clone();
     let cancel_flag = Arc::clone(cancel_flag);
     runtime.block_on(async move {
-        let mut client = DistributedCoordinatorClient::connect(endpoint.clone())
+        let mut client = DistributedCoordinatorClient::connect_with_token(
+            endpoint.clone(),
+            crate::rpc_token::get(),
+        )
             .await
             .map_err(|error| format!("Failed connecting to LTX worker {endpoint}: {error}"))?;
         let mut cancel_client = client.clone();
@@ -290,7 +296,10 @@ fn run_remote_dit_image(
     let tx = tx.clone();
     let cancel_flag = Arc::clone(cancel_flag);
     runtime.block_on(async move {
-        let mut client = DistributedCoordinatorClient::connect(endpoint.clone())
+        let mut client = DistributedCoordinatorClient::connect_with_token(
+            endpoint.clone(),
+            crate::rpc_token::get(),
+        )
             .await
             .map_err(|error| format!("Failed connecting to DiT worker {endpoint}: {error}"))?;
         let mut cancel_client = client.clone();
@@ -445,7 +454,10 @@ fn run_remote_motion_video(
     let tx = tx.clone();
     let cancel_flag = Arc::clone(cancel_flag);
     runtime.block_on(async move {
-        let mut client = DistributedCoordinatorClient::connect(endpoint.clone())
+        let mut client = DistributedCoordinatorClient::connect_with_token(
+            endpoint.clone(),
+            crate::rpc_token::get(),
+        )
             .await
             .map_err(|error| {
                 format!("Failed connecting to motion-video worker {endpoint}: {error}")

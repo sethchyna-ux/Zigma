@@ -1,7 +1,7 @@
 use super::inference::{execute_model_generation, SamplingParams};
 use super::{AgentTurnLaunch, UiEvent};
 use crate::agent_state::AgentRole;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -103,9 +103,7 @@ pub(super) fn handle_run_agent_watchdog(
         .spawn(move || {
             let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let db = ZirconDb::open_default().ok();
-            let rpc_token_configured = std::env::var("ZIGMA_RPC_TOKEN")
-                .ok()
-                .is_some_and(|t| !t.trim().is_empty());
+            let rpc_token_configured = crate::rpc_token::is_configured();
             let worker = zigma_core::agent::WorkerCapabilitySnapshot {
                 endpoint: worker_endpoint.filter(|e| !e.trim().is_empty()),
                 reachable: false,
@@ -781,19 +779,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
             if endpoints.is_empty() {
                 endpoints.push(("Arch Linux GTX 1070".into(), "http://10.77.0.2:50051".into()));
             }
-            let auth_token = std::env::var("ZIGMA_RPC_TOKEN")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    std::env::var("HOME")
-                        .ok()
-                        .and_then(|h| {
-                            std::fs::read_to_string(PathBuf::from(h).join(".zigma/rpc_token")).ok()
-                        })
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                });
+            let auth_token = crate::rpc_token::get();
             let mut report = String::new();
             for (label, ep) in endpoints {
                 let start = std::time::Instant::now();
@@ -1385,8 +1371,9 @@ async fn call_remote_node_llm(
         status: format!("Streaming '{model_name}' from {endpoint}…"),
     });
     let prompt = format_chat_prompt(system, history);
-    let mut client = zigma_core::training::distributed::DistributedCoordinatorClient::connect(
+    let mut client = zigma_core::training::distributed::DistributedCoordinatorClient::connect_with_token(
         endpoint.to_string(),
+        crate::rpc_token::get(),
     )
     .await
     .map_err(|e| format!("Failed connecting to remote node {endpoint}: {e}"))?;
@@ -1606,6 +1593,16 @@ fn call_openai_compat(
     })
     .to_string();
 
+    // Pass API key via curl `-K -` stdin config so it never appears in process argv (`ps aux`).
+    let key = if !launch.api_key.trim().is_empty() {
+        Some(launch.api_key.trim().to_string())
+    } else {
+        std::env::var("OPENAI_API_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty())
+    };
+    let curl_config = build_curl_stdin_config(key.as_deref(), &body)?;
+
     let mut cmd = Command::new("curl");
     cmd.arg("-sS")
         .arg("--max-time")
@@ -1614,52 +1611,17 @@ fn call_openai_compat(
         .arg("POST")
         .arg("-H")
         .arg("Content-Type: application/json")
-        .arg("--data-binary")
-        .arg("@-")
-        .arg(&url)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .arg("-K")
+        .arg("-")
+        .arg("--")
+        .arg(&url);
 
-    // Pass API key via environment/header without echoing in logs
-    let key = if !launch.api_key.trim().is_empty() {
-        Some(launch.api_key.trim().to_string())
-    } else {
-        std::env::var("OPENAI_API_KEY")
-            .ok()
-            .filter(|k| !k.trim().is_empty())
-    };
-    if let Some(api_key) = key {
-        cmd.arg("-H")
-            .arg(format!("Authorization: Bearer {api_key}"));
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed invoking curl for {url}: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(body.as_bytes())
-            .map_err(|e| format!("Failed sending HTTP body: {e}"))?;
-    }
-
-    // Actively poll child process so CancelAgentTurn kills in-flight curl immediately
-    loop {
-        if cancel_flag.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Cancelled by user".into());
-        }
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => thread::sleep(std::time::Duration::from_millis(40)),
-            Err(e) => return Err(format!("Failed polling curl process: {e}")),
-        }
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("HTTP request failed: {e}"))?;
+    let output = run_command_with_stdin_and_cancel(
+        cmd,
+        curl_config.into_bytes(),
+        cancel_flag,
+        &format!("curl for {url}"),
+    )?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("Endpoint {url} failed: {stderr}"));
@@ -1693,6 +1655,203 @@ fn call_openai_compat(
     Ok(content)
 }
 
+fn escape_curl_config_quoted(value: &str) -> Result<String, String> {
+    if value.contains('\0') {
+        return Err("curl config value contains NUL byte".into());
+    }
+    let mut out = String::with_capacity(value.len() + 8);
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            '\x0b' => out.push_str(r"\v"),
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+fn build_curl_stdin_config(api_key: Option<&str>, body: &str) -> Result<String, String> {
+    let mut cfg = String::with_capacity(body.len() + 128);
+    if let Some(raw_key) = api_key {
+        let trimmed = raw_key.trim();
+        if !trimmed.is_empty() {
+            if trimmed
+                .chars()
+                .any(|c| matches!(c, '\r' | '\n' | '\0') || c.is_control())
+            {
+                return Err(
+                    "API key contains invalid control characters (CR/LF/NUL)".into(),
+                );
+            }
+            let escaped_key = escape_curl_config_quoted(trimmed)?;
+            cfg.push_str("header = \"Authorization: Bearer ");
+            cfg.push_str(&escaped_key);
+            cfg.push_str("\"\n");
+        }
+    }
+    let escaped_body = escape_curl_config_quoted(body)?;
+    cfg.push_str("data-raw = \"");
+    cfg.push_str(&escaped_body);
+    cfg.push_str("\"\n");
+    Ok(cfg)
+}
+
+fn run_command_with_stdin_and_cancel(
+    mut cmd: Command,
+    stdin_bytes: Vec<u8>,
+    cancel_flag: &AtomicBool,
+    label: &str,
+) -> Result<std::process::Output, String> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed invoking {label}: {e}"))?;
+
+    // Drain stdout and stderr on dedicated reader threads concurrently so responses
+    // larger than the OS pipe buffer (~64 KiB) can never deadlock the child process.
+    let stdout_handle = match child.stdout.take() {
+        Some(mut pipe) => match thread::Builder::new()
+            .name("zigma-http-stdout".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                pipe.read_to_end(&mut buf).map(|_| buf)
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed spawning stdout reader for {label}: {e}"));
+            }
+        },
+        None => None,
+    };
+
+    let stderr_handle = match child.stderr.take() {
+        Some(mut pipe) => match thread::Builder::new()
+            .name("zigma-http-stderr".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                pipe.read_to_end(&mut buf).map(|_| buf)
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("Failed spawning stderr reader for {label}: {e}"));
+            }
+        },
+        None => None,
+    };
+
+    // Write stdin config/payload on a dedicated thread and close stdin immediately
+    // after writing so cancellation remains responsive even on large payloads.
+    let stdin_handle = match child.stdin.take() {
+        Some(mut pipe) => match thread::Builder::new()
+            .name("zigma-http-stdin".into())
+            .spawn(move || {
+                let res = pipe.write_all(&stdin_bytes);
+                drop(pipe);
+                res
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("Failed spawning stdin writer for {label}: {e}"));
+            }
+        },
+        None => None,
+    };
+
+    // Actively poll child process so CancelAgentTurn kills in-flight requests immediately.
+    let status = loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdin_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err("Cancelled by user".into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => thread::sleep(std::time::Duration::from_millis(40)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("Failed polling {label}: {e}"));
+            }
+        }
+    };
+
+    let stdin_result = match stdin_handle {
+        Some(h) => Some(
+            h.join()
+                .map_err(|_| format!("stdin writer thread panicked for {label}"))?,
+        ),
+        None => None,
+    };
+    let stdout = match stdout_handle {
+        Some(h) => h
+            .join()
+            .map_err(|_| format!("stdout reader thread panicked for {label}"))?
+            .map_err(|e| format!("Failed reading stdout from {label}: {e}"))?,
+        None => Vec::new(),
+    };
+    let stderr = match stderr_handle {
+        Some(h) => h
+            .join()
+            .map_err(|_| format!("stderr reader thread panicked for {label}"))?
+            .map_err(|e| format!("Failed reading stderr from {label}: {e}"))?,
+        None => Vec::new(),
+    };
+
+    // If the child succeeded, surface any unexpected stdin write error; if the child
+    // failed, let the caller inspect stderr for the actual diagnostic.
+    if status.success() {
+        if let Some(Err(e)) = stdin_result {
+            return Err(format!("Failed sending stdin to {label}: {e}"));
+        }
+    }
+
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1720,5 +1879,64 @@ mod tests {
             ev,
             UiEvent::AgentWatchdogReport { request_id: 42, .. }
         ));
+    }
+
+    #[test]
+    fn curl_stdin_config_escapes_quotes_and_backslashes() {
+        let cfg = build_curl_stdin_config(
+            Some(r#"sk-test"quote\slash"#),
+            r#"{"msg":"hello\n\"world\"\\ok"}"#,
+        )
+        .expect("valid curl config");
+        assert_eq!(
+            cfg,
+            "header = \"Authorization: Bearer sk-test\\\"quote\\\\slash\"\n\
+             data-raw = \"{\\\"msg\\\":\\\"hello\\\\n\\\\\\\"world\\\\\\\"\\\\\\\\ok\\\"}\"\n"
+        );
+    }
+
+    #[test]
+    fn curl_stdin_config_omits_auth_header_when_key_blank() {
+        let cfg_none = build_curl_stdin_config(None, "{}").expect("no key");
+        assert!(!cfg_none.contains("Authorization"));
+        assert_eq!(cfg_none, "data-raw = \"{}\"\n");
+
+        let cfg_blank = build_curl_stdin_config(Some("   \t  "), "{}").expect("blank key");
+        assert!(!cfg_blank.contains("Authorization"));
+        assert_eq!(cfg_blank, "data-raw = \"{}\"\n");
+    }
+
+    #[test]
+    fn curl_stdin_config_rejects_header_injection_and_nul() {
+        assert!(build_curl_stdin_config(Some("sk-abc\r\nX-Evil: 1"), "{}").is_err());
+        assert!(build_curl_stdin_config(Some("sk-abc\nheader = \"X-Evil: 1\""), "{}").is_err());
+        assert!(build_curl_stdin_config(Some("sk-abc\rX-Evil: 1"), "{}").is_err());
+        assert!(build_curl_stdin_config(Some("sk-abc\0def"), "{}").is_err());
+        assert!(build_curl_stdin_config(Some("sk-valid"), "bad\0body").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_runner_drains_large_pipes_without_deadlock() {
+        // 256 KiB exceeds the macOS/Linux default 64 KiB pipe buffer by 4x.
+        let payload = vec![b'A'; 256 * 1024];
+        let cancel = AtomicBool::new(false);
+        let cmd = Command::new("/bin/cat");
+        let output = run_command_with_stdin_and_cancel(cmd, payload.clone(), &cancel, "cat")
+            .expect("large pipe roundtrip should complete without deadlock");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), payload.len());
+        assert_eq!(output.stdout, payload);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_runner_honors_cancel_flag() {
+        let cancel = AtomicBool::new(true);
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("30");
+        let err = run_command_with_stdin_and_cancel(cmd, Vec::new(), &cancel, "sleep")
+            .expect_err("pre-cancelled command should abort immediately");
+        assert!(err.contains("Cancelled"));
     }
 }

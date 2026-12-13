@@ -225,9 +225,9 @@ pub(super) fn stop_recording_and_wait(record_slot: &Arc<Mutex<Option<Child>>>) {
     if let Ok(mut guard) = record_slot.lock() {
         if let Some(mut child) = guard.take() {
             #[cfg(unix)]
-            unsafe {
+            {
                 // SIGINT tells ffmpeg to flush and finalize the WAV header cleanly.
-                let _ = libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+                let _ = super::send_unix_signal(child.id(), libc::SIGINT);
             }
             let deadline = Instant::now() + std::time::Duration::from_secs(2);
             loop {
@@ -359,19 +359,7 @@ fn synthesize_macos_wav(
 }
 
 fn resolve_rpc_token() -> Option<String> {
-    std::env::var("ZIGMA_RPC_TOKEN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .and_then(|h| {
-                    std::fs::read_to_string(PathBuf::from(h).join(".zigma/rpc_token")).ok()
-                })
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
+    crate::rpc_token::get()
 }
 
 fn synthesize_local_kokoro_wav(
@@ -939,20 +927,7 @@ pub(super) fn handle_voice_turn(
             VoiceLlmTarget::RemoteNode => {
                 let endpoint = req.remote_endpoint.trim().to_string();
                 let model_name = req.remote_model_name.trim().to_string();
-                let auth_token = std::env::var("ZIGMA_RPC_TOKEN")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        std::env::var("HOME")
-                            .ok()
-                            .and_then(|h| {
-                                std::fs::read_to_string(PathBuf::from(h).join(".zigma/rpc_token"))
-                                    .ok()
-                            })
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                    });
+                let auth_token = crate::rpc_token::get();
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()

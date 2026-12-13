@@ -21,10 +21,7 @@ pub(super) fn start(listen: String, tx: mpsc::Sender<UiEvent>) {
             return;
         }
     };
-    let token = std::env::var("ZIGMA_RPC_TOKEN")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    let token = crate::rpc_token::get();
     if !addr.ip().is_loopback() && token.is_none() {
         let _ = tx.send(UiEvent::WorkerHostStatus(
             "Cannot expose the worker on the network without ZIGMA_RPC_TOKEN. Set a shared token and restart the worker.".into(),

@@ -145,3 +145,20 @@ fn decode_hex_rejects_multibyte_utf8_without_panic() {
     assert!(decode_hex("aéa").is_err());
     assert!(decode_hex("🔑").is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn validate_signal_pid_rejects_zero_and_overflow_values() {
+    assert!(super::validate_signal_pid(0).is_err());
+    assert!(super::validate_signal_pid((i32::MAX as u32) + 1).is_err());
+    assert!(super::validate_signal_pid(u32::MAX).is_err());
+    assert!(super::send_unix_signal(0, libc::SIGTERM).is_err());
+    assert!(super::send_unix_signal(u32::MAX, libc::SIGTERM).is_err());
+
+    assert_eq!(super::validate_signal_pid(1).expect("pid 1"), 1);
+    assert_eq!(super::validate_signal_pid(4242).expect("pid 4242"), 4242);
+    assert_eq!(
+        super::validate_signal_pid(i32::MAX as u32).expect("pid i32::MAX"),
+        i32::MAX
+    );
+}

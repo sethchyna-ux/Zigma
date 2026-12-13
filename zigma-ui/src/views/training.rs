@@ -840,17 +840,17 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                     state.training.worker = state.worker_endpoint.trim().to_string();
                     state.training.distributed = true;
                 }
-                if std::env::var("ZIGMA_RPC_TOKEN").is_ok_and(|t| !t.trim().is_empty()) {
+                if crate::rpc_token::is_configured() {
                     ui.colored_label(Color32::from_rgb(80, 200, 120), "🔒 Token active")
                         .on_hover_text(
-                            "ZIGMA_RPC_TOKEN is configured and will be transmitted via gRPC Authorization metadata.",
+                            "RPC auth token is configured and will be transmitted via gRPC Authorization metadata.",
                         );
                 }
             });
 
             ui.label("RPC Auth Token");
             ui.horizontal(|ui| {
-                let mut token_val = std::env::var("ZIGMA_RPC_TOKEN").unwrap_or_default();
+                let mut token_val = crate::rpc_token::get().unwrap_or_default();
                 let resp = ui.add(
                     TextEdit::singleline(&mut token_val)
                         .password(true)
@@ -858,16 +858,22 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                         .hint_text("Set bearer token"),
                 );
                 if resp.changed() {
-                    std::env::set_var("ZIGMA_RPC_TOKEN", token_val.trim());
+                    crate::rpc_token::set(&token_val);
                 }
-                if ui.button("Save").on_hover_text("Persist token into .zigma/rpc_token").clicked() {
+                if ui
+                    .button("Save")
+                    .on_hover_text("Persist token into .zigma/rpc_token (0600)")
+                    .clicked()
+                {
                     let token_to_save = token_val.trim();
-                    if !token_to_save.is_empty() {
-                        let _ = std::fs::create_dir_all(".zigma");
-                        let _ = std::fs::write(".zigma/rpc_token", token_to_save);
-                    } else {
-                        let _ = std::fs::remove_file(".zigma/rpc_token");
-                        std::env::remove_var("ZIGMA_RPC_TOKEN");
+                    let opt = (!token_to_save.is_empty()).then_some(token_to_save);
+                    match crate::rpc_token::save_workspace_token(opt) {
+                        Ok(()) => {
+                            state.last_error = None;
+                        }
+                        Err(err) => {
+                            state.last_error = Some(format!("RPC token save failed: {err}"));
+                        }
                     }
                 }
             });

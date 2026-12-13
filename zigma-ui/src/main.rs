@@ -7,6 +7,7 @@ mod image_graph;
 #[cfg(target_os = "macos")]
 mod macos_menu;
 mod profiles;
+mod rpc_token;
 mod state;
 mod sysmon;
 mod theme;
@@ -50,62 +51,9 @@ fn ensure_writable_workspace_cwd() {
     }
 }
 
-fn load_rpc_token_environment() {
-    if std::env::var("ZIGMA_RPC_TOKEN")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
-    {
-        return;
-    }
-    // 1. Check primary user token file: ~/.zigma/rpc_token
-    if let Some(home) = std::env::var_os("HOME") {
-        let primary = std::path::PathBuf::from(&home).join(".zigma/rpc_token");
-        if let Ok(token) = std::fs::read_to_string(&primary) {
-            let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                std::env::set_var("ZIGMA_RPC_TOKEN", trimmed);
-                return;
-            }
-        }
-    }
-    // 2. Check app bundle Resources: <exe>/../Resources/rpc_token
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(macos_dir) = exe.parent() {
-            let bundle_token = macos_dir.join("../Resources/rpc_token");
-            if let Ok(token) = std::fs::read_to_string(&bundle_token) {
-                let trimmed = token.trim();
-                if !trimmed.is_empty() {
-                    std::env::set_var("ZIGMA_RPC_TOKEN", trimmed);
-                    return;
-                }
-            }
-        }
-    }
-    // 3. Check workspace metadata directory: .zigma/rpc_token or .zigma/token
-    for candidate in [".zigma/rpc_token", ".zigma/token"] {
-        if let Ok(token) = std::fs::read_to_string(candidate) {
-            let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                std::env::set_var("ZIGMA_RPC_TOKEN", trimmed);
-                return;
-            }
-        }
-    }
-    // 4. Check user configuration directory: ~/.config/zigma/rpc_token
-    if let Some(home) = std::env::var_os("HOME") {
-        let user_token = std::path::PathBuf::from(home).join(".config/zigma/rpc_token");
-        if let Ok(token) = std::fs::read_to_string(user_token) {
-            let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                std::env::set_var("ZIGMA_RPC_TOKEN", trimmed);
-            }
-        }
-    }
-}
-
 fn main() -> Result<(), eframe::Error> {
     ensure_writable_workspace_cwd();
-    load_rpc_token_environment();
+    rpc_token::init();
     let icon_data = image::load_from_memory(include_bytes!("../assets/zigma_icon.png"))
         .ok()
         .map(|img| {

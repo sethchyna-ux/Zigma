@@ -464,7 +464,10 @@ async fn run_remote_lora(
     db: Option<&ZirconDb>,
     run_id: &str,
 ) -> Result<(), String> {
-    let mut client = DistributedCoordinatorClient::connect(worker_addr.to_string())
+    let mut client = DistributedCoordinatorClient::connect_with_token(
+        worker_addr.to_string(),
+        crate::rpc_token::get(),
+    )
         .await
         .map_err(|e| e.to_string())?;
 
@@ -693,9 +696,7 @@ async fn run_remote_video_lora(
     } else {
         format!("http://{worker_addr}")
     };
-    let token = std::env::var("ZIGMA_RPC_TOKEN")
-        .ok()
-        .filter(|t| !t.trim().is_empty());
+    let token = crate::rpc_token::get();
     let mut client = DistributedCoordinatorClient::connect_with_token(&endpoint, token)
         .await
         .map_err(|e| format!("Failed connecting to worker {endpoint}: {e}"))?;

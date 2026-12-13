@@ -34,9 +34,7 @@ pub(super) fn handle_interrupt_terminal_process(
             }
             #[cfg(unix)]
             if !proc.is_pty {
-                unsafe {
-                    let _ = libc::kill(proc.child.id() as libc::pid_t, libc::SIGINT);
-                }
+                let _ = super::send_unix_signal(proc.child.id(), libc::SIGINT);
             }
             #[cfg(not(unix))]
             {
@@ -164,6 +162,7 @@ fn spawn_with_pty(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    crate::rpc_token::apply_to_command(&mut cmd);
 
     // SAFETY: pre_exec runs in the forked child before exec; only async-signal-safe
     // POSIX syscalls (setsid, ioctl TIOCSCTTY, dup2, close) are invoked.
@@ -366,6 +365,7 @@ pub(super) fn run_terminal_command(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::rpc_token::apply_to_command(&mut cmd);
 
     match cmd.spawn() {
         Ok(mut child) => {

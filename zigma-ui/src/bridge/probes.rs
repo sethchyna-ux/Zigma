@@ -75,7 +75,10 @@ pub(super) fn handle_probe_node(endpoint: String, tx: mpsc::Sender<UiEvent>) {
             .map_err(|error| error.to_string())
             .and_then(|runtime| {
                 runtime.block_on(async {
-                    let mut client = DistributedCoordinatorClient::connect(normalized_url.clone())
+                    let mut client = DistributedCoordinatorClient::connect_with_token(
+                        normalized_url.clone(),
+                        crate::rpc_token::get(),
+                    )
                         .await
                         .map_err(|error| error.to_string())?;
                     client
@@ -151,7 +154,10 @@ pub(super) fn handle_probe_cluster_node(index: usize, endpoint: String, tx: mpsc
             .map_err(|error| error.to_string())
             .and_then(|runtime| {
                 runtime.block_on(async {
-                    let mut client = DistributedCoordinatorClient::connect(normalized_url.clone())
+                    let mut client = DistributedCoordinatorClient::connect_with_token(
+                        normalized_url.clone(),
+                        crate::rpc_token::get(),
+                    )
                         .await
                         .map_err(|error| error.to_string())?;
                     client
@@ -390,7 +396,10 @@ pub(super) fn handle_poll_worker_stats(endpoint: String, tx: mpsc::Sender<UiEven
             .ok()
             .and_then(|runtime| {
                 runtime.block_on(async {
-                    let mut client = DistributedCoordinatorClient::connect(normalized_url)
+                    let mut client = DistributedCoordinatorClient::connect_with_token(
+                        normalized_url,
+                        crate::rpc_token::get(),
+                    )
                         .await
                         .ok()?;
                     client.probe_worker().await.ok()

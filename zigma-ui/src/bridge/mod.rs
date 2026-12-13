@@ -1134,3 +1134,32 @@ pub struct WorkerStatsSnapshot {
     /// `(util %, vram used bytes, vram total bytes)` when the worker reports a GPU.
     pub gpu: Option<(f32, u64, u64)>,
 }
+
+/// Validates a `u32` process ID before passing it to `libc::kill`.
+/// Rejects `0` (which would signal the entire process group) and values exceeding `libc::pid_t::MAX`
+/// (which could wrap to `-1` and signal all user processes or negative PGIDs).
+#[cfg(unix)]
+pub(super) fn validate_signal_pid(pid: u32) -> Result<libc::pid_t, String> {
+    if pid == 0 {
+        return Err("refusing to signal PID 0 (process group)".into());
+    }
+    let native_pid = libc::pid_t::try_from(pid)
+        .map_err(|_| format!("refusing to signal PID {pid}: exceeds platform pid_t"))?;
+    if native_pid <= 0 {
+        return Err(format!("refusing to signal non-positive PID {native_pid}"));
+    }
+    Ok(native_pid)
+}
+
+/// Sends a Unix signal to a strictly validated single process ID (`1..=pid_t::MAX`).
+#[cfg(unix)]
+pub(super) fn send_unix_signal(pid: u32, signal: libc::c_int) -> Result<(), String> {
+    let native_pid = validate_signal_pid(pid)?;
+    // SAFETY: `native_pid` is strictly positive (`1..=pid_t::MAX`), targeting only one process.
+    let rc = unsafe { libc::kill(native_pid, signal) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
+    }
+}

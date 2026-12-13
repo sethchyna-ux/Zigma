@@ -77,19 +77,7 @@ pub(super) fn handle_tokenize_dataset(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let auth_token = std::env::var("ZIGMA_RPC_TOKEN")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    std::env::var("HOME")
-                        .ok()
-                        .and_then(|h| {
-                            std::fs::read_to_string(PathBuf::from(h).join(".zigma/rpc_token")).ok()
-                        })
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                });
+            let auth_token = crate::rpc_token::get();
             let tx_prog = tx.clone();
             let ep_label = endpoint.to_string();
             let (stats, device_label) =

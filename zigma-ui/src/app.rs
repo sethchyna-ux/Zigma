@@ -1704,6 +1704,9 @@ impl eframe::App for ZigmaApp {
                                 self.state.cli_parse_status =
                                     Some("Saved workspace settings to .zigma/zigma_ui_state.json".into());
                             }
+                            if crate::rpc_token::is_configured() {
+                                ui.small("🔒 RPC token omitted from CLI preview (loaded from ZIGMA_RPC_TOKEN / .zigma/rpc_token)");
+                            }
                         });
                         ui.monospace(command);
                         ui.separator();
@@ -1972,12 +1975,6 @@ fn command_line(state: &UiState) -> String {
                 _ => "bf16",
             };
             command.push_str(&format!(" --boundary-dtype {boundary_dtype}"));
-            if let Ok(tok) = std::env::var("ZIGMA_RPC_TOKEN") {
-                let trimmed = tok.trim();
-                if !trimmed.is_empty() {
-                    command.push_str(&format!(" --rpc-token {trimmed}"));
-                }
-            }
         }
     }
     if !t.resume.trim().is_empty() {
@@ -2055,6 +2052,34 @@ mod tests {
         state.training.split_mode = "layer".into();
         state.training.stage_split_layer = "3".into();
         assert!(command_line(&state).contains("--stage-split-layer 3"));
+    }
+
+    #[test]
+    fn command_line_never_includes_rpc_token() {
+        let prev = crate::rpc_token::get();
+        let secret = "zigma-test-secret-rpc-token-9f8e7d";
+        crate::rpc_token::set(secret);
+
+        let mut state = UiState::default();
+        state.training.distributed = true;
+        state.training.worker = "http://10.77.0.2:50051".into();
+        state.training.boundary_dtype = "bf16".into();
+
+        let cmd = command_line(&state);
+        assert!(cmd.contains("--arch-worker http://10.77.0.2:50051"));
+        assert!(
+            !cmd.contains("--rpc-token"),
+            "CLI preview must never emit --rpc-token flag: {cmd}"
+        );
+        assert!(
+            !cmd.contains(secret),
+            "CLI preview must never contain plaintext RPC token: {cmd}"
+        );
+
+        match prev {
+            Some(tok) => crate::rpc_token::set(&tok),
+            None => crate::rpc_token::clear(),
+        }
     }
 
     #[test]
