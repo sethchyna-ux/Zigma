@@ -1,5 +1,6 @@
 use super::UiEvent;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::mpsc;
 use zigma_core::training::{
@@ -346,11 +347,90 @@ pub(super) fn handle_extract_jsonl(input: PathBuf, output: PathBuf, tx: mpsc::Se
     });
 }
 
+fn looks_like_plain_utf8_text(sample: &[u8]) -> bool {
+    if sample.len() < 32 || sample.contains(&0u8) {
+        return false;
+    }
+    let text = match std::str::from_utf8(sample) {
+        Ok(s) => s,
+        Err(err) if err.error_len().is_none() => match std::str::from_utf8(&sample[..err.valid_up_to()]) {
+            Ok(s) => s,
+            Err(_) => return false,
+        },
+        Err(_) => return false,
+    };
+    let mut total_chars = 0usize;
+    let mut printable_chars = 0usize;
+    let mut whitespace_chars = 0usize;
+    for ch in text.chars() {
+        total_chars += 1;
+        if matches!(ch, ' ' | '\n' | '\r' | '\t') {
+            whitespace_chars += 1;
+            printable_chars += 1;
+        } else if !ch.is_control() {
+            printable_chars += 1;
+        }
+    }
+    total_chars >= 16 && whitespace_chars > 0 && printable_chars * 100 >= total_chars * 98
+}
+
+fn validate_binary_dataset_preflight(path: &Path) -> Result<(), String> {
+    let display_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.display().to_string());
+
+    let ext = path.extension().and_then(|e| e.to_str());
+    if !ext.is_some_and(|e| e.eq_ignore_ascii_case("bin")) {
+        let got = ext
+            .map(|e| format!("'.{e}'"))
+            .unwrap_or_else(|| "a file with no extension".into());
+        return Err(format!(
+            "Binary validation rejected '{display_name}': expected a pre-tokenized .bin file, got {got} (tokenize text/JSONL corpora first using 'Tokenize to .bin')."
+        ));
+    }
+
+    let meta = std::fs::metadata(path).map_err(|err| {
+        format!("Binary validation cannot read '{display_name}': {err}")
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Binary validation rejected '{display_name}': path is not a regular file."
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(format!(
+            "Binary validation rejected '{display_name}': file is empty (0 bytes)."
+        ));
+    }
+
+    let mut file = std::fs::File::open(path).map_err(|err| {
+        format!("Binary validation cannot open '{display_name}': {err}")
+    })?;
+    let mut buf = [0u8; 4096];
+    let n = file.read(&mut buf).map_err(|err| {
+        format!("Binary validation read error for '{display_name}': {err}")
+    })?;
+    if looks_like_plain_utf8_text(&buf[..n]) {
+        return Err(format!(
+            "Binary validation rejected '{display_name}': file content appears to be plain UTF-8 text rather than a little-endian u16 binary token stream."
+        ));
+    }
+
+    Ok(())
+}
+
 pub(super) fn handle_validate_dataset(
     path: PathBuf,
     vocab_size: usize,
     tx: &mpsc::Sender<UiEvent>,
 ) {
+    if let Err(err) = validate_binary_dataset_preflight(&path) {
+        let _ = tx.send(UiEvent::DatasetOperationError(err));
+        return;
+    }
+
     match zigma_core::training::dataset::DatasetManager::validate_binary(&path, vocab_size) {
         Ok(stats) => {
             if stats.is_valid {
@@ -529,6 +609,84 @@ mod tests {
         assert!(!events
             .iter()
             .any(|event| matches!(event, UiEvent::DatasetOperationError(_))));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn validate_dataset_rejects_plain_text_and_non_bin_files() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "zigma-ui-bin-validate-test-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Even-length ASCII text (previously falsely passed u16 range check under vocab 50257)
+        let txt_path = dir.join("multitrain-new.source.txt");
+        std::fs::write(
+            &txt_path,
+            "The quick brown fox jumps over the lazy dog.\nSecond line of plain text.\n",
+        )
+        .unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        handle_validate_dataset(txt_path, 50257, &tx);
+        let events: Vec<UiEvent> = rx.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                UiEvent::DatasetOperationError(msg)
+                    if msg.contains("expected a pre-tokenized .bin file") && msg.contains(".txt")
+            )),
+            "expected DatasetOperationError rejecting .txt file, got: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, UiEvent::DatasetOperationFinished(_))),
+            "plain .txt file must never be reported as verified binary dataset"
+        );
+
+        // Plain UTF-8 text disguised with a .bin extension must also be rejected
+        let disguised_bin = dir.join("disguised.bin");
+        std::fs::write(
+            &disguised_bin,
+            "{\"prompt\": \"hello world\", \"response\": \"this is plain jsonl text\"}\n",
+        )
+        .unwrap();
+        let (tx2, rx2) = mpsc::channel();
+        handle_validate_dataset(disguised_bin, 50257, &tx2);
+        let events2: Vec<UiEvent> = rx2.try_iter().collect();
+        assert!(
+            events2.iter().any(|e| matches!(
+                e,
+                UiEvent::DatasetOperationError(msg) if msg.contains("plain UTF-8 text")
+            )),
+            "expected plain UTF-8 text disguised as .bin to be rejected, got: {events2:?}"
+        );
+
+        // Valid little-endian u16 binary token stream must still succeed
+        let valid_bin = dir.join("tokens.bin");
+        let tokens: [u16; 8] = [1, 42, 128, 512, 1024, 2048, 4096, 8191];
+        let mut raw = Vec::with_capacity(tokens.len() * 2);
+        for tok in tokens {
+            raw.extend_from_slice(&tok.to_le_bytes());
+        }
+        std::fs::write(&valid_bin, &raw).unwrap();
+        let (tx3, rx3) = mpsc::channel();
+        handle_validate_dataset(valid_bin, 8192, &tx3);
+        let events3: Vec<UiEvent> = rx3.try_iter().collect();
+        assert!(
+            events3.iter().any(|e| matches!(
+                e,
+                UiEvent::DatasetOperationFinished(msg) if msg.contains("Binary dataset verified")
+            )),
+            "expected valid .bin token stream to pass validation, got: {events3:?}"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

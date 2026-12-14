@@ -214,7 +214,7 @@ fn draw_terminal_surface(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge
         let prompt_symbol = if state.terminal_is_running {
             "… "
         } else {
-            "❯ "
+            "> "
         };
         ui.label(
             RichText::new(prompt_symbol)
@@ -296,7 +296,7 @@ fn execute_command(cmd: String, state: &mut UiState, bridge: &Bridge) {
     state.terminal_input.clear();
 
     state.terminal_lines.push_back(TerminalLine {
-        text: format!("❯ {cmd}"),
+        text: format!("> {cmd}"),
         is_stderr: false,
         is_command: true,
         timestamp: current_time_str(),

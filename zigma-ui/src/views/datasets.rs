@@ -243,14 +243,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     ui.heading("Dataset & Corpus Manager");
     ui.add_space(4.0);
 
+    egui::ScrollArea::vertical()
+        .id_salt("datasets_main_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            fill_available_width(ui);
+
     // --- TOP BAR: Directory, Scan, and Filter ---
     ui.horizontal_wrapped(|ui| {
         ui.label("Datasets dir");
         let dir_changed = ui
             .add(
                 TextEdit::singleline(&mut state.datasets_dir)
-                    .desired_width(280.0)
-                    .min_size(egui::vec2(260.0, ui.spacing().interact_size.y))
+                    .desired_width(220.0)
                     .hint_text("./data"),
             )
             .changed();
@@ -294,15 +299,22 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         }
 
         ui.separator();
-        ui.label("Filter:");
-        ui.add(
-            TextEdit::singleline(&mut state.dataset_filter)
-                .desired_width(180.0)
-                .hint_text("Search name or format…"),
-        );
-        if !state.dataset_filter.is_empty() && ui.button("✕").clicked() {
-            state.dataset_filter.clear();
-        }
+        ui.horizontal(|ui| {
+            ui.label("Filter:");
+            ui.add(
+                TextEdit::singleline(&mut state.dataset_filter)
+                    .desired_width(145.0)
+                    .hint_text("Search name or format…"),
+            );
+            if !state.dataset_filter.is_empty()
+                && ui
+                    .button("Clear")
+                    .on_hover_text("Clear dataset filter")
+                    .clicked()
+            {
+                state.dataset_filter.clear();
+            }
+        });
     });
 
     ui.add_space(4.0);
@@ -338,9 +350,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
     if let Some(ref msg) = state.dataset_status_msg {
         ui.add_space(2.0);
+        let is_error = msg.starts_with("Error:") || msg.starts_with("error:");
+        let (prefix, color) = if is_error {
+            ("⚠", Color32::from_rgb(245, 95, 95))
+        } else {
+            ("ℹ", Color32::from_rgb(46, 204, 113))
+        };
         ui.label(
-            RichText::new(format!("ℹ {msg}"))
-                .color(Color32::from_rgb(46, 204, 113))
+            RichText::new(format!("{prefix} {msg}"))
+                .color(color)
                 .size(12.0),
         );
     }
@@ -367,7 +385,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     egui::ScrollArea::both()
         .id_salt("datasets_table_scroll_area")
         .auto_shrink([false, true])
-        .max_height(260.0)
+        .max_height(220.0)
         .show(ui, |ui| {
             fill_available_width(ui);
             egui::Grid::new("datasets_table_header")
@@ -466,7 +484,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 } else {
                                     hash.clone()
                                 };
-                                ui.horizontal_wrapped(|ui| {
+                                ui.horizontal(|ui| {
                                     ui.monospace(short);
                                     if ui
                                         .small_button("📋")
@@ -480,7 +498,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 ui.label("(not computed)");
                             }
 
-                            ui.horizontal_wrapped(|ui| {
+                            ui.horizontal(|ui| {
                                 let path_str = d.path.display().to_string();
                                 if ui
                                     .small_button("▶ Train")
@@ -601,18 +619,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
             ui.separator();
 
-            egui::ScrollArea::vertical()
-                .id_salt("dataset_studio_active_tab_scroll")
-                .show(ui, |ui| {
-                    fill_available_width(ui);
-                    match current_tab {
-                        DatasetTab::Overview => draw_overview_tab(ui, state, bridge, &dataset),
-                        DatasetTab::Tokenize => draw_tokenize_tab(ui, state, bridge, &dataset),
-                        DatasetTab::Split => draw_split_tab(ui, state, bridge, &dataset),
-                        DatasetTab::ExtractJsonl => draw_extract_tab(ui, state, bridge, &dataset),
-                        DatasetTab::Validate => draw_validate_tab(ui, state, bridge, &dataset),
-                    }
-                });
+            fill_available_width(ui);
+            match current_tab {
+                DatasetTab::Overview => draw_overview_tab(ui, state, bridge, &dataset),
+                DatasetTab::Tokenize => draw_tokenize_tab(ui, state, bridge, &dataset),
+                DatasetTab::Split => draw_split_tab(ui, state, bridge, &dataset),
+                DatasetTab::ExtractJsonl => draw_extract_tab(ui, state, bridge, &dataset),
+                DatasetTab::Validate => draw_validate_tab(ui, state, bridge, &dataset),
+            }
+            ui.add_space(12.0);
         }
     } else {
         ui.add_space(8.0);
@@ -623,6 +638,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             .color(Color32::GRAY),
         );
     }
+        });
 }
 
 fn draw_overview_tab(
@@ -972,7 +988,10 @@ fn draw_tokenize_tab(
         }
 
         if ui
-            .button("🚀 Build BPE-8192 (tokenizer + train/validation bins)")
+            .add_enabled(
+                !state.dataset_busy && !is_empty,
+                egui::Button::new("🚀 Build BPE-8192 (tokenizer + train/validation bins)"),
+            )
             .on_hover_text(
                 "Trains an 8,192-vocab BPE tokenizer on the canonical split when available, then writes the tokenizer and train/validation binaries",
             )

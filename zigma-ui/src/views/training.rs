@@ -15,12 +15,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
     let avail_h = ui.available_height();
     // Always leave room for the loss plot and the always-visible training log.
-    let max_top = (avail_h - 360.0).max(180.0);
+    let max_top = (avail_h - 300.0).max(110.0);
+    let default_top = (avail_h * 0.44).clamp(110.0, max_top);
     let mut total_steps = 100usize;
 
     egui::Panel::top("training_controls_pane")
         .resizable(true)
-        .default_size((avail_h * 0.56).clamp(180.0, max_top))
+        .default_size(default_top)
         .size_range(80.0..=max_top)
         .show(ui, |ui| {
             fill_available_width(ui);
@@ -35,17 +36,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
     egui::CentralPanel::default().show(ui, |ui| {
         fill_available_width(ui);
-        // Dedicated, always-visible log pane. It cannot be auto-collapsed by log
-        // updates and remains resizable so the loss plot can reclaim space.
-        egui::Panel::bottom("training_log_pane")
-            .resizable(true)
-            .default_size(240.0)
-            .size_range(120.0..=520.0)
+        let lower_avail_h = ui.available_height();
+        let log_height = (lower_avail_h * 0.30).clamp(115.0, 220.0);
+        egui::ScrollArea::vertical()
+            .id_salt("training_plot_and_log_scroll")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 fill_available_width(ui);
-                draw_training_log(ui, state);
+                draw_training_loss_plot(ui, state, total_steps, lower_avail_h, log_height);
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                draw_training_log(ui, state, log_height);
             });
-        draw_training_loss_plot(ui, state, total_steps);
     });
 }
 
@@ -553,17 +556,22 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
         ui.add_space(4.0);
     }
 
-    // --- SECTION 1: Two-Column File Paths & Endpoints Grid (No Truncation) ---
-    egui::Grid::new("training_paths_grid")
-        .num_columns(4)
-        .spacing([12.0, 6.0])
+    // --- SECTION 1: Two-Column File Paths & Endpoints Grid (Responsive + Horizontal Scroll Fallback) ---
+    let path_field_w = ((ui.available_width() - 400.0) * 0.5).clamp(170.0, 275.0);
+    egui::ScrollArea::horizontal()
+        .id_salt("training_paths_grid_hscroll")
+        .auto_shrink([false, true])
         .show(ui, |ui| {
+            egui::Grid::new("training_paths_grid")
+                .num_columns(4)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
             if state.training.training_mode == "vlm" {
                 ui.label("Vision data");
                 path_with_file_or_folder_browse(
                     ui,
                     &mut state.training.vision_data,
-                    275.0,
+                    path_field_w,
                     "data/vision folder or captions.jsonl",
                     "Choose VLM vision dataset folder or manifest",
                 );
@@ -572,7 +580,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                 path_with_file_or_folder_browse(
                     ui,
                     &mut state.training.val_vision_data,
-                    275.0,
+                    path_field_w,
                     "optional val vision folder or .jsonl",
                     "Choose validation VLM dataset",
                 );
@@ -582,7 +590,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                 path_with_browse(
                     ui,
                     &mut state.training.vision_checkpoint,
-                    275.0,
+                    path_field_w,
                     "./checkpoints/vision_lora",
                     "Choose Vision/mm_proj checkpoint dir",
                     true,
@@ -608,7 +616,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                 path_with_browse(
                     ui,
                     &mut state.training.clip_vision_model,
-                    275.0,
+                    path_field_w,
                     "optional CLIP .safetensors (blank = scratch ViT)",
                     "Choose pretrained CLIP vision .safetensors",
                     false,
@@ -724,7 +732,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                 if path_with_browse(
                     ui,
                     &mut state.training.data,
-                    275.0,
+                    path_field_w,
                     "data/train.txt or .bin",
                     "Choose training data",
                     false,
@@ -736,7 +744,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                 path_with_browse(
                     ui,
                     &mut state.training.val_data,
-                    275.0,
+                    path_field_w,
                     "optional data/val.txt",
                     "Choose validation data",
                     false,
@@ -748,7 +756,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
             if path_with_browse(
                 ui,
                 &mut state.training.checkpoint_dir,
-                275.0,
+                path_field_w,
                 "./checkpoints",
                 "Choose checkpoint directory",
                 true,
@@ -767,7 +775,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
             if path_with_browse(
                 ui,
                 &mut state.training.execution_plan,
-                275.0,
+                path_field_w,
                 "optional plans/split_plan.json",
                 "Choose execution plan JSON",
                 false,
@@ -786,7 +794,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
             if path_with_browse(
                 ui,
                 &mut state.training.resume,
-                275.0,
+                path_field_w,
                 "Exact resume checkpoint.json or tensors.zbin",
                 "Choose checkpoint for exact resume",
                 false,
@@ -806,7 +814,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
             if path_with_browse(
                 ui,
                 &mut state.training.warm_start,
-                275.0,
+                path_field_w,
                 "Warm start checkpoint.json or tensors.zbin",
                 "Choose checkpoint for warm start",
                 false,
@@ -827,7 +835,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
             ui.horizontal(|ui| {
                 let response = ui.add(
                     TextEdit::singleline(&mut state.training.worker)
-                        .desired_width(260.0)
+                        .desired_width(path_field_w.min(240.0))
                         .hint_text("http://127.0.0.1:50051"),
                 );
                 if response.changed() && !state.training.worker.trim().is_empty() {
@@ -854,7 +862,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                 let resp = ui.add(
                     TextEdit::singleline(&mut token_val)
                         .password(true)
-                        .desired_width(180.0)
+                        .desired_width((path_field_w - 50.0).clamp(130.0, 180.0))
                         .hint_text("Set bearer token"),
                 );
                 if resp.changed() {
@@ -883,7 +891,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
             if path_with_browse(
                 ui,
                 &mut state.training.tokenizer_path,
-                210.0,
+                path_field_w.min(210.0),
                 "optional tokenizer.json",
                 "Choose BPE tokenizer JSON",
                 false,
@@ -929,6 +937,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                 state.training.warm_start.clear();
             }
             ui.end_row();
+                });
         });
 
     ui.add_space(6.0);
@@ -1243,6 +1252,26 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
         ui.label(format!("Step: {:.1} ms", state.step_time_ms));
         ui.label(format!("LR: {:.3e}", state.learning_rate));
         ui.label(format!("Grad norm: {:.4}", state.gradient_norm));
+        let vram_label = if let Some(bytes) = state.live_vram_bytes.filter(|&b| b > 0) {
+            format!("VRAM: {:.2} GiB", bytes as f64 / 1024.0 / 1024.0 / 1024.0)
+        } else if let Some((used, total)) = ui
+            .ctx()
+            .data(|d| d.get_temp::<(Option<u64>, Option<u64>)>(egui::Id::new("zigma_sysmon_vram_bytes")))
+        {
+            match (used, total) {
+                (Some(u), Some(t)) => format!(
+                    "VRAM: {}/{} GiB",
+                    crate::sysmon::fmt_gib(u),
+                    crate::sysmon::fmt_gib(t)
+                ),
+                (Some(u), None) => format!("VRAM: {} GiB", crate::sysmon::fmt_gib(u)),
+                _ => "VRAM: --".into(),
+            }
+        } else {
+            "VRAM: --".into()
+        };
+        ui.label(vram_label)
+            .on_hover_text("Active GPU/VRAM usage (training telemetry or local Metal/GPU monitor)");
         if state.training.distributed {
             ui.label(format!("Boundary: {:.1} KiB", state.boundary_kib));
             ui.label(format!("Worker RPC: {:.1} ms", state.rpc_ms));
@@ -1252,7 +1281,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
     total_steps
 }
 
-fn draw_training_log(ui: &mut egui::Ui, state: &mut UiState) {
+fn draw_training_log(ui: &mut egui::Ui, state: &mut UiState, log_height: f32) {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(format!("Training log · {} lines", state.training_log.len())).strong(),
@@ -1273,10 +1302,14 @@ fn draw_training_log(ui: &mut egui::Ui, state: &mut UiState) {
         .fill(Color32::from_rgb(20, 23, 29))
         .inner_margin(8.0)
         .show(ui, |ui| {
+            fill_available_width(ui);
             egui::ScrollArea::vertical()
                 .id_salt("training_log_scroll")
                 .auto_shrink([false, false])
+                .max_height(log_height)
                 .show(ui, |ui| {
+                    ui.set_min_height(log_height);
+                    fill_available_width(ui);
                     for line in state.training_log.iter().rev().take(200) {
                         ui.monospace(line);
                     }
@@ -1284,7 +1317,14 @@ fn draw_training_log(ui: &mut egui::Ui, state: &mut UiState) {
         });
 }
 
-fn draw_training_loss_plot(ui: &mut egui::Ui, state: &mut UiState, total_steps: usize) {
+fn draw_training_loss_plot(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    total_steps: usize,
+    lower_avail_h: f32,
+    log_height: f32,
+) {
+    let y_start = ui.cursor().top();
     let targets = compute_model_target_metrics(&state.training);
     let latest_train_loss = state.loss_points.last().map(|p| p[1]);
     let latest_val_loss = state.validation_points.last().map(|p| p[1]);
@@ -1460,7 +1500,10 @@ fn draw_training_loss_plot(ui: &mut egui::Ui, state: &mut UiState, total_steps: 
         (max_observed_step * 1.15).max(min_observed_step + 100.0)
     };
 
-    let plot_height = (ui.available_height() - 12.0).max(120.0);
+    ui.add_space(4.0);
+    let controls_h = (ui.cursor().top() - y_start).max(0.0);
+    let log_reserve = log_height + 56.0;
+    let plot_height = (lower_avail_h - controls_h - log_reserve).clamp(170.0, 420.0);
     let mut plot = Plot::new("training_loss_plot")
         .height(plot_height)
         .legend(Legend::default().position(Corner::RightTop))

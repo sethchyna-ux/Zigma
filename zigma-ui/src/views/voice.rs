@@ -65,6 +65,50 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     }
 }
 
+const KOKORO_CORA_PRESETS: [&str; 7] = [
+    "cora_celtic_1",
+    "cora_celtic_2",
+    "cora_celtic_3",
+    "cora_sultry",
+    "cora_velvet",
+    "cora_warm",
+    "cora_bright",
+];
+
+fn kokoro_lang_for_voice(voice: &str) -> &'static str {
+    let trimmed = voice.trim();
+    let effective = if trimmed.is_empty() {
+        "cora_warm"
+    } else {
+        trimmed
+    };
+    let lower = effective.to_ascii_lowercase();
+    if lower.starts_with('b') || lower.contains("celtic") || lower.contains("velvet") {
+        "en-gb"
+    } else {
+        "en-us"
+    }
+}
+
+fn active_tts_voice(state: &UiState) -> String {
+    if state.voice.tts_backend == VoiceTtsBackend::CandleKokoro {
+        state.voice.clone_kokoro_voice.clone()
+    } else {
+        state.voice.selected_voice.clone()
+    }
+}
+
+fn draw_kokoro_lang_badge(ui: &mut egui::Ui, voice: &str) {
+    let lang = kokoro_lang_for_voice(voice);
+    ui.label(
+        RichText::new(format!("Lang: {lang}"))
+            .small()
+            .strong()
+            .color(Color32::from_rgb(125, 211, 252)),
+    )
+    .on_hover_text("Active Kokoro-82M phonemizer language inferred from the selected voice");
+}
+
 fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     ui.columns(2, |cols| {
         // =====================================================================
@@ -73,232 +117,250 @@ fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         let left = &mut cols[0];
         fill_available_width(left);
 
-        // Card 1: Microphone & Whisper STT
-        egui::Frame::group(left.style()).show(left, |ui| {
-            fill_available_width(ui);
-            ui.label(
-                RichText::new("1. Microphone & Speech-to-Text (Whisper)")
-                    .strong()
-                    .color(Color32::from_rgb(110, 200, 250)),
-            );
-            ui.add_space(4.0);
-            egui::Grid::new("voice_stt_grid")
-                .num_columns(2)
-                .spacing([10.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Audio Input:");
-                    let selected_mic_name = state
-                        .voice
-                        .mic_devices
-                        .iter()
-                        .find(|d| d.index == state.voice.selected_mic_index)
-                        .map(|d| format!("[{}] {}", d.index, d.name))
-                        .unwrap_or_else(|| format!("Device :{}", state.voice.selected_mic_index));
-                    egui::ComboBox::from_id_salt("voice_mic_combo")
-                        .selected_text(selected_mic_name)
-                        .width(240.0)
-                        .show_ui(ui, |ui| {
-                            let devs = state.voice.mic_devices.clone();
-                            for dev in devs {
-                                ui.selectable_value(
-                                    &mut state.voice.selected_mic_index,
-                                    dev.index,
-                                    format!("[{}] {}", dev.index, dev.name),
-                                );
-                            }
-                        });
-                    ui.end_row();
+        egui::ScrollArea::vertical()
+            .id_salt("voice_tab1_left_scroll")
+            .auto_shrink([false, false])
+            .show(left, |left| {
+                fill_available_width(left);
 
-                    ui.label("Whisper Model:");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            TextEdit::singleline(&mut state.voice.whisper_model_path)
-                                .desired_width(195.0)
-                                .hint_text("models/whisper/ggml-base.en.bin"),
-                        );
-                        if ui.small_button("Browse…").clicked() {
-                            crate::file_dialog::pick_file(
-                                ui.ctx(),
-                                "voice.whisper_model",
-                                Some("Select Whisper GGML .bin model"),
-                                &[("Whisper GGML Model", &["bin"])],
-                            );
-                        }
-                        if let Some(p) = crate::file_dialog::take("voice.whisper_model") {
-                            state.voice.whisper_model_path = p.display().to_string();
-                        }
-                    });
-                    ui.end_row();
-                });
-
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                let model_exists = PathBuf::from(state.voice.whisper_model_path.trim()).is_file();
-                if !model_exists {
-                    let can_dl = !state.voice.downloading_whisper;
-                    if ui
-                        .add_enabled(
-                            can_dl,
-                            egui::Button::new("⬇ Download Whisper Base.en (148 MB)"),
-                        )
-                        .clicked()
-                    {
-                        state.voice.downloading_whisper = true;
-                        state.voice.error_line = None;
-                        state.voice.status_line = "Downloading Whisper ggml-base.en.bin…".into();
-                        bridge.send(BridgeCommand::DownloadWhisperModel(PathBuf::from(
-                            state.voice.whisper_model_path.trim(),
-                        )));
-                    }
-                } else {
-                    ui.colored_label(Color32::from_rgb(90, 210, 140), "✓ Whisper model ready");
-                }
-                let ff_badge = if state.voice.ffmpeg_available {
-                    "✓ ffmpeg"
-                } else {
-                    "✗ ffmpeg"
-                };
-                let wh_badge = if state.voice.whisper_available {
-                    "✓ whisper-cli"
-                } else {
-                    "✗ whisper-cli"
-                };
-                ui.small(format!("{ff_badge} · {wh_badge}"));
-            });
-        });
-
-        left.add_space(6.0);
-
-        // Card 2: Cora Brain (LLM)
-        egui::Frame::group(left.style()).show(left, |ui| {
-            fill_available_width(ui);
-            ui.label(
-                RichText::new("2. Cora Brain (LLM)")
-                    .strong()
-                    .color(Color32::from_rgb(175, 140, 255)),
-            );
-            ui.add_space(4.0);
-            egui::Grid::new("voice_llm_grid")
-                .num_columns(2)
-                .spacing([10.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Backend:");
-                    egui::ComboBox::from_id_salt("voice_llm_target")
-                        .selected_text(state.voice.llm_target.label())
-                        .width(240.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut state.voice.llm_target,
-                                VoiceLlmTarget::LocalGguf,
-                                VoiceLlmTarget::LocalGguf.label(),
-                            );
-                            ui.selectable_value(
-                                &mut state.voice.llm_target,
-                                VoiceLlmTarget::RemoteNode,
-                                VoiceLlmTarget::RemoteNode.label(),
-                            );
-                        });
-                    ui.end_row();
-
-                    match state.voice.llm_target {
-                        VoiceLlmTarget::LocalGguf => {
-                            ui.label("GGUF Model:");
-                            ui.add(
-                                TextEdit::singleline(&mut state.voice.local_model_path)
-                                    .desired_width(240.0),
-                            );
-                            ui.end_row();
-                        }
-                        VoiceLlmTarget::RemoteNode => {
-                            ui.label("Cluster Node:");
-                            egui::ComboBox::from_id_salt("voice_remote_node")
-                                .selected_text(&state.voice.remote_node_endpoint)
-                                .width(240.0)
+                // Card 1: Microphone & Whisper STT
+                egui::Frame::group(left.style()).show(left, |ui| {
+                    fill_available_width(ui);
+                    ui.label(
+                        RichText::new("1. Microphone & Speech-to-Text (Whisper)")
+                            .strong()
+                            .color(Color32::from_rgb(110, 200, 250)),
+                    );
+                    ui.add_space(4.0);
+                    let combo_w = (ui.available_width() - 120.0).clamp(160.0, 240.0);
+                    egui::Grid::new("voice_stt_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Audio Input:");
+                            let selected_mic_name = state
+                                .voice
+                                .mic_devices
+                                .iter()
+                                .find(|d| d.index == state.voice.selected_mic_index)
+                                .map(|d| format!("[{}] {}", d.index, d.name))
+                                .unwrap_or_else(|| {
+                                    format!("Device :{}", state.voice.selected_mic_index)
+                                });
+                            egui::ComboBox::from_id_salt("voice_mic_combo")
+                                .selected_text(selected_mic_name)
+                                .width(combo_w)
                                 .show_ui(ui, |ui| {
-                                    let nodes: Vec<(String, String)> = state
-                                        .cluster_nodes
-                                        .iter()
-                                        .filter(|n| !n.endpoint.trim().is_empty())
-                                        .map(|n| (n.label.clone(), n.endpoint.trim().to_string()))
-                                        .collect();
-                                    for (label, ep) in nodes {
+                                    let devs = state.voice.mic_devices.clone();
+                                    for dev in devs {
                                         ui.selectable_value(
-                                            &mut state.voice.remote_node_endpoint,
-                                            ep.clone(),
-                                            format!("📡 {label} ({ep})"),
+                                            &mut state.voice.selected_mic_index,
+                                            dev.index,
+                                            format!("[{}] {}", dev.index, dev.name),
                                         );
                                     }
                                 });
                             ui.end_row();
 
-                            ui.label("Remote Model:");
+                            ui.label("Whisper Model:");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    TextEdit::singleline(&mut state.voice.whisper_model_path)
+                                        .desired_width((combo_w - 60.0).max(120.0))
+                                        .hint_text("models/whisper/ggml-base.en.bin"),
+                                );
+                                if ui.small_button("Browse…").clicked() {
+                                    crate::file_dialog::pick_file(
+                                        ui.ctx(),
+                                        "voice.whisper_model",
+                                        Some("Select Whisper GGML .bin model"),
+                                        &[("Whisper GGML Model", &["bin"])],
+                                    );
+                                }
+                                if let Some(p) = crate::file_dialog::take("voice.whisper_model") {
+                                    state.voice.whisper_model_path = p.display().to_string();
+                                }
+                            });
+                            ui.end_row();
+                        });
+
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let model_exists =
+                            PathBuf::from(state.voice.whisper_model_path.trim()).is_file();
+                        if !model_exists {
+                            let can_dl = !state.voice.downloading_whisper;
+                            if ui
+                                .add_enabled(
+                                    can_dl,
+                                    egui::Button::new("⬇ Download Whisper Base.en (148 MB)"),
+                                )
+                                .clicked()
+                            {
+                                state.voice.downloading_whisper = true;
+                                state.voice.error_line = None;
+                                state.voice.status_line =
+                                    "Downloading Whisper ggml-base.en.bin…".into();
+                                bridge.send(BridgeCommand::DownloadWhisperModel(PathBuf::from(
+                                    state.voice.whisper_model_path.trim(),
+                                )));
+                            }
+                        } else {
+                            ui.colored_label(
+                                Color32::from_rgb(90, 210, 140),
+                                "✓ Whisper model ready",
+                            );
+                        }
+                        let ff_badge = if state.voice.ffmpeg_available {
+                            "✓ ffmpeg"
+                        } else {
+                            "✗ ffmpeg"
+                        };
+                        let wh_badge = if state.voice.whisper_available {
+                            "✓ whisper-cli"
+                        } else {
+                            "✗ whisper-cli"
+                        };
+                        ui.small(format!("{ff_badge} · {wh_badge}"));
+                    });
+                });
+
+                left.add_space(6.0);
+
+                // Card 2: Cora Brain (LLM)
+                egui::Frame::group(left.style()).show(left, |ui| {
+                    fill_available_width(ui);
+                    ui.label(
+                        RichText::new("2. Cora Brain (LLM)")
+                            .strong()
+                            .color(Color32::from_rgb(175, 140, 255)),
+                    );
+                    ui.add_space(4.0);
+                    let field_w = (ui.available_width() - 120.0).clamp(160.0, 240.0);
+                    egui::Grid::new("voice_llm_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Backend:");
+                            egui::ComboBox::from_id_salt("voice_llm_target")
+                                .selected_text(state.voice.llm_target.label())
+                                .width(field_w)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut state.voice.llm_target,
+                                        VoiceLlmTarget::LocalGguf,
+                                        VoiceLlmTarget::LocalGguf.label(),
+                                    );
+                                    ui.selectable_value(
+                                        &mut state.voice.llm_target,
+                                        VoiceLlmTarget::RemoteNode,
+                                        VoiceLlmTarget::RemoteNode.label(),
+                                    );
+                                });
+                            ui.end_row();
+
+                            match state.voice.llm_target {
+                                VoiceLlmTarget::LocalGguf => {
+                                    ui.label("GGUF Model:");
+                                    ui.add(
+                                        TextEdit::singleline(&mut state.voice.local_model_path)
+                                            .desired_width(field_w),
+                                    );
+                                    ui.end_row();
+                                }
+                                VoiceLlmTarget::RemoteNode => {
+                                    ui.label("Cluster Node:");
+                                    egui::ComboBox::from_id_salt("voice_remote_node")
+                                        .selected_text(&state.voice.remote_node_endpoint)
+                                        .width(field_w)
+                                        .show_ui(ui, |ui| {
+                                            let nodes: Vec<(String, String)> = state
+                                                .cluster_nodes
+                                                .iter()
+                                                .filter(|n| !n.endpoint.trim().is_empty())
+                                                .map(|n| {
+                                                    (n.label.clone(), n.endpoint.trim().to_string())
+                                                })
+                                                .collect();
+                                            for (label, ep) in nodes {
+                                                ui.selectable_value(
+                                                    &mut state.voice.remote_node_endpoint,
+                                                    ep.clone(),
+                                                    format!("📡 {label} ({ep})"),
+                                                );
+                                            }
+                                        });
+                                    ui.end_row();
+
+                                    ui.label("Remote Model:");
+                                    ui.add(
+                                        TextEdit::singleline(&mut state.voice.remote_model_name)
+                                            .desired_width(field_w),
+                                    );
+                                    ui.end_row();
+                                }
+                            }
+
+                            ui.label("Persona:");
                             ui.add(
-                                TextEdit::singleline(&mut state.voice.remote_model_name)
-                                    .desired_width(240.0),
+                                TextEdit::multiline(&mut state.voice.system_prompt)
+                                    .desired_rows(2)
+                                    .desired_width(field_w),
                             );
                             ui.end_row();
-                        }
-                    }
-
-                    ui.label("Persona:");
-                    ui.add(
-                        TextEdit::multiline(&mut state.voice.system_prompt)
-                            .desired_rows(2)
-                            .desired_width(240.0),
-                    );
-                    ui.end_row();
-                });
-        });
-
-        left.add_space(6.0);
-
-        // Card 3: Voice Synthesis (TTS)
-        egui::Frame::group(left.style()).show(left, |ui| {
-            fill_available_width(ui);
-            ui.label(
-                RichText::new("3. Voice Output (TTS Engine)")
-                    .strong()
-                    .color(Color32::from_rgb(90, 220, 165)),
-            );
-            ui.add_space(4.0);
-            egui::Grid::new("voice_tts_grid")
-                .num_columns(2)
-                .spacing([10.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Engine:");
-                    egui::ComboBox::from_id_salt("voice_tts_backend")
-                        .selected_text(state.voice.tts_backend.label())
-                        .width(240.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut state.voice.tts_backend,
-                                VoiceTtsBackend::MacOsNative,
-                                VoiceTtsBackend::MacOsNative.label(),
-                            );
-                            ui.selectable_value(
-                                &mut state.voice.tts_backend,
-                                VoiceTtsBackend::CandleKokoro,
-                                VoiceTtsBackend::CandleKokoro.label(),
-                            );
-                            ui.selectable_value(
-                                &mut state.voice.tts_backend,
-                                VoiceTtsBackend::RemoteClusterNode,
-                                VoiceTtsBackend::RemoteClusterNode.label(),
-                            );
                         });
-                    ui.end_row();
+                });
 
-                    ui.label("Voice:");
+                left.add_space(6.0);
+
+                // Card 3: Voice Synthesis (TTS)
+                egui::Frame::group(left.style()).show(left, |ui| {
+                    fill_available_width(ui);
+                    ui.label(
+                        RichText::new("3. Voice Output (TTS Engine)")
+                            .strong()
+                            .color(Color32::from_rgb(90, 220, 165)),
+                    );
+                    ui.add_space(4.0);
+                    let field_w = (ui.available_width() - 100.0).clamp(160.0, 240.0);
+                    egui::Grid::new("voice_tts_engine_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Engine:");
+                            egui::ComboBox::from_id_salt("voice_tts_backend")
+                                .selected_text(state.voice.tts_backend.label())
+                                .width(field_w)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut state.voice.tts_backend,
+                                        VoiceTtsBackend::MacOsNative,
+                                        VoiceTtsBackend::MacOsNative.label(),
+                                    );
+                                    ui.selectable_value(
+                                        &mut state.voice.tts_backend,
+                                        VoiceTtsBackend::CandleKokoro,
+                                        VoiceTtsBackend::CandleKokoro.label(),
+                                    );
+                                    ui.selectable_value(
+                                        &mut state.voice.tts_backend,
+                                        VoiceTtsBackend::RemoteClusterNode,
+                                        VoiceTtsBackend::RemoteClusterNode.label(),
+                                    );
+                                });
+                            ui.end_row();
+                        });
+
+                    ui.add_space(4.0);
                     if state.voice.tts_backend == VoiceTtsBackend::CandleKokoro {
                         ui.horizontal_wrapped(|ui| {
-                            for preset in [
-                                "cora_celtic_1",
-                                "cora_celtic_2",
-                                "cora_celtic_3",
-                                "cora_sultry",
-                                "cora_velvet",
-                                "cora_warm",
-                            ] {
+                            ui.label("Voice:");
+                            draw_kokoro_lang_badge(ui, &state.voice.clone_kokoro_voice);
+                        });
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            for preset in KOKORO_CORA_PRESETS {
                                 ui.selectable_value(
                                     &mut state.voice.clone_kokoro_voice,
                                     preset.into(),
@@ -306,57 +368,82 @@ fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 );
                             }
                         });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Speed:");
+                            ui.add(
+                                egui::Slider::new(&mut state.voice.clone_speed, 0.7..=1.5)
+                                    .fixed_decimals(2)
+                                    .suffix("x"),
+                            );
+                        });
                     } else {
-                        egui::ComboBox::from_id_salt("voice_name_combo")
-                            .selected_text(&state.voice.selected_voice)
-                            .width(240.0)
-                            .show_ui(ui, |ui| {
-                                let voices = state.voice.available_voices.clone();
-                                for v in voices {
-                                    ui.selectable_value(
-                                        &mut state.voice.selected_voice,
-                                        v.clone(),
-                                        v,
+                        egui::Grid::new("voice_tts_native_grid")
+                            .num_columns(2)
+                            .spacing([10.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("Voice:");
+                                egui::ComboBox::from_id_salt("voice_name_combo")
+                                    .selected_text(&state.voice.selected_voice)
+                                    .width(field_w)
+                                    .show_ui(ui, |ui| {
+                                        let voices = state.voice.available_voices.clone();
+                                        for v in voices {
+                                            ui.selectable_value(
+                                                &mut state.voice.selected_voice,
+                                                v.clone(),
+                                                v,
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+
+                                if state.voice.tts_backend == VoiceTtsBackend::MacOsNative {
+                                    ui.label("Rate (WPM):");
+                                    ui.add(egui::Slider::new(
+                                        &mut state.voice.speech_rate_wpm,
+                                        110..=300,
+                                    ));
+                                } else {
+                                    ui.label("Speed:");
+                                    ui.add(
+                                        egui::Slider::new(&mut state.voice.clone_speed, 0.7..=1.5)
+                                            .fixed_decimals(2)
+                                            .suffix("x"),
                                     );
                                 }
+                                ui.end_row();
                             });
                     }
-                    ui.end_row();
 
-                    ui.label("Rate (WPM):");
-                    ui.add(egui::Slider::new(
-                        &mut state.voice.speech_rate_wpm,
-                        110..=300,
-                    ));
-                    ui.end_row();
-                });
-
-            ui.checkbox(
-                &mut state.voice.auto_speak_replies,
-                "Auto-speak Cora's replies",
-            );
-            if state.voice.tts_backend != VoiceTtsBackend::MacOsNative {
-                ui.horizontal(|ui| {
-                    ui.label("TTS Node:");
-                    ui.add(
-                        TextEdit::singleline(&mut state.voice.tts_worker_endpoint)
-                            .desired_width(210.0)
-                            .hint_text("http://10.77.0.2:50051"),
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut state.voice.auto_speak_replies,
+                        "Auto-speak Cora's replies",
                     );
+                    if state.voice.tts_backend != VoiceTtsBackend::MacOsNative {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("TTS Node:");
+                            ui.add(
+                                TextEdit::singleline(&mut state.voice.tts_worker_endpoint)
+                                    .desired_width((ui.available_width() - 80.0).clamp(140.0, 220.0))
+                                    .hint_text("http://10.77.0.2:50051"),
+                            );
+                        });
+                        if state.voice.tts_backend == VoiceTtsBackend::RemoteClusterNode
+                            && !state.voice.reference_wav_path.trim().is_empty()
+                        {
+                            ui.small(
+                                RichText::new(format!(
+                                    "🧬 Cloned ref: {}",
+                                    state.voice.reference_wav_path.trim()
+                                ))
+                                .color(Color32::from_rgb(130, 220, 170)),
+                            );
+                        }
+                    }
                 });
-                if state.voice.tts_backend == VoiceTtsBackend::RemoteClusterNode
-                    && !state.voice.reference_wav_path.trim().is_empty()
-                {
-                    ui.small(
-                        RichText::new(format!(
-                            "🧬 Cloned ref: {}",
-                            state.voice.reference_wav_path.trim()
-                        ))
-                        .color(Color32::from_rgb(130, 220, 170)),
-                    );
-                }
-            }
-        });
+            });
 
         // =====================================================================
         // RIGHT COLUMN: Push-to-Talk Controls, Waveform, & Live Cora Voice Chat
@@ -443,7 +530,7 @@ fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         right.add_space(6.0);
 
         // Conversation Transcript
-        let avail_h = (right.available_height() - 88.0).max(180.0);
+        let avail_h = (right.available_height() - 112.0).max(140.0);
         egui::Frame::group(right.style()).show(right, |ui| {
             fill_available_width(ui);
             egui::ScrollArea::vertical()
@@ -544,17 +631,18 @@ fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         // Quick Text Chat + Direct TTS / Export WAV Bar
         egui::Frame::group(right.style()).show(right, |ui| {
             fill_available_width(ui);
-            ui.horizontal(|ui| {
-                let edit = ui.add(
-                    TextEdit::singleline(&mut state.voice.text_input)
-                        .desired_width((ui.available_width() - 275.0).max(140.0))
-                        .hint_text("Type to chat with Cora or synthesize speech…"),
-                );
-                let enter_pressed =
-                    edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let has_text = !state.voice.text_input.trim().is_empty();
-                let can_send = has_text && !state.voice.is_processing && !state.voice.is_recording;
+            let edit = ui.add(
+                TextEdit::singleline(&mut state.voice.text_input)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Type to chat with Cora or synthesize speech…"),
+            );
+            let enter_pressed =
+                edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let has_text = !state.voice.text_input.trim().is_empty();
+            let can_send = has_text && !state.voice.is_processing && !state.voice.is_recording;
 
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(can_send, egui::Button::new("💬 Ask Cora"))
                     .clicked()
@@ -582,11 +670,7 @@ fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         text,
                         tts_backend: state.voice.tts_backend,
                         tts_worker_endpoint: state.voice.tts_worker_endpoint.clone(),
-                        voice: if state.voice.tts_backend == VoiceTtsBackend::CandleKokoro {
-                            state.voice.clone_kokoro_voice.clone()
-                        } else {
-                            state.voice.selected_voice.clone()
-                        },
+                        voice: active_tts_voice(state),
                         rate_wpm: state.voice.speech_rate_wpm,
                         speed: state.voice.clone_speed,
                         reference_wav: ref_wav,
@@ -616,7 +700,7 @@ fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             text,
                             tts_backend: state.voice.tts_backend,
                             tts_worker_endpoint: state.voice.tts_worker_endpoint.clone(),
-                            voice: state.voice.selected_voice.clone(),
+                            voice: active_tts_voice(state),
                             rate_wpm: state.voice.speech_rate_wpm,
                             speed: state.voice.clone_speed,
                             reference_wav: ref_wav,
@@ -632,339 +716,365 @@ fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
 fn draw_voice_cloning(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     fill_available_width(ui);
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        fill_available_width(ui);
-        ui.label(
-            RichText::new("🧬 Zero-Shot Voice Cloning & Neural TTS (Arch CUDA / Kokoro-82M)")
-                .strong()
-                .color(Color32::from_rgb(155, 130, 255)),
-        );
-        ui.label("Record or load a clean 5–15s reference WAV clip to clone any voice on your Arch GTX 1070 worker, or use Kokoro-82M studio voices.");
-        ui.add_space(6.0);
+    egui::ScrollArea::vertical()
+        .id_salt("voice_tab2_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            fill_available_width(ui);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                fill_available_width(ui);
+                ui.label(
+                    RichText::new("🧬 Zero-Shot Voice Cloning & Neural TTS (Arch CUDA / Kokoro-82M)")
+                        .strong()
+                        .color(Color32::from_rgb(155, 130, 255)),
+                );
+                ui.label("Record or load a clean 5–15s reference WAV clip to clone any voice on your Arch GTX 1070 worker, or use Kokoro-82M studio voices.");
+                ui.add_space(6.0);
 
-        egui::Grid::new("voice_clone_grid")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("TTS Worker Node:");
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("voice_clone_node_combo")
-                        .selected_text(&state.voice.tts_worker_endpoint)
-                        .width(240.0)
-                        .show_ui(ui, |ui| {
-                            let nodes: Vec<(String, String)> = state
-                                .cluster_nodes
-                                .iter()
-                                .filter(|n| !n.endpoint.trim().is_empty())
-                                .map(|n| (n.label.clone(), n.endpoint.trim().to_string()))
-                                .collect();
-                            for (label, ep) in nodes {
-                                ui.selectable_value(
-                                    &mut state.voice.tts_worker_endpoint,
-                                    ep.clone(),
-                                    format!("📡 {label} ({ep})"),
-                                );
-                            }
+                egui::Grid::new("voice_clone_top_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("TTS Worker Node:");
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("voice_clone_node_combo")
+                                .selected_text(&state.voice.tts_worker_endpoint)
+                                .width(220.0)
+                                .show_ui(ui, |ui| {
+                                    let nodes: Vec<(String, String)> = state
+                                        .cluster_nodes
+                                        .iter()
+                                        .filter(|n| !n.endpoint.trim().is_empty())
+                                        .map(|n| (n.label.clone(), n.endpoint.trim().to_string()))
+                                        .collect();
+                                    for (label, ep) in nodes {
+                                        ui.selectable_value(
+                                            &mut state.voice.tts_worker_endpoint,
+                                            ep.clone(),
+                                            format!("📡 {label} ({ep})"),
+                                        );
+                                    }
+                                });
+                            ui.add(
+                                TextEdit::singleline(&mut state.voice.tts_worker_endpoint)
+                                    .desired_width(180.0),
+                            );
                         });
-                    ui.add(
-                        TextEdit::singleline(&mut state.voice.tts_worker_endpoint)
-                            .desired_width(180.0),
-                    );
-                });
-                ui.end_row();
+                        ui.end_row();
 
-                ui.label("Neural Engine:");
-                egui::ComboBox::from_id_salt("voice_clone_engine_combo")
-                    .selected_text(state.voice.tts_backend.label())
-                    .width(260.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut state.voice.tts_backend,
-                            VoiceTtsBackend::RemoteClusterNode,
-                            VoiceTtsBackend::RemoteClusterNode.label(),
-                        );
-                        ui.selectable_value(
-                            &mut state.voice.tts_backend,
-                            VoiceTtsBackend::CandleKokoro,
-                            VoiceTtsBackend::CandleKokoro.label(),
-                        );
-                        ui.selectable_value(
-                            &mut state.voice.tts_backend,
-                            VoiceTtsBackend::MacOsNative,
-                            VoiceTtsBackend::MacOsNative.label(),
-                        );
+                        ui.label("Neural Engine:");
+                        egui::ComboBox::from_id_salt("voice_clone_engine_combo")
+                            .selected_text(state.voice.tts_backend.label())
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut state.voice.tts_backend,
+                                    VoiceTtsBackend::RemoteClusterNode,
+                                    VoiceTtsBackend::RemoteClusterNode.label(),
+                                );
+                                ui.selectable_value(
+                                    &mut state.voice.tts_backend,
+                                    VoiceTtsBackend::CandleKokoro,
+                                    VoiceTtsBackend::CandleKokoro.label(),
+                                );
+                                ui.selectable_value(
+                                    &mut state.voice.tts_backend,
+                                    VoiceTtsBackend::MacOsNative,
+                                    VoiceTtsBackend::MacOsNative.label(),
+                                );
+                            });
+                        ui.end_row();
                     });
-                ui.end_row();
 
-                ui.label("Kokoro / Cora Voice:");
+                ui.add_space(6.0);
+                // Keep voice pills outside egui::Grid so wrapped rows push subsequent controls down cleanly.
                 ui.horizontal_wrapped(|ui| {
+                    ui.label("Kokoro / Cora Voice:");
                     ui.add(
                         TextEdit::singleline(&mut state.voice.clone_kokoro_voice)
-                            .desired_width(130.0),
+                            .desired_width(140.0),
                     );
-                    for preset in [
-                        "cora_celtic_1",
-                        "cora_celtic_2",
-                        "cora_celtic_3",
-                        "cora_sultry",
-                        "cora_velvet",
-                        "cora_warm",
-                        "cora_bright",
-                    ] {
-                        if ui.small_button(preset).clicked() {
-                            state.voice.clone_kokoro_voice = preset.into();
-                        }
-                    }
+                    draw_kokoro_lang_badge(ui, &state.voice.clone_kokoro_voice);
                 });
-                ui.end_row();
-
-                ui.label("Reference Voice WAV:");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut state.voice.reference_wav_path)
-                            .desired_width(280.0)
-                            .hint_text("5–15s clean reference .wav for voice cloning"),
-                    );
-                    if ui.button("Browse…").clicked() {
-                        crate::file_dialog::pick_file(
-                            ui.ctx(),
-                            "voice.ref_wav",
-                            Some("Select reference voice WAV"),
-                            &[("Audio", &["wav", "mp3", "m4a"])],
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    for preset in KOKORO_CORA_PRESETS {
+                        ui.selectable_value(
+                            &mut state.voice.clone_kokoro_voice,
+                            preset.into(),
+                            preset,
                         );
                     }
-                    if let Some(p) = crate::file_dialog::take("voice.ref_wav") {
-                        state.voice.reference_wav_path = p.display().to_string();
-                    }
-                    if !state.voice.is_recording_reference {
-                        if ui.button("🎙 Record Reference").clicked() {
-                            state.voice.is_recording_reference = true;
-                            state.voice.error_line = None;
-                            bridge.send(BridgeCommand::VoiceStartRecording {
-                                mic_index: state.voice.selected_mic_index,
-                            });
-                        }
-                    } else if ui
-                        .add(
-                            egui::Button::new("⏹ Save Reference")
-                                .fill(Color32::from_rgb(215, 55, 65)),
-                        )
+                });
+                ui.add_space(6.0);
+
+                let ref_wav_w = (ui.available_width() - 390.0).clamp(180.0, 320.0);
+                let transcript_w = (ui.available_width() - 180.0).clamp(220.0, 480.0);
+                egui::Grid::new("voice_clone_bottom_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Reference Voice WAV:");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut state.voice.reference_wav_path)
+                                    .desired_width(ref_wav_w)
+                                    .hint_text("5–15s clean reference .wav for voice cloning"),
+                            );
+                            if ui.button("Browse…").clicked() {
+                                crate::file_dialog::pick_file(
+                                    ui.ctx(),
+                                    "voice.ref_wav",
+                                    Some("Select reference voice WAV"),
+                                    &[("Audio", &["wav", "mp3", "m4a"])],
+                                );
+                            }
+                            if let Some(p) = crate::file_dialog::take("voice.ref_wav") {
+                                state.voice.reference_wav_path = p.display().to_string();
+                            }
+                            if !state.voice.is_recording_reference {
+                                if ui.button("🎙 Record Reference").clicked() {
+                                    state.voice.is_recording_reference = true;
+                                    state.voice.error_line = None;
+                                    bridge.send(BridgeCommand::VoiceStartRecording {
+                                        mic_index: state.voice.selected_mic_index,
+                                    });
+                                }
+                            } else if ui
+                                .add(
+                                    egui::Button::new("⏹ Save Reference")
+                                        .fill(Color32::from_rgb(215, 55, 65)),
+                                )
+                                .clicked()
+                            {
+                                state.voice.is_recording_reference = false;
+                                if let Some(wav) = state.voice.active_recording_path.take() {
+                                    bridge.send(BridgeCommand::VoiceStopReferenceRecording(wav));
+                                } else {
+                                    state.voice.is_recording = false;
+                                    state.voice.status_line =
+                                        "Reference recording cancelled before capture started."
+                                            .into();
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Reference Transcript:");
+                        ui.add(
+                            TextEdit::singleline(&mut state.voice.reference_text)
+                                .desired_width(transcript_w)
+                                .hint_text("Optional exact transcript of the reference clip (improves F5-TTS/Chatterbox cloning)"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Speed:");
+                        ui.add(
+                            egui::Slider::new(&mut state.voice.clone_speed, 0.7..=1.5)
+                                .fixed_decimals(2)
+                                .suffix("x"),
+                        );
+                        ui.end_row();
+                    });
+
+                ui.add_space(6.0);
+                ui.label("Script to Synthesize:");
+                ui.add(
+                    TextEdit::multiline(&mut state.voice.clone_script_text)
+                        .desired_rows(3)
+                        .desired_width((ui.available_width() - 16.0).max(200.0)),
+                );
+                ui.add_space(6.0);
+                draw_waveform(
+                    ui,
+                    &state.voice.last_waveform,
+                    state.voice.is_recording_reference,
+                    state.voice.is_speaking,
+                );
+                ui.add_space(6.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    let has_script = !state.voice.clone_script_text.trim().is_empty();
+                    if ui
+                        .add_enabled(has_script, egui::Button::new("🔊 Synthesize & Play"))
                         .clicked()
                     {
-                        if let Some(wav) = state.voice.active_recording_path.clone() {
-                            bridge.send(BridgeCommand::VoiceStopReferenceRecording(wav));
-                        }
+                        let ref_wav = (!state.voice.reference_wav_path.trim().is_empty())
+                            .then(|| PathBuf::from(state.voice.reference_wav_path.trim()));
+                        state.voice.error_line = None;
+                        bridge.send(BridgeCommand::VoiceSpeakOnly {
+                            text: state.voice.clone_script_text.trim().to_string(),
+                            tts_backend: state.voice.tts_backend,
+                            tts_worker_endpoint: state.voice.tts_worker_endpoint.clone(),
+                            voice: active_tts_voice(state),
+                            rate_wpm: state.voice.speech_rate_wpm,
+                            speed: state.voice.clone_speed,
+                            reference_wav: ref_wav,
+                            reference_text: state.voice.reference_text.clone(),
+                            export_path: None,
+                        });
+                    }
+                    if ui
+                        .add_enabled(has_script, egui::Button::new("💾 Export WAV…"))
+                        .clicked()
+                    {
+                        crate::file_dialog::save_file(
+                            ui.ctx(),
+                            "voice.clone_export_wav",
+                            Some("Export synthesized WAV"),
+                            &[("WAV Audio", &["wav"])],
+                        );
+                    }
+                    if let Some(wav_out) = crate::file_dialog::take("voice.clone_export_wav") {
+                        let ref_wav = (!state.voice.reference_wav_path.trim().is_empty())
+                            .then(|| PathBuf::from(state.voice.reference_wav_path.trim()));
+                        bridge.send(BridgeCommand::VoiceSpeakOnly {
+                            text: state.voice.clone_script_text.trim().to_string(),
+                            tts_backend: state.voice.tts_backend,
+                            tts_worker_endpoint: state.voice.tts_worker_endpoint.clone(),
+                            voice: active_tts_voice(state),
+                            rate_wpm: state.voice.speech_rate_wpm,
+                            speed: state.voice.clone_speed,
+                            reference_wav: ref_wav,
+                            reference_text: state.voice.reference_text.clone(),
+                            export_path: Some(wav_out),
+                        });
+                    }
+                    if ui.button("⭐ Use as Cora's Voice").clicked() {
+                        state.voice.auto_speak_replies = true;
+                        state.voice.active_tab = VoiceStudioTab::TalkToCora;
+                        state.voice.status_line = format!(
+                            "Active Cora voice set to {}",
+                            state.voice.tts_backend.label()
+                        );
                     }
                 });
-                ui.end_row();
-
-                ui.label("Reference Transcript:");
-                ui.add(
-                    TextEdit::singleline(&mut state.voice.reference_text)
-                        .desired_width(420.0)
-                        .hint_text("Optional exact transcript of the reference clip (improves F5-TTS/Chatterbox cloning)"),
-                );
-                ui.end_row();
-
-                ui.label("Speed:");
-                ui.add(egui::Slider::new(&mut state.voice.clone_speed, 0.7..=1.5).suffix("x"));
-                ui.end_row();
             });
-
-        ui.add_space(6.0);
-        ui.label("Script to Synthesize:");
-        ui.add(
-            TextEdit::multiline(&mut state.voice.clone_script_text)
-                .desired_rows(3)
-                .desired_width(ui.available_width() - 16.0),
-        );
-        ui.add_space(6.0);
-        draw_waveform(
-            ui,
-            &state.voice.last_waveform,
-            state.voice.is_recording_reference,
-            state.voice.is_speaking,
-        );
-        ui.add_space(6.0);
-
-        ui.horizontal_wrapped(|ui| {
-            let has_script = !state.voice.clone_script_text.trim().is_empty();
-            if ui
-                .add_enabled(has_script, egui::Button::new("🔊 Synthesize & Play"))
-                .clicked()
-            {
-                let ref_wav = (!state.voice.reference_wav_path.trim().is_empty())
-                    .then(|| PathBuf::from(state.voice.reference_wav_path.trim()));
-                state.voice.error_line = None;
-                bridge.send(BridgeCommand::VoiceSpeakOnly {
-                    text: state.voice.clone_script_text.trim().to_string(),
-                    tts_backend: state.voice.tts_backend,
-                    tts_worker_endpoint: state.voice.tts_worker_endpoint.clone(),
-                    voice: if state.voice.tts_backend == VoiceTtsBackend::CandleKokoro {
-                        state.voice.clone_kokoro_voice.clone()
-                    } else {
-                        state.voice.selected_voice.clone()
-                    },
-                    rate_wpm: state.voice.speech_rate_wpm,
-                    speed: state.voice.clone_speed,
-                    reference_wav: ref_wav,
-                    reference_text: state.voice.reference_text.clone(),
-                    export_path: None,
-                });
-            }
-            if ui
-                .add_enabled(has_script, egui::Button::new("💾 Export WAV…"))
-                .clicked()
-            {
-                crate::file_dialog::save_file(
-                    ui.ctx(),
-                    "voice.clone_export_wav",
-                    Some("Export synthesized WAV"),
-                    &[("WAV Audio", &["wav"])],
-                );
-            }
-            if let Some(wav_out) = crate::file_dialog::take("voice.clone_export_wav") {
-                let ref_wav = (!state.voice.reference_wav_path.trim().is_empty())
-                    .then(|| PathBuf::from(state.voice.reference_wav_path.trim()));
-                bridge.send(BridgeCommand::VoiceSpeakOnly {
-                    text: state.voice.clone_script_text.trim().to_string(),
-                    tts_backend: state.voice.tts_backend,
-                    tts_worker_endpoint: state.voice.tts_worker_endpoint.clone(),
-                    voice: state.voice.clone_kokoro_voice.clone(),
-                    rate_wpm: state.voice.speech_rate_wpm,
-                    speed: state.voice.clone_speed,
-                    reference_wav: ref_wav,
-                    reference_text: state.voice.reference_text.clone(),
-                    export_path: Some(wav_out),
-                });
-            }
-            if ui.button("⭐ Use as Cora's Voice").clicked() {
-                state.voice.auto_speak_replies = true;
-                state.voice.active_tab = VoiceStudioTab::TalkToCora;
-                state.voice.status_line = format!(
-                    "Active Cora voice set to {}",
-                    state.voice.tts_backend.label()
-                );
-            }
         });
-    });
 }
 
 fn draw_audio_dataset(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     fill_available_width(ui);
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        fill_available_width(ui);
-        ui.label(
-            RichText::new("📝 Audio Transcription & Training Dataset Builder")
-                .strong()
-                .color(Color32::from_rgb(90, 220, 165)),
-        );
-        ui.label("Convert .wav / .mp3 / .m4a / .flac / .mp4 files into clean .txt or .jsonl corpora using Whisper STT (local Mac or remote cluster node).");
-        ui.add_space(6.0);
-
-        egui::Grid::new("voice_transcribe_grid")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Audio / Video Input:");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut state.voice.transcribe_input_path)
-                            .desired_width(340.0)
-                            .hint_text("Select .wav, .mp3, .m4a, .flac, or .mp4"),
-                    );
-                    if ui.button("Browse…").clicked() {
-                        crate::file_dialog::pick_file(
-                            ui.ctx(),
-                            "voice.transcribe_in",
-                            Some("Select audio or video file to transcribe"),
-                            &[("Audio/Video", &["wav", "mp3", "m4a", "flac", "ogg", "mp4", "mov"])],
-                        );
-                    }
-                    if let Some(p) = crate::file_dialog::take("voice.transcribe_in") {
-                        state.voice.transcribe_input_path = p.display().to_string();
-                    }
-                });
-                ui.end_row();
-
-                ui.label("Output Corpus:");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut state.voice.transcribe_output_path)
-                            .desired_width(340.0),
-                    );
-                    if ui.button("Save as…").clicked() {
-                        crate::file_dialog::save_file(
-                            ui.ctx(),
-                            "voice.transcribe_out",
-                            Some("Save transcribed corpus"),
-                            &[("Corpus", &["jsonl", "txt"])],
-                        );
-                    }
-                    if let Some(p) = crate::file_dialog::take("voice.transcribe_out") {
-                        state.voice.transcribe_output_path = p.display().to_string();
-                    }
-                });
-                ui.end_row();
-            });
-
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(
-                &mut state.voice.transcribe_as_jsonl,
-                "Export as JSONL ({\"text\": ..., \"duration_secs\": ...})",
-            );
-            ui.checkbox(
-                &mut state.voice.transcribe_split_silence,
-                "Split into 15s segments",
-            );
-            ui.checkbox(
-                &mut state.voice.transcribe_use_remote,
-                "Offload Whisper to Remote Node",
-            );
-            if state.voice.transcribe_use_remote {
-                ui.add(
-                    TextEdit::singleline(&mut state.voice.transcribe_remote_endpoint)
-                        .desired_width(180.0),
-                );
-            }
-        });
-
-        ui.add_space(6.0);
-        let can_run = !state.voice.transcribe_busy
-            && !state.voice.transcribe_input_path.trim().is_empty()
-            && !state.voice.transcribe_output_path.trim().is_empty();
-        if ui
-            .add_enabled(can_run, egui::Button::new("⚡ Transcribe & Export Corpus"))
-            .clicked()
-        {
-            state.voice.transcribe_busy = true;
-            state.voice.error_line = None;
-            state.voice.status_line = "Starting audio transcription…".into();
-            let req = VoiceTranscribeFileRequest {
-                input_path: PathBuf::from(state.voice.transcribe_input_path.trim()),
-                output_path: PathBuf::from(state.voice.transcribe_output_path.trim()),
-                as_jsonl: state.voice.transcribe_as_jsonl,
-                split_silence: state.voice.transcribe_split_silence,
-                whisper_model_path: PathBuf::from(state.voice.whisper_model_path.trim()),
-                remote_endpoint: state
-                    .voice
-                    .transcribe_use_remote
-                    .then(|| state.voice.transcribe_remote_endpoint.trim().to_string())
-                    .filter(|s| !s.is_empty()),
-            };
-            bridge.send(BridgeCommand::VoiceTranscribeFile(Box::new(req)));
-        }
-
-        if !state.voice.transcribe_preview.is_empty() {
-            ui.add_space(8.0);
-            ui.label(RichText::new("Output Preview:").strong());
-            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+    egui::ScrollArea::vertical()
+        .id_salt("voice_tab3_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            fill_available_width(ui);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
                 fill_available_width(ui);
-                ui.monospace(&state.voice.transcribe_preview);
+                ui.label(
+                    RichText::new("📝 Audio Transcription & Training Dataset Builder")
+                        .strong()
+                        .color(Color32::from_rgb(90, 220, 165)),
+                );
+                ui.label("Convert .wav / .mp3 / .m4a / .flac / .mp4 files into clean .txt or .jsonl corpora using Whisper STT (local Mac or remote cluster node).");
+                ui.add_space(6.0);
+
+                egui::Grid::new("voice_transcribe_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Audio / Video Input:");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut state.voice.transcribe_input_path)
+                                    .desired_width(340.0)
+                                    .hint_text("Select .wav, .mp3, .m4a, .flac, or .mp4"),
+                            );
+                            if ui.button("Browse…").clicked() {
+                                crate::file_dialog::pick_file(
+                                    ui.ctx(),
+                                    "voice.transcribe_in",
+                                    Some("Select audio or video file to transcribe"),
+                                    &[("Audio/Video", &["wav", "mp3", "m4a", "flac", "ogg", "mp4", "mov"])],
+                                );
+                            }
+                            if let Some(p) = crate::file_dialog::take("voice.transcribe_in") {
+                                state.voice.transcribe_input_path = p.display().to_string();
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Output Corpus:");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut state.voice.transcribe_output_path)
+                                    .desired_width(340.0),
+                            );
+                            if ui.button("Save as…").clicked() {
+                                crate::file_dialog::save_file(
+                                    ui.ctx(),
+                                    "voice.transcribe_out",
+                                    Some("Save transcribed corpus"),
+                                    &[("Corpus", &["jsonl", "txt"])],
+                                );
+                            }
+                            if let Some(p) = crate::file_dialog::take("voice.transcribe_out") {
+                                state.voice.transcribe_output_path = p.display().to_string();
+                            }
+                        });
+                        ui.end_row();
+                    });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(
+                        &mut state.voice.transcribe_as_jsonl,
+                        "Export as JSONL ({\"text\": ..., \"duration_secs\": ...})",
+                    );
+                    ui.checkbox(
+                        &mut state.voice.transcribe_split_silence,
+                        "Split into 15s segments",
+                    );
+                    ui.checkbox(
+                        &mut state.voice.transcribe_use_remote,
+                        "Offload Whisper to Remote Node",
+                    );
+                    if state.voice.transcribe_use_remote {
+                        ui.add(
+                            TextEdit::singleline(&mut state.voice.transcribe_remote_endpoint)
+                                .desired_width(180.0),
+                        );
+                    }
+                });
+
+                ui.add_space(6.0);
+                let can_run = !state.voice.transcribe_busy
+                    && !state.voice.transcribe_input_path.trim().is_empty()
+                    && !state.voice.transcribe_output_path.trim().is_empty();
+                if ui
+                    .add_enabled(can_run, egui::Button::new("⚡ Transcribe & Export Corpus"))
+                    .clicked()
+                {
+                    state.voice.transcribe_busy = true;
+                    state.voice.error_line = None;
+                    state.voice.status_line = "Starting audio transcription…".into();
+                    let req = VoiceTranscribeFileRequest {
+                        input_path: PathBuf::from(state.voice.transcribe_input_path.trim()),
+                        output_path: PathBuf::from(state.voice.transcribe_output_path.trim()),
+                        as_jsonl: state.voice.transcribe_as_jsonl,
+                        split_silence: state.voice.transcribe_split_silence,
+                        whisper_model_path: PathBuf::from(state.voice.whisper_model_path.trim()),
+                        remote_endpoint: state
+                            .voice
+                            .transcribe_use_remote
+                            .then(|| state.voice.transcribe_remote_endpoint.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                    };
+                    bridge.send(BridgeCommand::VoiceTranscribeFile(Box::new(req)));
+                }
+
+                if !state.voice.transcribe_preview.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Output Preview:").strong());
+                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        fill_available_width(ui);
+                        ui.monospace(&state.voice.transcribe_preview);
+                    });
+                }
             });
-        }
-    });
+        });
 }
 
 fn build_voice_turn_request(
@@ -996,12 +1106,12 @@ fn build_voice_turn_request(
         reference_wav_path: (!state.voice.reference_wav_path.trim().is_empty())
             .then(|| PathBuf::from(state.voice.reference_wav_path.trim())),
         reference_text: state.voice.reference_text.clone(),
-        voice_name: if state.voice.tts_backend == VoiceTtsBackend::CandleKokoro {
-            state.voice.clone_kokoro_voice.clone()
+        voice_name: active_tts_voice(state),
+        speech_rate_wpm: if state.voice.tts_backend == VoiceTtsBackend::MacOsNative {
+            state.voice.speech_rate_wpm
         } else {
-            state.voice.selected_voice.clone()
+            (state.voice.clone_speed * 195.0).round().clamp(110.0, 300.0) as u32
         },
-        speech_rate_wpm: state.voice.speech_rate_wpm,
     }
 }
 

@@ -19,6 +19,15 @@ pub fn draw(
     if let Some(path) = crate::file_dialog::take("inference_vision_checkpoint") {
         state.inference_vision_checkpoint = path.display().to_string();
     }
+
+    egui::ScrollArea::vertical()
+        .id_salt("inference-main-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let content_w = ui.available_width().max(300.0);
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
+
     ui.heading("Inference playground & WGSL kernel lab");
     ui.add_space(4.0);
 
@@ -27,7 +36,7 @@ pub fn draw(
         ui.label("Checkpoint A");
         ui.add(
             TextEdit::singleline(&mut state.inference_checkpoint)
-                .desired_width(280.0)
+                .desired_width(240.0)
                 .hint_text("checkpoints/step_00100/checkpoint.json"),
         );
         if ui
@@ -92,7 +101,7 @@ pub fn draw(
         ui.label("Tokenizer JSON");
         ui.add(
             TextEdit::singleline(&mut state.inference_tokenizer_path)
-                .desired_width(200.0)
+                .desired_width(180.0)
                 .hint_text("optional tokenizer.json / auto"),
         );
         if ui
@@ -208,7 +217,7 @@ pub fn draw(
 
     ui.add_space(4.0);
 
-    // --- ROW 2: Compact Horizontal Sampling Hyperparameters ---
+    // --- ROW 2: Compact Wrapping Sampling Hyperparameters (2 balanced rows so controls never clip) ---
     ui.horizontal_wrapped(|ui| {
         ui.label("New tokens");
         drag_num(ui, &mut state.inference_tokens, 1..=4096, 1.0, None, None);
@@ -243,8 +252,9 @@ pub fn draw(
             Some(2),
             None,
         );
+    });
 
-        ui.separator();
+    ui.horizontal_wrapped(|ui| {
         ui.label("Top-k");
         drag_num(ui, &mut state.inference_top_k, 0..=1000, 1.0, None, None);
 
@@ -314,41 +324,85 @@ pub fn draw(
     egui::Frame::group(ui.style())
         .inner_margin(8.0)
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Vision Attachment (VLM / VQA)").strong());
-                if ui.button("🖼 Attach Image…").clicked() {
-                    crate::file_dialog::pick_file(
-                        ui.ctx(),
-                        "inference_image_path",
-                        Some("Select Image for Multimodal VLM Inference"),
-                        &[("Images", &["png", "jpg", "jpeg", "webp"])],
+            let vision_w = ui.available_width().max(280.0);
+            ui.set_width(vision_w);
+            ui.set_max_width(vision_w);
+            if vision_w >= 960.0 {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Vision Attachment (VLM / VQA)").strong());
+                    if ui.button("🖼 Attach Image…").clicked() {
+                        crate::file_dialog::pick_file(
+                            ui.ctx(),
+                            "inference_image_path",
+                            Some("Select Image for Multimodal VLM Inference"),
+                            &[("Images", &["png", "jpg", "jpeg", "webp"])],
+                        );
+                    }
+                    ui.add(
+                        TextEdit::singleline(&mut state.inference_image_path)
+                            .desired_width(210.0)
+                            .hint_text("optional image.png/jpg for VLM"),
                     );
-                }
-                ui.add(
-                    TextEdit::singleline(&mut state.inference_image_path)
-                        .desired_width(240.0)
-                        .hint_text("optional image.png/jpg for VLM"),
-                );
-                if !state.inference_image_path.trim().is_empty() && ui.button("✕ Clear").clicked()
-                {
-                    state.inference_image_path.clear();
-                    state.inference_image_preview_bytes = None;
-                }
-                ui.separator();
-                ui.label("Vision Ckpt Dir");
-                ui.add(
-                    TextEdit::singleline(&mut state.inference_vision_checkpoint)
-                        .desired_width(200.0)
-                        .hint_text("defaults to checkpoint parent dir"),
-                );
-                if ui.button("📂").clicked() {
-                    crate::file_dialog::pick_folder(
-                        ui.ctx(),
-                        "inference_vision_checkpoint",
-                        Some("Select Vision Checkpoint Directory"),
+                    if !state.inference_image_path.trim().is_empty()
+                        && ui.button("× Clear").clicked()
+                    {
+                        state.inference_image_path.clear();
+                        state.inference_image_preview_bytes = None;
+                    }
+                    ui.separator();
+                    ui.label("Vision Ckpt Dir");
+                    ui.add(
+                        TextEdit::singleline(&mut state.inference_vision_checkpoint)
+                            .desired_width(185.0)
+                            .hint_text("defaults to checkpoint parent dir"),
                     );
-                }
-            });
+                    if ui.button("📂").clicked() {
+                        crate::file_dialog::pick_folder(
+                            ui.ctx(),
+                            "inference_vision_checkpoint",
+                            Some("Select Vision Checkpoint Directory"),
+                        );
+                    }
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Vision Attachment (VLM / VQA)").strong());
+                    if ui.button("🖼 Attach Image…").clicked() {
+                        crate::file_dialog::pick_file(
+                            ui.ctx(),
+                            "inference_image_path",
+                            Some("Select Image for Multimodal VLM Inference"),
+                            &[("Images", &["png", "jpg", "jpeg", "webp"])],
+                        );
+                    }
+                    ui.add(
+                        TextEdit::singleline(&mut state.inference_image_path)
+                            .desired_width((vision_w - 360.0).clamp(160.0, 260.0))
+                            .hint_text("optional image.png/jpg for VLM"),
+                    );
+                    if !state.inference_image_path.trim().is_empty()
+                        && ui.button("× Clear").clicked()
+                    {
+                        state.inference_image_path.clear();
+                        state.inference_image_preview_bytes = None;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Vision Ckpt Dir");
+                    ui.add(
+                        TextEdit::singleline(&mut state.inference_vision_checkpoint)
+                            .desired_width((vision_w - 170.0).clamp(150.0, 280.0))
+                            .hint_text("defaults to checkpoint parent dir"),
+                    );
+                    if ui.button("📂").clicked() {
+                        crate::file_dialog::pick_folder(
+                            ui.ctx(),
+                            "inference_vision_checkpoint",
+                            Some("Select Vision Checkpoint Directory"),
+                        );
+                    }
+                });
+            }
             if let Some(tex) = attached_image_texture {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -496,11 +550,11 @@ pub fn draw(
                     });
             });
             if state.arena_mode == "checkpoint_a_vs_b" {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Checkpoint B");
                     ui.add(
                         TextEdit::singleline(&mut state.arena_checkpoint_b)
-                            .desired_width(360.0)
+                            .desired_width(280.0)
                             .hint_text("optional second checkpoint for side-by-side arena"),
                     );
                     if ui.button("Choose B…").clicked() {
@@ -580,12 +634,12 @@ pub fn draw(
                 ));
                 ui.columns(2, |columns| {
                     columns[0].strong(&arena.label_a);
-                    columns[0].monospace(&arena.output_a);
+                    columns[0].add(egui::Label::new(RichText::new(&arena.output_a).monospace()).wrap());
                     if !arena.tokens_a.is_empty() {
                         render_token_heatmap(&mut columns[0], &arena.tokens_a);
                     }
                     columns[1].strong(&arena.label_b);
-                    columns[1].monospace(&arena.output_b);
+                    columns[1].add(egui::Label::new(RichText::new(&arena.output_b).monospace()).wrap());
                     if !arena.tokens_b.is_empty() {
                         render_token_heatmap(&mut columns[1], &arena.tokens_b);
                     }
@@ -597,9 +651,23 @@ pub fn draw(
     ui.horizontal_wrapped(|ui| {
         ui.strong("Kernel parity & correctness harness:");
         ui.label("CubeCL/WGSL FMA, tiled GEMM, causal attention & reduction checks.");
-        if ui.button("⚡ Run WGSL parity probe").clicked() {
+        if ui
+            .add_enabled(
+                !state.probe_in_flight,
+                egui::Button::new(if state.probe_in_flight {
+                    "⏳ Running WGSL parity probe…"
+                } else {
+                    "⚡ Run WGSL parity probe"
+                }),
+            )
+            .clicked()
+        {
             state.probe_in_flight = true;
             bridge.send(BridgeCommand::RunKernelProbe);
+        }
+        if state.probe_in_flight {
+            ui.spinner();
+            ui.label(RichText::new("Probing WGSL kernels…").small().weak());
         }
         ui.checkbox(
             &mut state.inference_show_shader_viewer,
@@ -611,7 +679,7 @@ pub fn draw(
         egui::Frame::group(ui.style()).show(ui, |ui| {
             let shader_code = cached_shader_source(&state.inference_selected_shader);
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Shader Kernel:").strong());
                 egui::ComboBox::from_id_salt("inference-shader-select")
                     .selected_text(match state.inference_selected_shader.as_str() {
@@ -690,11 +758,12 @@ pub fn draw(
                 }
             });
 
-            egui::ScrollArea::vertical()
+            egui::ScrollArea::both()
                 .id_salt("wgsl-shader-viewer-scroll")
+                .auto_shrink([false, false])
                 .max_height(200.0)
                 .show(ui, |ui| {
-                    fill_available_width(ui);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     ui.monospace(&shader_code);
                 });
         });
@@ -702,10 +771,16 @@ pub fn draw(
     if state.inference_kernel_report != "No kernel parity run yet" {
         egui::ScrollArea::vertical()
             .id_salt("kernel-report-scroll")
-            .max_height(120.0)
+            .auto_shrink([false, false])
+            .max_height(130.0)
             .show(ui, |ui| {
-                fill_available_width(ui);
-                ui.monospace(&state.inference_kernel_report);
+                let rep_w = ui.available_width().max(260.0);
+                ui.set_width(rep_w);
+                ui.set_max_width(rep_w);
+                ui.add(
+                    egui::Label::new(RichText::new(&state.inference_kernel_report).monospace())
+                        .wrap(),
+                );
             });
     } else {
         ui.small(&state.inference_kernel_report);
@@ -730,22 +805,33 @@ pub fn draw(
     });
 
     egui::Frame::canvas(ui.style()).show(ui, |ui| {
+        let out_w = ui.available_width().max(260.0);
         egui::ScrollArea::vertical()
             .id_salt("generation-output-scroll")
             .auto_shrink([false, false])
-            .max_height((ui.available_height() - 28.0).max(160.0))
+            .max_height((ui.available_height() - 28.0).clamp(180.0, 360.0))
             .show(ui, |ui| {
+                ui.set_width(out_w);
+                ui.set_max_width(out_w);
                 if state.inference_output.trim().is_empty() {
-                    ui.label(
-                        RichText::new("Streaming tokens will appear here once generation starts…")
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Streaming tokens will appear here once generation starts…",
+                            )
                             .italics()
                             .weak(),
+                        )
+                        .wrap(),
                     );
                 } else {
-                    ui.label(RichText::new(&state.inference_output).monospace());
+                    ui.add(
+                        egui::Label::new(RichText::new(&state.inference_output).monospace()).wrap(),
+                    );
                 }
             });
     });
+        });
 }
 
 fn parse_generation_metrics(output: &str) -> (f64, f64, f64) {
@@ -763,7 +849,10 @@ fn parse_generation_metrics(output: &str) -> (f64, f64, f64) {
 }
 
 fn render_token_heatmap(ui: &mut egui::Ui, tokens: &[TokenSampleTelemetry]) {
+    let max_w = ui.available_width().max(240.0);
+    ui.set_max_width(max_w);
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
         for tok in tokens {
             let bg = confidence_color(tok.probability);
             let display_text = tok

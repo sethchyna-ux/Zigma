@@ -12,6 +12,21 @@ use zigma_core::training::{
     InferenceTokenizerSpec, TransformerLm,
 };
 
+fn validate_motion_module_path(path: Option<&PathBuf>) -> Result<Option<PathBuf>, String> {
+    match path {
+        Some(p) if !p.as_os_str().is_empty() => {
+            if !p.is_file() {
+                return Err(format!(
+                    "Motion module checkpoint not found: {}. Use Browse… to select a valid .safetensors file or leave empty for zero-init temporal weights.",
+                    p.display()
+                ));
+            }
+            Ok(Some(p.clone()))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn is_explicit_remote_target(target: &str) -> bool {
     matches!(
         target.trim().to_ascii_lowercase().as_str(),
@@ -966,11 +981,14 @@ pub(super) fn run_image_workflow(
             )));
             return false;
         }
-        let motion_module_path = launch
-            .motion_module_path
-            .as_ref()
-            .filter(|p| p.is_file())
-            .cloned();
+        let motion_module_path =
+            match validate_motion_module_path(launch.motion_module_path.as_ref()) {
+                Ok(path) => path,
+                Err(err) => {
+                    let _ = tx.send(UiEvent::Error(err));
+                    return false;
+                }
+            };
         let mut step_times = Vec::new();
         let vid_out = if let Some(endpoint) = launch.worker_endpoint.as_deref() {
             let Some(motion_module_path) = motion_module_path.as_ref() else {
@@ -1703,4 +1721,39 @@ fn bilinear_sample_rgba(
     }
     out[3] = 255;
     image::Rgba(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_motion_module_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn empty_or_none_motion_module_path_allows_zero_init_local_fallback() {
+        assert_eq!(validate_motion_module_path(None), Ok(None));
+        assert_eq!(validate_motion_module_path(Some(&PathBuf::new())), Ok(None));
+    }
+
+    #[test]
+    fn missing_non_empty_motion_module_path_returns_validation_error() {
+        let missing = PathBuf::from("/nonexistent/zigma_missing_motion_module_test.safetensors");
+        let err = validate_motion_module_path(Some(&missing))
+            .expect_err("non-existent motion module path must be rejected instead of stripped");
+        assert!(
+            err.contains("Motion module checkpoint not found"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[test]
+    fn existing_motion_module_file_is_preserved() {
+        let path = std::env::temp_dir().join(format!(
+            "zigma_mm_test_{}.safetensors",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"stub").expect("write temp motion module test file");
+        let res = validate_motion_module_path(Some(&path));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(res, Ok(Some(path)));
+    }
 }

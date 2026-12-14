@@ -979,7 +979,7 @@ impl ZigmaApp {
             );
             let pill = ui
                 .small_button(
-                    egui::RichText::new(format!("{label} ✕"))
+                    egui::RichText::new(format!("{label} ×"))
                         .strong()
                         .color(egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])),
                 )
@@ -1232,6 +1232,12 @@ impl eframe::App for ZigmaApp {
                 }
                 {
                     let sys = self.sysmon.snapshot();
+                    ctx.data_mut(|d| {
+                        d.insert_temp(
+                            egui::Id::new("zigma_sysmon_vram_bytes"),
+                            (sys.vram_used_bytes, sys.vram_total_bytes),
+                        );
+                    });
                     let tint = |pct: f32| {
                         if pct >= 90.0 {
                             egui::Color32::from_rgb(235, 100, 100)
@@ -1384,7 +1390,6 @@ impl eframe::App for ZigmaApp {
                             .desired_width(185.0),
                     )
                     .on_hover_text("Remote gRPC worker endpoint (e.g. http://10.77.0.2:50051)")
-                    .on_hover_text("Remote gRPC worker endpoint (e.g. http://127.0.0.1:50051)")
                     .changed()
                 {
                     self.state.to_persisted().save();
@@ -1456,7 +1461,7 @@ impl eframe::App for ZigmaApp {
                         .get(self.selected_discovered_run_idx)
                         .map(|run| {
                             format!(
-                                "{} PID {} · step {}/{} ({})",
+                                "{} PID {} · {}/{} ({})",
                                 if run.is_alive { "[LIVE]" } else { "[EXIT]" },
                                 run.pid,
                                 run.current_step,
@@ -1471,6 +1476,7 @@ impl eframe::App for ZigmaApp {
                         .get(self.selected_discovered_run_idx)
                         .cloned();
                     let combo_resp = egui::ComboBox::from_id_salt("discovered-cli-runs")
+                        .width(225.0)
                         .selected_text(selected_label)
                         .show_ui(ui, |ui| {
                             for (idx, run) in self.state.discovered_cli_runs.iter().enumerate() {
@@ -1531,7 +1537,7 @@ impl eframe::App for ZigmaApp {
                     self.bridge.send(BridgeCommand::DetachExternalRun);
                 }
 
-                ui.checkbox(&mut self.state.attach_read_only, "Read-Only attach")
+                ui.checkbox(&mut self.state.attach_read_only, "Read-only")
                     .on_hover_text("When checked, prevents the UI from sending SIGINT/pause signals to attached CLI runs");
                 if ui
                     .button("Scan runs")
@@ -1556,13 +1562,16 @@ impl eframe::App for ZigmaApp {
                     self.state.attached_process = None;
                     self.bridge.send(BridgeCommand::KillAllCliRuns);
                 }
-                ui.small(if is_active {
-                    "Repaint: 100 ms (active)"
-                } else {
-                    "Repaint: 1000 ms (idle)"
+                ui.horizontal(|ui| {
+                    ui.small(if is_active { "100ms" } else { "1s" })
+                        .on_hover_text(if is_active {
+                            "UI repaint interval: 100 ms (active)"
+                        } else {
+                            "UI repaint interval: 1000 ms (idle)"
+                        });
+                    ui.separator();
+                    self.draw_completion_beacon(ui);
                 });
-                ui.separator();
-                self.draw_completion_beacon(ui);
             });
             ui.separator();
             draw_global_profile_bar(ui, &mut self.state, &self.bridge, &mut self.profile_store);
@@ -1573,63 +1582,68 @@ impl eframe::App for ZigmaApp {
             .default_size(214.0)
             .size_range(196.0..=360.0)
             .show(root_ui, |ui| {
-                if let Some(ref logo) = self.logo_texture {
-                    ui.add_space(4.0);
-                    ui.add(egui::Image::new(logo).max_width(155.0));
-                    ui.add_space(6.0);
-                    ui.separator();
-                }
-                ui.heading("Surfaces");
-                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                    ui.selectable_value(&mut self.state.view, View::Agent, "🤖 Agent Chat")
-                        .on_hover_text("Chat with Zigma Agent (local GGUF/LLM or Ollama/API) with built-in Zigma MCP tools");
-                    ui.selectable_value(&mut self.state.view, View::Voice, "🎙 Voice Studio")
-                        .on_hover_text("Push-to-Talk voice chat with Cora (Whisper STT + Local/Remote Cora + TTS & WAV export)");
-                    ui.selectable_value(&mut self.state.view, View::Training, "Training studio")
-                        .on_hover_text("Configure and run local or distributed Transformer training");
-                    ui.selectable_value(&mut self.state.view, View::Nodes, "🖥 Nodes")
-                        .on_hover_text("Monitor & switch between Linux CUDA, Android Tensor, and local Metal compute nodes");
-                    ui.selectable_value(&mut self.state.view, View::Checkpoints, "Checkpoints")
-                        .on_hover_text("Inspect, verify, compare, and resume atomic ZGS2 checkpoints");
-                    ui.selectable_value(&mut self.state.view, View::ModelExport, "📦 Model Export")
-                        .on_hover_text("Convert .zigma training checkpoints into deployable GGUF, HuggingFace Safetensors, or clean inference models");
-                    ui.selectable_value(&mut self.state.view, View::Datasets, "Datasets & Corpus")
-                        .on_hover_text("Scan corpora, pre-tokenize to .bin, split train/val, extract JSONL, and validate");
-                    ui.selectable_value(&mut self.state.view, View::Tokenizers, "🏷 Tokenizers")
-                        .on_hover_text("Create, label, pin, test, and arm BPE / HF tokenizers across Training & Inference");
-                    ui.selectable_value(&mut self.state.view, View::Inference, "Inference / WGSL")
-                        .on_hover_text("Run text generation, A/B model arena, and custom WGSL kernel benchmarks");
-                    ui.selectable_value(
-                        &mut self.state.view,
-                        View::ImageStudio,
-                        "Image studio (Nodes)",
-                    )
-                    .on_hover_text("Node-graph diffusion & video studio (T2I, T2V, I2V) with Candle/Metal & GTX 1070 split");
-                    ui.selectable_value(&mut self.state.view, View::Planner, "Compute planner")
-                        .on_hover_text("Model memory placement, layer/row splitting, and LoRA VRAM budgeting");
-                    ui.selectable_value(&mut self.state.view, View::Security, "Security center")
-                        .on_hover_text("SecretGuardrail, PII DP redaction, HMAC audit verification, and envelope checks");
-                });
-                ui.separator();
-                ui.label("All operations run through background bridge workers.");
-                if let Some(ref attached) = self.state.attached_process {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(80, 200, 120),
-                        format!(
-                            "Synced: PID {} ({})",
-                            attached.pid,
-                            if self.state.attach_read_only {
-                                "read-only"
-                            } else {
-                                "control"
-                            }
-                        ),
-                    );
-                }
-                if let Some(error) = &self.state.last_error {
-                    ui.colored_label(egui::Color32::RED, error);
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt("nav_sidebar_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(ref logo) = self.logo_texture {
+                            ui.add_space(4.0);
+                            ui.add(egui::Image::new(logo).max_width(155.0));
+                            ui.add_space(6.0);
+                            ui.separator();
+                        }
+                        ui.heading("Surfaces");
+                        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            ui.selectable_value(&mut self.state.view, View::Agent, "🤖 Agent Chat")
+                                .on_hover_text("Chat with Zigma Agent (local GGUF/LLM or Ollama/API) with built-in Zigma MCP tools");
+                            ui.selectable_value(&mut self.state.view, View::Voice, "🎙 Voice Studio")
+                                .on_hover_text("Push-to-Talk voice chat with Cora (Whisper STT + Local/Remote Cora + TTS & WAV export)");
+                            ui.selectable_value(&mut self.state.view, View::Training, "Training studio")
+                                .on_hover_text("Configure and run local or distributed Transformer training");
+                            ui.selectable_value(&mut self.state.view, View::Nodes, "🖥 Nodes")
+                                .on_hover_text("Monitor & switch between Linux CUDA, Android Tensor, and local Metal compute nodes");
+                            ui.selectable_value(&mut self.state.view, View::Checkpoints, "Checkpoints")
+                                .on_hover_text("Inspect, verify, compare, and resume atomic ZGS2 checkpoints");
+                            ui.selectable_value(&mut self.state.view, View::ModelExport, "📦 Model Export")
+                                .on_hover_text("Convert .zigma training checkpoints into deployable GGUF, HuggingFace Safetensors, or clean inference models");
+                            ui.selectable_value(&mut self.state.view, View::Datasets, "Datasets & Corpus")
+                                .on_hover_text("Scan corpora, pre-tokenize to .bin, split train/val, extract JSONL, and validate");
+                            ui.selectable_value(&mut self.state.view, View::Tokenizers, "🏷 Tokenizers")
+                                .on_hover_text("Create, label, pin, test, and arm BPE / HF tokenizers across Training & Inference");
+                            ui.selectable_value(&mut self.state.view, View::Inference, "Inference / WGSL")
+                                .on_hover_text("Run text generation, A/B model arena, and custom WGSL kernel benchmarks");
+                            ui.selectable_value(
+                                &mut self.state.view,
+                                View::ImageStudio,
+                                "Image studio (Nodes)",
+                            )
+                            .on_hover_text("Node-graph diffusion & video studio (T2I, T2V, I2V) with Candle/Metal & GTX 1070 split");
+                            ui.selectable_value(&mut self.state.view, View::Planner, "Compute planner")
+                                .on_hover_text("Model memory placement, layer/row splitting, and LoRA VRAM budgeting");
+                            ui.selectable_value(&mut self.state.view, View::Security, "Security center")
+                                .on_hover_text("SecretGuardrail, PII DP redaction, HMAC audit verification, and envelope checks");
+                        });
+                        ui.separator();
+                        ui.label("All operations run through background bridge workers.");
+                        if let Some(ref attached) = self.state.attached_process {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(80, 200, 120),
+                                format!(
+                                    "Synced: PID {} ({})",
+                                    attached.pid,
+                                    if self.state.attach_read_only {
+                                        "read-only"
+                                    } else {
+                                        "control"
+                                    }
+                                ),
+                            );
+                        }
+                        if let Some(error) = &self.state.last_error {
+                            ui.colored_label(egui::Color32::RED, error);
+                        }
+                    });
             });
 
         let collapse_id = egui::Id::unique("zigma_bottom_drawer_collapsed");

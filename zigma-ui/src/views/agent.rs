@@ -506,7 +506,89 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     // Main Chat Area
     egui::CentralPanel::default().show(ui, |ui| {
         fill_available_width(ui);
+
+        // Auto-sized Bottom Composer Panel so wrapped quick chips never push the composer off-screen.
+        egui::Panel::bottom("agent_chat_composer_pane")
+            .resizable(false)
+            .show(ui, |ui| {
+                fill_available_width(ui);
+                ui.add_space(4.0);
+
+                // Quick Action Prompt Chips
+                ui.horizontal_wrapped(|ui| {
+                    for (label, prompt) in [
+                        ("📊 Training Status", "Check my active training status and latest loss/tok/s."),
+                        ("🖥 Cluster Health", "Probe all my Zigma cluster nodes and report status & latency."),
+                        ("📦 Checkpoints", "List my saved training checkpoints."),
+                        ("📂 Models", "List all local models in my Zigma workspace."),
+                        ("🏷 Tokenizers", "List my registered labeled tokenizers."),
+                        ("🎨 Craft Image Prompt", "Craft a cinematic cyberpunk photography prompt and push it into Image Studio for me."),
+                    ] {
+                        if ui.small_button(label).clicked() && !state.agent.is_generating {
+                            state.agent.composer_input = prompt.into();
+                            submit_user_message(state, bridge);
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+
+                // Composer Box
+                let mut send_triggered = false;
+                ui.horizontal(|ui| {
+                    let input_resp = ui.add(
+                        TextEdit::multiline(&mut state.agent.composer_input)
+                            .desired_width((ui.available_width() - 105.0).max(120.0))
+                            .desired_rows(3)
+                            .hint_text("Message Zigma Agent… (Cmd+Enter to send)"),
+                    );
+                    if input_resp.has_focus()
+                        && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter))
+                    {
+                        send_triggered = true;
+                    }
+                    ui.vertical(|ui| {
+                        if !state.agent.is_generating {
+                            if ui
+                                .add_sized(
+                                    [92.0, 34.0],
+                                    egui::Button::new(RichText::new("▶ Send").strong()),
+                                )
+                                .clicked()
+                            {
+                                send_triggered = true;
+                            }
+                        } else if ui
+                            .add_sized(
+                                [92.0, 34.0],
+                                egui::Button::new(
+                                    RichText::new("⏹ Stop").color(Color32::from_rgb(245, 120, 120)),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            let _ = state.agent.next_turn_id();
+                            state.agent.is_generating = false;
+                            state.agent.streaming_buffer.clear();
+                            bridge.send(BridgeCommand::CancelAgentTurn);
+                            state.agent.status_line = "Cancelled by user.".into();
+                        }
+                    });
+                });
+
+                if send_triggered && !state.agent.is_generating {
+                    submit_user_message(state, bridge);
+                }
+            });
+
         // Header Bar
+        let last_assistant_reply = state.agent.active_session().and_then(|s| {
+            s.messages
+                .iter()
+                .rev()
+                .find(|m| m.role == AgentRole::Assistant && !m.content.trim().is_empty())
+                .map(|m| m.content.clone())
+        });
         ui.horizontal(|ui| {
             let title = state
                 .agent
@@ -514,24 +596,41 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 .map(|s| s.title.clone())
                 .unwrap_or_else(|| "Zigma Agent".into());
             ui.heading(title);
-            ui.separator();
-            ui.label(
-                RichText::new(&state.agent.status_line)
-                    .small()
-                    .color(Color32::from_rgb(135, 210, 245)),
-            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button("🧹 Clear Chat")
-                    .clicked()
-                    && !state.agent.is_generating
-                {
+                if ui.small_button("🧹 Clear Chat").clicked() && !state.agent.is_generating {
                     if let Some(sess) = state.agent.active_session_mut() {
                         sess.messages.clear();
                         sess.updated_at_ms = now_ms();
                     }
                     state.agent.store.save_default();
                 }
+
+                let speak_resp = ui
+                    .add_enabled(
+                        last_assistant_reply.is_some(),
+                        egui::Button::new("🔊 Speak").small(),
+                    )
+                    .on_hover_text(
+                        "Speak the latest assistant reply using Voice Studio's active TTS engine",
+                    )
+                    .on_disabled_hover_text(
+                        "Send a message to enable speaking the latest assistant reply",
+                    );
+                if speak_resp.clicked() {
+                    if let Some(ref reply_text) = last_assistant_reply {
+                        speak_agent_text(state, bridge, reply_text.clone());
+                    }
+                }
+
+                ui.separator();
+                ui.scope(|ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    ui.label(
+                        RichText::new(&state.agent.status_line)
+                            .small()
+                            .color(Color32::from_rgb(135, 210, 245)),
+                    );
+                });
             });
         });
         ui.separator();
@@ -625,13 +724,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             ui.add_space(4.0);
         }
 
-        // Bottom Composer Panel (fixed height at bottom, chat log fills above)
-        let composer_h = 115.0;
-        let chat_h = (ui.available_height() - composer_h - 12.0).max(160.0);
-
+        // Scrollable chat log fills all remaining vertical space above the bottom composer panel
         egui::ScrollArea::vertical()
             .id_salt("agent_chat_messages_scroll")
-            .max_height(chat_h)
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
@@ -712,23 +807,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                                 .on_hover_text("Speak this reply using Voice Studio's active TTS engine")
                                                 .clicked()
                                             {
-                                                let ref_wav = (!state.voice.reference_wav_path.trim().is_empty())
-                                                    .then(|| PathBuf::from(state.voice.reference_wav_path.trim()));
-                                                bridge.send(BridgeCommand::VoiceSpeakOnly {
-                                                    text: msg.content.clone(),
-                                                    tts_backend: state.voice.tts_backend,
-                                                    tts_worker_endpoint: state.voice.tts_worker_endpoint.clone(),
-                                                    voice: if state.voice.tts_backend == crate::voice_state::VoiceTtsBackend::CandleKokoro {
-                                                        state.voice.clone_kokoro_voice.clone()
-                                                    } else {
-                                                        state.voice.selected_voice.clone()
-                                                    },
-                                                    rate_wpm: state.voice.speech_rate_wpm,
-                                                    speed: state.voice.clone_speed,
-                                                    reference_wav: ref_wav,
-                                                    reference_text: state.voice.reference_text.clone(),
-                                                    export_path: None,
-                                                });
+                                                speak_agent_text(state, bridge, msg.content.clone());
                                             }
                                             if let Some(ref ep_id) = msg.episode_id {
                                                 let down_lbl = if msg.feedback == Some(-1) {
@@ -821,74 +900,26 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         });
                 }
             });
+    });
+}
 
-        ui.separator();
-
-        // Quick Action Prompt Chips
-        ui.horizontal_wrapped(|ui| {
-            for (label, prompt) in [
-                ("📊 Training Status", "Check my active training status and latest loss/tok/s."),
-                ("🖥 Cluster Health", "Probe all my Zigma cluster nodes and report status & latency."),
-                ("📦 Checkpoints", "List my saved training checkpoints."),
-                ("📂 Models", "List all local models in my Zigma workspace."),
-                ("🏷 Tokenizers", "List my registered labeled tokenizers."),
-                ("🎨 Craft Image Prompt", "Craft a cinematic cyberpunk photography prompt and push it into Image Studio for me."),
-            ] {
-                if ui.small_button(label).clicked() && !state.agent.is_generating {
-                    state.agent.composer_input = prompt.into();
-                    submit_user_message(state, bridge);
-                }
-            }
-        });
-
-        ui.add_space(4.0);
-
-        // Composer Box
-        let mut send_triggered = false;
-        ui.horizontal(|ui| {
-            let input_resp = ui.add(
-                TextEdit::multiline(&mut state.agent.composer_input)
-                    .desired_width((ui.available_width() - 105.0).max(120.0))
-                    .desired_rows(3)
-                    .hint_text("Message Zigma Agent… (Cmd+Enter to send)"),
-            );
-            if input_resp.has_focus()
-                && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter))
-            {
-                send_triggered = true;
-            }
-            ui.vertical(|ui| {
-                if !state.agent.is_generating {
-                    if ui
-                        .add_sized(
-                            [92.0, 34.0],
-                            egui::Button::new(RichText::new("▶ Send").strong()),
-                        )
-                        .clicked()
-                    {
-                        send_triggered = true;
-                    }
-                } else if ui
-                    .add_sized(
-                        [92.0, 34.0],
-                        egui::Button::new(
-                            RichText::new("⏹ Stop").color(Color32::from_rgb(245, 120, 120)),
-                        ),
-                    )
-                    .clicked()
-                {
-                    let _ = state.agent.next_turn_id();
-                    state.agent.is_generating = false;
-                    state.agent.streaming_buffer.clear();
-                    bridge.send(BridgeCommand::CancelAgentTurn);
-                    state.agent.status_line = "Cancelled by user.".into();
-                }
-            });
-        });
-
-        if send_triggered && !state.agent.is_generating {
-            submit_user_message(state, bridge);
-        }
+fn speak_agent_text(state: &UiState, bridge: &Bridge, text: String) {
+    let ref_wav = (!state.voice.reference_wav_path.trim().is_empty())
+        .then(|| PathBuf::from(state.voice.reference_wav_path.trim()));
+    bridge.send(BridgeCommand::VoiceSpeakOnly {
+        text,
+        tts_backend: state.voice.tts_backend,
+        tts_worker_endpoint: state.voice.tts_worker_endpoint.clone(),
+        voice: if state.voice.tts_backend == crate::voice_state::VoiceTtsBackend::CandleKokoro {
+            state.voice.clone_kokoro_voice.clone()
+        } else {
+            state.voice.selected_voice.clone()
+        },
+        rate_wpm: state.voice.speech_rate_wpm,
+        speed: state.voice.clone_speed,
+        reference_wav: ref_wav,
+        reference_text: state.voice.reference_text.clone(),
+        export_path: None,
     });
 }
 
@@ -951,8 +982,8 @@ fn submit_user_message(state: &mut UiState, bridge: &Bridge) {
     }
 
     let (system_prompt, history) = if let Some(sess) = state.agent.active_session_mut() {
-        if sess.messages.is_empty() && sess.title.starts_with("Chat ")
-            || sess.title == "Zigma Assistant"
+        if sess.messages.is_empty()
+            && (sess.title.starts_with("Chat ") || sess.title == "Zigma Assistant")
         {
             let preview: String = text.chars().take(28).collect();
             sess.title = if text.len() > 28 {

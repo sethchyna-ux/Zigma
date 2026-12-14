@@ -18,7 +18,11 @@ pub(super) fn draw_live_viewport_and_gallery(
     total_avail_h: f32,
 ) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        let pane_w = ui.available_width().max(220.0);
+        ui.set_width(pane_w);
+        ui.set_max_width(pane_w);
+
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("🖼 Live Latent & Video Viewport").strong());
             if !state.image_studio.video_frames_png.is_empty() {
                 ui.separator();
@@ -80,60 +84,60 @@ pub(super) fn draw_live_viewport_and_gallery(
                     }
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(out_path) = state.image_studio.latest_output_path.clone() {
-                    if ui
-                        .small_button("📂 Reveal")
-                        .on_hover_text("Reveal output file in macOS Finder")
+        });
+        if let Some(out_path) = state.image_studio.latest_output_path.clone() {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .small_button("📂 Reveal")
+                    .on_hover_text("Reveal output file in macOS Finder")
+                    .clicked()
+                {
+                    let _ = std::process::Command::new("open")
+                        .arg("-R")
+                        .arg(&out_path)
+                        .spawn();
+                }
+                if ui.small_button("📋 Copy Path").clicked() {
+                    ui.ctx().copy_text(out_path.clone());
+                }
+                if out_path.ends_with(".png")
+                    && !state.image_studio.is_generating
+                    && ui
+                        .small_button("🔍 Upscale 2×")
+                        .on_hover_text("Upscale 2× via Lanczos3 + Hi-Res Diffusion Detail Refine (denoise 0.35)")
                         .clicked()
-                    {
-                        let _ = std::process::Command::new("open")
-                            .arg("-R")
-                            .arg(&out_path)
-                            .spawn();
-                    }
-                    if ui.small_button("📋 Copy Path").clicked() {
-                        ui.ctx().copy_text(out_path.clone());
-                    }
-                    if out_path.ends_with(".png")
-                        && !state.image_studio.is_generating
-                        && ui
-                            .small_button("🔍 Upscale 2×")
-                            .on_hover_text("Upscale 2× via Lanczos3 + Hi-Res Diffusion Detail Refine (denoise 0.35)")
-                            .clicked()
-                    {
-                        let (src_w, src_h) =
-                            image::image_dimensions(&out_path).unwrap_or((512, 512));
-                        let tw = (((src_w * 2) / 8) * 8).clamp(256, 2048);
-                        let th = (((src_h * 2) / 8) * 8).clamp(256, 2048);
-                        state.image_studio.workflow_mode = "upscale".into();
-                        state.image_studio.init_image_path = out_path.clone();
-                        state.image_studio.upscale_factor = "2.0".into();
-                        state.image_studio.width = tw.to_string();
-                        state.image_studio.height = th.to_string();
-                        state.image_studio.denoise = "0.35".into();
-                        state.image_studio.nodes = default_upscale_graph_nodes();
-                        state.image_studio.edges = default_upscale_graph_edges();
-                        state.image_studio.needs_auto_fit = true;
-                        queue_active_graph(state, bridge);
-                    }
-                    if out_path.ends_with(".png")
-                        && !state.image_studio.is_generating
-                        && ui
-                            .small_button("🎬 Animate to Video (I2V)")
-                            .on_hover_text("Launch Neural Image-to-Video (3D UNet + MotionModuleLoader) anchored on this image")
-                            .clicked()
-                    {
-                        state.image_studio.workflow_mode = "i2v".into();
-                        state.image_studio.i2v_source_image_path = out_path;
-                        state.image_studio.nodes = default_neural_video_graph_nodes(true);
-                        state.image_studio.edges = default_neural_video_graph_edges();
-                        state.image_studio.needs_auto_fit = true;
-                        queue_active_graph(state, bridge);
-                    }
+                {
+                    let (src_w, src_h) =
+                        image::image_dimensions(&out_path).unwrap_or((512, 512));
+                    let tw = (((src_w * 2) / 8) * 8).clamp(256, 2048);
+                    let th = (((src_h * 2) / 8) * 8).clamp(256, 2048);
+                    state.image_studio.workflow_mode = "upscale".into();
+                    state.image_studio.init_image_path = out_path.clone();
+                    state.image_studio.upscale_factor = "2.0".into();
+                    state.image_studio.width = tw.to_string();
+                    state.image_studio.height = th.to_string();
+                    state.image_studio.denoise = "0.35".into();
+                    state.image_studio.nodes = default_upscale_graph_nodes();
+                    state.image_studio.edges = default_upscale_graph_edges();
+                    state.image_studio.needs_auto_fit = true;
+                    queue_active_graph(state, bridge);
+                }
+                if out_path.ends_with(".png")
+                    && !state.image_studio.is_generating
+                    && ui
+                        .small_button("🎬 Animate to Video (I2V)")
+                        .on_hover_text("Launch Neural Image-to-Video (3D UNet + MotionModuleLoader) anchored on this image")
+                        .clicked()
+                {
+                    state.image_studio.workflow_mode = "i2v".into();
+                    state.image_studio.i2v_source_image_path = out_path;
+                    state.image_studio.nodes = default_neural_video_graph_nodes(true);
+                    state.image_studio.edges = default_neural_video_graph_edges();
+                    state.image_studio.needs_auto_fit = true;
+                    queue_active_graph(state, bridge);
                 }
             });
-        });
+        }
         ui.separator();
 
         if state.image_studio.inpaint_mode && preview_texture.is_some() {
@@ -206,11 +210,13 @@ pub(super) fn draw_live_viewport_and_gallery(
         egui::Frame::canvas(ui.style())
             .fill(Color32::from_rgb(14, 16, 20))
             .show(ui, |ui| {
+                let canvas_w = ui.available_width().max(160.0);
                 ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), vp_height),
+                    Vec2::new(canvas_w, vp_height),
                     egui::Layout::top_down(egui::Align::Center),
                     |ui| {
-                        ui.set_min_size(Vec2::new(ui.available_width(), vp_height));
+                        ui.set_min_size(Vec2::new(canvas_w, vp_height));
+                        ui.set_max_width(canvas_w);
                         ui.set_max_height(vp_height);
                         if let Some(tex) = preview_texture {
                             let img_resp = if state.image_studio.viewport_zoom > 0.01 {
@@ -233,7 +239,7 @@ pub(super) fn draw_live_viewport_and_gallery(
                             } else {
                                 ui.centered_and_justified(|ui| {
                                     let max_sz = Vec2::new(
-                                        (ui.available_width() - 12.0).max(64.0),
+                                        (canvas_w - 12.0).max(64.0),
                                         (vp_height - 12.0).max(64.0),
                                     );
                                     ui.add(
@@ -254,13 +260,17 @@ pub(super) fn draw_live_viewport_and_gallery(
                                 draw_and_edit_inpaint_mask_overlay(ui, state, &img_resp);
                             }
                         } else {
-                            ui.centered_and_justified(|ui| {
-                                ui.label(
-                                    RichText::new(
-                                        "Click '▶ Queue Prompt (Execute Graph)' to stream progressive latent previews\n\
-                                         and render high-resolution outputs through the node pipeline.",
+                            ui.add_space((vp_height * 0.34).max(16.0));
+                            ui.vertical_centered(|ui| {
+                                ui.set_max_width((canvas_w - 20.0).max(120.0));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Click '▶ Queue Prompt (Execute Graph)' to stream progressive latent previews and render high-resolution outputs through the node pipeline.",
+                                        )
+                                        .weak(),
                                     )
-                                    .weak(),
+                                    .wrap(),
                                 );
                             });
                         }
@@ -393,28 +403,38 @@ pub(super) fn draw_live_viewport_and_gallery(
         }
 
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("SQLite WAL Generation History (.zigma/zircon.db)")
                     .strong()
                     .small(),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("⟳ Refresh").clicked() {
-                    bridge.send(BridgeCommand::LoadImageHistory);
-                }
-            });
+            if ui.small_button("⟳ Refresh").clicked() {
+                bridge.send(BridgeCommand::LoadImageHistory);
+            }
         });
 
         egui::ScrollArea::vertical()
             .id_salt("img-studio-history-scroll")
-            .max_height(105.0)
+            .auto_shrink([false, false])
+            .max_height(120.0)
             .show(ui, |ui| {
+                let hist_w = ui.available_width().max(180.0);
+                ui.set_width(hist_w);
+                ui.set_max_width(hist_w);
                 if state.image_studio.history.is_empty() {
-                    ui.small("No saved runs yet — execute the graph to populate the gallery.");
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "No saved runs yet — execute the graph to populate the gallery.",
+                            )
+                            .small(),
+                        )
+                        .wrap(),
+                    );
                 } else {
                     for row in state.image_studio.history.clone() {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui.small_button("↺ Restore").clicked() {
                                 state.image_studio.prompt = row.prompt.clone();
                                 state.image_studio.expanded_prompt = row.expanded_prompt.clone();
@@ -452,22 +472,27 @@ pub(super) fn draw_live_viewport_and_gallery(
                                     save_profile_store_to_disk(store);
                                 });
                             }
-                            ui.label(
-                                RichText::new(format!(
-                                    "[{}x{} | {} steps | {:.1} ms/step | seed {}]",
-                                    row.width, row.height, row.steps, row.ms_per_step, row.seed
-                                ))
-                                .monospace()
-                                .small()
-                                .color(Color32::from_rgb(135, 195, 250)),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "[{}x{} | {} steps | {:.1} ms/step | seed {}]",
+                                        row.width, row.height, row.steps, row.ms_per_step, row.seed
+                                    ))
+                                    .monospace()
+                                    .small()
+                                    .color(Color32::from_rgb(135, 195, 250)),
+                                )
+                                .wrap(),
                             );
                             let short_p = if row.prompt.chars().count() > 38 {
                                 format!("{}…", row.prompt.chars().take(38).collect::<String>())
                             } else {
                                 row.prompt.clone()
                             };
-                            ui.small(short_p).on_hover_text(&row.output_png_path);
+                            ui.add(egui::Label::new(RichText::new(short_p).small()).wrap())
+                                .on_hover_text(&row.output_png_path);
                         });
+                        ui.add_space(2.0);
                     }
                 }
             });

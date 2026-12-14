@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;
 use std::sync::mpsc;
-use zigma_core::db::ZirconDb;
+use zigma_core::db::{SecurityAuditRow, ZirconDb};
 use zigma_core::security::privacy::{MaskingStrategy, PrivacyFilter};
 use zigma_core::security::tenant::TenantId;
 use zigma_core::security::{AuditSigner, SecretGuardrail};
@@ -112,14 +112,32 @@ pub(super) fn resolve_audit_signing_key(db: &ZirconDb) -> Result<Vec<u8>, String
     }
 }
 
+pub(super) fn normalize_legacy_tenant(tenant: &str) -> &str {
+    let trimmed = tenant.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("zircon-ui") {
+        "zigma-ui"
+    } else {
+        trimmed
+    }
+}
+
+pub(super) fn normalize_audit_rows(rows: &mut [SecurityAuditRow]) {
+    for row in rows {
+        if row.tenant.trim().eq_ignore_ascii_case("zircon-ui") {
+            row.tenant = "zigma-ui".to_string();
+        }
+    }
+}
+
 pub(super) fn record_security_audit_and_emit(
     tx: &mpsc::Sender<UiEvent>,
     event: SecurityAuditEvent<'_>,
 ) {
     if let Ok(db) = ZirconDb::open_default() {
         let signing_key = resolve_audit_signing_key(&db).ok();
+        let normalized_tenant = normalize_legacy_tenant(event.tenant);
         let _ = db.record_security_audit_signed(
-            event.tenant,
+            normalized_tenant,
             event.action_type,
             event.target_ref,
             event.verdict,
@@ -127,7 +145,8 @@ pub(super) fn record_security_audit_and_emit(
             signing_key.as_deref(),
             event.details_json,
         );
-        if let Ok(rows) = db.recent_security_audits(30) {
+        if let Ok(mut rows) = db.recent_security_audits(30) {
+            normalize_audit_rows(&mut rows);
             let _ = tx.send(UiEvent::SecurityAudits(rows));
         }
     }
@@ -448,11 +467,7 @@ pub(super) fn redact_pii_text(text: String, tenant_id: String, tx: mpsc::Sender<
     record_security_audit_and_emit(
         &tx,
         SecurityAuditEvent {
-            tenant: if tenant_id.trim().is_empty() {
-                "zigma-ui"
-            } else {
-                tenant_id.trim()
-            },
+            tenant: normalize_legacy_tenant(&tenant_id),
             action_type: "pii_redact",
             target_ref: &target_hash,
             verdict: if found_count > 0 { "REDACTED" } else { "PASS" },
@@ -474,13 +489,14 @@ pub(super) fn apply_laplace_dp(
     sensitivity: f64,
     tx: mpsc::Sender<UiEvent>,
 ) {
-    let tenant_name = tenant_id.trim();
-    if tenant_name.is_empty() {
+    let raw_tenant = tenant_id.trim();
+    if raw_tenant.is_empty() {
         let _ = tx.send(UiEvent::Error(
             "Laplace DP: tenant name must not be empty".into(),
         ));
         return;
     }
+    let tenant_name = normalize_legacy_tenant(raw_tenant);
     if !epsilon.is_finite() || epsilon <= 0.0 || !sensitivity.is_finite() || sensitivity < 0.0 {
         let _ = tx.send(UiEvent::Error(
             "Laplace DP: epsilon must be > 0 and sensitivity >= 0".into(),
@@ -566,13 +582,14 @@ pub(super) fn apply_laplace_dp(
 }
 
 pub(super) fn reset_dp_budget(tenant_id: String, tx: mpsc::Sender<UiEvent>) {
-    let tenant_name = tenant_id.trim();
-    if tenant_name.is_empty() {
+    let raw_tenant = tenant_id.trim();
+    if raw_tenant.is_empty() {
         let _ = tx.send(UiEvent::Error(
             "DP budget reset: tenant name must not be empty".into(),
         ));
         return;
     }
+    let tenant_name = normalize_legacy_tenant(raw_tenant);
     match ZirconDb::open_default()
         .map_err(|e| e.to_string())
         .and_then(|db| {

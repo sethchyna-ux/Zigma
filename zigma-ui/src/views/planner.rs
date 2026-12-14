@@ -6,662 +6,811 @@ use zigma_core::compute::SplitMode;
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     fill_available_width(ui);
+
+    if let Some(path) = crate::file_dialog::take("planner.open_plan") {
+        state.planner_applied_status = None;
+        state.planner_error = None;
+        state.planner_plan_path = path.display().to_string();
+        state.to_persisted().save();
+        bridge.send(BridgeCommand::LoadPlan(path));
+    }
+    if let Some(path) = crate::file_dialog::take("planner.save_plan") {
+        state.planner_applied_status = None;
+        state.planner_error = None;
+        state.planner_plan_path = path.display().to_string();
+        state.to_persisted().save();
+        if let Some(ref existing_plan) = state.planner_plan {
+            bridge.send(BridgeCommand::SavePlan {
+                path,
+                plan: Box::new(existing_plan.clone()),
+            });
+        } else {
+            bridge.send(BridgeCommand::Plan(Box::new(build_plan_launch(
+                state,
+                Some(path),
+            ))));
+        }
+    }
+
     ui.heading("Compute planner & memory placement");
     ui.add_space(4.0);
+    ui.separator();
 
-    ui.columns(2, |cols| {
-        // =====================================================================
-        // LEFT COLUMN: Grouped Configuration Cards (Compact DragValues)
-        // =====================================================================
-        let left = &mut cols[0];
-        fill_available_width(left);
+    let avail_w = ui.available_width().max(640.0);
+    let default_left = (avail_w * 0.47).clamp(360.0, 540.0);
+    let max_left = (avail_w * 0.60).max(380.0);
 
-        // CARD 1: Model & Batch Geometry
-        egui::Frame::group(left.style()).show(left, |ui| {
-            ui.label(RichText::new("1. Model & Batch Geometry").strong());
-            ui.add_space(4.0);
-            egui::Grid::new("planner_model_grid")
-                .num_columns(4)
-                .spacing([12.0, 6.0])
+    // =========================================================================
+    // LEFT PANE: Grouped Configuration Cards (Clipped & Vertically Scrollable)
+    // =========================================================================
+    egui::Panel::left("planner_left_pane")
+        .resizable(true)
+        .default_size(default_left)
+        .size_range(320.0..=max_left)
+        .show(ui, |ui| {
+            let pane_w = (ui.available_width() - 12.0).max(280.0);
+            let card_w = (pane_w - 20.0).max(240.0);
+            let field_w = (card_w - 135.0).max(120.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("planner_left_scroll")
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.label("Model");
-                    ui.add(TextEdit::singleline(&mut state.planner_model).desired_width(140.0));
+                    ui.set_width(pane_w);
+                    ui.set_max_width(pane_w);
 
-                    ui.label("Split mode");
-                    egui::ComboBox::from_id_salt("planner-split-mode")
-                        .selected_text(match state.planner_split_mode.as_str() {
-                            "row" => "Tensor / row",
-                            _ => "Layer",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut state.planner_split_mode,
-                                "layer".into(),
-                                "Layer",
-                            );
-                            ui.selectable_value(
-                                &mut state.planner_split_mode,
-                                "row".into(),
-                                "Tensor / row",
-                            );
-                        })
-                        .response
-                        .on_hover_text("Partition model across coordinator and worker by transformer layers or tensor rows");
-                    ui.end_row();
+                    // CARD 1: Model & Batch Geometry
+                    egui::Frame::group(ui.style())
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            ui.set_width(card_w);
+                            ui.set_max_width(card_w);
+                            ui.label(RichText::new("1. Model & Batch Geometry").strong());
+                            ui.add_space(4.0);
+                            egui::Grid::new("planner_model_grid")
+                                .num_columns(2)
+                                .spacing([10.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label("Model");
+                                    ui.add(
+                                        TextEdit::singleline(&mut state.planner_model)
+                                            .desired_width(field_w),
+                                    );
+                                    ui.end_row();
 
-                    if state.planner_split_mode == "layer" {
-                        let planner_layers = state
-                            .planner_layers
-                            .parse::<usize>()
-                            .unwrap_or(2)
-                            .max(1);
-                        let max_split = (planner_layers.saturating_sub(1)).max(1);
-                        ui.label("Split layer");
-                        drag_num(
-                            ui,
-                            &mut state.planner_split_layer,
-                            1..=max_split,
-                            1.0,
-                            None,
-                            None,
-                        );
-                        let split_val = state
-                            .planner_split_layer
-                            .parse::<usize>()
-                            .unwrap_or(1)
-                            .clamp(1, max_split);
-                        ui.label("Partition");
-                        ui.label(
-                            RichText::new(format!(
-                                "Coord L0..L{} ({}) <-> Worker L{}..L{} ({})",
-                                split_val.saturating_sub(1),
-                                split_val,
-                                split_val,
-                                planner_layers.saturating_sub(1),
-                                planner_layers.saturating_sub(split_val)
-                            ))
-                            .weak()
-                            .size(11.0),
-                        );
-                        ui.end_row();
-                    } else {
-                        ui.label("Tensor split");
-                        ui.add(
-                            TextEdit::singleline(&mut state.planner_tensor_split)
-                                .desired_width(120.0)
-                                .hint_text("1,1"),
-                        );
-                        ui.label("Sharding ratio");
-                        ui.label(
-                            RichText::new("Proportions (e.g. 1,1 or 3,1)")
-                                .weak()
-                                .size(11.0),
-                        );
-                        ui.end_row();
-                    }
+                                    ui.label("Split mode");
+                                    egui::ComboBox::from_id_salt("planner-split-mode")
+                                        .selected_text(match state.planner_split_mode.as_str() {
+                                            "row" => "Tensor / row",
+                                            _ => "Layer",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut state.planner_split_mode,
+                                                "layer".into(),
+                                                "Layer",
+                                            );
+                                            ui.selectable_value(
+                                                &mut state.planner_split_mode,
+                                                "row".into(),
+                                                "Tensor / row",
+                                            );
+                                        })
+                                        .response
+                                        .on_hover_text("Partition model across coordinator and worker by transformer layers or tensor rows");
+                                    ui.end_row();
 
-                    ui.label("Layers / Heads / KV");
-                    ui.horizontal(|ui| {
-                        drag_num(
-                            ui,
-                            &mut state.planner_layers,
-                            1..=256,
-                            1.0,
-                            None,
-                            Some("L: "),
-                        );
-                        drag_num(
-                            ui,
-                            &mut state.planner_heads,
-                            1..=256,
-                            1.0,
-                            None,
-                            Some("H: "),
-                        );
-                        drag_num(
-                            ui,
-                            &mut state.planner_kv_heads,
-                            1..=256,
-                            1.0,
-                            None,
-                            Some("KV: "),
-                        );
-                    });
+                                    if state.planner_split_mode == "layer" {
+                                        let planner_layers = state
+                                            .planner_layers
+                                            .parse::<usize>()
+                                            .unwrap_or(2)
+                                            .max(1);
+                                        let max_split = (planner_layers.saturating_sub(1)).max(1);
+                                        ui.label("Split layer");
+                                        ui.horizontal_wrapped(|ui| {
+                                            drag_num(
+                                                ui,
+                                                &mut state.planner_split_layer,
+                                                1..=max_split,
+                                                1.0,
+                                                None,
+                                                None,
+                                            );
+                                            let split_val = state
+                                                .planner_split_layer
+                                                .parse::<usize>()
+                                                .unwrap_or(1)
+                                                .clamp(1, max_split);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Coord L0..L{} ({}) <-> Worker L{}..L{} ({})",
+                                                    split_val.saturating_sub(1),
+                                                    split_val,
+                                                    split_val,
+                                                    planner_layers.saturating_sub(1),
+                                                    planner_layers.saturating_sub(split_val)
+                                                ))
+                                                .weak()
+                                                .size(11.0),
+                                            );
+                                        });
+                                        ui.end_row();
+                                    } else {
+                                        ui.label("Tensor split");
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add(
+                                                TextEdit::singleline(
+                                                    &mut state.planner_tensor_split,
+                                                )
+                                                .desired_width(100.0)
+                                                .hint_text("1,1"),
+                                            );
+                                            ui.label(
+                                                RichText::new("Proportions (e.g. 1,1 or 3,1)")
+                                                    .weak()
+                                                    .size(11.0),
+                                            );
+                                        });
+                                        ui.end_row();
+                                    }
 
-                    ui.label("Hidden / Vocab");
-                    ui.horizontal(|ui| {
-                        drag_num(
-                            ui,
-                            &mut state.planner_hidden,
-                            16..=16_384,
-                            16.0,
-                            None,
-                            Some("D: "),
-                        );
-                        drag_num(
-                            ui,
-                            &mut state.planner_vocab_size,
-                            128..=262_144,
-                            128.0,
-                            None,
-                            Some("V: "),
-                        );
-                    });
-                    ui.end_row();
+                                    ui.label("Layers / Heads / KV");
+                                    ui.horizontal_wrapped(|ui| {
+                                        drag_num(
+                                            ui,
+                                            &mut state.planner_layers,
+                                            1..=256,
+                                            1.0,
+                                            None,
+                                            Some("L: "),
+                                        );
+                                        drag_num(
+                                            ui,
+                                            &mut state.planner_heads,
+                                            1..=256,
+                                            1.0,
+                                            None,
+                                            Some("H: "),
+                                        );
+                                        drag_num(
+                                            ui,
+                                            &mut state.planner_kv_heads,
+                                            1..=256,
+                                            1.0,
+                                            None,
+                                            Some("KV: "),
+                                        );
+                                    });
+                                    ui.end_row();
 
-                    ui.label("Feed-forward");
-                    drag_num(ui, &mut state.planner_ff, 32..=65_536, 32.0, None, None);
+                                    ui.label("Hidden / Vocab");
+                                    ui.horizontal_wrapped(|ui| {
+                                        drag_num(
+                                            ui,
+                                            &mut state.planner_hidden,
+                                            16..=16_384,
+                                            16.0,
+                                            None,
+                                            Some("D: "),
+                                        );
+                                        drag_num(
+                                            ui,
+                                            &mut state.planner_vocab_size,
+                                            128..=262_144,
+                                            128.0,
+                                            None,
+                                            Some("V: "),
+                                        );
+                                    });
+                                    ui.end_row();
 
-                    ui.label("Batch / Context");
-                    ui.horizontal(|ui| {
-                        drag_num(
-                            ui,
-                            &mut state.planner_batch,
-                            1..=2048,
-                            1.0,
-                            None,
-                            Some("B: "),
-                        );
-                        drag_num(
-                            ui,
-                            &mut state.planner_seq,
-                            8..=32_768,
-                            8.0,
-                            None,
-                            Some("Ctx: "),
-                        );
-                    });
-                    ui.end_row();
-                });
-        });
+                                    ui.label("Feed-forward");
+                                    drag_num(
+                                        ui,
+                                        &mut state.planner_ff,
+                                        32..=65_536,
+                                        32.0,
+                                        None,
+                                        None,
+                                    );
+                                    ui.end_row();
 
-        left.add_space(6.0);
-
-        // CARD 2: Cluster Memory & Interconnect
-        egui::Frame::group(left.style()).show(left, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("2. Cluster VRAM & Interconnect").strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("⟳ Pull from probed hardware")
-                        .on_hover_text("Populate coordinator VRAM and adapter info from the latest hardware probe")
-                        .clicked()
-                    {
-                        pull_from_probed_hardware(state);
-                    }
-                });
-            });
-            ui.add_space(4.0);
-
-            let coord_vram_max = state
-                .planner_coordinator_vram
-                .trim()
-                .parse::<u64>()
-                .unwrap_or(8192)
-                .max(128);
-            let worker_vram_max = state
-                .planner_worker_vram
-                .trim()
-                .parse::<u64>()
-                .unwrap_or(8192)
-                .max(128);
-
-            egui::Grid::new("planner_cluster_grid")
-                .num_columns(4)
-                .spacing([12.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Coord VRAM MiB");
-                    drag_num(
-                        ui,
-                        &mut state.planner_coordinator_vram,
-                        256..=524_288,
-                        128.0,
-                        None,
-                        None,
-                    );
-
-                    ui.label("Coord free MiB");
-                    drag_num(
-                        ui,
-                        &mut state.planner_coordinator_free,
-                        128..=coord_vram_max,
-                        128.0,
-                        None,
-                        None,
-                    );
-                    ui.end_row();
-
-                    ui.label("Worker VRAM MiB");
-                    drag_num(
-                        ui,
-                        &mut state.planner_worker_vram,
-                        256..=524_288,
-                        128.0,
-                        None,
-                        None,
-                    );
-
-                    ui.label("Worker free MiB");
-                    drag_num(
-                        ui,
-                        &mut state.planner_worker_free,
-                        128..=worker_vram_max,
-                        128.0,
-                        None,
-                        None,
-                    );
-                    ui.end_row();
-
-                    ui.label("Link BW (GB/s)");
-                    drag_num(
-                        ui,
-                        &mut state.planner_link_bandwidth,
-                        0.01..=800.0,
-                        0.1,
-                        Some(2),
-                        None,
-                    );
-
-                    ui.label("Latency (µs)");
-                    drag_num(
-                        ui,
-                        &mut state.planner_link_latency,
-                        1.0..=1_000_000.0,
-                        10.0,
-                        Some(0),
-                        None,
-                    );
-                    ui.end_row();
-
-                    ui.label("Worker adapter");
-                    ui.add(
-                        TextEdit::singleline(&mut state.planner_worker_adapter).desired_width(140.0),
-                    );
-
-                    ui.label("Native P2P");
-                    ui.checkbox(&mut state.planner_link_p2p, "available");
-                    ui.end_row();
-                });
-        });
-
-        left.add_space(6.0);
-
-        // CARD 3: LoRA Adapter & Serialization
-        let lora_rank = state.planner_lora_rank.trim().parse::<usize>().unwrap_or(0);
-        egui::Frame::group(left.style()).show(left, |ui| {
-            ui.label(RichText::new("3. LoRA Adapter & Serialization").strong());
-            ui.add_space(4.0);
-            egui::Grid::new("planner_lora_grid")
-                .num_columns(4)
-                .spacing([12.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("LoRA rank");
-                    drag_num(ui, &mut state.planner_lora_rank, 0..=512, 1.0, None, None);
-
-                    ui.label("LoRA alpha");
-                    ui.add_enabled_ui(lora_rank > 0, |ui| {
-                        drag_num(
-                            ui,
-                            &mut state.planner_lora_alpha,
-                            1.0..=1024.0,
-                            1.0,
-                            Some(1),
-                            None,
-                        );
-                    });
-                    ui.end_row();
-
-                    ui.label("Target modules");
-                    ui.add_enabled(
-                        lora_rank > 0,
-                        TextEdit::singleline(&mut state.planner_lora_targets).desired_width(140.0),
-                    );
-
-                    ui.label("Application");
-                    ui.add_enabled_ui(lora_rank > 0, |ui| {
-                        egui::ComboBox::from_id_salt("planner-lora-mode")
-                            .selected_text(&state.planner_lora_mode)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut state.planner_lora_mode,
-                                    "runtime".into(),
-                                    "Runtime activation",
-                                );
-                                ui.selectable_value(
-                                    &mut state.planner_lora_mode,
-                                    "immediately".into(),
-                                    "Immediate patch",
-                                );
-                            });
-                    });
-                    ui.end_row();
-                });
-
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Plan JSON path");
-                ui.add(TextEdit::singleline(&mut state.planner_plan_path).desired_width(210.0));
-                if ui.button("Browse…").clicked() {
-                    crate::file_dialog::pick_file(
-                        ui.ctx(),
-                        "planner.open_plan",
-                        Some("Choose execution plan JSON"),
-                        &[("Execution Plan JSON", &["json"])],
-                    );
-                }
-                if let Some(path) = crate::file_dialog::take("planner.open_plan") {
-                    state.planner_applied_status = None;
-                    state.planner_error = None;
-                    state.planner_plan_path = path.display().to_string();
-                    state.to_persisted().save();
-                    bridge.send(BridgeCommand::LoadPlan(path));
-                }
-                if ui.button("Save as…").clicked() {
-                    crate::file_dialog::save_file(
-                        ui.ctx(),
-                        "planner.save_plan",
-                        Some("Save execution plan JSON"),
-                        &[("Execution Plan JSON", &["json"])],
-                    );
-                }
-                if let Some(path) = crate::file_dialog::take("planner.save_plan") {
-                    state.planner_applied_status = None;
-                    state.planner_error = None;
-                    state.planner_plan_path = path.display().to_string();
-                    state.to_persisted().save();
-                    if let Some(ref existing_plan) = state.planner_plan {
-                        bridge.send(BridgeCommand::SavePlan {
-                            path,
-                            plan: Box::new(existing_plan.clone()),
+                                    ui.label("Batch / Context");
+                                    ui.horizontal_wrapped(|ui| {
+                                        drag_num(
+                                            ui,
+                                            &mut state.planner_batch,
+                                            1..=2048,
+                                            1.0,
+                                            None,
+                                            Some("B: "),
+                                        );
+                                        drag_num(
+                                            ui,
+                                            &mut state.planner_seq,
+                                            8..=32_768,
+                                            8.0,
+                                            None,
+                                            Some("Ctx: "),
+                                        );
+                                    });
+                                    ui.end_row();
+                                });
                         });
-                    } else {
-                        bridge.send(BridgeCommand::Plan(Box::new(build_plan_launch(
-                            state,
-                            Some(path),
-                        ))));
-                    }
-                }
-            });
 
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("▶ Run live planner & save").clicked() {
-                    state.planner_error = None;
-                    let current_trimmed = state.planner_plan_path.trim();
-                    let is_json_path = current_trimmed
-                        .to_ascii_lowercase()
-                        .ends_with(".json");
-                    if current_trimmed.is_empty() || !is_json_path {
-                        let slug = state
-                            .planner_model
-                            .trim()
-                            .chars()
-                            .map(|c| {
-                                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                                    c
-                                } else {
-                                    '_'
+                    ui.add_space(6.0);
+
+                    // CARD 2: Cluster Memory & Interconnect
+                    egui::Frame::group(ui.style())
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            ui.set_width(card_w);
+                            ui.set_max_width(card_w);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("2. Cluster VRAM & Interconnect").strong());
+                                if ui
+                                    .small_button("⟳ Pull from probed hardware")
+                                    .on_hover_text("Populate coordinator VRAM and adapter info from the latest hardware probe")
+                                    .clicked()
+                                {
+                                    pull_from_probed_hardware(state);
                                 }
-                            })
-                            .collect::<String>();
-                        let slug = if slug.is_empty() { "model" } else { slug.as_str() };
-                        state.planner_plan_path = format!("plans/{slug}_plan.json");
-                    }
-                    state.planner_applied_status = Some("Computing execution plan…".into());
-                    state.to_persisted().save();
-                    let out_path =
-                        std::path::PathBuf::from(state.planner_plan_path.trim());
-                    bridge.send(BridgeCommand::Plan(Box::new(build_plan_launch(
-                        state,
-                        Some(out_path),
-                    ))));
-                }
-                if ui.button("📂 Load plan JSON").clicked() {
-                    state.planner_applied_status = None;
-                    state.planner_error = None;
-                    let trimmed = state.planner_plan_path.trim();
-                    let candidate = std::path::PathBuf::from(trimmed);
-                    let exists_and_json = !trimmed.is_empty()
-                        && trimmed.to_ascii_lowercase().ends_with(".json")
-                        && candidate.is_file();
-                    if !exists_and_json {
-                        crate::file_dialog::pick_file(
-                            ui.ctx(),
-                            "planner.open_plan",
-                            Some("Choose execution plan JSON"),
-                            &[("Execution Plan JSON", &["json"])],
-                        );
-                    } else {
-                        bridge.send(BridgeCommand::LoadPlan(candidate));
-                    }
-                }
-                if ui
-                    .add_enabled(
-                        state.planner_plan.is_some(),
-                        egui::Button::new("⚡ Apply Plan to Training Studio"),
-                    )
-                    .clicked()
-                {
-                    apply_plan_to_training_studio(state);
-                }
-            });
+                            });
+                            ui.add_space(4.0);
 
-            if let Some(ref err) = state.planner_error {
-                ui.add_space(4.0);
-                ui.colored_label(Color32::from_rgb(240, 95, 95), format!("⚠️ {err}"));
-            }
-            if let Some(ref applied) = state.planner_applied_status {
-                ui.add_space(4.0);
-                ui.colored_label(Color32::from_rgb(80, 200, 120), applied);
-            }
+                            let coord_vram_max = state
+                                .planner_coordinator_vram
+                                .trim()
+                                .parse::<u64>()
+                                .unwrap_or(8192)
+                                .max(128);
+                            let worker_vram_max = state
+                                .planner_worker_vram
+                                .trim()
+                                .parse::<u64>()
+                                .unwrap_or(8192)
+                                .max(128);
+
+                            egui::Grid::new("planner_cluster_grid")
+                                .num_columns(2)
+                                .spacing([10.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label("Coord VRAM (MiB)");
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.small("Total");
+                                        drag_num(
+                                            ui,
+                                            &mut state.planner_coordinator_vram,
+                                            256..=524_288,
+                                            128.0,
+                                            None,
+                                            None,
+                                        );
+                                        ui.small("Free");
+                                        drag_num(
+                                            ui,
+                                            &mut state.planner_coordinator_free,
+                                            128..=coord_vram_max,
+                                            128.0,
+                                            None,
+                                            None,
+                                        );
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("Worker VRAM (MiB)");
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.small("Total");
+                                        drag_num(
+                                            ui,
+                                            &mut state.planner_worker_vram,
+                                            256..=524_288,
+                                            128.0,
+                                            None,
+                                            None,
+                                        );
+                                        ui.small("Free");
+                                        drag_num(
+                                            ui,
+                                            &mut state.planner_worker_free,
+                                            128..=worker_vram_max,
+                                            128.0,
+                                            None,
+                                            None,
+                                        );
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("Interconnect");
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.small("BW");
+                                        drag_num(
+                                            ui,
+                                            &mut state.planner_link_bandwidth,
+                                            0.01..=800.0,
+                                            0.1,
+                                            Some(2),
+                                            None,
+                                        );
+                                        ui.small("GB/s");
+                                        ui.small("Lat");
+                                        drag_num(
+                                            ui,
+                                            &mut state.planner_link_latency,
+                                            1.0..=1_000_000.0,
+                                            10.0,
+                                            Some(0),
+                                            None,
+                                        );
+                                        ui.small("µs");
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("Worker adapter");
+                                    ui.add(
+                                        TextEdit::singleline(&mut state.planner_worker_adapter)
+                                            .desired_width(field_w),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label("Native P2P");
+                                    ui.checkbox(&mut state.planner_link_p2p, "available");
+                                    ui.end_row();
+                                });
+                        });
+
+                    ui.add_space(6.0);
+
+                    // CARD 3: LoRA Adapter & Serialization
+                    let lora_rank = state.planner_lora_rank.trim().parse::<usize>().unwrap_or(0);
+                    egui::Frame::group(ui.style())
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            ui.set_width(card_w);
+                            ui.set_max_width(card_w);
+                            ui.label(RichText::new("3. LoRA Adapter & Serialization").strong());
+                            ui.add_space(4.0);
+                            egui::Grid::new("planner_lora_grid")
+                                .num_columns(2)
+                                .spacing([10.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label("LoRA rank / alpha");
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.small("Rank");
+                                        drag_num(
+                                            ui,
+                                            &mut state.planner_lora_rank,
+                                            0..=512,
+                                            1.0,
+                                            None,
+                                            None,
+                                        );
+                                        ui.small("Alpha");
+                                        ui.add_enabled_ui(lora_rank > 0, |ui| {
+                                            drag_num(
+                                                ui,
+                                                &mut state.planner_lora_alpha,
+                                                1.0..=1024.0,
+                                                1.0,
+                                                Some(1),
+                                                None,
+                                            );
+                                        });
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("Target modules");
+                                    ui.add_enabled(
+                                        lora_rank > 0,
+                                        TextEdit::singleline(&mut state.planner_lora_targets)
+                                            .desired_width(field_w),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label("Application");
+                                    ui.add_enabled_ui(lora_rank > 0, |ui| {
+                                        egui::ComboBox::from_id_salt("planner-lora-mode")
+                                            .selected_text(&state.planner_lora_mode)
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(
+                                                    &mut state.planner_lora_mode,
+                                                    "runtime".into(),
+                                                    "Runtime activation",
+                                                );
+                                                ui.selectable_value(
+                                                    &mut state.planner_lora_mode,
+                                                    "immediately".into(),
+                                                    "Immediate patch",
+                                                );
+                                            });
+                                    });
+                                    ui.end_row();
+                                });
+
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Plan JSON path");
+                                if ui.small_button("Browse…").clicked() {
+                                    crate::file_dialog::pick_file(
+                                        ui.ctx(),
+                                        "planner.open_plan",
+                                        Some("Choose execution plan JSON"),
+                                        &[("Execution Plan JSON", &["json"])],
+                                    );
+                                }
+                                if ui.small_button("Save as…").clicked() {
+                                    crate::file_dialog::save_file(
+                                        ui.ctx(),
+                                        "planner.save_plan",
+                                        Some("Save execution plan JSON"),
+                                        &[("Execution Plan JSON", &["json"])],
+                                    );
+                                }
+                            });
+                            ui.add(
+                                TextEdit::singleline(&mut state.planner_plan_path)
+                                    .desired_width(card_w),
+                            );
+
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("▶ Run live planner & save").clicked() {
+                                    state.planner_error = None;
+                                    let current_trimmed = state.planner_plan_path.trim();
+                                    let is_json_path = current_trimmed
+                                        .to_ascii_lowercase()
+                                        .ends_with(".json");
+                                    if current_trimmed.is_empty() || !is_json_path {
+                                        let slug = state
+                                            .planner_model
+                                            .trim()
+                                            .chars()
+                                            .map(|c| {
+                                                if c.is_ascii_alphanumeric()
+                                                    || c == '-'
+                                                    || c == '_'
+                                                {
+                                                    c
+                                                } else {
+                                                    '_'
+                                                }
+                                            })
+                                            .collect::<String>();
+                                        let slug = if slug.is_empty() {
+                                            "model"
+                                        } else {
+                                            slug.as_str()
+                                        };
+                                        state.planner_plan_path =
+                                            format!("plans/{slug}_plan.json");
+                                    }
+                                    state.planner_applied_status =
+                                        Some("Computing execution plan…".into());
+                                    state.to_persisted().save();
+                                    let out_path =
+                                        std::path::PathBuf::from(state.planner_plan_path.trim());
+                                    bridge.send(BridgeCommand::Plan(Box::new(build_plan_launch(
+                                        state,
+                                        Some(out_path),
+                                    ))));
+                                }
+                                if ui.button("📂 Load plan JSON").clicked() {
+                                    state.planner_applied_status = None;
+                                    state.planner_error = None;
+                                    let trimmed = state.planner_plan_path.trim();
+                                    let candidate = std::path::PathBuf::from(trimmed);
+                                    let exists_and_json = !trimmed.is_empty()
+                                        && trimmed.to_ascii_lowercase().ends_with(".json")
+                                        && candidate.is_file();
+                                    if !exists_and_json {
+                                        crate::file_dialog::pick_file(
+                                            ui.ctx(),
+                                            "planner.open_plan",
+                                            Some("Choose execution plan JSON"),
+                                            &[("Execution Plan JSON", &["json"])],
+                                        );
+                                    } else {
+                                        bridge.send(BridgeCommand::LoadPlan(candidate));
+                                    }
+                                }
+                                if ui
+                                    .add_enabled(
+                                        state.planner_plan.is_some(),
+                                        egui::Button::new("⚡ Apply Plan to Training Studio"),
+                                    )
+                                    .clicked()
+                                {
+                                    apply_plan_to_training_studio(state);
+                                }
+                            });
+
+                            if let Some(ref err) = state.planner_error {
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("⚠️ {err}"))
+                                            .color(Color32::from_rgb(240, 95, 95)),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            if let Some(ref applied) = state.planner_applied_status {
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(applied)
+                                            .color(Color32::from_rgb(80, 200, 120)),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                });
         });
 
-        // =====================================================================
-        // RIGHT COLUMN: Visual VRAM Placement Bars & Live Telemetry Overlay
-        // =====================================================================
-        let right = &mut cols[1];
-        fill_available_width(right);
+    // =========================================================================
+    // RIGHT PANE: Visual VRAM Placement Bars, Telemetry & Execution Report
+    // =========================================================================
+    egui::CentralPanel::default().show(ui, |ui| {
+        let right_w = (ui.available_width() - 12.0).max(260.0);
+        let right_card_w = (right_w - 20.0).max(220.0);
 
-        egui::Frame::group(right.style()).show(right, |ui| {
-            ui.label(RichText::new("Placement & Memory Budget Estimate").strong());
-            ui.add_space(6.0);
+        egui::ScrollArea::vertical()
+            .id_salt("planner_right_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(right_w);
+                ui.set_max_width(right_w);
 
-            if let Some(plan) = state.planner_plan.as_ref() {
-                ui.label(format!(
-                    "Computed Plan · Mode: {} | {} stages | fit: {}",
-                    plan.split_mode,
-                    plan.execution_stages.len(),
-                    if plan.memory_plan.fits_in_vram {
-                        "yes"
-                    } else {
-                        "no"
-                    }
-                ));
-                ui.add_space(4.0);
-                for (idx, device) in plan.memory_plan.devices.iter().enumerate() {
-                    let total = device.available_free_bytes.max(1) as f32;
-                    let used = device.total_accounted_bytes as f32;
-                    let fraction = (used / total).clamp(0.0, 1.0);
-                    let fill_color = if fraction > 0.9 || device.is_oom {
-                        Color32::from_rgb(220, 80, 60)
-                    } else if idx == 0 {
-                        Color32::from_rgb(60, 140, 230)
-                    } else {
-                        Color32::from_rgb(80, 190, 130)
-                    };
-                    let layers = device
-                        .assigned_layer_range
-                        .map(|(s, e)| format!("layers {s}..{e}"))
-                        .unwrap_or_else(|| "tensor-parallel".into());
-                    ui.label(format!(
-                        "GPU {} ({}) · {} · {:.0} / {:.0} MiB free",
-                        device.device_id,
-                        device.device_name,
-                        layers,
-                        device.total_accounted_bytes as f64 / 1024.0 / 1024.0,
-                        device.available_free_bytes as f64 / 1024.0 / 1024.0
-                    ));
-                    ui.add(
-                        egui::ProgressBar::new(fraction)
-                            .text(format!("{:.1}% of free VRAM", fraction * 100.0))
-                            .fill(fill_color),
-                    );
-                    ui.small(format!(
-                        "weights {:.1} GiB · scratch {:.1} GiB · comm {:.1} GiB · reserve {:.0} MiB · headroom {:.1} GiB",
-                        device.weight_bytes as f64 / 1024.0 / 1024.0 / 1024.0,
-                        device.scratch_buffer_bytes as f64 / 1024.0 / 1024.0 / 1024.0,
-                        device.communication_buffer_bytes as f64 / 1024.0 / 1024.0 / 1024.0,
-                        device.safety_reserve_bytes as f64 / 1024.0 / 1024.0,
-                        device.remaining_headroom_bytes as f64 / 1024.0 / 1024.0 / 1024.0
-                    ));
-                    ui.add_space(6.0);
-                }
-
-                ui.separator();
-                ui.label(RichText::new("Layer and tensor placement").strong());
-                egui::Grid::new("planner-placement-table")
-                    .striped(true)
-                    .num_columns(5)
+                egui::Frame::group(ui.style())
+                    .inner_margin(8.0)
                     .show(ui, |ui| {
-                        ui.strong("Device");
-                        ui.strong("Layers");
-                        ui.strong("Shard");
-                        ui.strong("Status");
-                        ui.strong("Headroom");
-                        ui.end_row();
-                        for device in &plan.memory_plan.devices {
-                            let layers = device
-                                .assigned_layer_range
-                                .map(|(start, end)| format!("{start}..{end}"))
-                                .unwrap_or_else(|| "tensor-parallel".into());
-                            let shard = device
-                                .row_split_fraction
-                                .map(|fraction| format!("{:.1}%", fraction * 100.0))
-                                .unwrap_or_else(|| "—".into());
-                            ui.label(format!("{} {}", device.device_id, device.device_name));
-                            ui.label(layers);
-                            ui.label(shard);
-                            ui.label(if device.is_oom { "OOM" } else { "ready" });
+                        ui.set_width(right_card_w);
+                        ui.set_max_width(right_card_w);
+                        ui.label(RichText::new("Placement & Memory Budget Estimate").strong());
+                        ui.add_space(6.0);
+
+                        if let Some(plan) = state.planner_plan.as_ref() {
                             ui.label(format!(
-                                "{:.1} GiB",
-                                device.remaining_headroom_bytes as f64 / 1024.0 / 1024.0 / 1024.0
+                                "Computed Plan · Mode: {} | {} stages | fit: {}",
+                                plan.split_mode,
+                                plan.execution_stages.len(),
+                                if plan.memory_plan.fits_in_vram {
+                                    "yes"
+                                } else {
+                                    "no"
+                                }
                             ));
-                            ui.end_row();
+                            ui.add_space(4.0);
+                            for (idx, device) in plan.memory_plan.devices.iter().enumerate() {
+                                let total = device.available_free_bytes.max(1) as f32;
+                                let used = device.total_accounted_bytes as f32;
+                                let fraction = (used / total).clamp(0.0, 1.0);
+                                let fill_color = if fraction > 0.9 || device.is_oom {
+                                    Color32::from_rgb(220, 80, 60)
+                                } else if idx == 0 {
+                                    Color32::from_rgb(60, 140, 230)
+                                } else {
+                                    Color32::from_rgb(80, 190, 130)
+                                };
+                                let layers = device
+                                    .assigned_layer_range
+                                    .map(|(s, e)| format!("layers {s}..{e}"))
+                                    .unwrap_or_else(|| "tensor-parallel".into());
+                                ui.label(format!(
+                                    "GPU {} ({}) · {} · {:.0} / {:.0} MiB free",
+                                    device.device_id,
+                                    device.device_name,
+                                    layers,
+                                    device.total_accounted_bytes as f64 / 1024.0 / 1024.0,
+                                    device.available_free_bytes as f64 / 1024.0 / 1024.0
+                                ));
+                                ui.add(
+                                    egui::ProgressBar::new(fraction)
+                                        .text(format!("{:.1}% of free VRAM", fraction * 100.0))
+                                        .fill(fill_color),
+                                );
+                                ui.small(format!(
+                                    "weights {:.1} GiB · scratch {:.1} GiB · comm {:.1} GiB · reserve {:.0} MiB · headroom {:.1} GiB",
+                                    device.weight_bytes as f64 / 1024.0 / 1024.0 / 1024.0,
+                                    device.scratch_buffer_bytes as f64 / 1024.0 / 1024.0 / 1024.0,
+                                    device.communication_buffer_bytes as f64 / 1024.0 / 1024.0 / 1024.0,
+                                    device.safety_reserve_bytes as f64 / 1024.0 / 1024.0,
+                                    device.remaining_headroom_bytes as f64 / 1024.0 / 1024.0 / 1024.0
+                                ));
+                                ui.add_space(6.0);
+                            }
+
+                            ui.separator();
+                            ui.label(RichText::new("Layer and tensor placement").strong());
+                            egui::ScrollArea::horizontal()
+                                .id_salt("planner_placement_hscroll")
+                                .show(ui, |ui| {
+                                    egui::Grid::new("planner-placement-table")
+                                        .striped(true)
+                                        .num_columns(5)
+                                        .spacing([12.0, 4.0])
+                                        .show(ui, |ui| {
+                                            ui.strong("Device");
+                                            ui.strong("Layers");
+                                            ui.strong("Shard");
+                                            ui.strong("Status");
+                                            ui.strong("Headroom");
+                                            ui.end_row();
+                                            for device in &plan.memory_plan.devices {
+                                                let layers = device
+                                                    .assigned_layer_range
+                                                    .map(|(start, end)| format!("{start}..{end}"))
+                                                    .unwrap_or_else(|| "tensor-parallel".into());
+                                                let shard = device
+                                                    .row_split_fraction
+                                                    .map(|fraction| {
+                                                        format!("{:.1}%", fraction * 100.0)
+                                                    })
+                                                    .unwrap_or_else(|| "—".into());
+                                                ui.label(format!(
+                                                    "{} {}",
+                                                    device.device_id, device.device_name
+                                                ));
+                                                ui.label(layers);
+                                                ui.label(shard);
+                                                ui.label(if device.is_oom {
+                                                    "OOM"
+                                                } else {
+                                                    "ready"
+                                                });
+                                                ui.label(format!(
+                                                    "{:.1} GiB",
+                                                    device.remaining_headroom_bytes as f64
+                                                        / 1024.0
+                                                        / 1024.0
+                                                        / 1024.0
+                                                ));
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                        } else {
+                            let est = estimate_placement(state);
+                            let coord_free = state
+                                .planner_coordinator_free
+                                .trim()
+                                .parse::<f32>()
+                                .unwrap_or(7168.0)
+                                .max(1.0);
+                            let coord_total = state
+                                .planner_coordinator_vram
+                                .trim()
+                                .parse::<u64>()
+                                .unwrap_or(8192);
+                            let coord_ratio = (est.coord_mib / coord_free).clamp(0.0, 1.0);
+                            ui.label(format!(
+                                "Coordinator Node: {} layers · Est. {:.0} MiB / {:.0} MiB free ({} MiB total)",
+                                est.coord_layers, est.coord_mib, coord_free, coord_total
+                            ));
+                            ui.add(
+                                egui::ProgressBar::new(coord_ratio)
+                                    .text(format!(
+                                        "{:.1}% of free Coordinator VRAM",
+                                        coord_ratio * 100.0
+                                    ))
+                                    .fill(if coord_ratio > 0.9 {
+                                        Color32::from_rgb(220, 80, 60)
+                                    } else {
+                                        Color32::from_rgb(60, 140, 230)
+                                    }),
+                            );
+
+                            ui.add_space(8.0);
+                            let worker_free = state
+                                .planner_worker_free
+                                .trim()
+                                .parse::<f32>()
+                                .unwrap_or(6144.0)
+                                .max(1.0);
+                            let worker_total = state
+                                .planner_worker_vram
+                                .trim()
+                                .parse::<u64>()
+                                .unwrap_or(8192);
+                            let worker_ratio = (est.worker_mib / worker_free).clamp(0.0, 1.0);
+                            ui.label(format!(
+                                "Worker Node ({}): {} layers · Est. {:.0} MiB / {:.0} MiB free ({} MiB total)",
+                                state.planner_worker_adapter,
+                                est.worker_layers,
+                                est.worker_mib,
+                                worker_free,
+                                worker_total
+                            ));
+                            ui.add(
+                                egui::ProgressBar::new(worker_ratio)
+                                    .text(format!(
+                                        "{:.1}% of free Worker VRAM",
+                                        worker_ratio * 100.0
+                                    ))
+                                    .fill(if worker_ratio > 0.9 {
+                                        Color32::from_rgb(220, 80, 60)
+                                    } else {
+                                        Color32::from_rgb(80, 190, 130)
+                                    }),
+                            );
+
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Estimated activation boundary transfer: {:.2} MiB/step · Predicted RPC overhead: {:.2} ms/step",
+                                    est.boundary_kib / 1024.0,
+                                    est.rpc_ms
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                            ui.small("Click '▶ Run live planner & save' for exact MultiGpuPlanner buffer accounting.");
                         }
                     });
-            } else {
-                let est = estimate_placement(state);
-                let coord_free = state
-                    .planner_coordinator_free
-                    .trim()
-                    .parse::<f32>()
-                    .unwrap_or(7168.0)
-                    .max(1.0);
-                let coord_total = state
-                    .planner_coordinator_vram
-                    .trim()
-                    .parse::<u64>()
-                    .unwrap_or(8192);
-                let coord_ratio = (est.coord_mib / coord_free).clamp(0.0, 1.0);
-                ui.label(format!(
-                    "Coordinator Node: {} layers · Est. {:.0} MiB / {:.0} MiB free ({} MiB total)",
-                    est.coord_layers, est.coord_mib, coord_free, coord_total
-                ));
-                ui.add(
-                    egui::ProgressBar::new(coord_ratio)
-                        .text(format!("{:.1}% of free Coordinator VRAM", coord_ratio * 100.0))
-                        .fill(if coord_ratio > 0.9 {
-                            Color32::from_rgb(220, 80, 60)
-                        } else {
-                            Color32::from_rgb(60, 140, 230)
-                        }),
-                );
 
                 ui.add_space(8.0);
-                let worker_free = state
-                    .planner_worker_free
-                    .trim()
-                    .parse::<f32>()
-                    .unwrap_or(6144.0)
-                    .max(1.0);
-                let worker_total = state
-                    .planner_worker_vram
-                    .trim()
-                    .parse::<u64>()
-                    .unwrap_or(8192);
-                let worker_ratio = (est.worker_mib / worker_free).clamp(0.0, 1.0);
-                ui.label(format!(
-                    "Worker Node ({}): {} layers · Est. {:.0} MiB / {:.0} MiB free ({} MiB total)",
-                    state.planner_worker_adapter,
-                    est.worker_layers,
-                    est.worker_mib,
-                    worker_free,
-                    worker_total
-                ));
-                ui.add(
-                    egui::ProgressBar::new(worker_ratio)
-                        .text(format!("{:.1}% of free Worker VRAM", worker_ratio * 100.0))
-                        .fill(if worker_ratio > 0.9 {
-                            Color32::from_rgb(220, 80, 60)
-                        } else {
-                            Color32::from_rgb(80, 190, 130)
-                        }),
-                );
 
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Estimated activation boundary transfer: {:.2} MiB/step · Predicted RPC overhead: {:.2} ms/step",
-                        est.boundary_kib / 1024.0,
-                        est.rpc_ms
-                    ))
-                    .small()
-                    .weak(),
-                );
-                ui.small("Click '▶ Run live planner & save' for exact MultiGpuPlanner buffer accounting.");
-            }
-        });
+                egui::Frame::group(ui.style())
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.set_width(right_card_w);
+                        ui.set_max_width(right_card_w);
+                        ui.label(
+                            RichText::new("Live hardware & pipeline telemetry overlay").strong(),
+                        );
+                        ui.separator();
+                        ui.add(egui::Label::new(RichText::new(&state.hardware).small()).wrap());
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(&state.worker_status).small()).wrap(),
+                        );
+                        ui.add_space(4.0);
+                        let vram_label = state
+                            .live_vram_bytes
+                            .filter(|&bytes| bytes > 0)
+                            .map(|bytes| {
+                                format!("{:.2} GiB", bytes as f64 / 1024.0 / 1024.0 / 1024.0)
+                            })
+                            .unwrap_or_else(|| "N/A".into());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Observed runtime stream: step {} | boundary {:.1} KiB | RPC {:.1} ms | reported VRAM {}",
+                                    state.current_step,
+                                    state.boundary_kib,
+                                    state.rpc_ms,
+                                    vram_label
+                                ))
+                                .small()
+                                .color(Color32::from_rgb(130, 200, 255)),
+                            )
+                            .wrap(),
+                        );
+                    });
 
-        right.add_space(8.0);
-
-        egui::Frame::group(right.style()).show(right, |ui| {
-            ui.label(RichText::new("Live hardware & pipeline telemetry overlay").strong());
-            ui.separator();
-            ui.label(RichText::new(&state.hardware).small());
-            ui.add_space(4.0);
-            ui.label(RichText::new(&state.worker_status).small());
-            ui.add_space(4.0);
-            let vram_label = state
-                .live_vram_bytes
-                .filter(|&bytes| bytes > 0)
-                .map(|bytes| format!("{:.2} GiB", bytes as f64 / 1024.0 / 1024.0 / 1024.0))
-                .unwrap_or_else(|| "N/A".into());
-            ui.label(
-                RichText::new(format!(
-                    "Observed runtime stream: step {} | boundary {:.1} KiB | RPC {:.1} ms | reported VRAM {}",
-                    state.current_step,
-                    state.boundary_kib,
-                    state.rpc_ms,
-                    vram_label
-                ))
-                .small()
-                .color(Color32::from_rgb(130, 200, 255)),
-            );
-        });
-
-        if !state.planner_output.trim().is_empty() {
-            right.add_space(8.0);
-            egui::CollapsingHeader::new("Planner execution report")
-                .default_open(true)
-                .show(right, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height((ui.available_height() - 24.0).max(140.0))
+                if !state.planner_output.trim().is_empty() {
+                    ui.add_space(8.0);
+                    egui::Frame::group(ui.style())
+                        .inner_margin(8.0)
                         .show(ui, |ui| {
-                            fill_available_width(ui);
-                            ui.monospace(&state.planner_output);
+                            ui.set_width(right_card_w);
+                            ui.set_max_width(right_card_w);
+                            egui::CollapsingHeader::new("Planner execution report")
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::both()
+                                        .id_salt("planner_report_scroll")
+                                        .auto_shrink([false, false])
+                                        .max_height(320.0)
+                                        .show(ui, |ui| {
+                                            ui.monospace(&state.planner_output);
+                                        });
+                                });
                         });
-                });
-        }
+                }
+            });
     });
 }
 

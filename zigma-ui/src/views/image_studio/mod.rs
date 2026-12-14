@@ -170,14 +170,9 @@ pub fn draw(
             .selected_text("➕ Add Node")
             .width(122.0)
             .show_ui(ui, |ui| {
-                let zoom = state.image_studio.canvas_zoom.clamp(0.50, 1.60);
-                let spawn_x = ((120.0 - state.image_studio.canvas_pan[0]) / zoom)
-                    + (state.image_studio.nodes.len() as f32 * 22.0) % 180.0;
-                let spawn_y = ((70.0 - state.image_studio.canvas_pan[1]) / zoom)
-                    + (state.image_studio.nodes.len() as f32 * 22.0) % 140.0;
                 for (label, kind) in add_node_palette_items() {
                     if ui.selectable_label(false, label).clicked() {
-                        spawn_studio_node(state, kind, [spawn_x.max(10.0), spawn_y.max(10.0)]);
+                        canvas::spawn_studio_node_staggered(state, kind);
                     }
                 }
             });
@@ -237,6 +232,16 @@ pub fn draw(
             }
             profiles::with_profile_store(|s| s.bypassed_nodes.clear());
             state.image_studio.needs_auto_fit = true;
+            state.image_studio.status_line = format!(
+                "Graph ready — {} nodes linked for {} mode.",
+                state.image_studio.nodes.len(),
+                state.image_studio.workflow_mode.to_uppercase()
+            );
+            if state.last_error.as_deref().is_some_and(|err| {
+                err.starts_with("Image graph error:") || err.contains("LoadI2vImage")
+            }) {
+                state.last_error = None;
+            }
         }
 
         if ui
@@ -357,6 +362,18 @@ pub fn draw(
                     }
                 }
                 state.image_studio.needs_auto_fit = true;
+                if state.image_studio.status_line.starts_with("Graph invalid:") {
+                    state.image_studio.status_line = format!(
+                        "Graph ready — {} nodes linked for {} mode.",
+                        state.image_studio.nodes.len(),
+                        state.image_studio.workflow_mode.to_uppercase()
+                    );
+                }
+                if state.last_error.as_deref().is_some_and(|err| {
+                    err.starts_with("Image graph error:") || err.contains("LoadI2vImage")
+                }) {
+                    state.last_error = None;
+                }
             }
         }
 
@@ -364,12 +381,12 @@ pub fn draw(
         ui.label("Zoom:");
         if ui.small_button("-").clicked() {
             state.image_studio.canvas_zoom =
-                (state.image_studio.canvas_zoom - 0.08).clamp(0.50, 1.60);
+                (state.image_studio.canvas_zoom - 0.08).clamp(0.35, 1.60);
         }
         ui.monospace(format!("{:.0}%", state.image_studio.canvas_zoom * 100.0));
         if ui.small_button("+").clicked() {
             state.image_studio.canvas_zoom =
-                (state.image_studio.canvas_zoom + 0.08).clamp(0.50, 1.60);
+                (state.image_studio.canvas_zoom + 0.08).clamp(0.35, 1.60);
         }
 
         ui.separator();
@@ -444,27 +461,58 @@ pub fn draw(
     // --- ROW 2: PROFILE & FAVORITES BAR + WORKFLOW JSON IMPORT/EXPORT ---
     profiles::draw_profile_toolbar(ui, state);
 
-    // Live Progress & Status Bar
+    // Live Progress & Status Bar (dedicated indicator spacing so icon never overlaps status text)
     let progress = if state.image_studio.total_steps > 0 {
         (state.image_studio.current_step as f32 / state.image_studio.total_steps as f32)
             .clamp(0.0, 1.0)
     } else {
         0.0
     };
-    ui.add(
-        egui::ProgressBar::new(progress)
-            .text(&state.image_studio.status_line)
-            .animate(state.image_studio.is_generating),
-    );
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            let bar_w = ui.available_width().max(240.0);
+            ui.set_width(bar_w);
+            ui.set_max_width(bar_w);
+            ui.horizontal_wrapped(|ui| {
+                if state.image_studio.is_generating {
+                    ui.spinner();
+                    ui.add_sized(
+                        egui::vec2(140.0, 16.0),
+                        egui::ProgressBar::new(progress)
+                            .show_percentage()
+                            .animate(true),
+                    );
+                } else {
+                    let dot_color = if state.image_studio.status_line.starts_with("Graph invalid")
+                        || state.last_error.is_some()
+                    {
+                        Color32::from_rgb(245, 115, 110)
+                    } else if state.image_studio.status_line.starts_with("Completed") {
+                        Color32::from_rgb(100, 225, 145)
+                    } else {
+                        Color32::from_rgb(105, 175, 250)
+                    };
+                    ui.label(RichText::new("●").small().color(dot_color));
+                    ui.add_space(4.0);
+                }
+                ui.add(
+                    egui::Label::new(RichText::new(&state.image_studio.status_line).small()).wrap(),
+                );
+            });
+        });
     if let Some(err) = state.last_error.clone() {
         egui::Frame::group(ui.style())
             .fill(Color32::from_rgb(75, 25, 25))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!("⚠ {err}"))
-                            .color(Color32::from_rgb(255, 175, 175))
-                            .strong(),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("⚠ {err}"))
+                                .color(Color32::from_rgb(255, 175, 175))
+                                .strong(),
+                        )
+                        .wrap(),
                     );
                     if ui.small_button("Dismiss").clicked() {
                         state.last_error = None;
@@ -475,12 +523,14 @@ pub fn draw(
     ui.add_space(4.0);
 
     let avail = ui.available_size();
-    let canvas_height = (avail.y * 0.52).clamp(260.0, 560.0);
+    let canvas_height = (avail.y * 0.48).clamp(220.0, 520.0);
+    let left_max = (avail.x - 280.0).max(360.0);
+    let left_default = (avail.x * 0.60).clamp(360.0, left_max);
 
     egui::Panel::left("image_studio_canvas_pane")
         .resizable(true)
-        .default_size((avail.x * 0.61).max(480.0))
-        .size_range(380.0..=(avail.x - 280.0).max(420.0))
+        .default_size(left_default)
+        .size_range(340.0..=left_max)
         .show(ui, |ui| {
             fill_available_width(ui);
             egui::ScrollArea::vertical()
@@ -525,6 +575,12 @@ pub(super) fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
             return;
         }
     };
+
+    if state.last_error.as_deref().is_some_and(|err| {
+        err.starts_with("Image graph error:") || err.contains("LoadI2vImage")
+    }) {
+        state.last_error = None;
+    }
 
     if compiled.i2v_anchor_mode && state.image_studio.i2v_source_image_path.trim().is_empty() {
         let msg = "LoadI2vImage node requires an I2V Source PNG path".to_string();

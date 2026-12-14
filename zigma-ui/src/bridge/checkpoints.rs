@@ -127,6 +127,12 @@ pub(super) fn verify_audit_signature(
     signature: String,
     tx: mpsc::Sender<UiEvent>,
 ) {
+    if key.trim().is_empty() || signature.trim().is_empty() {
+        let _ = tx.send(UiEvent::Error(
+            "Enter both a Key and an HMAC signature before verifying.".into(),
+        ));
+        return;
+    }
     let signer = zigma_core::security::crypto::AuditSigner::new(key.as_bytes());
     let (verdict, report) = match signer.verify(payload.as_bytes(), signature.trim()) {
         Ok(()) => ("PASS", "Audit signature: VALID (HMAC-SHA256)".to_string()),
@@ -157,6 +163,12 @@ pub(super) fn verify_envelope(
     key_hex: String,
     tx: mpsc::Sender<UiEvent>,
 ) {
+    if envelope_json.trim().is_empty() || key_id.trim().is_empty() || key_hex.trim().is_empty() {
+        let _ = tx.send(UiEvent::Error(
+            "Enter Envelope JSON, KEK ID, and KEK hex before verifying.".into(),
+        ));
+        return;
+    }
     let result = (|| -> Result<(String, String), String> {
         let envelope: zigma_core::security::crypto::EncryptedEnvelope =
             serde_json::from_str(&envelope_json)

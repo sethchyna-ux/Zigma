@@ -2,7 +2,56 @@ use super::fill_available_width;
 use crate::bridge::{Bridge, BridgeCommand};
 use crate::state::{CheckpointInfo, UiState, View};
 use eframe::egui::{self, Color32, RichText};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use zigma_core::training::CheckpointManager;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CheckpointShape {
+    d_model: usize,
+    num_layers: usize,
+    num_heads: usize,
+    d_ff: usize,
+    vocab_size: usize,
+    max_seq_len: usize,
+}
+
+fn format_shape_compact(shape: CheckpointShape) -> String {
+    format!("d{}·{}L·{}H", shape.d_model, shape.num_layers, shape.num_heads)
+}
+
+fn format_shape_detail(shape: CheckpointShape) -> String {
+    format!(
+        "d_model={} · layers={} · heads={} · d_ff={} · vocab={} · ctx={}",
+        shape.d_model,
+        shape.num_layers,
+        shape.num_heads,
+        shape.d_ff,
+        shape.vocab_size,
+        shape.max_seq_len
+    )
+}
+
+fn lookup_checkpoint_shape(ctx: &egui::Context, path: &Path) -> Option<CheckpointShape> {
+    let cache_id = egui::Id::new(("checkpoint_shape_meta", path));
+    if let Some(cached) = ctx.data(|d| d.get_temp::<Option<CheckpointShape>>(cache_id)) {
+        return cached;
+    }
+    // Only parse compact JSON headers (<= 2 MiB) so legacy inline-JSON checkpoints never stall the UI thread.
+    let loaded = CheckpointManager::resolve_checkpoint_file(path)
+        .ok()
+        .filter(|target| std::fs::metadata(target).is_ok_and(|meta| meta.len() <= 2 * 1024 * 1024))
+        .and_then(|target| CheckpointManager::load_metadata(&target).ok())
+        .map(|meta| CheckpointShape {
+            d_model: meta.config.d_model,
+            num_layers: meta.config.num_layers,
+            num_heads: meta.config.num_heads,
+            d_ff: meta.config.d_ff,
+            vocab_size: meta.config.vocab_size,
+            max_seq_len: meta.config.max_seq_len,
+        });
+    ctx.data_mut(|d| d.insert_temp(cache_id, loaded));
+    loaded
+}
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     fill_available_width(ui);
@@ -193,19 +242,27 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         .min_by(f32::total_cmp);
     let latest_idx = state.checkpoints.len().saturating_sub(1);
 
+    let avail_h = ui.available_height();
+    let table_max_h = if state.selected_checkpoint.is_some() {
+        (avail_h * 0.36).clamp(140.0, 280.0)
+    } else {
+        (avail_h * 0.65).clamp(180.0, 420.0)
+    };
+
     egui::ScrollArea::both()
         .id_salt("checkpoints-table-scroll")
-        .auto_shrink([false, false])
-        .max_height((ui.available_height() * 0.56).max(280.0))
+        .auto_shrink([false, true])
+        .max_height(table_max_h)
         .show(ui, |ui| {
             fill_available_width(ui);
             egui::Grid::new("checkpoints_table_grid")
-                .num_columns(8)
+                .num_columns(9)
                 .striped(true)
                 .spacing([14.0, 6.0])
                 .show(ui, |ui| {
                     ui.strong("Checkpoint");
                     ui.strong("Step");
+                    ui.strong("Shape");
                     ui.strong("Loss / Val");
                     ui.strong("Integrity");
                     ui.strong("Dataset SHA-256");
@@ -245,6 +302,24 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         }
 
                         ui.label(checkpoint.step.to_string());
+                        if let Some(shape) = lookup_checkpoint_shape(ui.ctx(), &checkpoint.path) {
+                            ui.label(
+                                RichText::new(format_shape_compact(shape))
+                                    .monospace()
+                                    .small(),
+                            )
+                            .on_hover_text(format_shape_detail(shape));
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{:.1}M",
+                                    checkpoint.parameters as f64 / 1_000_000.0
+                                ))
+                                .monospace()
+                                .small()
+                                .weak(),
+                            );
+                        }
                         ui.label(format!(
                             "{:.4} / {}",
                             checkpoint.loss,
@@ -346,191 +421,228 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         .cloned()
     {
         ui.separator();
-        ui.heading(format!("Checkpoint step {}", index.step));
-        ui.label(format!("Path: {}", index.path.display()));
-        ui.label(format!(
-            "Format version: {} | timestamp: {}",
-            index.version, index.timestamp
-        ));
-        ui.label(format!(
-            "Parameters: {} | cursor: {} | optimizer tensors: {}",
-            index.parameters, index.dataset_cursor, index.optimizer_tensors
-        ));
-        ui.label(format!(
-            "Training loss: {:.5} | validation loss: {}",
-            index.loss,
-            index
-                .validation_loss
-                .map(|loss| format!("{loss:.5}"))
-                .unwrap_or_else(|| "not recorded".into())
-        ));
-        ui.label(format!(
-            "Distributed worker state: {} | ZGS2 manifest: {}",
-            if index.has_worker {
-                "present"
-            } else {
-                "not present"
-            },
-            index
-                .worker_snapshot_hash
-                .as_deref()
-                .unwrap_or("not recorded (legacy checkpoint)")
-        ));
-        ui.label(format!(
-            "Execution plan: {}",
-            index
-                .execution_plan_hash
-                .as_deref()
-                .unwrap_or("not recorded (unplanned run)")
-        ));
-        if index.verified_ok {
-            ui.colored_label(
-                Color32::from_rgb(90, 210, 130),
-                format!(
-                    "Tensor integrity: {}",
-                    index
-                        .verification_detail
-                        .as_deref()
-                        .unwrap_or("SHA-256 verified")
-                ),
-            );
-        } else {
-            ui.colored_label(
-                Color32::from_rgb(245, 95, 95),
-                format!(
-                    "Tensor integrity FAILED: {}",
-                    index
-                        .verification_detail
-                        .as_deref()
-                        .unwrap_or("not verified")
-                ),
-            );
-        }
-        ui.label(&state.checkpoint_verification);
-
-        ui.horizontal_wrapped(|ui| {
-            let dataset_matches = state.checkpoint_verification == "Dataset identity verified";
-            let distributed_checkpoint = index.has_worker;
-            let distributed_form = state.training.distributed;
-            let topology_matches = distributed_checkpoint == distributed_form;
-            let exact_enabled = index.verified_ok && dataset_matches && topology_matches;
-            if ui
-                .add_enabled(exact_enabled, egui::Button::new("Use exact resume"))
-                .clicked()
-            {
-                let p_str = index.path.display().to_string();
-                if !state.populate_from_checkpoint_path(&p_str, true) {
-                    state.training.resume = p_str;
-                    state.training.warm_start.clear();
+        egui::ScrollArea::vertical()
+            .id_salt("checkpoints-detail-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                fill_available_width(ui);
+                let selected_shape = lookup_checkpoint_shape(ui.ctx(), &index.path);
+                ui.heading(format!("Checkpoint step {}", index.step));
+                ui.label(format!("Path: {}", index.path.display()));
+                ui.label(format!(
+                    "Format version: {} | timestamp: {}",
+                    index.version, index.timestamp
+                ));
+                ui.label(format!(
+                    "Parameters: {} | cursor: {} | optimizer tensors: {}",
+                    index.parameters, index.dataset_cursor, index.optimizer_tensors
+                ));
+                if let Some(shape) = selected_shape {
+                    ui.label(format!("Model shape: {}", format_shape_detail(shape)));
                 }
-            }
-            if ui.button("Use warm start").clicked() {
-                let p_str = index.path.display().to_string();
-                if !state.populate_from_checkpoint_path(&p_str, false) {
-                    state.training.warm_start = p_str;
-                    state.training.resume.clear();
-                }
-            }
-            if !index.verified_ok {
-                ui.colored_label(
-                    Color32::from_rgb(245, 95, 95),
-                    "Checkpoint integrity check failed; exact resume disabled",
-                );
-            } else if !topology_matches {
-                ui.colored_label(
-                    Color32::YELLOW,
-                    "Topology mismatch: exact resume disabled; use warm start",
-                );
-            } else if !dataset_matches {
-                ui.colored_label(
-                    Color32::YELLOW,
-                    "Fingerprint the matching dataset before exact resume",
-                );
-            }
-        });
-
-        if let Some(cmp_b) = state
-            .compare_checkpoint
-            .and_then(|idx| state.checkpoints.get(idx))
-            .cloned()
-        {
-            ui.separator();
-            ui.heading(format!(
-                "Side-by-side Checkpoint Diff: step {} (A) vs step {} (B)",
-                index.step, cmp_b.step
-            ));
-            let step_delta = cmp_b.step as isize - index.step as isize;
-            let loss_delta = cmp_b.loss - index.loss;
-            let val_delta = match (index.validation_loss, cmp_b.validation_loss) {
-                (Some(a), Some(b)) => format!("{:+.5}", b - a),
-                _ => "n/a".into(),
-            };
-            let cursor_delta = cmp_b.dataset_cursor as i128 - index.dataset_cursor as i128;
-            let plan_aligned = index.execution_plan_hash == cmp_b.execution_plan_hash;
-            let worker_aligned = index.has_worker == cmp_b.has_worker
-                && index.worker_snapshot_hash.is_some() == cmp_b.worker_snapshot_hash.is_some();
-
-            egui::Grid::new("checkpoint-diff-grid")
-                .striped(true)
-                .num_columns(4)
-                .show(ui, |ui| {
-                    ui.strong("Metric");
-                    ui.strong(format!("A (step {})", index.step));
-                    ui.strong(format!("B (step {})", cmp_b.step));
-                    ui.strong("Delta / Alignment");
-                    ui.end_row();
-
-                    ui.label("Step");
-                    ui.label(index.step.to_string());
-                    ui.label(cmp_b.step.to_string());
-                    ui.label(format!("{step_delta:+}"));
-                    ui.end_row();
-
-                    ui.label("Train loss");
-                    ui.label(format!("{:.5}", index.loss));
-                    ui.label(format!("{:.5}", cmp_b.loss));
-                    ui.label(format!("{loss_delta:+.5}"));
-                    ui.end_row();
-
-                    ui.label("Validation loss");
-                    ui.label(
-                        index
-                            .validation_loss
-                            .map(|v| format!("{v:.5}"))
-                            .unwrap_or_else(|| "n/a".into()),
-                    );
-                    ui.label(
-                        cmp_b
-                            .validation_loss
-                            .map(|v| format!("{v:.5}"))
-                            .unwrap_or_else(|| "n/a".into()),
-                    );
-                    ui.label(val_delta);
-                    ui.end_row();
-
-                    ui.label("Dataset cursor");
-                    ui.label(index.dataset_cursor.to_string());
-                    ui.label(cmp_b.dataset_cursor.to_string());
-                    ui.label(format!("{cursor_delta:+}"));
-                    ui.end_row();
-
-                    ui.label("Execution plan hash");
-                    ui.label(short_hash(index.execution_plan_hash.as_deref()));
-                    ui.label(short_hash(cmp_b.execution_plan_hash.as_deref()));
-                    ui.label(if plan_aligned { "MATCH" } else { "CHANGED" });
-                    ui.end_row();
-
-                    ui.label("ZGS2 worker shard");
-                    ui.label(if index.has_worker { "present" } else { "local" });
-                    ui.label(if cmp_b.has_worker { "present" } else { "local" });
-                    ui.label(if worker_aligned {
-                        "ALIGNED"
+                ui.label(format!(
+                    "Training loss: {:.5} | validation loss: {}",
+                    index.loss,
+                    index
+                        .validation_loss
+                        .map(|loss| format!("{loss:.5}"))
+                        .unwrap_or_else(|| "not recorded".into())
+                ));
+                ui.label(format!(
+                    "Distributed worker state: {} | ZGS2 manifest: {}",
+                    if index.has_worker {
+                        "present"
                     } else {
-                        "MISMATCH"
-                    });
-                    ui.end_row();
+                        "not present"
+                    },
+                    index
+                        .worker_snapshot_hash
+                        .as_deref()
+                        .unwrap_or("not recorded (legacy checkpoint)")
+                ));
+                ui.label(format!(
+                    "Execution plan: {}",
+                    index
+                        .execution_plan_hash
+                        .as_deref()
+                        .unwrap_or("not recorded (unplanned run)")
+                ));
+                if index.verified_ok {
+                    ui.colored_label(
+                        Color32::from_rgb(90, 210, 130),
+                        format!(
+                            "Tensor integrity: {}",
+                            index
+                                .verification_detail
+                                .as_deref()
+                                .unwrap_or("SHA-256 verified")
+                        ),
+                    );
+                } else {
+                    ui.colored_label(
+                        Color32::from_rgb(245, 95, 95),
+                        format!(
+                            "Tensor integrity FAILED: {}",
+                            index
+                                .verification_detail
+                                .as_deref()
+                                .unwrap_or("not verified")
+                        ),
+                    );
+                }
+                ui.label(&state.checkpoint_verification);
+
+                ui.horizontal_wrapped(|ui| {
+                    let dataset_matches = state.checkpoint_verification == "Dataset identity verified";
+                    let distributed_checkpoint = index.has_worker;
+                    let distributed_form = state.training.distributed;
+                    let topology_matches = distributed_checkpoint == distributed_form;
+                    let exact_enabled = index.verified_ok && dataset_matches && topology_matches;
+                    if ui
+                        .add_enabled(exact_enabled, egui::Button::new("Use exact resume"))
+                        .clicked()
+                    {
+                        let p_str = index.path.display().to_string();
+                        if !state.populate_from_checkpoint_path(&p_str, true) {
+                            state.training.resume = p_str;
+                            state.training.warm_start.clear();
+                        }
+                    }
+                    if ui.button("Use warm start").clicked() {
+                        let p_str = index.path.display().to_string();
+                        if !state.populate_from_checkpoint_path(&p_str, false) {
+                            state.training.warm_start = p_str;
+                            state.training.resume.clear();
+                        }
+                    }
+                    if !index.verified_ok {
+                        ui.colored_label(
+                            Color32::from_rgb(245, 95, 95),
+                            "Checkpoint integrity check failed; exact resume disabled",
+                        );
+                    } else if !topology_matches {
+                        ui.colored_label(
+                            Color32::YELLOW,
+                            "Topology mismatch: exact resume disabled; use warm start",
+                        );
+                    } else if !dataset_matches {
+                        ui.colored_label(
+                            Color32::YELLOW,
+                            "Fingerprint the matching dataset before exact resume",
+                        );
+                    }
                 });
-        }
+
+                if let Some(cmp_b) = state
+                    .compare_checkpoint
+                    .and_then(|idx| state.checkpoints.get(idx))
+                    .cloned()
+                {
+                    ui.separator();
+                    ui.heading(format!(
+                        "Side-by-side Checkpoint Diff: step {} (A) vs step {} (B)",
+                        index.step, cmp_b.step
+                    ));
+                    let step_delta = cmp_b.step as isize - index.step as isize;
+                    let loss_delta = cmp_b.loss - index.loss;
+                    let val_delta = match (index.validation_loss, cmp_b.validation_loss) {
+                        (Some(a), Some(b)) => format!("{:+.5}", b - a),
+                        _ => "n/a".into(),
+                    };
+                    let cursor_delta = cmp_b.dataset_cursor as i128 - index.dataset_cursor as i128;
+                    let plan_aligned = index.execution_plan_hash == cmp_b.execution_plan_hash;
+                    let worker_aligned = index.has_worker == cmp_b.has_worker
+                        && index.worker_snapshot_hash.is_some()
+                            == cmp_b.worker_snapshot_hash.is_some();
+                    let cmp_b_shape = lookup_checkpoint_shape(ui.ctx(), &cmp_b.path);
+                    let shape_aligned = match (selected_shape, cmp_b_shape) {
+                        (Some(a), Some(b)) if a == b => "MATCH",
+                        (Some(_), Some(_)) => "CHANGED",
+                        _ => "n/a",
+                    };
+
+                    egui::ScrollArea::horizontal()
+                        .id_salt("checkpoint-diff-hscroll")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            egui::Grid::new("checkpoint-diff-grid")
+                                .striped(true)
+                                .num_columns(4)
+                                .spacing([14.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.strong("Metric");
+                                    ui.strong(format!("A (step {})", index.step));
+                                    ui.strong(format!("B (step {})", cmp_b.step));
+                                    ui.strong("Delta / Alignment");
+                                    ui.end_row();
+
+                                    ui.label("Step");
+                                    ui.label(index.step.to_string());
+                                    ui.label(cmp_b.step.to_string());
+                                    ui.label(format!("{step_delta:+}"));
+                                    ui.end_row();
+
+                                    ui.label("Model shape");
+                                    ui.label(
+                                        selected_shape
+                                            .map(format_shape_compact)
+                                            .unwrap_or_else(|| "n/a".into()),
+                                    );
+                                    ui.label(
+                                        cmp_b_shape
+                                            .map(format_shape_compact)
+                                            .unwrap_or_else(|| "n/a".into()),
+                                    );
+                                    ui.label(shape_aligned);
+                                    ui.end_row();
+
+                                    ui.label("Train loss");
+                                    ui.label(format!("{:.5}", index.loss));
+                                    ui.label(format!("{:.5}", cmp_b.loss));
+                                    ui.label(format!("{loss_delta:+.5}"));
+                                    ui.end_row();
+
+                                    ui.label("Validation loss");
+                                    ui.label(
+                                        index
+                                            .validation_loss
+                                            .map(|v| format!("{v:.5}"))
+                                            .unwrap_or_else(|| "n/a".into()),
+                                    );
+                                    ui.label(
+                                        cmp_b
+                                            .validation_loss
+                                            .map(|v| format!("{v:.5}"))
+                                            .unwrap_or_else(|| "n/a".into()),
+                                    );
+                                    ui.label(val_delta);
+                                    ui.end_row();
+
+                                    ui.label("Dataset cursor");
+                                    ui.label(index.dataset_cursor.to_string());
+                                    ui.label(cmp_b.dataset_cursor.to_string());
+                                    ui.label(format!("{cursor_delta:+}"));
+                                    ui.end_row();
+
+                                    ui.label("Execution plan hash");
+                                    ui.label(short_hash(index.execution_plan_hash.as_deref()));
+                                    ui.label(short_hash(cmp_b.execution_plan_hash.as_deref()));
+                                    ui.label(if plan_aligned { "MATCH" } else { "CHANGED" });
+                                    ui.end_row();
+
+                                    ui.label("ZGS2 worker shard");
+                                    ui.label(if index.has_worker { "present" } else { "local" });
+                                    ui.label(if cmp_b.has_worker { "present" } else { "local" });
+                                    ui.label(if worker_aligned {
+                                        "ALIGNED"
+                                    } else {
+                                        "MISMATCH"
+                                    });
+                                    ui.end_row();
+                                });
+                        });
+                }
+            });
     }
 }
 

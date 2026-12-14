@@ -3,6 +3,115 @@ use super::profiles::{save_profile_store_to_disk, with_profile_store};
 use crate::state::{GraphEdge, GraphPort, PortType, StudioNode, StudioNodeKind, UiState};
 use eframe::egui::{self, Color32, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
+fn default_node_size(kind: StudioNodeKind) -> [f32; 2] {
+    match kind {
+        StudioNodeKind::CheckpointLoader => [205.0, 118.0],
+        StudioNodeKind::LoraPatcher => [190.0, 100.0],
+        StudioNodeKind::ZigmaLlmExpander => [205.0, 92.0],
+        StudioNodeKind::ClipTextEncodePos => [185.0, 96.0],
+        StudioNodeKind::ClipTextEncodeNeg => [185.0, 90.0],
+        StudioNodeKind::EmptyLatentImage => [175.0, 84.0],
+        StudioNodeKind::LoadI2vImage => [215.0, 92.0],
+        StudioNodeKind::MotionModuleLoader => [215.0, 102.0],
+        StudioNodeKind::KSampler => [210.0, 140.0],
+        StudioNodeKind::VaeDecode => [185.0, 96.0],
+        StudioNodeKind::SavePreviewImage => [185.0, 88.0],
+        StudioNodeKind::VideoCombineSave => [205.0, 92.0],
+    }
+}
+
+fn rects_overlap_padded(
+    pos_a: [f32; 2],
+    size_a: [f32; 2],
+    pos_b: [f32; 2],
+    size_b: [f32; 2],
+    pad: f32,
+) -> bool {
+    let ax0 = pos_a[0] - pad;
+    let ay0 = pos_a[1] - pad;
+    let ax1 = pos_a[0] + size_a[0] + pad;
+    let ay1 = pos_a[1] + size_a[1] + pad;
+
+    let bx0 = pos_b[0];
+    let by0 = pos_b[1];
+    let bx1 = pos_b[0] + size_b[0];
+    let by1 = pos_b[1] + size_b[1];
+
+    ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0
+}
+
+fn overlaps_any_node(nodes: &[StudioNode], pos: [f32; 2], size: [f32; 2], pad: f32) -> bool {
+    nodes
+        .iter()
+        .any(|n| rects_overlap_padded(pos, size, n.pos, n.size, pad))
+}
+
+pub(super) fn find_non_overlapping_spawn_pos(
+    nodes: &[StudioNode],
+    new_size: [f32; 2],
+) -> [f32; 2] {
+    if nodes.is_empty() {
+        return [20.0, 26.0];
+    }
+
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for n in nodes {
+        min_x = min_x.min(n.pos[0]);
+        min_y = min_y.min(n.pos[1]);
+        max_x = max_x.max(n.pos[0] + n.size[0]);
+        max_y = max_y.max(n.pos[1] + n.size[1]);
+    }
+
+    let mut candidates: Vec<[f32; 2]> = Vec::with_capacity(nodes.len() * 3 + 2);
+    for n in nodes {
+        candidates.push([n.pos[0].max(10.0), n.pos[1] + n.size[1] + 22.0]);
+        candidates.push([n.pos[0] + n.size[0] + 28.0, n.pos[1].max(10.0)]);
+        if n.pos[1] >= new_size[1] + 32.0 {
+            candidates.push([n.pos[0].max(10.0), (n.pos[1] - new_size[1] - 22.0).max(10.0)]);
+        }
+    }
+    candidates.push([min_x.max(10.0), max_y + 24.0]);
+    candidates.push([max_x + 28.0, min_y.max(10.0)]);
+
+    let mut best: Option<([f32; 2], f32)> = None;
+    for cand in candidates {
+        if cand[0] < 10.0 || cand[1] < 10.0 || overlaps_any_node(nodes, cand, new_size, 14.0) {
+            continue;
+        }
+        let next_min_x = min_x.min(cand[0]);
+        let next_min_y = min_y.min(cand[1]);
+        let next_max_x = max_x.max(cand[0] + new_size[0]);
+        let next_max_y = max_y.max(cand[1] + new_size[1]);
+        let span_cost = (next_max_x - next_min_x) + (next_max_y - next_min_y);
+        let better = match best {
+            None => true,
+            Some((best_pos, best_cost)) => {
+                (span_cost + 1.0) < best_cost
+                    || ((span_cost - best_cost).abs() <= 1.0
+                        && (cand[1] < best_pos[1]
+                            || ((cand[1] - best_pos[1]).abs() <= 1.0 && cand[0] < best_pos[0])))
+            }
+        };
+        if better {
+            best = Some((cand, span_cost));
+        }
+    }
+
+    best.map(|(pos, _)| pos)
+        .unwrap_or([min_x.max(10.0), max_y + 24.0])
+}
+
+pub(super) fn spawn_studio_node_staggered(state: &mut UiState, kind: StudioNodeKind) -> usize {
+    let size = default_node_size(kind);
+    let pos = find_non_overlapping_spawn_pos(&state.image_studio.nodes, size);
+    let id = spawn_studio_node(state, kind, pos);
+    state.image_studio.needs_auto_fit = true;
+    id
+}
+
 pub fn spawn_studio_node(state: &mut UiState, kind: StudioNodeKind, world_pos: [f32; 2]) -> usize {
     let next_id = state
         .image_studio
@@ -260,10 +369,10 @@ pub(super) fn fit_graph_to_canvas(state: &mut UiState, canvas_w: f32, canvas_h: 
     }
     let graph_w = (max_x - min_x).max(100.0);
     let graph_h = (max_y - min_y).max(100.0);
-    let pad = 28.0;
+    let pad = 20.0;
     let zoom_x = (canvas_w - pad * 2.0) / graph_w;
     let zoom_y = (canvas_h - pad * 2.0) / graph_h;
-    let zoom = zoom_x.min(zoom_y).clamp(0.50, 1.50);
+    let zoom = zoom_x.min(zoom_y).clamp(0.35, 1.50);
     state.image_studio.canvas_zoom = zoom;
     let rendered_w = graph_w * zoom;
     let rendered_h = graph_h * zoom;
@@ -310,9 +419,19 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
         Vec2::new(ui.available_width(), height),
         Sense::click_and_drag(),
     );
-    if state.image_studio.needs_auto_fit && rect.width() > 500.0 && rect.height() > 240.0 {
+    let last_size_id = egui::Id::unique("image_studio_last_canvas_size");
+    let prev_size = ui.ctx().data(|d| d.get_temp::<[f32; 2]>(last_size_id));
+    let resized = prev_size.is_none_or(|[pw, ph]| {
+        (pw - rect.width()).abs() > 8.0 || (ph - rect.height()).abs() > 8.0
+    });
+    if (state.image_studio.needs_auto_fit || resized)
+        && rect.width() > 200.0
+        && rect.height() > 160.0
+    {
         fit_graph_to_canvas(state, rect.width(), rect.height());
         state.image_studio.needs_auto_fit = false;
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(last_size_id, [rect.width(), rect.height()]));
     }
     let painter = ui.painter_at(rect);
 
@@ -321,11 +440,11 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
         let zoom_delta = ui.input(|i| i.zoom_delta());
         if (zoom_delta - 1.0).abs() > 0.001 {
             state.image_studio.canvas_zoom =
-                (state.image_studio.canvas_zoom * zoom_delta).clamp(0.50, 1.60);
+                (state.image_studio.canvas_zoom * zoom_delta).clamp(0.35, 1.60);
         } else if scroll_y.abs() > 0.5 && ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
             let factor = 1.0 + (scroll_y * 0.0025);
             state.image_studio.canvas_zoom =
-                (state.image_studio.canvas_zoom * factor).clamp(0.50, 1.60);
+                (state.image_studio.canvas_zoom * factor).clamp(0.35, 1.60);
         } else if scroll_y.abs() > 0.5 {
             let scroll = ui.input(|i| i.smooth_scroll_delta);
             state.image_studio.canvas_pan[0] += scroll.x;
@@ -336,7 +455,7 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
     let zoom = if state.image_studio.canvas_zoom <= 0.1 {
         0.88
     } else {
-        state.image_studio.canvas_zoom.clamp(0.50, 1.60)
+        state.image_studio.canvas_zoom.clamp(0.35, 1.60)
     };
     state.image_studio.canvas_zoom = zoom;
 
@@ -469,14 +588,36 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
             state.image_studio.nodes[idx].pos[1] += d.y;
         }
 
+        let footer_text = match node.kind {
+            StudioNodeKind::KSampler => format!(
+                "{} steps | CFG {} | {} / {}",
+                state.image_studio.steps,
+                state.image_studio.cfg_scale,
+                state.image_studio.sampler,
+                state.image_studio.scheduler
+            ),
+            StudioNodeKind::EmptyLatentImage => format!(
+                "{}x{} latent",
+                state.image_studio.width, state.image_studio.height
+            ),
+            StudioNodeKind::CheckpointLoader => {
+                if state.image_studio.diffusion_engine_mode == "zigma-micro-dit" {
+                    "Zigma Micro-DiT (Patch-16)".into()
+                } else {
+                    node.placement_badge.clone()
+                }
+            }
+            _ => node.placement_badge.clone(),
+        };
+
         let hover_timing = node
             .last_ms
             .map(|ms| format!("\nLast run: {ms:.1} ms"))
             .unwrap_or_default();
         let hover_state = if is_bypassed { " (MUTED)" } else { "" };
         node_resp.clone().on_hover_text(format!(
-            "{}{}\nPlacement: {}{}\nRight-click to Mute, Disconnect, Duplicate, or Delete",
-            node.title, hover_state, node.placement_badge, hover_timing
+            "{}{}\n{}{}\nRight-click to Mute, Disconnect, Duplicate, or Delete",
+            node.title, hover_state, footer_text, hover_timing
         ));
 
         node_resp.context_menu(|ui| {
@@ -552,24 +693,29 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
         };
         painter.rect_stroke(node_rect, corner, border_stroke, egui::StrokeKind::Inside);
 
+        let node_clip = node_rect.shrink2(Vec2::new(3.0 * zoom, 0.0)).intersect(rect);
+        let node_painter = ui.painter_at(node_clip);
+
         let raw_title = if is_bypassed {
             format!("🔇 {}", node.title)
         } else {
             node.title.clone()
         };
-        let max_title_chars = if node.last_ms.is_some() { 23 } else { 28 };
-        let display_title = if raw_title.chars().count() > max_title_chars {
-            let truncated: String = raw_title.chars().take(max_title_chars - 1).collect();
-            format!("{truncated}…")
+        let title_font_px = (11.5 * zoom).clamp(8.0, 14.0);
+        let timing_reserve = if node.last_ms.is_some() {
+            42.0 * zoom
         } else {
-            raw_title
+            0.0
         };
+        let title_avail_w = (node_rect.width() - 16.0 * zoom - timing_reserve).max(18.0);
+        let max_title_chars = ((title_avail_w / (title_font_px * 0.56)).floor() as usize).max(4);
+        let display_title = truncate_with_ellipsis(&raw_title, max_title_chars);
 
-        painter.text(
+        node_painter.text(
             Pos2::new(header_rect.left() + 8.0 * zoom, header_rect.center().y),
             egui::Align2::LEFT_CENTER,
             display_title,
-            egui::FontId::proportional((11.5 * zoom).clamp(9.0, 14.0)),
+            egui::FontId::proportional(title_font_px),
             if is_bypassed {
                 Color32::GRAY
             } else {
@@ -579,17 +725,17 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
 
         if let Some(ms) = node.last_ms {
             let pill_text = format!("{ms:.0}ms");
-            painter.text(
+            node_painter.text(
                 Pos2::new(header_rect.right() - 6.0 * zoom, header_rect.center().y),
                 egui::Align2::RIGHT_CENTER,
                 pill_text,
-                egui::FontId::monospace((9.8 * zoom).clamp(8.0, 12.0)),
+                egui::FontId::monospace((9.8 * zoom).clamp(7.2, 12.0)),
                 Color32::from_rgb(140, 235, 165),
             );
         }
 
-        let port_r = (5.0 * zoom).clamp(3.2, 6.5);
-        let port_font = egui::FontId::monospace((10.0 * zoom).clamp(8.0, 12.0));
+        let port_r = (5.0 * zoom).clamp(3.0, 6.5);
+        let port_font = egui::FontId::monospace((10.0 * zoom).clamp(7.0, 12.0));
 
         // Input ports (left edge)
         for (in_idx, port) in node.inputs.iter().enumerate() {
@@ -600,7 +746,7 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
             let p_color = port_color(port.port_type);
             painter.circle_filled(p_pos, port_r, p_color);
             painter.circle_stroke(p_pos, port_r, Stroke::new(1.0_f32, Color32::BLACK));
-            painter.text(
+            node_painter.text(
                 Pos2::new(p_pos.x + 8.5 * zoom, p_pos.y),
                 egui::Align2::LEFT_CENTER,
                 &port.name,
@@ -653,7 +799,7 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
             let p_color = port_color(port.port_type);
             painter.circle_filled(p_pos, port_r, p_color);
             painter.circle_stroke(p_pos, port_r, Stroke::new(1.0_f32, Color32::BLACK));
-            painter.text(
+            node_painter.text(
                 Pos2::new(p_pos.x - 8.5 * zoom, p_pos.y),
                 egui::Align2::RIGHT_CENTER,
                 &port.name,
@@ -672,35 +818,18 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
             }
         }
 
-        let footer_text = match node.kind {
-            StudioNodeKind::KSampler => format!(
-                "{} steps | CFG {} | {} / {}",
-                state.image_studio.steps,
-                state.image_studio.cfg_scale,
-                state.image_studio.sampler,
-                state.image_studio.scheduler
-            ),
-            StudioNodeKind::EmptyLatentImage => format!(
-                "{}x{} latent",
-                state.image_studio.width, state.image_studio.height
-            ),
-            StudioNodeKind::CheckpointLoader => {
-                if state.image_studio.diffusion_engine_mode == "zigma-micro-dit" {
-                    "Zigma Micro-DiT (Patch-16)".into()
-                } else {
-                    node.placement_badge.clone()
-                }
-            }
-            _ => node.placement_badge.clone(),
-        };
-        painter.text(
+        let footer_font_px = (9.5 * zoom).clamp(6.8, 11.5);
+        let footer_avail_w = (node_rect.width() - 16.0 * zoom).max(16.0);
+        let max_footer_chars = ((footer_avail_w / (footer_font_px * 0.62)).floor() as usize).max(4);
+        let display_footer = truncate_with_ellipsis(&footer_text, max_footer_chars);
+        node_painter.text(
             Pos2::new(
                 node_rect.left() + 8.0 * zoom,
                 node_rect.bottom() - 10.0 * zoom,
             ),
             egui::Align2::LEFT_CENTER,
-            footer_text,
-            egui::FontId::monospace((9.5 * zoom).clamp(7.5, 11.5)),
+            display_footer,
+            egui::FontId::monospace(footer_font_px),
             Color32::from_rgb(135, 165, 200),
         );
     }
@@ -734,13 +863,37 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
         }
     }
 
-    painter.text(
-        Pos2::new(rect.left() + 10.0, rect.bottom() - 10.0),
-        egui::Align2::LEFT_BOTTOM,
-        "Drag nodes • Drag output ports to wire • Right-click node/canvas to Add/Mute/Delete • Right-click input port to unplug",
-        egui::FontId::proportional(11.0),
-        Color32::from_rgb(130, 140, 155),
-    );
+    // Dedicated footer hint bar below the canvas so it never collides with bottom nodes.
+    ui.add_space(2.0);
+    egui::Frame::new()
+        .fill(Color32::from_rgb(20, 22, 28))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 48, 60)))
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .corner_radius(egui::CornerRadius::same(4))
+        .show(ui, |ui| {
+            let hint_w = ui.available_width().max(200.0);
+            ui.set_width(hint_w);
+            ui.set_max_width(hint_w);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Drag nodes • Drag output ports to wire • Right-click node/canvas to Add/Mute/Delete • Right-click input port to unplug",
+                    )
+                    .small()
+                    .color(Color32::from_rgb(135, 145, 162)),
+                )
+                .wrap(),
+            );
+        });
+}
+
+fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let truncated: String = text.chars().take(keep).collect();
+    format!("{truncated}…")
 }
 
 fn draw_cubic_wire(painter: &egui::Painter, p1: Pos2, p2: Pos2, color: Color32, width: f32) {
