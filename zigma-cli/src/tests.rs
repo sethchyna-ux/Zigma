@@ -880,3 +880,134 @@ fn discover_rpc_token_follows_unified_precedence_and_fallbacks() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn scheduled_learning_rate_constant_and_cosine_curve() {
+    use crate::commands::train_distributed::scheduled_learning_rate;
+    use crate::{validate_execution_modes, Args};
+    use clap::Parser;
+
+    // Constant schedule always returns base_lr.
+    for step in [0, 50, 500, 10_000] {
+        assert!((scheduled_learning_rate(3e-4, Some(3e-5), "constant", 100, step, 1000) - 3e-4).abs() < 1e-12);
+    }
+
+    // Cosine with linear warmup (100 steps) -> peak at step 99/100 -> midpoint -> min_lr at end.
+    let s0 = scheduled_learning_rate(3e-4, Some(3e-5), "cosine", 100, 0, 1100);
+    assert!((s0 - 3e-6).abs() < 1e-12, "step 0 linear warmup: {s0}");
+    let s99 = scheduled_learning_rate(3e-4, Some(3e-5), "cosine", 100, 99, 1100);
+    assert!((s99 - 3e-4).abs() < 1e-12, "end of warmup reaches peak: {s99}");
+    let s100 = scheduled_learning_rate(3e-4, Some(3e-5), "cosine", 100, 100, 1100);
+    assert!((s100 - 3e-4).abs() < 1e-12, "start of decay at peak: {s100}");
+    let mid = scheduled_learning_rate(3e-4, Some(3e-5), "cosine", 100, 600, 1100);
+    assert!((mid - 1.65e-4).abs() < 1e-10, "midpoint of cosine decay: {mid}");
+    let end = scheduled_learning_rate(3e-4, Some(3e-5), "cosine", 100, 1100, 1100);
+    assert!((end - 3e-5).abs() < 1e-12, "end of decay reaches min_lr: {end}");
+
+    // Default min_lr = 0.1 * base_lr.
+    let def_end = scheduled_learning_rate(2e-4, None, "cosine", 0, 1000, 1000);
+    assert!((def_end - 2e-5).abs() < 1e-12);
+
+    // Edge case: max_steps <= warmup_steps returns floor_lr once past warmup.
+    let edge = scheduled_learning_rate(2e-4, Some(2e-5), "cosine", 500, 500, 500);
+    assert!((edge - 2e-5).abs() < 1e-12);
+
+    // CLI flag parsing & validation.
+    let ok = Args::try_parse_from([
+        "zigma-cli",
+        "--train",
+        "--lr-schedule",
+        "cosine",
+        "--learning-rate",
+        "3e-4",
+        "--min-lr",
+        "3e-5",
+        "--warmup-steps",
+        "200",
+    ])
+    .expect("valid cosine flags");
+    validate_execution_modes(&ok).expect("valid cosine modes");
+    assert_eq!(ok.lr_schedule, "cosine");
+    assert_eq!(ok.min_lr, Some(3e-5));
+    assert_eq!(ok.warmup_steps, 200);
+
+    let bad = Args::try_parse_from(["zigma-cli", "--train", "--min-lr=-1e-5"])
+        .expect("parses negative float");
+    assert!(validate_execution_modes(&bad).is_err());
+}
+
+#[test]
+fn collect_strided_eval_batches_spans_full_stream_and_bin_direct_seek() {
+    use crate::commands::train_distributed::collect_strided_eval_batches;
+    use zigma_core::training::{BinaryTokenStream, TokenStream};
+
+    // Custom monotonic stream where token value equals its position so we can verify exact spread.
+    struct MonotonicStream {
+        tokens: Vec<u32>,
+        cursor: usize,
+    }
+    impl TokenStream for MonotonicStream {
+        fn cursor(&self) -> u64 {
+            self.cursor as u64
+        }
+        fn seek(&mut self, cursor: u64) -> Result<(), zigma_core::training::DatasetError> {
+            self.cursor = cursor as usize;
+            Ok(())
+        }
+        fn next_batch(
+            &mut self,
+            seq_len: usize,
+        ) -> Result<(Vec<u32>, Vec<u32>), zigma_core::training::DatasetError> {
+            if self.cursor + seq_len + 1 > self.tokens.len() {
+                self.cursor = 0;
+            }
+            let inputs = self.tokens[self.cursor..self.cursor + seq_len].to_vec();
+            let targets = self.tokens[self.cursor + 1..self.cursor + seq_len + 1].to_vec();
+            self.cursor += seq_len;
+            Ok((inputs, targets))
+        }
+    }
+
+    let total_tokens = 10_000usize;
+    let mut stream = MonotonicStream {
+        tokens: (0..total_tokens as u32).collect(),
+        cursor: 64,
+    };
+    let batches = collect_strided_eval_batches(&mut stream, 16, 10).expect("strided batches");
+    assert_eq!(batches.len(), 10);
+    assert_eq!(stream.cursor(), 64, "cursor must be restored");
+    let first_start = batches[0].0[0];
+    let last_start = batches[batches.len() - 1].0[0];
+    assert_eq!(first_start, 0, "first batch starts at beginning of stream");
+    assert!(
+        last_start >= 8_000,
+        "last batch should reach near end of stream, got {last_start}"
+    );
+    // Strictly increasing offsets across the stream.
+    for pair in batches.windows(2) {
+        assert!(pair[1].0[0] > pair[0].0[0]);
+    }
+
+    // Direct-seek `.bin` path.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "zigma_strided_val_bin_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let bin_path = tmp_dir.join("val.bin");
+    let mut bytes = Vec::with_capacity(4096 * 2);
+    for i in 0u16..4096u16 {
+        bytes.extend_from_slice(&i.to_le_bytes());
+    }
+    std::fs::write(&bin_path, &bytes).expect("write val.bin");
+
+    let mut bin_stream = BinaryTokenStream::open(&bin_path, 8192).expect("open bin");
+    let bin_batches =
+        collect_strided_eval_batches(&mut bin_stream, 16, 8).expect("bin strided batches");
+    assert_eq!(bin_batches.len(), 8);
+    assert_eq!(bin_batches[0].0[0], 0);
+    assert_eq!(bin_batches[7].0[0], 4096 - 17);
+    assert_eq!(bin_stream.cursor(), 0);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

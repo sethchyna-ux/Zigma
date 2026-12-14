@@ -513,6 +513,64 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
     };
     drop(initial_weights);
 
+    let effective_min_lr = match ctx.args.min_lr {
+        Some(min_lr) => {
+            anyhow::ensure!(
+                min_lr.is_finite() && min_lr >= 0.0 && min_lr <= ctx.trainer.config.learning_rate,
+                "--min-lr ({min_lr}) must be finite and within [0.0, learning_rate ({})]",
+                ctx.trainer.config.learning_rate
+            );
+            Some(min_lr)
+        }
+        None => None,
+    };
+    let initial_step_lr = scheduled_learning_rate(
+        ctx.trainer.config.learning_rate,
+        effective_min_lr,
+        ctx.args.lr_schedule.as_str(),
+        ctx.args.warmup_steps,
+        ctx.trainer.step,
+        ctx.trainer.config.max_steps,
+    );
+    if ctx.args.lr_schedule == "cosine" {
+        let floor_lr = effective_min_lr.unwrap_or(ctx.trainer.config.learning_rate * 0.1);
+        println!(
+            "  LR Schedule:          cosine (peak={:.3e}, min={:.3e}, warmup={} steps, lr@step{}={:.3e})",
+            ctx.trainer.config.learning_rate,
+            floor_lr,
+            ctx.args.warmup_steps,
+            ctx.trainer.step,
+            initial_step_lr
+        );
+    } else {
+        println!(
+            "  LR Schedule:          constant ({:.3e})",
+            ctx.trainer.config.learning_rate
+        );
+    }
+
+    let cached_eval_batches = if ctx.args.eval_interval > 0 {
+        if let Some(validation_stream) = ctx.validation.as_deref_mut() {
+            let t_scan = std::time::Instant::now();
+            let batches = collect_strided_eval_batches(
+                validation_stream,
+                ctx.trainer.config.seq_len,
+                ctx.args.eval_steps,
+            )?;
+            println!(
+                "  Validation Eval:      {} strided batches (seq_len={}) sampled across full stream in {:.0} ms",
+                batches.len(),
+                ctx.trainer.config.seq_len,
+                t_scan.elapsed().as_secs_f64() * 1000.0
+            );
+            Some(batches)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     while ctx.trainer.step < ctx.trainer.config.max_steps {
         let step_started = std::time::Instant::now();
         let step_start_cursor = ctx.dataset.cursor();
@@ -942,7 +1000,15 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
 
         let mut commit_client = client.clone();
         let commit_step = ctx.trainer.step as u64;
-        let commit_lr = ctx.trainer.config.learning_rate;
+        let step_lr = scheduled_learning_rate(
+            ctx.trainer.config.learning_rate,
+            effective_min_lr,
+            ctx.args.lr_schedule.as_str(),
+            ctx.args.warmup_steps,
+            ctx.trainer.step,
+            ctx.trainer.config.max_steps,
+        );
+        let commit_lr = step_lr;
         let commit_handle = tokio::spawn(async move {
             commit_client
                 .commit_pipeline_gradients_with_scale(
@@ -954,8 +1020,10 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                 .await
         });
 
+        let mut step_trainer_config = ctx.trainer.config.clone();
+        step_trainer_config.learning_rate = step_lr;
         resident
-            .adamw_step(&ctx.trainer.config, ctx.trainer.step, clip_scale)
+            .adamw_step(&step_trainer_config, ctx.trainer.step, clip_scale)
             .map_err(anyhow::Error::msg)?;
         if !matches!(resident, CoordinatorStage::Native(_)) {
             resident.clear_pending_gradients();
@@ -989,13 +1057,14 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         if ctx.args.eval_interval > 0 && ctx.trainer.step.is_multiple_of(ctx.args.eval_interval) {
             sync_coordinator_resident_to_trainer(&resident, ctx.trainer)?;
             resident.set_host_synced(true);
-            if let Some(validation_stream) = ctx.validation.as_deref_mut() {
+            if let Some(eval_batches) = cached_eval_batches.as_deref() {
                 println!(
-                    "[EVAL] Running distributed evaluation at step {} ({} steps)...",
-                    ctx.trainer.step, ctx.args.eval_steps
+                    "[EVAL] Running distributed strided evaluation at step {} ({} batches)...",
+                    ctx.trainer.step,
+                    eval_batches.len()
                 );
                 let t_eval = std::time::Instant::now();
-                let validation_loss = evaluate_distributed(
+                let validation_loss = evaluate_distributed_batches(
                     DistributedEvalSpec {
                         resident: &resident,
                         model_config: &ctx.trainer.model.config,
@@ -1004,8 +1073,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                         step: ctx.trainer.step as u64,
                         wire_dtype: effective_wire_dtype,
                     },
-                    validation_stream,
-                    ctx.args.eval_steps,
+                    eval_batches,
                     &mut client,
                 )
                 .await
@@ -1032,7 +1100,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             val_loss: step_val_loss,
             tok_per_sec,
             step_time_ms: step_time * 1000.0,
-            learning_rate: ctx.trainer.config.learning_rate,
+            learning_rate: step_lr,
             gradient_norm,
             boundary_kib,
             rpc_ms,
@@ -1050,7 +1118,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                 last_loss,
                 tok_per_sec,
                 step_time * 1000.0,
-                ctx.trainer.config.learning_rate,
+                step_lr,
                 gradient_norm,
                 boundary_kib,
                 rpc_ms
@@ -1109,46 +1177,173 @@ struct DistributedEvalSpec<'a> {
     wire_dtype: TensorWireDtype,
 }
 
-async fn evaluate_distributed(
-    spec: DistributedEvalSpec<'_>,
+pub(crate) fn scheduled_learning_rate(
+    base_lr: f64,
+    min_lr: Option<f64>,
+    schedule: &str,
+    warmup_steps: usize,
+    step: usize,
+    max_steps: usize,
+) -> f64 {
+    if schedule != "cosine" {
+        return base_lr;
+    }
+    let floor_lr = min_lr.unwrap_or(base_lr * 0.1).clamp(0.0, base_lr);
+    if warmup_steps > 0 && step < warmup_steps {
+        return base_lr * ((step + 1) as f64 / warmup_steps as f64);
+    }
+    if max_steps <= warmup_steps {
+        return floor_lr;
+    }
+    let decay_span = (max_steps - warmup_steps) as f64;
+    let progress = ((step.saturating_sub(warmup_steps)) as f64 / decay_span).clamp(0.0, 1.0);
+    let cosine = 0.5 * (1.0 + (std::f64::consts::PI * progress).cos());
+    floor_lr + (base_lr - floor_lr) * cosine
+}
+
+/// Samples up to `eval_steps` evenly strided validation batches spanning the
+/// full validation stream in O(`eval_steps`) RAM and restores the stream cursor.
+pub(crate) fn collect_strided_eval_batches(
     validation: &mut dyn TokenStream,
+    seq_len: usize,
     eval_steps: usize,
+) -> anyhow::Result<Vec<(Vec<u32>, Vec<u32>)>> {
+    const MAX_SCAN_BATCHES: usize = 16_384;
+    anyhow::ensure!(eval_steps > 0, "evaluation steps must be positive");
+    anyhow::ensure!(seq_len > 0, "evaluation seq_len must be positive");
+
+    let saved_cursor = validation.cursor();
+    let result = (|| -> anyhow::Result<Vec<(Vec<u32>, Vec<u32>)>> {
+        // Fast O(eval_steps) direct-seek path for pre-tokenized u16 `.bin` streams.
+        if let Some(source_path) = validation.source_path() {
+            let is_bin = source_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("bin"));
+            if is_bin {
+                if let Ok(meta) = std::fs::metadata(&source_path) {
+                    let total_tokens = (meta.len() / 2) as usize;
+                    let required = seq_len.saturating_add(1);
+                    if total_tokens >= required {
+                        let max_start_tok = total_tokens - required;
+                        let mut batches = Vec::with_capacity(eval_steps);
+                        for i in 0..eval_steps {
+                            let start_tok = if eval_steps == 1 {
+                                0
+                            } else {
+                                ((max_start_tok as u128 * i as u128) / (eval_steps - 1) as u128)
+                                    as usize
+                            };
+                            let byte_offset = (start_tok as u64).saturating_mul(2);
+                            validation.seek(byte_offset).map_err(|e| {
+                                anyhow::anyhow!("distributed validation seek error: {e}")
+                            })?;
+                            let batch = validation.next_batch(seq_len).map_err(|e| {
+                                anyhow::anyhow!("distributed validation stream error: {e}")
+                            })?;
+                            batches.push(batch);
+                        }
+                        return Ok(batches);
+                    }
+                }
+            }
+        }
+
+        // Single-pass power-of-two streaming decimation for text/tokenized/synthetic streams.
+        // Holds at most `2 * eval_steps` batches in memory while covering `[0%, 100%]`.
+        validation
+            .seek(0)
+            .map_err(|e| anyhow::anyhow!("distributed validation seek(0) error: {e}"))?;
+        let cap = eval_steps.saturating_mul(2).max(2);
+        let mut buf: Vec<(Vec<u32>, Vec<u32>)> = Vec::with_capacity(cap);
+        let mut stride: usize = 1;
+        let mut seen: usize = 0;
+        let mut prev_cursor: Option<u64> = None;
+
+        while seen < MAX_SCAN_BATCHES {
+            let batch = validation
+                .next_batch(seq_len)
+                .map_err(|e| anyhow::anyhow!("distributed validation stream error: {e}"))?;
+            let cur = validation.cursor();
+            if let Some(prev) = prev_cursor {
+                if cur <= prev {
+                    break;
+                }
+            }
+            prev_cursor = Some(cur);
+
+            if seen.is_multiple_of(stride) {
+                buf.push(batch);
+                if buf.len() >= cap {
+                    let mut idx = 0usize;
+                    buf.retain(|_| {
+                        let keep = idx.is_multiple_of(2);
+                        idx += 1;
+                        keep
+                    });
+                    stride = stride.saturating_mul(2);
+                }
+            }
+            seen += 1;
+        }
+
+        anyhow::ensure!(
+            !buf.is_empty(),
+            "validation stream produced zero batches for seq_len={seq_len}"
+        );
+        if buf.len() <= eval_steps {
+            return Ok(buf);
+        }
+        let n = buf.len();
+        let mut selected = Vec::with_capacity(eval_steps);
+        let mut slots: Vec<Option<(Vec<u32>, Vec<u32>)>> = buf.into_iter().map(Some).collect();
+        for i in 0..eval_steps {
+            let pick = if eval_steps == 1 {
+                0
+            } else {
+                ((n - 1) * i) / (eval_steps - 1)
+            };
+            if let Some(item) = slots.get_mut(pick).and_then(Option::take) {
+                selected.push(item);
+            }
+        }
+        Ok(selected)
+    })();
+
+    let _ = validation.seek(saved_cursor);
+    result
+}
+
+async fn evaluate_distributed_batches(
+    spec: DistributedEvalSpec<'_>,
+    eval_batches: &[(Vec<u32>, Vec<u32>)],
     client: &mut DistributedCoordinatorClient,
 ) -> anyhow::Result<f32> {
-    anyhow::ensure!(eval_steps > 0, "evaluation steps must be positive");
-    let saved_cursor = validation.cursor();
-    let result = async {
-        let mut total = 0.0f32;
-        for _ in 0..eval_steps {
-            let (inputs, targets) = validation
-                .next_batch(spec.seq_len)
-                .map_err(|e| anyhow::anyhow!("distributed validation stream error: {e}"))?;
-            zigma_core::training::autodiff::validate_batch(spec.model_config, &inputs, &targets)
-                .map_err(anyhow::Error::msg)?;
-            let boundary = spec
-                .resident
-                .evaluate_stage1_boundary(&inputs, 1, spec.seq_len, spec.stage_split_layer)
-                .map_err(anyhow::Error::msg)?;
-            let loss = client
-                .evaluate_pipeline_batched_with_wire_dtype(
-                    "zigma-training-session",
-                    spec.step,
-                    1,
-                    spec.seq_len,
-                    spec.model_config.d_model,
-                    boundary,
-                    targets,
-                    spec.wire_dtype,
-                )
-                .await?;
-            anyhow::ensure!(loss.is_finite(), "non-finite distributed validation loss");
-            total += loss;
-        }
-        Ok::<f32, anyhow::Error>(total / eval_steps as f32)
+    anyhow::ensure!(!eval_batches.is_empty(), "evaluation steps must be positive");
+    let mut total = 0.0f32;
+    for (inputs, targets) in eval_batches {
+        zigma_core::training::autodiff::validate_batch(spec.model_config, inputs, targets)
+            .map_err(anyhow::Error::msg)?;
+        let boundary = spec
+            .resident
+            .evaluate_stage1_boundary(inputs, 1, spec.seq_len, spec.stage_split_layer)
+            .map_err(anyhow::Error::msg)?;
+        let loss = client
+            .evaluate_pipeline_batched_with_wire_dtype(
+                "zigma-training-session",
+                spec.step,
+                1,
+                spec.seq_len,
+                spec.model_config.d_model,
+                boundary,
+                targets.clone(),
+                spec.wire_dtype,
+            )
+            .await?;
+        anyhow::ensure!(loss.is_finite(), "non-finite distributed validation loss");
+        total += loss;
     }
-    .await;
-    validation.seek(saved_cursor)?;
-    result
+    Ok(total / eval_batches.len() as f32)
 }
 
 struct TempFileGuard(PathBuf);

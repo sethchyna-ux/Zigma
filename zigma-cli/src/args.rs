@@ -220,9 +220,21 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 0.0)]
     pub(crate) grad_clip: f64,
 
-    /// Optimizer learning rate (default: 3e-4)
+    /// Optimizer learning rate / peak learning rate (default: 3e-4)
     #[arg(long, alias = "lr", default_value_t = 3e-4)]
     pub(crate) learning_rate: f64,
+
+    /// Learning rate schedule for distributed --train: 'constant' (default) or 'cosine'
+    #[arg(
+        long,
+        default_value = "constant",
+        value_parser = ["constant", "cosine"]
+    )]
+    pub(crate) lr_schedule: String,
+
+    /// Minimum learning rate floor for --lr-schedule cosine (default: 0.1 * --learning-rate)
+    #[arg(long)]
+    pub(crate) min_lr: Option<f64>,
 
     /// Override model embedding dimension d_model
     #[arg(long)]
@@ -539,7 +551,7 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 0.0)]
     pub(crate) caption_dropout: f64,
 
-    /// Linear LR warmup steps for --train-image-lora (0 = auto warmup)
+    /// Linear LR warmup steps for --train (--lr-schedule cosine) and --train-image-lora (0 = no warmup / auto for LoRA)
     #[arg(long, default_value_t = 0)]
     pub(crate) warmup_steps: usize,
 
@@ -848,6 +860,13 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
         anyhow::ensure!(
             args.caption_dropout.is_finite() && (0.0..=1.0).contains(&args.caption_dropout),
             "--caption-dropout must be between 0.0 and 1.0"
+        );
+    }
+
+    if let Some(min_lr) = args.min_lr {
+        anyhow::ensure!(
+            min_lr.is_finite() && min_lr >= 0.0,
+            "--min-lr must be finite and non-negative"
         );
     }
 
