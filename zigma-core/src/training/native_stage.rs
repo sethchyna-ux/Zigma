@@ -9,6 +9,7 @@
 use super::autodiff::{Weights, IGNORE_INDEX};
 use super::model::TransformerConfig;
 use super::trainer::TrainerConfig;
+#[cfg(any(has_native_metal, has_native_cuda))]
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Mutex;
@@ -77,6 +78,7 @@ enum ParamKind {
 }
 
 #[repr(u32)]
+#[cfg_attr(not(any(has_native_metal, has_native_cuda)), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParamSlot {
     Weight = 0,
@@ -85,6 +87,7 @@ enum ParamSlot {
     Grad = 3,
 }
 
+#[cfg_attr(not(any(has_native_metal, has_native_cuda)), allow(dead_code))]
 #[derive(Debug, Clone)]
 struct ParamDescriptor {
     name: String,
@@ -324,6 +327,7 @@ fn extract_err(buf: &[std::ffi::c_char], fallback: &str) -> String {
     }
 }
 
+#[cfg_attr(not(any(has_native_metal, has_native_cuda)), allow(dead_code))]
 struct StageRuntimeState {
     #[cfg(any(has_native_metal, has_native_cuda))]
     handle: RawNativeHandle,
@@ -341,6 +345,7 @@ pub struct NativeResidentStage {
     pub amp_fp16: bool,
     pub max_batch_size: usize,
     pub host_synced: bool,
+    #[cfg_attr(not(any(has_native_metal, has_native_cuda)), allow(dead_code))]
     params: Vec<ParamDescriptor>,
     state: Mutex<StageRuntimeState>,
 }
@@ -733,10 +738,10 @@ impl NativeResidentStage {
         let out_len = total_tokens
             .checked_mul(self.config.d_model)
             .ok_or_else(|| "Boundary size overflow".to_string())?;
-        let mut out_boundary = vec![0.0f32; out_len];
 
         #[cfg(any(has_native_metal, has_native_cuda))]
         {
+            let mut out_boundary = vec![0.0f32; out_len];
             let mut guard = self
                 .state
                 .lock()
@@ -781,7 +786,7 @@ impl NativeResidentStage {
         }
         #[cfg(not(any(has_native_metal, has_native_cuda)))]
         {
-            let _ = (prefix_len, vlm_grid, out_boundary);
+            let _ = (prefix_len, vlm_grid, out_len);
             Err("Native GPU backend not compiled".into())
         }
     }
@@ -818,10 +823,10 @@ impl NativeResidentStage {
         {
             return Err("Invalid embeddings batch for native Stage 1 forward".into());
         }
-        let mut out_boundary = vec![0.0f32; expected_len];
 
         #[cfg(any(has_native_metal, has_native_cuda))]
         {
+            let mut out_boundary = vec![0.0f32; expected_len];
             let mut guard = self
                 .state
                 .lock()
@@ -866,7 +871,7 @@ impl NativeResidentStage {
         }
         #[cfg(not(any(has_native_metal, has_native_cuda)))]
         {
-            let _ = (prefix_len, vlm_grid, out_boundary);
+            let _ = (prefix_len, vlm_grid, expected_len);
             Err("Native GPU backend not compiled".into())
         }
     }
@@ -896,14 +901,14 @@ impl NativeResidentStage {
             self.release_stage1_ticket(ticket);
             return Err("Boundary gradient length mismatch".into());
         }
-        let mut grad_input = if return_grad_input {
-            Some(vec![0.0f32; expected_len])
-        } else {
-            None
-        };
 
         #[cfg(any(has_native_metal, has_native_cuda))]
         {
+            let mut grad_input = if return_grad_input {
+                Some(vec![0.0f32; expected_len])
+            } else {
+                None
+            };
             let mut guard = self
                 .state
                 .lock()
@@ -938,7 +943,7 @@ impl NativeResidentStage {
         }
         #[cfg(not(any(has_native_metal, has_native_cuda)))]
         {
-            let _ = (compute_param_grads, grad_input);
+            let _ = (compute_param_grads, return_grad_input);
             self.release_stage1_ticket(ticket);
             Err("Native GPU backend not compiled".into())
         }
@@ -995,11 +1000,10 @@ impl NativeResidentStage {
         }
         validate_masked_targets(masked_targets, self.config.vocab_size)?;
 
-        let mut loss = 0.0f32;
-        let mut grad_input = vec![0.0f32; expected_len];
-
         #[cfg(any(has_native_metal, has_native_cuda))]
         {
+            let mut loss = 0.0f32;
+            let mut grad_input = vec![0.0f32; expected_len];
             let mut guard = self
                 .state
                 .lock()
@@ -1034,7 +1038,7 @@ impl NativeResidentStage {
         }
         #[cfg(not(any(has_native_metal, has_native_cuda)))]
         {
-            let _ = (prefix_len, vlm_grid, compute_param_grads, loss, grad_input);
+            let _ = (prefix_len, vlm_grid, compute_param_grads);
             Err("Native GPU backend not compiled".into())
         }
     }
@@ -1091,9 +1095,9 @@ impl NativeResidentStage {
         }
         validate_masked_targets(masked_targets, self.config.vocab_size)?;
 
-        let mut loss = 0.0f32;
         #[cfg(any(has_native_metal, has_native_cuda))]
         {
+            let mut loss = 0.0f32;
             let mut guard = self
                 .state
                 .lock()
@@ -1127,7 +1131,7 @@ impl NativeResidentStage {
         }
         #[cfg(not(any(has_native_metal, has_native_cuda)))]
         {
-            let _ = (prefix_len, vlm_grid, compute_param_grads, loss);
+            let _ = (prefix_len, vlm_grid, compute_param_grads);
             Err("Native GPU backend not compiled".into())
         }
     }
@@ -1162,10 +1166,10 @@ impl NativeResidentStage {
         let out_len = total_tokens
             .checked_mul(self.config.d_model)
             .ok_or_else(|| "Boundary size overflow".to_string())?;
-        let mut out_boundary = vec![0.0f32; out_len];
 
         #[cfg(any(has_native_metal, has_native_cuda))]
         {
+            let mut out_boundary = vec![0.0f32; out_len];
             let guard = self
                 .state
                 .lock()
@@ -1189,7 +1193,7 @@ impl NativeResidentStage {
         }
         #[cfg(not(any(has_native_metal, has_native_cuda)))]
         {
-            let _ = out_boundary;
+            let _ = out_len;
             Err("Native GPU backend not compiled".into())
         }
     }
@@ -1241,9 +1245,9 @@ impl NativeResidentStage {
         }
         validate_masked_targets(masked_targets, self.config.vocab_size)?;
 
-        let mut loss = 0.0f32;
         #[cfg(any(has_native_metal, has_native_cuda))]
         {
+            let mut loss = 0.0f32;
             let guard = self
                 .state
                 .lock()
@@ -1270,7 +1274,7 @@ impl NativeResidentStage {
         }
         #[cfg(not(any(has_native_metal, has_native_cuda)))]
         {
-            let _ = (prefix_len, vlm_grid, loss);
+            let _ = (prefix_len, vlm_grid);
             Err("Native GPU backend not compiled".into())
         }
     }
