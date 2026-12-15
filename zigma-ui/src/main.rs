@@ -6,12 +6,15 @@ mod file_dialog;
 mod image_graph;
 #[cfg(target_os = "macos")]
 mod macos_menu;
+#[allow(dead_code)]
+mod node_gui;
 mod profiles;
 mod rpc_token;
 mod state;
 mod sysmon;
 mod theme;
 mod tokenizer_registry;
+mod ui_kit;
 mod views;
 mod voice_state;
 
@@ -80,7 +83,7 @@ fn main() -> Result<(), eframe::Error> {
         ..Default::default()
     };
     let window_title = format!(
-        "Zigma v{} ({})",
+        "Zigma Studio v{} ({})",
         env!("CARGO_PKG_VERSION"),
         env!("ZIGMA_GIT_SHA")
     );

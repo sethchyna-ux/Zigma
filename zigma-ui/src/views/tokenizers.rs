@@ -153,9 +153,27 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         }
     }
 
+    crate::ui_kit::surface_header(
+        ui,
+        "MODULAR BPE & VOCABULARY REGISTRY",
+        "Tokenizer Creator & Live Inspector",
+        "Train custom BPE vocabularies, label HuggingFace tokenizer.json artifacts, and arm across Training & Inference.",
+        crate::ui_kit::CardTone::VioletProgram,
+        |ui| {
+            crate::ui_kit::status_pill(
+                ui,
+                &format!(
+                    "REGISTERED: {}",
+                    state.tokenizer_studio.registry.entries.len()
+                ),
+                crate::ui_kit::CardTone::VioletProgram,
+            );
+        },
+    );
+
     // Header bar showing currently armed tokenizers across Studio.
     ui.horizontal_wrapped(|ui| {
-        ui.heading("Tokenizer Creator & Labeler");
+        ui.strong("Armed:");
         ui.separator();
         let train_tok = if state.training.tokenizer_path.trim().is_empty() {
             format!(

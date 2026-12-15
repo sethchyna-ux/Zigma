@@ -240,8 +240,20 @@ fn draw_import_panel(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     fill_available_width(ui);
-    ui.heading("Dataset & Corpus Manager");
-    ui.add_space(4.0);
+    crate::ui_kit::surface_header(
+        ui,
+        "CORPUS INGESTION & BINARY SHARD PIPELINE",
+        "Datasets & Pre-Tokenization Studio",
+        "Scan raw corpora, compile .tokens.bin shards, split train/val sets, and verify SHA-256 digests.",
+        crate::ui_kit::CardTone::CyanNode,
+        |ui| {
+            crate::ui_kit::status_pill(
+                ui,
+                &format!("CORPORA: {}", state.datasets.len()),
+                crate::ui_kit::CardTone::CyanNode,
+            );
+        },
+    );
 
     egui::ScrollArea::vertical()
         .id_salt("datasets_main_scroll")

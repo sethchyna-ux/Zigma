@@ -12,6 +12,7 @@ mod terminal_vt;
 #[cfg(test)]
 mod tests;
 mod training;
+pub mod tunnel;
 mod voice;
 mod worker_host;
 

@@ -1,7 +1,9 @@
 use super::fill_available_width;
 use crate::bridge::{Bridge, BridgeCommand};
-use crate::state::{ClusterNodeEntry, UiState};
-use eframe::egui::{self, Color32, RichText, TextEdit};
+use crate::state::{ClusterNodeEntry, UiState, View};
+use crate::theme::palette;
+use crate::ui_kit::{self, CardTone};
+use eframe::egui::{self, RichText, TextEdit};
 
 fn rpc_auth_is_configured() -> bool {
     crate::rpc_token::is_configured()
@@ -11,26 +13,15 @@ fn rpc_auth_is_configured() -> bool {
             .unwrap_or(false)
 }
 
-fn draw_rpc_auth_badge(ui: &mut egui::Ui, configured: bool) {
+fn draw_rpc_auth_pill(ui: &mut egui::Ui, configured: bool) {
     if configured {
-        ui.label(
-            RichText::new("🔒 RPC Auth: Configured")
-                .small()
-                .strong()
-                .color(Color32::from_rgb(74, 222, 128)),
-        )
-        .on_hover_text(
-            "RPC bearer token is configured (value hidden). Manage or rotate it via ZIGMA_RPC_TOKEN or Training Studio.",
-        );
+        ui_kit::status_pill(ui, "🔒 RPC AUTH: CONFIGURED", CardTone::EmeraldSecure)
+            .on_hover_text(
+                "RPC bearer token is configured (value hidden). Manage via ZIGMA_RPC_TOKEN.",
+            );
     } else {
-        ui.label(
-            RichText::new("⚠ RPC Auth: Not configured")
-                .small()
-                .strong()
-                .color(Color32::from_rgb(251, 191, 36)),
-        )
-        .on_hover_text(
-            "No RPC bearer token detected. Set ZIGMA_RPC_TOKEN or configure a token in Training Studio before binding to non-loopback interfaces.",
+        ui_kit::status_pill(ui, "⚠ RPC AUTH: UNSET", CardTone::AmberWarn).on_hover_text(
+            "Set ZIGMA_RPC_TOKEN before binding workers to non-loopback interfaces.",
         );
     }
 }
@@ -60,11 +51,26 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         .show(ui, |ui| {
             fill_available_width(ui);
 
-            ui.horizontal(|ui| {
-                ui.heading("Compute Nodes & Cluster Topology");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let online_count = state
+                .cluster_nodes
+                .iter()
+                .filter(|n| n.online == Some(true))
+                .count();
+            let total_nodes = state.cluster_nodes.len();
+
+            ui_kit::surface_header(
+                ui,
+                "CLUSTER TOPOLOGY & HETEROGENEOUS FLEET",
+                "Compute Nodes & Worker Directory",
+                "Manage Linux CUDA workers, Android Tensor nodes, and local Apple Silicon Metal compute.",
+                CardTone::CyanNode,
+                |ui| {
                     if ui
-                        .button("🔄 Probe All Nodes")
+                        .button(
+                            RichText::new("🔄 Probe All Nodes")
+                                .strong()
+                                .color(palette::CYAN),
+                        )
                         .on_hover_text("Ping every configured remote worker over gRPC")
                         .clicked()
                     {
@@ -78,196 +84,242 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             });
                         }
                     }
-                });
-            });
-            ui.label(
-                RichText::new(
-                    "Manage Linux CUDA workers, Android Tensor nodes, and local Apple Silicon Metal compute. Select any online node as your active Training & Image Studio worker.",
-                )
-                .small()
-                .color(Color32::from_gray(180)),
+                    if ui
+                        .button("🔗 Open Tunnel Linker")
+                        .on_hover_text("Open Bi-Directional Node Tunnel & Program Linker")
+                        .clicked()
+                    {
+                        state.view = View::TunnelLinker;
+                    }
+                    ui_kit::status_pill(
+                        ui,
+                        &format!("NODES: {online_count}/{total_nodes} ONLINE"),
+                        if online_count > 0 {
+                            CardTone::EmeraldSecure
+                        } else {
+                            CardTone::Neutral
+                        },
+                    );
+                    draw_rpc_auth_pill(ui, rpc_auth_configured);
+                },
             );
-            ui.add_space(6.0);
 
             // --- LOCAL COORDINATOR CARD ---
-            egui::Frame::group(ui.style())
-                .fill(Color32::from_rgb(20, 26, 36))
-                .show(ui, |ui| {
-                    fill_available_width(ui);
+            ui_kit::section_card(
+                ui,
+                "Local Coordinator Host (Primary Control End)",
+                CardTone::VioletProgram,
+                |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("● LOCAL COORDINATOR")
-                                .strong()
-                                .color(Color32::from_rgb(74, 222, 128)),
+                        ui_kit::metric_tile(
+                            ui,
+                            "Local Compute Adapter",
+                            &state.hardware,
+                            palette::TEXT_PRIMARY,
+                            240.0,
                         );
-                        ui.separator();
-                        ui.label(RichText::new(&state.hardware).monospace().small());
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Active Remote Worker:").small().weak());
-                        ui.label(
-                            RichText::new(if state.worker_endpoint.trim().is_empty() {
-                                "(none — local only)"
+                        ui_kit::metric_tile(
+                            ui,
+                            "Active Remote Worker",
+                            if state.worker_endpoint.trim().is_empty() {
+                                "(none — local execution)"
                             } else {
                                 state.worker_endpoint.trim()
-                            })
-                            .monospace()
-                            .strong()
-                            .color(Color32::from_rgb(125, 211, 252)),
+                            },
+                            palette::CYAN,
+                            220.0,
                         );
-                        ui.separator();
-                        draw_rpc_auth_badge(ui, rpc_auth_configured);
+                        ui_kit::metric_tile(
+                            ui,
+                            "Worker Session Status",
+                            &state.worker_status,
+                            palette::VIOLET,
+                            180.0,
+                        );
                     });
-                });
+                },
+            );
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
 
             // --- REMOTE NODES ROSTER ---
             let mut probe_idx: Option<(usize, String)> = None;
             let mut activate_endpoint: Option<String> = None;
             let mut remove_idx: Option<usize> = None;
 
-            egui::ScrollArea::vertical()
-                .id_salt("nodes_roster_scroll")
-                .auto_shrink([false, true])
-                .max_height(340.0)
-                .show(ui, |ui| {
+            ui_kit::section_card(
+                ui,
+                "Configured Remote Compute Nodes",
+                CardTone::CyanNode,
+                |ui| {
                     if state.cluster_nodes.is_empty() {
-                        ui.label(
-                            RichText::new("No remote nodes configured yet. Add one below.").weak(),
-                        );
+                        ui_kit::console_well(ui, None, |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "No remote compute nodes configured yet. Use a preset or add an endpoint below.",
+                                )
+                                .color(palette::TEXT_MUTED),
+                            );
+                        });
                     }
-                    for (idx, node) in state.cluster_nodes.iter_mut().enumerate() {
-                        let is_active = node
-                            .endpoint
-                            .trim()
-                            .eq_ignore_ascii_case(state.worker_endpoint.trim());
 
-                        let (badge_text, badge_color) = if node.probing {
-                            ("◌ PROBING…", Color32::from_rgb(251, 191, 36))
-                        } else {
-                            match node.online {
-                                Some(true) => ("● ONLINE", Color32::from_rgb(74, 222, 128)),
-                                Some(false) => ("● OFFLINE", Color32::from_rgb(248, 113, 113)),
-                                None => ("○ UNCHECKED", Color32::from_gray(165)),
-                            }
-                        };
+                    egui::ScrollArea::vertical()
+                        .id_salt("nodes_roster_scroll")
+                        .auto_shrink([false, true])
+                        .max_height(350.0)
+                        .show(ui, |ui| {
+                            for (idx, node) in state.cluster_nodes.iter_mut().enumerate() {
+                                let is_active = node
+                                    .endpoint
+                                    .trim()
+                                    .eq_ignore_ascii_case(state.worker_endpoint.trim());
 
-                        egui::Frame::group(ui.style())
-                            .fill(if is_active {
-                                Color32::from_rgb(22, 34, 48)
-                            } else {
-                                Color32::from_rgb(22, 24, 30)
-                            })
-                            .show(ui, |ui| {
-                                fill_available_width(ui);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(badge_text).strong().color(badge_color),
-                                    );
-                                    ui.label(RichText::new(&node.label).strong());
-                                    ui.label(
-                                        RichText::new(format!("({})", node.role))
-                                            .small()
-                                            .color(Color32::from_gray(175)),
-                                    );
-                                    if is_active {
-                                        ui.label(
-                                            RichText::new("★ ACTIVE WORKER")
-                                                .small()
-                                                .strong()
-                                                .color(Color32::from_rgb(125, 211, 252)),
-                                        );
+                                let (pill_label, pill_tone) = if node.probing {
+                                    ("PROBING…", CardTone::AmberWarn)
+                                } else {
+                                    match node.online {
+                                        Some(true) => ("ONLINE", CardTone::EmeraldSecure),
+                                        Some(false) => ("OFFLINE", CardTone::CoralDanger),
+                                        None => ("STANDBY", CardTone::Neutral),
                                     }
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .small_button("🗑 Remove")
-                                                .on_hover_text(
-                                                    "Remove this node from your saved roster",
-                                                )
-                                                .clicked()
-                                            {
-                                                remove_idx = Some(idx);
-                                            }
-                                            if ui
-                                                .small_button("🔍 Probe")
-                                                .on_hover_text("Ping this node over gRPC")
-                                                .clicked()
-                                            {
-                                                node.probing = true;
-                                                node.status_detail = "Probing…".into();
-                                                probe_idx = Some((idx, node.endpoint.clone()));
-                                            }
-                                            if !is_active
-                                                && ui
-                                                    .small_button("⚡ Use as Active Worker")
-                                                    .on_hover_text(
-                                                        "Set this node as the active remote worker for Training & Image Studio",
+                                };
+
+                                let card_tone = if is_active {
+                                    CardTone::CyanNode
+                                } else {
+                                    CardTone::Neutral
+                                };
+
+                                ui_kit::section_card(ui, "", card_tone, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui_kit::status_pill(ui, pill_label, pill_tone);
+                                        ui.label(
+                                            RichText::new(&node.label)
+                                                .size(14.0)
+                                                .strong()
+                                                .color(palette::TEXT_PRIMARY),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("· {}", node.role))
+                                                .small()
+                                                .color(palette::TEXT_SECONDARY),
+                                        );
+                                        if is_active {
+                                            ui_kit::status_pill(
+                                                ui,
+                                                "★ PRIMARY WORKER",
+                                                CardTone::CyanNode,
+                                            );
+                                        }
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button(
+                                                        RichText::new("🗑 Remove")
+                                                            .color(palette::CORAL),
                                                     )
                                                     .clicked()
-                                            {
-                                                activate_endpoint = Some(node.endpoint.clone());
-                                            }
-                                        },
-                                    );
-                                });
-
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new("Endpoint:").small().weak());
-                                    ui.label(RichText::new(&node.endpoint).monospace().small());
-                                    if !node.node_id.is_empty() {
-                                        ui.separator();
-                                        ui.label(
-                                            RichText::new(format!("Node ID: {}", node.node_id))
-                                                .monospace()
-                                                .small(),
+                                                {
+                                                    remove_idx = Some(idx);
+                                                }
+                                                if ui.small_button("🔍 Probe").clicked() {
+                                                    node.probing = true;
+                                                    node.status_detail = "Probing…".into();
+                                                    probe_idx =
+                                                        Some((idx, node.endpoint.clone()));
+                                                }
+                                                if !is_active
+                                                    && ui
+                                                        .small_button(
+                                                            RichText::new("⚡ Set Active")
+                                                                .color(palette::CYAN),
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    activate_endpoint =
+                                                        Some(node.endpoint.clone());
+                                                }
+                                            },
                                         );
-                                    }
-                                    if !node.backend.is_empty() {
-                                        ui.separator();
-                                        ui.label(
-                                            RichText::new(format!("Backend: {}", node.backend))
+                                    });
+
+                                    ui.add_space(4.0);
+                                    ui_kit::console_well(ui, None, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Endpoint: {}",
+                                                    node.endpoint
+                                                ))
                                                 .monospace()
                                                 .small()
-                                                .color(Color32::from_rgb(147, 197, 253)),
-                                        );
-                                    }
-                                    if let Some(rtt) = node.rtt_ms {
-                                        ui.separator();
-                                        ui.label(
-                                            RichText::new(format!("{rtt:.1} ms"))
-                                                .monospace()
-                                                .small(),
-                                        );
-                                    }
-                                    if node.online == Some(true) {
-                                        ui.separator();
-                                        let sess = if node.session_active {
-                                            format!("busy (step {})", node.step)
-                                        } else {
-                                            "idle".into()
-                                        };
-                                        ui.label(RichText::new(format!("Session: {sess}")).small());
-                                    }
+                                                .color(palette::CYAN),
+                                            );
+                                            if !node.node_id.is_empty() {
+                                                ui.separator();
+                                                ui.label(
+                                                    RichText::new(format!("ID: {}", node.node_id))
+                                                        .monospace()
+                                                        .small(),
+                                                );
+                                            }
+                                            if !node.backend.is_empty() {
+                                                ui.separator();
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Runtime: {}",
+                                                        node.backend
+                                                    ))
+                                                    .monospace()
+                                                    .small()
+                                                    .color(palette::VIOLET),
+                                                );
+                                            }
+                                            if let Some(rtt) = node.rtt_ms {
+                                                ui.separator();
+                                                ui.label(
+                                                    RichText::new(format!("Ping: {rtt:.1} ms"))
+                                                        .monospace()
+                                                        .small()
+                                                        .color(palette::EMERALD),
+                                                );
+                                            }
+                                            if node.online == Some(true) {
+                                                ui.separator();
+                                                let sess = if node.session_active {
+                                                    format!("Active (step {})", node.step)
+                                                } else {
+                                                    "Idle / Ready".into()
+                                                };
+                                                ui.label(
+                                                    RichText::new(format!("Session: {sess}"))
+                                                        .monospace()
+                                                        .small(),
+                                                );
+                                            }
+                                        });
+                                        if !node.status_detail.is_empty()
+                                            && node.online != Some(true)
+                                        {
+                                            ui.label(
+                                                RichText::new(&node.status_detail)
+                                                    .small()
+                                                    .color(if node.online == Some(false) {
+                                                        palette::CORAL
+                                                    } else {
+                                                        palette::TEXT_MUTED
+                                                    }),
+                                            );
+                                        }
+                                    });
                                 });
-
-                                if !node.status_detail.is_empty() && node.online != Some(true) {
-                                    ui.label(
-                                        RichText::new(&node.status_detail)
-                                            .small()
-                                            .color(if node.online == Some(false) {
-                                                Color32::from_rgb(252, 165, 165)
-                                            } else {
-                                                Color32::from_gray(160)
-                                            }),
-                                    );
-                                }
-                            });
-                        ui.add_space(4.0);
-                    }
-                });
+                                ui.add_space(6.0);
+                            }
+                        });
+                },
+            );
 
             if let Some((index, endpoint)) = probe_idx {
                 bridge.send(BridgeCommand::ProbeClusterNode { index, endpoint });
@@ -286,159 +338,177 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 }
             }
 
-            ui.add_space(6.0);
+            ui.add_space(10.0);
 
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                fill_available_width(ui);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("Make this Mac or Linux desktop a compute worker").strong(),
-                    );
-                    ui.separator();
-                    draw_rpc_auth_badge(ui, rpc_auth_configured);
-                });
-                ui.label(
-                    RichText::new(
-                        "A coordinator on another machine can connect here. Set the same ZIGMA_RPC_TOKEN on both machines before binding to the network.",
-                    )
-                    .small()
-                    .weak(),
-                );
-                if !is_loopback_listen_addr(&state.worker_host_listen) {
-                    if rpc_auth_configured {
+            // --- TWO-COLUMN BOTTOM ROW: HOST WORKER DAEMON + ADD NODE ---
+            ui.columns(2, |cols| {
+                ui_kit::section_card(
+                    &mut cols[0],
+                    "Host Local Compute Worker Daemon",
+                    CardTone::Neutral,
+                    |ui| {
                         ui.label(
                             RichText::new(
-                                "ℹ Non-loopback bind address configured — incoming RPC requests require bearer authentication.",
+                                "Expose this machine's GPU/Metal engine to a remote Zigma coordinator or external tunnel client.",
                             )
                             .small()
-                            .color(Color32::from_rgb(125, 211, 252)),
+                            .color(palette::TEXT_SECONDARY),
                         );
-                    } else {
-                        ui.label(
-                            RichText::new(
-                                "⚠ Non-loopback bind address requires RPC Auth: configure ZIGMA_RPC_TOKEN before exposing this worker on the network.",
-                            )
-                            .small()
-                            .color(Color32::from_rgb(251, 191, 36)),
-                        );
-                    }
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Listen:");
-                    ui.add(
-                        TextEdit::singleline(&mut state.worker_host_listen).desired_width(180.0),
-                    );
-                    if state.worker_host_status.starts_with("Starting")
-                        || state.worker_host_status.starts_with("Worker service is running")
-                    {
-                        if ui.button("Stop worker service").clicked() {
-                            bridge.send(BridgeCommand::StopWorkerHost);
+                        if !is_loopback_listen_addr(&state.worker_host_listen) {
+                            if rpc_auth_configured {
+                                ui.label(
+                                    RichText::new(
+                                        "✓ Non-loopback bind protected by ZIGMA_RPC_TOKEN bearer verification.",
+                                    )
+                                    .small()
+                                    .color(palette::EMERALD),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(
+                                        "⚠ Configure ZIGMA_RPC_TOKEN before binding a non-loopback address.",
+                                    )
+                                    .small()
+                                    .color(palette::AMBER),
+                                );
+                            }
                         }
-                    } else if ui.button("Start worker service").clicked() {
-                        bridge.send(BridgeCommand::StartWorkerHost {
-                            listen: state.worker_host_listen.clone(),
-                        });
-                    }
-                    ui.label(RichText::new(&state.worker_host_status).small());
-                });
-            });
-
-            ui.add_space(6.0);
-
-            // --- ADD NODE BAR ---
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                fill_available_width(ui);
-                ui.label(RichText::new("Add Remote Compute Node").strong());
-                let presets = [
-                    ("Arch CUDA", "http://10.77.0.2:50051", "Linux / CUDA Worker"),
-                    (
-                        "Pixel 10 Pro (USB)",
-                        "http://127.0.0.1:50052",
-                        "Android / Compute Worker",
-                    ),
-                ];
-                ui.horizontal_wrapped(|ui| {
-                    for (label, ep, role) in presets {
-                        if state.cluster_nodes.iter().any(|n| n.endpoint == ep) {
-                            continue;
-                        }
-                        if ui
-                            .button(format!(
-                                "+ {label} ({})",
-                                ep.trim_start_matches("http://")
-                            ))
-                            .clicked()
-                        {
-                            let mut entry = ClusterNodeEntry::new(
-                                label.to_string(),
-                                ep.to_string(),
-                                role.to_string(),
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Bind Address:");
+                            ui.add(
+                                TextEdit::singleline(&mut state.worker_host_listen)
+                                    .desired_width(175.0),
                             );
-                            entry.probing = true;
-                            entry.status_detail = "Probing…".into();
-                            let new_idx = state.cluster_nodes.len();
-                            state.cluster_nodes.push(entry);
-                            state.to_persisted().save();
-                            bridge.send(BridgeCommand::ProbeClusterNode {
-                                index: new_idx,
-                                endpoint: ep.to_string(),
-                            });
-                        }
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Label:");
-                    ui.add(
-                        TextEdit::singleline(&mut state.new_node_label)
-                            .desired_width(170.0)
-                            .hint_text("e.g. Pixel 8a (LAN)"),
-                    );
-                    ui.label("Endpoint:");
-                    ui.add(
-                        TextEdit::singleline(&mut state.new_node_endpoint)
-                            .desired_width(210.0)
-                            .hint_text("http://10.77.0.50:50051"),
-                    );
-                    ui.label("Role:");
-                    ui.add(
-                        TextEdit::singleline(&mut state.new_node_role)
-                            .desired_width(210.0)
-                            .hint_text("Android / CUDA Worker"),
-                    );
-                    if ui.button("➕ Add & Probe").clicked() {
-                        let ep = state.new_node_endpoint.trim().to_string();
-                        if !ep.is_empty() {
-                            let label = if state.new_node_label.trim().is_empty() {
-                                ep.clone()
-                            } else {
-                                state.new_node_label.trim().to_string()
-                            };
-                            let role = if state.new_node_role.trim().is_empty() {
-                                "Compute Worker".to_string()
-                            } else {
-                                state.new_node_role.trim().to_string()
-                            };
-                            let mut entry = ClusterNodeEntry::new(label, ep.clone(), role);
-                            entry.probing = true;
-                            entry.status_detail = "Probing…".into();
-                            let new_idx = state.cluster_nodes.len();
-                            state.cluster_nodes.push(entry);
-                            state.new_node_label.clear();
-                            state.new_node_endpoint.clear();
-                            state.to_persisted().save();
-                            bridge.send(BridgeCommand::ProbeClusterNode {
-                                index: new_idx,
-                                endpoint: ep,
-                            });
-                        }
-                    }
-                });
-                ui.label(
-                    RichText::new(
-                        "Tip: For USB-connected Android nodes, run `adb forward tcp:50052 tcp:50051` and add `http://127.0.0.1:50052`. Over Wi-Fi LAN, use `http://<phone-LAN-IP>:50051`.",
-                    )
-                    .small()
-                    .color(Color32::from_gray(165)),
+                            let running = state.worker_host_status.starts_with("Starting")
+                                || state
+                                    .worker_host_status
+                                    .starts_with("Worker service is running");
+                            if running {
+                                if ui
+                                    .button(
+                                        RichText::new("⏹ Stop Worker").color(palette::CORAL),
+                                    )
+                                    .clicked()
+                                {
+                                    bridge.send(BridgeCommand::StopWorkerHost);
+                                }
+                            } else if ui
+                                .button(
+                                    RichText::new("▶ Start Worker").color(palette::EMERALD),
+                                )
+                                .clicked()
+                            {
+                                bridge.send(BridgeCommand::StartWorkerHost {
+                                    listen: state.worker_host_listen.clone(),
+                                });
+                            }
+                        });
+                        ui.label(
+                            RichText::new(&state.worker_host_status)
+                                .monospace()
+                                .small()
+                                .color(palette::TEXT_MUTED),
+                        );
+                    },
+                );
+
+                ui_kit::section_card(
+                    &mut cols[1],
+                    "Register New Remote Compute Node",
+                    CardTone::Neutral,
+                    |ui| {
+                        let presets = [
+                            ("Arch CUDA", "http://10.77.0.2:50051", "Linux / CUDA Worker"),
+                            (
+                                "Pixel 10 Pro (USB)",
+                                "http://127.0.0.1:50052",
+                                "Android / Compute Worker",
+                            ),
+                        ];
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Quick Presets:")
+                                    .small()
+                                    .color(palette::TEXT_MUTED),
+                            );
+                            for (label, ep, role) in presets {
+                                if state.cluster_nodes.iter().any(|n| n.endpoint == ep) {
+                                    continue;
+                                }
+                                if ui.small_button(format!("+ {label}")).clicked() {
+                                    let mut entry = ClusterNodeEntry::new(
+                                        label.to_string(),
+                                        ep.to_string(),
+                                        role.to_string(),
+                                    );
+                                    entry.probing = true;
+                                    entry.status_detail = "Probing…".into();
+                                    let new_idx = state.cluster_nodes.len();
+                                    state.cluster_nodes.push(entry);
+                                    state.to_persisted().save();
+                                    bridge.send(BridgeCommand::ProbeClusterNode {
+                                        index: new_idx,
+                                        endpoint: ep.to_string(),
+                                    });
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut state.new_node_label)
+                                    .desired_width(135.0)
+                                    .hint_text("Label (e.g. Pixel 8a)"),
+                            );
+                            ui.add(
+                                TextEdit::singleline(&mut state.new_node_endpoint)
+                                    .desired_width(180.0)
+                                    .hint_text("http://10.77.0.50:50051"),
+                            );
+                            ui.add(
+                                TextEdit::singleline(&mut state.new_node_role)
+                                    .desired_width(140.0)
+                                    .hint_text("Android / CUDA Worker"),
+                            );
+                            if ui.button("➕ Add & Probe").clicked() {
+                                let ep = state.new_node_endpoint.trim().to_string();
+                                if !ep.is_empty() {
+                                    let label = if state.new_node_label.trim().is_empty() {
+                                        ep.clone()
+                                    } else {
+                                        state.new_node_label.trim().to_string()
+                                    };
+                                    let role = if state.new_node_role.trim().is_empty() {
+                                        "Compute Worker".to_string()
+                                    } else {
+                                        state.new_node_role.trim().to_string()
+                                    };
+                                    let mut entry =
+                                        ClusterNodeEntry::new(label, ep.clone(), role);
+                                    entry.probing = true;
+                                    entry.status_detail = "Probing…".into();
+                                    let new_idx = state.cluster_nodes.len();
+                                    state.cluster_nodes.push(entry);
+                                    state.new_node_label.clear();
+                                    state.new_node_endpoint.clear();
+                                    state.to_persisted().save();
+                                    bridge.send(BridgeCommand::ProbeClusterNode {
+                                        index: new_idx,
+                                        endpoint: ep,
+                                    });
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Tip: For USB Android nodes, run `adb forward tcp:50052 tcp:50051` and add `http://127.0.0.1:50052`. Over Wi-Fi LAN, use `http://<phone-LAN-IP>:50051`.",
+                            )
+                            .small()
+                            .color(palette::TEXT_MUTED),
+                        );
+                    },
                 );
             });
         });

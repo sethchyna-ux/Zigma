@@ -1,6 +1,7 @@
 use super::fill_available_width;
 use crate::bridge::{Bridge, BridgeCommand, VoiceTranscribeFileRequest, VoiceTurnRequest};
 use crate::state::UiState;
+use crate::ui_kit::{self, CardTone};
 use crate::voice_state::{VoiceLlmTarget, VoiceStudioTab, VoiceTtsBackend};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, TextEdit};
 use std::path::PathBuf;
@@ -13,24 +14,28 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         bridge.send(BridgeCommand::ProbeVoiceEnv);
     }
 
-    ui.horizontal(|ui| {
-        ui.heading("🎙 Voice Studio — Talk to Cora");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    let (pill_lbl, pill_tone) = if state.voice.is_recording {
+        ("● RECORDING MIC", CardTone::CoralDanger)
+    } else if state.voice.is_speaking {
+        ("● CORA SPEAKING", CardTone::EmeraldSecure)
+    } else if state.voice.is_processing {
+        ("● INFERRING", CardTone::CyanNode)
+    } else {
+        ("● VOICE READY", CardTone::Neutral)
+    };
+    ui_kit::surface_header(
+        ui,
+        "MULTIMODAL SPEECH & NEURAL TTS",
+        "Voice Studio — Talk to Cora",
+        &state.voice.status_line,
+        CardTone::VioletProgram,
+        |ui| {
             if ui.small_button("🔄 Refresh Audio").clicked() {
                 bridge.send(BridgeCommand::ProbeVoiceEnv);
             }
-            let status_color = if state.voice.is_recording {
-                Color32::from_rgb(245, 90, 90)
-            } else if state.voice.is_speaking {
-                Color32::from_rgb(90, 220, 160)
-            } else if state.voice.is_processing {
-                Color32::from_rgb(110, 195, 255)
-            } else {
-                Color32::from_rgb(160, 175, 195)
-            };
-            ui.colored_label(status_color, &state.voice.status_line);
-        });
-    });
+            ui_kit::status_pill(ui, pill_lbl, pill_tone);
+        },
+    );
 
     if let Some(ref err) = state.voice.error_line {
         ui.add_space(3.0);

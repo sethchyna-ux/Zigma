@@ -11628,7 +11628,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "futures",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tonic",
@@ -11658,6 +11660,7 @@ dependencies = [
  "dispatch2",
  "eframe",
  "egui_plot",
+ "futures",
  "image",
  "libc",
  "memchr",

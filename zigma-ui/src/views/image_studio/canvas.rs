@@ -1,6 +1,7 @@
 use super::add_node_palette_items;
 use super::profiles::{save_profile_store_to_disk, with_profile_store};
 use crate::state::{GraphEdge, GraphPort, PortType, StudioNode, StudioNodeKind, UiState};
+use crate::theme::palette;
 use eframe::egui::{self, Color32, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 fn default_node_size(kind: StudioNodeKind) -> [f32; 2] {
@@ -384,15 +385,15 @@ pub(super) fn fit_graph_to_canvas(state: &mut UiState, canvas_w: f32, canvas_h: 
 
 fn port_color(pt: PortType) -> Color32 {
     match pt {
-        PortType::Model => Color32::from_rgb(180, 140, 255),
-        PortType::Clip => Color32::from_rgb(255, 215, 90),
-        PortType::Vae => Color32::from_rgb(255, 110, 110),
-        PortType::Conditioning => Color32::from_rgb(255, 165, 70),
-        PortType::Latent => Color32::from_rgb(255, 120, 210),
-        PortType::Image => Color32::from_rgb(90, 195, 255),
-        PortType::PromptText => Color32::from_rgb(120, 235, 155),
-        PortType::MotionCtrl => Color32::from_rgb(255, 190, 110),
-        PortType::VideoFrames => Color32::from_rgb(110, 225, 255),
+        PortType::Model => palette::VIOLET,
+        PortType::Clip => palette::AMBER,
+        PortType::Vae => palette::CORAL,
+        PortType::Conditioning => Color32::from_rgb(180, 140, 255),
+        PortType::Latent => palette::CYAN,
+        PortType::Image => palette::CYAN,
+        PortType::PromptText => palette::EMERALD,
+        PortType::MotionCtrl => palette::AMBER,
+        PortType::VideoFrames => palette::CYAN,
     }
 }
 
@@ -400,17 +401,16 @@ fn node_header_color(kind: StudioNodeKind) -> Color32 {
     match kind {
         StudioNodeKind::CheckpointLoader
         | StudioNodeKind::LoraPatcher
-        | StudioNodeKind::MotionModuleLoader => Color32::from_rgb(65, 45, 95),
-        StudioNodeKind::ZigmaLlmExpander => Color32::from_rgb(35, 85, 75),
-        StudioNodeKind::ClipTextEncodePos => Color32::from_rgb(45, 75, 45),
-        StudioNodeKind::ClipTextEncodeNeg => Color32::from_rgb(85, 42, 42),
-        StudioNodeKind::EmptyLatentImage | StudioNodeKind::LoadI2vImage => {
-            Color32::from_rgb(75, 45, 75)
-        }
-        StudioNodeKind::KSampler => Color32::from_rgb(40, 65, 105),
+        | StudioNodeKind::MotionModuleLoader
+        | StudioNodeKind::ClipTextEncodePos
+        | StudioNodeKind::ClipTextEncodeNeg
+        | StudioNodeKind::ZigmaLlmExpander
+        | StudioNodeKind::EmptyLatentImage
+        | StudioNodeKind::LoadI2vImage => palette::VIOLET_DIM,
+        StudioNodeKind::KSampler => palette::CYAN_DIM,
         StudioNodeKind::VaeDecode
         | StudioNodeKind::SavePreviewImage
-        | StudioNodeKind::VideoCombineSave => Color32::from_rgb(45, 75, 90),
+        | StudioNodeKind::VideoCombineSave => palette::EMERALD_FILL,
     }
 }
 
@@ -459,12 +459,12 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
     };
     state.image_studio.canvas_zoom = zoom;
 
-    // 1. Dark Blueprint Background + Scaled Dot Grid
-    painter.rect_filled(rect, 6.0, Color32::from_rgb(18, 20, 25));
+    // 1. Obsidian Blueprint Background + Scaled Dot Grid
+    painter.rect_filled(rect, 8.0, palette::BG_WELL);
     painter.rect_stroke(
         rect,
-        6.0,
-        Stroke::new(1.0_f32, Color32::from_rgb(48, 54, 66)),
+        8.0,
+        Stroke::new(1.0_f32, palette::BORDER_SUBTLE),
         egui::StrokeKind::Inside,
     );
 
@@ -523,7 +523,7 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
             painter.circle_filled(
                 Pos2::new(gx, gy),
                 (1.1 * zoom).max(0.8),
-                Color32::from_rgb(42, 46, 56),
+                Color32::from_rgb(22, 30, 44),
             );
             gy += grid_step;
         }
@@ -670,26 +670,26 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
 
         let corner = (6.0 * zoom).max(3.0);
         let body_color = if is_bypassed {
-            Color32::from_rgba_unmultiplied(24, 26, 32, 160)
+            Color32::from_rgba_unmultiplied(17, 22, 34, 165)
         } else {
-            Color32::from_rgb(30, 33, 41)
+            palette::BG_CARD
         };
         painter.rect_filled(node_rect, corner, body_color);
         let header_h = 24.0 * zoom;
         let header_rect = Rect::from_min_size(node_rect.min, Vec2::new(scaled_size.x, header_h));
         let hdr_color = if is_bypassed {
-            Color32::from_rgb(55, 58, 66)
+            palette::BORDER_SUBTLE
         } else {
             node_header_color(node.kind)
         };
         painter.rect_filled(header_rect, corner, hdr_color);
 
         let border_stroke = if is_executing {
-            Stroke::new(2.5_f32, Color32::from_rgb(90, 240, 150))
+            Stroke::new(2.5_f32, palette::EMERALD)
         } else if is_selected {
-            Stroke::new(1.8_f32, Color32::from_rgb(110, 185, 255))
+            Stroke::new(1.8_f32, palette::CYAN)
         } else {
-            Stroke::new(1.0_f32, Color32::from_rgb(62, 68, 82))
+            Stroke::new(1.0_f32, palette::BORDER_STRONG)
         };
         painter.rect_stroke(node_rect, corner, border_stroke, egui::StrokeKind::Inside);
 

@@ -28,8 +28,28 @@ pub fn draw(
             ui.set_width(content_w);
             ui.set_max_width(content_w);
 
-    ui.heading("Inference playground & WGSL kernel lab");
-    ui.add_space(4.0);
+    crate::ui_kit::surface_header(
+        ui,
+        "TEXT / VISION GENERATION & KERNEL ARENA",
+        "Inference Playground & Custom WGSL Lab",
+        "Run single-model generation, side-by-side A/B checkpoint arena, and CubeCL/WGSL kernel benchmarks.",
+        crate::ui_kit::CardTone::CyanNode,
+        |ui| {
+            crate::ui_kit::status_pill(
+                ui,
+                if state.inference_running {
+                    "STREAMING TOKENS"
+                } else {
+                    "ENGINE IDLE"
+                },
+                if state.inference_running {
+                    crate::ui_kit::CardTone::EmeraldSecure
+                } else {
+                    crate::ui_kit::CardTone::Neutral
+                },
+            );
+        },
+    );
 
     // --- ROW 1: Checkpoint Picker, Tokenizer JSON & Backend Toggle ---
     ui.horizontal_wrapped(|ui| {

@@ -32,9 +32,28 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         }
     }
 
-    ui.heading("Compute planner & memory placement");
-    ui.add_space(4.0);
-    ui.separator();
+    crate::ui_kit::surface_header(
+        ui,
+        "AUTO-FIT VRAM BUDGETING & SPLIT PLACEMENT",
+        "Compute Planner & Memory Topology",
+        "Calculate activation/optimizer footprints, pipeline layer splits, and tensor-parallel device ratios.",
+        crate::ui_kit::CardTone::VioletProgram,
+        |ui| {
+            crate::ui_kit::status_pill(
+                ui,
+                if state.planner_plan.is_some() {
+                    "PLAN READY"
+                } else {
+                    "UNPLANNED"
+                },
+                if state.planner_plan.is_some() {
+                    crate::ui_kit::CardTone::EmeraldSecure
+                } else {
+                    crate::ui_kit::CardTone::Neutral
+                },
+            );
+        },
+    );
 
     let avail_w = ui.available_width().max(640.0);
     let default_left = (avail_w * 0.47).clamp(360.0, 540.0);

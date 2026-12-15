@@ -9,6 +9,7 @@ pub enum View {
     Voice,
     Training,
     Nodes,
+    TunnelLinker,
     Checkpoints,
     ModelExport,
     Datasets,
@@ -26,6 +27,7 @@ impl View {
             Self::Voice => "Voice Studio",
             Self::Training => "Training",
             Self::Nodes => "Nodes",
+            Self::TunnelLinker => "Tunnel & Linker",
             Self::Checkpoints => "Checkpoints",
             Self::ModelExport => "Model Export",
             Self::Datasets => "Datasets",
@@ -305,6 +307,8 @@ pub struct PersistedWorkspaceState {
     pub inference_worker_endpoint: String,
     #[serde(default)]
     pub clip_vision_model: String,
+    #[serde(default)]
+    pub tunnel: crate::bridge::tunnel::PersistedTunnelState,
 }
 
 fn default_inference_worker_endpoint() -> String {
@@ -408,6 +412,7 @@ impl Default for PersistedWorkspaceState {
             preflight_security_gate: false,
             inference_worker_endpoint: default_inference_worker_endpoint(),
             clip_vision_model: String::new(),
+            tunnel: crate::bridge::tunnel::PersistedTunnelState::default(),
         }
     }
 }
@@ -715,6 +720,7 @@ pub struct UiState {
     pub model_export: ModelExportState,
     pub agent: crate::agent_state::AgentChatState,
     pub voice: crate::voice_state::VoiceStudioState,
+    pub tunnel_bridge: crate::bridge::tunnel::TunnelUiBridge,
     pub dataset_split_ratio: String,
     pub dataset_bin_output_path: String,
     pub dataset_split_train_path: String,
@@ -886,6 +892,7 @@ impl Default for UiState {
             model_export: ModelExportState::default(),
             agent: crate::agent_state::AgentChatState::default(),
             voice: crate::voice_state::VoiceStudioState::default(),
+            tunnel_bridge: crate::bridge::tunnel::TunnelUiBridge::new(),
             dataset_split_ratio: "0.95".into(),
             dataset_bin_output_path: String::new(),
             dataset_split_train_path: String::new(),
@@ -1056,6 +1063,9 @@ impl UiState {
             self.inference_worker_endpoint = persisted.inference_worker_endpoint;
         }
         self.training.clip_vision_model = persisted.clip_vision_model;
+        self.tunnel_bridge.apply_persisted(persisted.tunnel);
+        self.tunnel_bridge
+            .sync_from_cluster_nodes(&self.cluster_nodes, &self.worker_endpoint);
     }
 
     pub fn to_persisted(&self) -> PersistedWorkspaceState {
@@ -1083,6 +1093,7 @@ impl UiState {
             preflight_security_gate: self.preflight_security_gate,
             inference_worker_endpoint: self.inference_worker_endpoint.clone(),
             clip_vision_model: self.training.clip_vision_model.clone(),
+            tunnel: self.tunnel_bridge.to_persisted(),
         }
     }
 

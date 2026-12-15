@@ -1,6 +1,8 @@
 use super::fill_available_width;
 use crate::bridge::{Bridge, BridgeCommand};
 use crate::state::{CheckpointInfo, UiState, View};
+use crate::theme::palette;
+use crate::ui_kit::{self, CardTone};
 use eframe::egui::{self, Color32, RichText};
 use std::path::{Path, PathBuf};
 use zigma_core::training::CheckpointManager;
@@ -32,7 +34,7 @@ fn format_shape_detail(shape: CheckpointShape) -> String {
 }
 
 fn lookup_checkpoint_shape(ctx: &egui::Context, path: &Path) -> Option<CheckpointShape> {
-    let cache_id = egui::Id::new(("checkpoint_shape_meta", path));
+    let cache_id = egui::Id::unique(("checkpoint_shape_meta", path));
     if let Some(cached) = ctx.data(|d| d.get_temp::<Option<CheckpointShape>>(cache_id)) {
         return cached;
     }
@@ -55,157 +57,190 @@ fn lookup_checkpoint_shape(ctx: &egui::Context, path: &Path) -> Option<Checkpoin
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     fill_available_width(ui);
-    ui.heading("Atomic checkpoint manager");
-    ui.add_space(4.0);
-
-    egui::Grid::new("checkpoints_top_bar_grid")
-        .num_columns(3)
-        .spacing([10.0, 6.0])
-        .show(ui, |ui| {
-            fill_available_width(ui);
-            ui.label("Directory");
-            let dir_resp = crate::views::grid_text_edit(
-                ui,
-                &mut state.checkpoints_dir,
-                320.0,
-                420.0,
-                "./checkpoints",
-            );
-            let dir_committed =
-                dir_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button("Choose…")
-                    .on_hover_text("Select the directory containing ZGS2 training checkpoints")
-                    .clicked()
-                {
-                    crate::file_dialog::pick_folder(
-                        ui.ctx(),
-                        "checkpoints.dir",
-                        Some("Choose checkpoint directory"),
-                    );
-                }
-                if let Some(path) = crate::file_dialog::take("checkpoints.dir") {
-                    let text = path.display().to_string();
-                    state.checkpoints_dir = text.clone();
-                    state.record_recent_checkpoint_dir(&text);
-                    state.to_persisted().save();
-                    bridge.send(BridgeCommand::SetCheckpointWatchDir {
-                        dir: path,
-                        auto_watch: state.auto_watch_checkpoints,
-                    });
-                }
-                if !state.recent_checkpoint_dirs.is_empty() {
-                    egui::ComboBox::from_id_salt("recent-checkpoint-dirs")
-                        .selected_text("Recent dirs")
-                        .show_ui(ui, |ui| {
-                            for recent in state.recent_checkpoint_dirs.clone() {
-                                if ui
-                                    .selectable_label(state.checkpoints_dir == recent, &recent)
-                                    .clicked()
-                                {
-                                    state.checkpoints_dir = recent.clone();
-                                    bridge.send(BridgeCommand::SetCheckpointWatchDir {
-                                        dir: PathBuf::from(&recent),
-                                        auto_watch: state.auto_watch_checkpoints,
-                                    });
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Switch to a recently scanned checkpoint directory");
-                }
-                if ui
-                    .button("⟳ Scan")
-                    .on_hover_text("Scan the checkpoint directory for atomic ZGS2 checkpoints")
-                    .clicked()
-                    || dir_committed
-                {
-                    let dir = PathBuf::from(state.checkpoints_dir.trim());
-                    state.record_recent_checkpoint_dir(&state.checkpoints_dir.clone());
-                    state.to_persisted().save();
-                    bridge.send(BridgeCommand::SetCheckpointWatchDir {
-                        dir: dir.clone(),
-                        auto_watch: state.auto_watch_checkpoints,
-                    });
-                    bridge.send(BridgeCommand::ScanCheckpoints(dir));
-                }
-                if ui
-                    .checkbox(&mut state.auto_watch_checkpoints, "Auto-watch directory")
-                    .on_hover_text(
-                        "Automatically refresh the checkpoint list as new steps are saved",
-                    )
-                    .changed()
-                {
-                    bridge.send(BridgeCommand::SetCheckpointWatchDir {
-                        dir: PathBuf::from(state.checkpoints_dir.trim()),
-                        auto_watch: state.auto_watch_checkpoints,
-                    });
-                }
-            });
-            ui.end_row();
-
-            ui.label("Dataset");
-            crate::views::grid_text_edit(
-                ui,
-                &mut state.training.data,
-                320.0,
-                420.0,
-                "path/to/dataset.txt for SHA-256 verification gate",
-            )
-            .on_hover_text(
-                "Dataset file used to verify exact SHA-256 identity before resuming a checkpoint",
-            );
-            ui.horizontal(|ui| {
-                if ui
-                    .button("Choose…")
-                    .on_hover_text("Browse for the dataset file matching this checkpoint")
-                    .clicked()
-                {
-                    crate::file_dialog::pick_file(
-                        ui.ctx(),
-                        "checkpoints.dataset_file",
-                        Some("Choose dataset file"),
-                        &[],
-                    );
-                }
-                if let Some(file) = crate::file_dialog::take("checkpoints.dataset_file") {
-                    let path_str = file.display().to_string();
-                    if state.training.data != path_str {
-                        state.training.data = path_str;
-                        state.training.expected_data_sha256.clear();
-                    }
-                }
-                if ui
-                    .button("🔑 Fingerprint")
-                    .on_hover_text(
-                        "Compute SHA-256 digest of the dataset for exact resume verification",
-                    )
-                    .clicked()
-                    && !state.training.data.trim().is_empty()
-                {
-                    bridge.send(BridgeCommand::Fingerprint(PathBuf::from(
-                        state.training.data.trim(),
-                    )));
-                }
-            });
-            ui.end_row();
-        });
-
-    ui.add_space(2.0);
-    ui.label(
-        RichText::new(format!(
-            "Dataset identity: {}",
-            if state.dataset_fingerprint.is_empty() {
-                "not calculated"
-            } else {
-                &state.dataset_fingerprint
+    let verified_count = state.checkpoints.iter().filter(|c| c.verified_ok).count();
+    ui_kit::surface_header(
+        ui,
+        "ATOMIC ZGS2 SNAPSHOTS & DETERMINISTIC RESUME",
+        "Checkpoint Vault & Integrity Verifier",
+        "Inspect SHA-256 tensor manifests, compare step deltas side-by-side, and launch exact or warm-start resumes.",
+        CardTone::CyanNode,
+        |ui| {
+            if ui
+                .button(RichText::new("⟳ Scan Directory").strong().color(palette::CYAN))
+                .clicked()
+            {
+                let dir = PathBuf::from(state.checkpoints_dir.trim());
+                state.record_recent_checkpoint_dir(&state.checkpoints_dir.clone());
+                state.to_persisted().save();
+                bridge.send(BridgeCommand::SetCheckpointWatchDir {
+                    dir: dir.clone(),
+                    auto_watch: state.auto_watch_checkpoints,
+                });
+                bridge.send(BridgeCommand::ScanCheckpoints(dir));
             }
-        ))
-        .small()
-        .color(Color32::from_rgb(160, 170, 185)),
+            ui_kit::status_pill(
+                ui,
+                &format!("VERIFIED: {verified_count}/{}", state.checkpoints.len()),
+                if verified_count > 0 {
+                    CardTone::EmeraldSecure
+                } else {
+                    CardTone::Neutral
+                },
+            );
+        },
     );
-    ui.separator();
+
+    ui_kit::section_card(ui, "Directory & Dataset Verification Gate", CardTone::Neutral, |ui| {
+        egui::Grid::new("checkpoints_top_bar_grid")
+            .num_columns(3)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                fill_available_width(ui);
+                ui.label("Directory");
+                let dir_resp = crate::views::grid_text_edit(
+                    ui,
+                    &mut state.checkpoints_dir,
+                    320.0,
+                    420.0,
+                    "./checkpoints",
+                );
+                let dir_committed =
+                    dir_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("Choose…")
+                        .on_hover_text("Select the directory containing ZGS2 training checkpoints")
+                        .clicked()
+                    {
+                        crate::file_dialog::pick_folder(
+                            ui.ctx(),
+                            "checkpoints.dir",
+                            Some("Choose checkpoint directory"),
+                        );
+                    }
+                    if let Some(path) = crate::file_dialog::take("checkpoints.dir") {
+                        let text = path.display().to_string();
+                        state.checkpoints_dir = text.clone();
+                        state.record_recent_checkpoint_dir(&text);
+                        state.to_persisted().save();
+                        bridge.send(BridgeCommand::SetCheckpointWatchDir {
+                            dir: path,
+                            auto_watch: state.auto_watch_checkpoints,
+                        });
+                    }
+                    if !state.recent_checkpoint_dirs.is_empty() {
+                        egui::ComboBox::from_id_salt("recent-checkpoint-dirs")
+                            .selected_text("Recent dirs")
+                            .show_ui(ui, |ui| {
+                                for recent in state.recent_checkpoint_dirs.clone() {
+                                    if ui
+                                        .selectable_label(state.checkpoints_dir == recent, &recent)
+                                        .clicked()
+                                    {
+                                        state.checkpoints_dir = recent.clone();
+                                        bridge.send(BridgeCommand::SetCheckpointWatchDir {
+                                            dir: PathBuf::from(&recent),
+                                            auto_watch: state.auto_watch_checkpoints,
+                                        });
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Switch to a recently scanned checkpoint directory");
+                    }
+                    if ui
+                        .button("⟳ Scan")
+                        .on_hover_text("Scan the checkpoint directory for atomic ZGS2 checkpoints")
+                        .clicked()
+                        || dir_committed
+                    {
+                        let dir = PathBuf::from(state.checkpoints_dir.trim());
+                        state.record_recent_checkpoint_dir(&state.checkpoints_dir.clone());
+                        state.to_persisted().save();
+                        bridge.send(BridgeCommand::SetCheckpointWatchDir {
+                            dir: dir.clone(),
+                            auto_watch: state.auto_watch_checkpoints,
+                        });
+                        bridge.send(BridgeCommand::ScanCheckpoints(dir));
+                    }
+                    if ui
+                        .checkbox(&mut state.auto_watch_checkpoints, "Auto-watch directory")
+                        .on_hover_text(
+                            "Automatically refresh the checkpoint list as new steps are saved",
+                        )
+                        .changed()
+                    {
+                        bridge.send(BridgeCommand::SetCheckpointWatchDir {
+                            dir: PathBuf::from(state.checkpoints_dir.trim()),
+                            auto_watch: state.auto_watch_checkpoints,
+                        });
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Dataset");
+                crate::views::grid_text_edit(
+                    ui,
+                    &mut state.training.data,
+                    320.0,
+                    420.0,
+                    "path/to/dataset.txt for SHA-256 verification gate",
+                )
+                .on_hover_text(
+                    "Dataset file used to verify exact SHA-256 identity before resuming a checkpoint",
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Choose…")
+                        .on_hover_text("Browse for the dataset file matching this checkpoint")
+                        .clicked()
+                    {
+                        crate::file_dialog::pick_file(
+                            ui.ctx(),
+                            "checkpoints.dataset_file",
+                            Some("Choose dataset file"),
+                            &[],
+                        );
+                    }
+                    if let Some(file) = crate::file_dialog::take("checkpoints.dataset_file") {
+                        let path_str = file.display().to_string();
+                        if state.training.data != path_str {
+                            state.training.data = path_str;
+                            state.training.expected_data_sha256.clear();
+                        }
+                    }
+                    if ui
+                        .button("🔑 Fingerprint")
+                        .on_hover_text(
+                            "Compute SHA-256 digest of the dataset for exact resume verification",
+                        )
+                        .clicked()
+                        && !state.training.data.trim().is_empty()
+                    {
+                        bridge.send(BridgeCommand::Fingerprint(PathBuf::from(
+                            state.training.data.trim(),
+                        )));
+                    }
+                });
+                ui.end_row();
+            });
+
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "Dataset identity: {}",
+                if state.dataset_fingerprint.is_empty() {
+                    "not calculated"
+                } else {
+                    &state.dataset_fingerprint
+                }
+            ))
+            .monospace()
+            .small()
+            .color(palette::TEXT_SECONDARY),
+        );
+    });
+    ui.add_space(6.0);
 
     if state.checkpoints.is_empty() {
         egui::Frame::group(ui.style()).show(ui, |ui| {

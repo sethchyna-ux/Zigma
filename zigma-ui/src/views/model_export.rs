@@ -2,7 +2,9 @@ use super::fill_available_width;
 use crate::bridge::{Bridge, BridgeCommand};
 use crate::file_dialog;
 use crate::state::{UiState, View};
-use eframe::egui::{self, Color32, RichText, TextEdit};
+use crate::theme::palette;
+use crate::ui_kit::{self, CardTone};
+use eframe::egui::{self, RichText, TextEdit};
 use std::path::PathBuf;
 use zigma_core::inference::model_exporter::{ExportFormat, ModelExportRequest};
 
@@ -53,49 +55,57 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         state.model_export.output_path = path.display().to_string();
     }
 
-    ui.horizontal_wrapped(|ui| {
-        ui.heading("📦 Checkpoint -> Model Exporter");
-        ui.separator();
-        ui.label(
-            RichText::new(&state.model_export.status_line)
-                .small()
-                .color(Color32::from_rgb(135, 215, 245)),
-        );
-    });
-    ui.separator();
+    ui_kit::surface_header(
+        ui,
+        "DEPLOYMENT & QUANTIZATION PIPELINE",
+        "Checkpoint -> Standalone Model Exporter",
+        &state.model_export.status_line,
+        CardTone::CyanNode,
+        |ui| {
+            ui_kit::status_pill(
+                ui,
+                &format!("EXPORTED: {}", state.model_export.history.len()),
+                CardTone::EmeraldSecure,
+            );
+            ui_kit::status_pill(
+                ui,
+                state.model_export.format.label(),
+                CardTone::VioletProgram,
+            );
+        },
+    );
 
-    // Resizable Left Panel: Source Checkpoint, Format, Tokenizer & Export Action
     let avail_w = ui.available_width().max(640.0);
-    let default_left = (avail_w * 0.44).clamp(340.0, 460.0);
+    let default_left = (avail_w * 0.44).clamp(340.0, 470.0);
     let max_left = (avail_w * 0.58).max(360.0);
+
     egui::Panel::left("model_export_controls")
         .resizable(true)
         .default_size(default_left)
         .size_range(300.0..=max_left)
         .show(ui, |ui| {
-            let pane_w = (ui.available_width() - 12.0).max(260.0);
-            let card_inner_w = (pane_w - 22.0).max(220.0);
+            let pane_w = (ui.available_width() - 10.0).max(260.0);
+            let field_w = (pane_w - 28.0).max(210.0);
             egui::ScrollArea::vertical()
                 .id_salt("model_export_left_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_width(pane_w);
                     ui.set_max_width(pane_w);
-                    egui::Frame::group(ui.style())
-                        .inner_margin(10.0)
-                        .show(ui, |ui| {
-                            ui.set_width(card_inner_w);
-                            ui.set_max_width(card_inner_w);
-                            ui.label(RichText::new("1. Source Checkpoint (.zigma)").strong());
-                            ui.add_space(4.0);
+
+                    ui_kit::section_card(
+                        ui,
+                        "1. Source Zigma Checkpoint",
+                        CardTone::VioletProgram,
+                        |ui| {
                             ui.add(
                                 TextEdit::singleline(&mut state.model_export.checkpoint_path)
-                                    .desired_width(card_inner_w)
+                                    .desired_width(field_w)
                                     .hint_text("checkpoints/run/checkpoint_step_500.zigma"),
                             );
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button("Browse…").clicked() {
+                                if ui.button("📂 Browse…").clicked() {
                                     file_dialog::pick_file(
                                         ui.ctx(),
                                         "model_export_checkpoint",
@@ -107,7 +117,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                     .add_enabled(
                                         !state.model_export.checkpoint_path.trim().is_empty()
                                             && !state.model_export.is_inspecting,
-                                        egui::Button::new("🔍 Inspect"),
+                                        egui::Button::new("🔍 Inspect Shape"),
                                     )
                                     .clicked()
                                 {
@@ -125,7 +135,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 ui.add_space(4.0);
                                 let mut picked: Option<String> = None;
                                 egui::ComboBox::from_id_salt("model_export_discovered_ckpts")
-                                    .width(card_inner_w)
+                                    .width(field_w)
                                     .selected_text("Pick from discovered checkpoints…")
                                     .show_ui(ui, |ui| {
                                         for ckpt in &state.checkpoints {
@@ -165,20 +175,17 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                     bridge.send(BridgeCommand::InspectCheckpointForExport(p));
                                 }
                             }
-                        });
+                        },
+                    );
 
                     ui.add_space(8.0);
 
-                    egui::Frame::group(ui.style())
-                        .inner_margin(10.0)
-                        .show(ui, |ui| {
-                            ui.set_width(card_inner_w);
-                            ui.set_max_width(card_inner_w);
-                            ui.label(RichText::new("2. Target Model Format & Metadata").strong());
-                            ui.add_space(4.0);
-
+                    ui_kit::section_card(
+                        ui,
+                        "2. Target Format, Tokenizer & Destination",
+                        CardTone::CyanNode,
+                        |ui| {
                             let prev_fmt = state.model_export.format;
-                            ui.label("Export Format:");
                             for fmt in [
                                 ExportFormat::GgufQ8_0,
                                 ExportFormat::GgufF32,
@@ -202,11 +209,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 ui.label("Model Name:");
-                                let name_w = (ui.available_width() - 2.0).max(100.0);
+                                let name_w = (ui.available_width() - 4.0).max(100.0);
                                 if ui
                                     .add(
-                                        TextEdit::singleline(&mut state.model_export.model_name)
-                                            .desired_width(name_w),
+                                        TextEdit::singleline(
+                                            &mut state.model_export.model_name,
+                                        )
+                                        .desired_width(name_w),
                                     )
                                     .changed()
                                 {
@@ -224,17 +233,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             );
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("Output Path:");
-                                let picker_label = if is_dir_format {
-                                    "Browse…"
-                                } else {
-                                    "Save as…"
-                                };
                                 if ui
-                                    .small_button(picker_label)
-                                    .on_hover_text(if is_dir_format {
-                                        "Choose output directory for HuggingFace Safetensors bundle"
+                                    .small_button(if is_dir_format {
+                                        "Browse Folder…"
                                     } else {
-                                        "Choose destination file path for exported model"
+                                        "Save As…"
                                     })
                                     .clicked()
                                 {
@@ -260,29 +263,20 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                             file_dialog::pick_folder(
                                                 ui.ctx(),
                                                 "model_export_output",
-                                                Some(
-                                                    "Choose Output Folder for Safetensors Bundle",
-                                                ),
+                                                Some("Choose Safetensors Output Directory"),
                                             );
                                         }
                                     }
                                 }
                             });
-                            ui.label(
-                                RichText::new(
-                                    "File for GGUF/Zigma, directory for HF Safetensors",
-                                )
-                                .small()
-                                .weak(),
-                            );
                             ui.add(
                                 TextEdit::singleline(&mut state.model_export.output_path)
-                                    .desired_width(card_inner_w),
+                                    .desired_width(field_w),
                             );
 
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
-                                ui.label("Bundle Tokenizer (optional):");
+                                ui.label("Bundle Tokenizer:");
                                 if ui.small_button("Browse…").clicked() {
                                     file_dialog::pick_file(
                                         ui.ctx(),
@@ -295,7 +289,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                     state.tokenizer_studio.registry.entries.clone();
                                 if !tok_entries.is_empty() {
                                     egui::ComboBox::from_id_salt("model_export_tok_picker")
-                                        .selected_text("🏷 Pick Labeled…")
+                                        .selected_text("🏷 Labeled…")
                                         .show_ui(ui, |ui| {
                                             for entry in &tok_entries {
                                                 let lbl = format!(
@@ -319,14 +313,16 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             });
                             ui.add(
                                 TextEdit::singleline(&mut state.model_export.tokenizer_path)
-                                    .desired_width(card_inner_w)
-                                    .hint_text("optional tokenizer.json (embedded into GGUF & copied beside model)"),
+                                    .desired_width(field_w)
+                                    .hint_text("optional tokenizer.json"),
                             );
 
                             ui.add_space(6.0);
-                            ui.checkbox(
+                            ui_kit::labeled_toggle_row(
+                                ui,
+                                "Overwrite existing target artifact",
                                 &mut state.model_export.overwrite,
-                                "Overwrite existing target (unchecked = auto non-destructive _v2 naming)",
+                                "When off, automatically appends _v2 / _v3 to avoid overwriting",
                             );
 
                             ui.add_space(8.0);
@@ -343,9 +339,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                             "🚀 Convert Checkpoint to Model"
                                         })
                                         .strong()
-                                        .size(14.0),
+                                        .size(13.5)
+                                        .color(palette::CYAN),
                                     )
-                                    .min_size(egui::vec2(card_inner_w, 36.0)),
+                                    .min_size(egui::vec2(field_w, 34.0)),
                                 )
                                 .clicked()
                             {
@@ -376,152 +373,162 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 };
                                 bridge.send(BridgeCommand::ExportCheckpointToModel(Box::new(req)));
                             }
-                        });
+                        },
+                    );
                 });
         });
 
-    // Right Panel: Live Architecture Preview + Exported Models History
     egui::CentralPanel::default().show(ui, |ui| {
         egui::ScrollArea::vertical()
             .id_salt("model_export_right_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 fill_available_width(ui);
-                egui::Frame::group(ui.style())
-                    .inner_margin(10.0)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Checkpoint Architecture Preview").strong());
-                        ui.separator();
+
+                ui_kit::section_card(
+                    ui,
+                    "Checkpoint Architecture & Size Footprint",
+                    CardTone::Neutral,
+                    |ui| {
                         if state.model_export.is_inspecting {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label("Reading checkpoint header & dimensions…");
+                                ui.label("Inspecting checkpoint tensor headers…");
                             });
                         } else if let Some(ref pv) = state.model_export.preview {
-                            egui::ScrollArea::horizontal()
-                                .id_salt("model_export_preview_hscroll")
-                                .show(ui, |ui| {
-                                    egui::Grid::new("model_export_preview_grid")
-                                        .num_columns(2)
-                                        .spacing([14.0, 6.0])
-                                        .show(ui, |ui| {
-                                            ui.label("Step / Loss:");
-                                            ui.monospace(format!(
-                                                "step {} · loss {:.4}",
-                                                pv.step, pv.loss
-                                            ));
-                                            ui.end_row();
-
-                                            ui.label("Parameters:");
-                                            ui.monospace(format!(
-                                                "{:.2}M ({})",
-                                                pv.param_count as f64 / 1_000_000.0,
-                                                pv.param_count
-                                            ));
-                                            ui.end_row();
-
-                                            ui.label("Dimensions:");
-                                            ui.monospace(format!(
-                                                "d_model={} · {}L · {}H · d_ff={}",
-                                                pv.d_model, pv.num_layers, pv.num_heads, pv.d_ff
-                                            ));
-                                            ui.end_row();
-
-                                            ui.label("Vocab / Context:");
-                                            ui.monospace(format!(
-                                                "vocab={} · ctx={}",
-                                                pv.vocab_size, pv.max_seq_len
-                                            ));
-                                            ui.end_row();
-
-                                            ui.label("Est. Sizes:");
-                                            ui.monospace(format!(
-                                                "Q8_0 ~{:.1} MiB · FP16 ST ~{:.1} MiB · F32 ~{:.1} MiB",
-                                                pv.est_gguf_q8_mib,
-                                                pv.est_safetensors_f16_mib,
-                                                pv.est_f32_mib
-                                            ));
-                                            ui.end_row();
-                                        });
-                                });
+                            ui.horizontal_wrapped(|ui| {
+                                ui_kit::metric_tile(
+                                    ui,
+                                    "Parameters",
+                                    &format!("{:.2}M", pv.param_count as f64 / 1_000_000.0),
+                                    palette::CYAN,
+                                    115.0,
+                                );
+                                ui_kit::metric_tile(
+                                    ui,
+                                    "Step / Loss",
+                                    &format!("{} · {:.4}", pv.step, pv.loss),
+                                    palette::EMERALD,
+                                    135.0,
+                                );
+                                ui_kit::metric_tile(
+                                    ui,
+                                    "Shape",
+                                    &format!(
+                                        "d{} · {}L · {}H",
+                                        pv.d_model, pv.num_layers, pv.num_heads
+                                    ),
+                                    palette::VIOLET,
+                                    145.0,
+                                );
+                                ui_kit::metric_tile(
+                                    ui,
+                                    "Vocab / Context",
+                                    &format!("{} / {}", pv.vocab_size, pv.max_seq_len),
+                                    palette::TEXT_PRIMARY,
+                                    135.0,
+                                );
+                            });
+                            ui.add_space(6.0);
+                            ui_kit::console_well(ui, None, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Est. Footprint:  GGUF Q8_0 ~{:.1} MiB   |   Safetensors FP16 ~{:.1} MiB   |   FP32 ~{:.1} MiB",
+                                        pv.est_gguf_q8_mib,
+                                        pv.est_safetensors_f16_mib,
+                                        pv.est_f32_mib
+                                    ))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(palette::TEXT_SECONDARY),
+                                );
+                            });
                         } else {
                             ui.label(
                                 RichText::new(
-                                    "Pick a .zigma checkpoint on the left and click '🔍 Inspect' to preview architecture and estimated export sizes.",
+                                    "Select a .zigma checkpoint on the left and click 'Inspect Shape' to preview tensor dimensions.",
                                 )
-                                .weak(),
+                                .color(palette::TEXT_MUTED),
                             );
                         }
-                    });
+                    },
+                );
 
                 ui.add_space(10.0);
 
-                egui::Frame::group(ui.style())
-                    .inner_margin(10.0)
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Exported Models ({})",
-                                state.model_export.history.len()
-                            ))
-                            .strong(),
-                        );
-                        ui.separator();
+                ui_kit::section_card(
+                    ui,
+                    &format!(
+                        "Exported Standalone Models ({})",
+                        state.model_export.history.len()
+                    ),
+                    CardTone::Neutral,
+                    |ui| {
                         if state.model_export.history.is_empty() {
                             ui.label(
                                 RichText::new(
-                                    "No models exported in this session yet. Converted GGUF / Safetensors / clean .zigma models will appear here with one-click buttons to load into Agent Chat or Inference.",
+                                    "Converted GGUF, HuggingFace Safetensors, and clean inference artifacts will appear here.",
                                 )
-                                .weak(),
+                                .color(palette::TEXT_MUTED),
                             );
                         } else {
                             let history = state.model_export.history.clone();
                             for item in history.iter().rev() {
-                                egui::Frame::group(ui.style())
-                                    .fill(Color32::from_rgb(20, 28, 36))
-                                    .inner_margin(8.0)
-                                    .show(ui, |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(
-                                                RichText::new(item.format.label())
-                                                    .strong()
-                                                    .color(Color32::from_rgb(130, 235, 175)),
-                                            );
-                                            ui.monospace(format!(
+                                ui_kit::console_well(ui, Some(palette::BORDER_SUBTLE), |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui_kit::status_pill(
+                                            ui,
+                                            item.format.label(),
+                                            CardTone::EmeraldSecure,
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
                                                 "{:.2} MiB · {} tensors · {:.0} ms",
                                                 item.output_bytes as f64 / (1024.0 * 1024.0),
                                                 item.tensor_count,
                                                 item.elapsed_ms
-                                            ));
-                                        });
-                                        ui.monospace(item.model_file_path.display().to_string());
-                                        ui.add_space(4.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            if ui.small_button("🤖 Load in Agent Chat").clicked() {
-                                                state.agent.backend_mode = "local".into();
-                                                state.agent.local_model_path =
-                                                    item.model_file_path.display().to_string();
-                                                state.agent.discovered_models =
-                                                    crate::agent_state::scan_local_agent_models();
-                                                state.view = View::Agent;
-                                            }
-                                            if ui.small_button("⚡ Load in Inference").clicked() {
-                                                state.inference_checkpoint =
-                                                    item.model_file_path.display().to_string();
-                                                state.view = View::Inference;
-                                            }
-                                            if ui.small_button("📂 Reveal in Finder").clicked() {
-                                                let _ = std::process::Command::new("open")
-                                                    .arg("-R")
-                                                    .arg(&item.model_file_path)
-                                                    .spawn();
-                                            }
-                                        });
+                                            ))
+                                            .monospace()
+                                            .small()
+                                            .color(palette::TEXT_SECONDARY),
+                                        );
                                     });
+                                    ui.label(
+                                        RichText::new(
+                                            item.model_file_path.display().to_string(),
+                                        )
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(palette::CYAN),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.small_button("🤖 Load in Agent Studio").clicked() {
+                                            state.agent.backend_mode = "local".into();
+                                            state.agent.local_model_path =
+                                                item.model_file_path.display().to_string();
+                                            state.agent.discovered_models =
+                                                crate::agent_state::scan_local_agent_models();
+                                            state.view = View::Agent;
+                                        }
+                                        if ui.small_button("🧪 Load in Inference").clicked() {
+                                            state.inference_checkpoint =
+                                                item.model_file_path.display().to_string();
+                                            state.view = View::Inference;
+                                        }
+                                        if ui.small_button("📂 Reveal").clicked() {
+                                            let _ = std::process::Command::new("open")
+                                                .arg("-R")
+                                                .arg(&item.model_file_path)
+                                                .spawn();
+                                        }
+                                    });
+                                });
                                 ui.add_space(6.0);
                             }
                         }
-                    });
+                    },
+                );
             });
     });
 }

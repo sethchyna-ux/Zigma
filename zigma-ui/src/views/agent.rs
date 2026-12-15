@@ -6,6 +6,8 @@ use crate::agent_state::{
 use crate::bridge::{AgentTurnLaunch, Bridge, BridgeCommand};
 use crate::file_dialog;
 use crate::state::UiState;
+use crate::theme::palette;
+use crate::ui_kit::CardTone;
 use eframe::egui::{self, Color32, RichText, TextEdit};
 use std::path::PathBuf;
 
@@ -759,16 +761,18 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
                 let mut feedback_click: Option<(usize, String, bool)> = None;
                 for (idx, msg) in messages.iter().enumerate() {
-                    let (header, accent, fill) = match msg.role {
+                    let (header, accent, fill, border) = match msg.role {
                         AgentRole::User => (
                             "👤 You".to_string(),
-                            Color32::from_rgb(130, 215, 255),
-                            Color32::from_rgb(24, 34, 48),
+                            palette::VIOLET,
+                            palette::VIOLET_FILL,
+                            CardTone::VioletProgram.border_color(),
                         ),
                         AgentRole::Assistant => (
                             "🤖 Zigma Agent".to_string(),
-                            Color32::from_rgb(135, 235, 175),
-                            Color32::from_rgb(22, 27, 34),
+                            palette::CYAN,
+                            palette::BG_CARD,
+                            CardTone::CyanNode.border_color(),
                         ),
                         AgentRole::Tool => (
                             format!(
@@ -776,16 +780,23 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 msg.tool_name.as_deref().unwrap_or("mcp")
                             ),
                             if msg.is_error {
-                                Color32::from_rgb(245, 120, 120)
+                                palette::CORAL
                             } else {
-                                Color32::from_rgb(240, 200, 120)
+                                palette::AMBER
                             },
-                            Color32::from_rgb(28, 25, 22),
+                            palette::BG_WELL,
+                            if msg.is_error {
+                                CardTone::CoralDanger.border_color()
+                            } else {
+                                CardTone::AmberWarn.border_color()
+                            },
                         ),
                     };
 
-                    egui::Frame::group(ui.style())
+                    egui::Frame::new()
                         .fill(fill)
+                        .stroke(egui::Stroke::new(1.0, border))
+                        .corner_radius(egui::CornerRadius::same(9))
                         .inner_margin(10.0)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());

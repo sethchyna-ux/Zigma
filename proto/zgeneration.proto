@@ -718,3 +718,39 @@ message TranscribeAudioResponse {
   string device_label = 3;
 }
 
+service ZigmaTunnelService {
+  // Full-duplex bi-directional control & data stream.
+  // Either Program End or Node End can initiate commands, state mutations,
+  // tensor streams, or callbacks over a single authenticated session.
+  rpc OpenDuplexTunnel(stream TunnelFrame) returns (stream TunnelFrame);
+}
+
+enum TunnelOrigin {
+  TUNNEL_ORIGIN_UNSPECIFIED = 0;
+  TUNNEL_ORIGIN_PROGRAM = 1;
+  TUNNEL_ORIGIN_NODE = 2;
+}
+
+enum TunnelFrameKind {
+  TUNNEL_FRAME_HEARTBEAT = 0;
+  TUNNEL_FRAME_HANDSHAKE = 1;
+  TUNNEL_FRAME_COMMAND = 2;
+  TUNNEL_FRAME_CALLBACK = 3;
+  TUNNEL_FRAME_STATE_SYNC = 4;
+  TUNNEL_FRAME_TENSOR_CHUNK = 5;
+  TUNNEL_FRAME_REKEY = 6;
+  TUNNEL_FRAME_HALT = 7;
+}
+
+message TunnelFrame {
+  string tunnel_id = 1;
+  string frame_id = 2;
+  uint64 timestamp_unix_ms = 3;
+  TunnelOrigin origin = 4;
+  TunnelFrameKind kind = 5;
+  string action = 6;
+  map<string, string> metadata = 7;
+  bytes payload = 8;
+  bytes hmac_signature = 9;
+}
+

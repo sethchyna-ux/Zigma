@@ -1,6 +1,8 @@
 use super::{drag_num, fill_available_width, responsive_field_width};
 use crate::bridge::{Bridge, BridgeCommand, TrainingLaunch};
 use crate::state::{compute_ema, lttb_downsample, UiState, View};
+use crate::theme::palette;
+use crate::ui_kit::{self, CardTone};
 use eframe::egui::{self, Color32, RichText, TextEdit};
 use egui_plot::{Corner, HLine, Legend, Line, LineStyle, Plot, PlotPoints};
 use std::path::PathBuf;
@@ -10,8 +12,31 @@ use zigma_core::training::{
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     fill_available_width(ui);
-    ui.heading("Training & distributed pipeline studio");
-    ui.add_space(4.0);
+    ui_kit::surface_header(
+        ui,
+        "PAUSABLE HETEROGENEOUS PIPELINE",
+        "Distributed Training Studio",
+        "Configure Transformer/Vision/Audio architectures, multi-GPU split placement, and live EMA loss telemetry.",
+        CardTone::CyanNode,
+        |ui| {
+            ui_kit::status_pill(
+                ui,
+                if state.training_running {
+                    "TRAINING: ACTIVE"
+                } else {
+                    "TRAINING: IDLE"
+                },
+                if state.training_running {
+                    CardTone::EmeraldSecure
+                } else {
+                    CardTone::Neutral
+                },
+            );
+            if let Some(&[_, loss]) = state.loss_points.last() {
+                ui_kit::status_pill(ui, &format!("LOSS: {loss:.4}"), CardTone::CyanNode);
+            }
+        },
+    );
 
     let avail_h = ui.available_height();
     // Always leave room for the loss plot and the always-visible training log.
@@ -1256,7 +1281,11 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
             format!("VRAM: {:.2} GiB", bytes as f64 / 1024.0 / 1024.0 / 1024.0)
         } else if let Some((used, total)) = ui
             .ctx()
-            .data(|d| d.get_temp::<(Option<u64>, Option<u64>)>(egui::Id::new("zigma_sysmon_vram_bytes")))
+            .data(|d| {
+                d.get_temp::<(Option<u64>, Option<u64>)>(egui::Id::unique(
+                    "zigma_sysmon_vram_bytes",
+                ))
+            })
         {
             match (used, total) {
                 (Some(u), Some(t)) => format!(
@@ -1298,23 +1327,24 @@ fn draw_training_log(ui: &mut egui::Ui, state: &mut UiState, log_height: f32) {
             }
         });
     });
-    egui::Frame::group(ui.style())
-        .fill(Color32::from_rgb(20, 23, 29))
-        .inner_margin(8.0)
-        .show(ui, |ui| {
-            fill_available_width(ui);
-            egui::ScrollArea::vertical()
-                .id_salt("training_log_scroll")
-                .auto_shrink([false, false])
-                .max_height(log_height)
-                .show(ui, |ui| {
-                    ui.set_min_height(log_height);
-                    fill_available_width(ui);
-                    for line in state.training_log.iter().rev().take(200) {
-                        ui.monospace(line);
-                    }
-                });
-        });
+    ui_kit::console_well(ui, None, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("training_log_scroll")
+            .auto_shrink([false, false])
+            .max_height(log_height)
+            .show(ui, |ui| {
+                ui.set_min_height(log_height);
+                fill_available_width(ui);
+                for line in state.training_log.iter().rev().take(200) {
+                    ui.label(
+                        RichText::new(line)
+                            .monospace()
+                            .size(11.0)
+                            .color(palette::TEXT_SECONDARY),
+                    );
+                }
+            });
+    });
 }
 
 fn draw_training_loss_plot(
@@ -1564,7 +1594,12 @@ fn draw_training_loss_plot(
                     "Train Loss (Raw)",
                     PlotPoints::from(state.cached_raw_plot.clone()),
                 )
-                .color(Color32::from_rgba_unmultiplied(100, 160, 255, 95)),
+                .color(Color32::from_rgba_unmultiplied(
+                    palette::VIOLET.r(),
+                    palette::VIOLET.g(),
+                    palette::VIOLET.b(),
+                    140,
+                )),
             );
         }
         if !state.cached_ema_plot.is_empty() && state.ema_alpha > 0.0 {
@@ -1573,7 +1608,7 @@ fn draw_training_loss_plot(
                     format!("Train Loss (EMA {:.2})", state.ema_alpha),
                     PlotPoints::from(state.cached_ema_plot.clone()),
                 )
-                .color(Color32::from_rgb(80, 200, 255))
+                .color(palette::CYAN)
                 .width(2.0_f32),
             );
         }
@@ -1583,7 +1618,7 @@ fn draw_training_loss_plot(
                     "Validation Loss",
                     PlotPoints::from(state.cached_val_plot.clone()),
                 )
-                .color(Color32::from_rgb(255, 165, 70))
+                .color(palette::EMERALD)
                 .width(2.0_f32),
             );
         }

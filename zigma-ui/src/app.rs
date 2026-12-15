@@ -1,9 +1,10 @@
 use crate::bridge::{Bridge, BridgeCommand, UiEvent};
 use crate::profiles::{draw_global_profile_bar, AppProfileStore};
 use crate::state::{DiscoveredRun, PersistedWorkspaceState, UiState, View};
-use crate::theme;
+use crate::theme::{self, palette};
+use crate::ui_kit::{self, CardTone};
 use crate::views;
-use eframe::egui;
+use eframe::egui::{self, Margin, RichText, Stroke};
 use std::path::PathBuf;
 
 pub struct ZigmaApp {
@@ -1188,137 +1189,623 @@ impl eframe::App for ZigmaApp {
             self.bridge.send(BridgeCommand::PollWorkerStats(endpoint));
         }
 
+        let sys = self.sysmon.snapshot();
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::unique("zigma_sysmon_vram_bytes"),
+                (sys.vram_used_bytes, sys.vram_total_bytes),
+            );
+        });
+
         let runtime_drawer_id = egui::Id::unique("runtime_controls_open");
         let mut runtime_controls_open = ctx
             .data(|d| d.get_temp::<bool>(runtime_drawer_id))
             .unwrap_or(false);
 
-        egui::Panel::top("header").show(root_ui, |ui| {
-            let adapter_ok = !self.state.hardware.contains("pending")
-                && !self.state.hardware.contains("unavailable");
-            let adapter_err = self.state.hardware.contains("unavailable");
-            let worker_ok = self.state.worker_status.contains("session=");
-            let worker_err = self.state.worker_status.starts_with("unreachable")
-                || self.state.worker_status.contains("failed");
+        let adapter_ok = !self.state.hardware.contains("pending")
+            && !self.state.hardware.contains("unavailable");
+        let adapter_err = self.state.hardware.contains("unavailable");
+        let worker_ok = self.state.worker_status.contains("session=");
+        let worker_err = self.state.worker_status.starts_with("unreachable")
+            || self.state.worker_status.contains("failed");
+        let alive_count = self
+            .state
+            .discovered_cli_runs
+            .iter()
+            .filter(|run| run.is_alive)
+            .count();
+        let rpc_secured = crate::rpc_token::is_configured()
+            || self.state.worker_endpoint.trim_start().starts_with("https://");
 
-            ui.horizontal(|ui| {
-                ui.heading(egui::RichText::new("Zigma").strong());
+        // -----------------------------------------------------------------
+        // TIER 1 & TIER 2: TOP BRAND HEADER + ILLUMINATED HORIZONTAL NAV BAR
+        // -----------------------------------------------------------------
+        egui::Panel::top("studio_chrome")
+            .frame(
+                egui::Frame::new()
+                    .fill(palette::BG_HEADER)
+                    .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+                    .inner_margin(Margin::symmetric(14, 8)),
+            )
+            .show(root_ui, |ui| {
+                views::fill_available_width(ui);
+
+                // Tier 1: Zigma Emblem + Active Surface Title + Right Telemetry Pills
+                ui.horizontal(|ui| {
+                    ui_kit::draw_brand_emblem(ui, 24.0);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "ZIGMA STUDIO  ·  {}",
+                            self.state.view.label().to_uppercase()
+                        ))
+                        .size(15.0)
+                        .strong()
+                        .color(palette::TEXT_PRIMARY),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let drawer_label = if runtime_controls_open {
+                            "⚙ Runtime ▾"
+                        } else {
+                            "⚙ Runtime ▸"
+                        };
+                        if ui
+                            .button(
+                                RichText::new(drawer_label)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(if runtime_controls_open {
+                                        palette::CYAN
+                                    } else {
+                                        palette::TEXT_SECONDARY
+                                    }),
+                            )
+                            .on_hover_text(
+                                "Expand Worker Endpoint, CLI Run Sync, and Workspace Profiles",
+                            )
+                            .clicked()
+                        {
+                            runtime_controls_open = !runtime_controls_open;
+                            ctx.data_mut(|d| {
+                                d.insert_temp(runtime_drawer_id, runtime_controls_open)
+                            });
+                        }
+
+                        if rpc_secured {
+                            ui_kit::status_pill(
+                                ui,
+                                "🛡 SECURE mTLS / RPC AUTH",
+                                CardTone::EmeraldSecure,
+                            )
+                            .on_hover_text("Bearer RPC token / TLS transport active");
+                        } else {
+                            ui_kit::status_pill(ui, "⚠ RPC AUTH UNSET", CardTone::AmberWarn)
+                                .on_hover_text(
+                                    "Configure ZIGMA_RPC_TOKEN before exposing non-loopback workers",
+                                );
+                        }
+
+                        let worker_pill_tone = if worker_ok {
+                            CardTone::CyanNode
+                        } else if worker_err {
+                            CardTone::CoralDanger
+                        } else {
+                            CardTone::Neutral
+                        };
+                        let worker_pill_label = if worker_ok {
+                            "WORKER: LINKED"
+                        } else if worker_err {
+                            "WORKER: OFFLINE"
+                        } else {
+                            "WORKER: LOCAL"
+                        };
+                        ui_kit::status_pill(ui, worker_pill_label, worker_pill_tone)
+                            .on_hover_text(&self.state.worker_status);
+
+                        let gpu_pill_tone = if adapter_err {
+                            CardTone::AmberWarn
+                        } else if adapter_ok {
+                            CardTone::Neutral
+                        } else {
+                            CardTone::Neutral
+                        };
+                        ui_kit::status_pill(
+                            ui,
+                            if adapter_err {
+                                "GPU: UNAVAILABLE"
+                            } else {
+                                "GPU: READY"
+                            },
+                            gpu_pill_tone,
+                        )
+                        .on_hover_text(&self.state.hardware);
+
+                        if alive_count > 0 {
+                            ui_kit::status_pill(
+                                ui,
+                                &format!("CLI RUNS: {alive_count} LIVE"),
+                                CardTone::EmeraldSecure,
+                            );
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
                 ui.separator();
-                ui.label(egui::RichText::new(self.state.view.label()).strong());
-                ui.add_space(8.0);
-                status_dot(ui, adapter_color(adapter_ok, adapter_err), false);
-                ui.small(if adapter_err { "GPU unavailable" } else { "GPU ready" });
-                status_dot(ui, worker_color(worker_ok, worker_err), self.state.training_running);
-                ui.small(if worker_ok { "Worker online" } else { "Worker idle" });
+                ui.add_space(3.0);
+
+                // Tier 2: Scrollable Horizontal Illuminated Studio Navigation Strip
+                egui::ScrollArea::horizontal()
+                    .id_salt("studio_top_nav_tabs")
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let tabs: &[(View, &str, &str, &str)] = &[
+                                (
+                                    View::Nodes,
+                                    "🖧",
+                                    "Compute Nodes",
+                                    "Cluster topology, Linux CUDA & Android Tensor workers",
+                                ),
+                                (
+                                    View::Agent,
+                                    "🤖",
+                                    "Agent Studio",
+                                    "Zigma Agent chat with decoupled MCP tools",
+                                ),
+                                (
+                                    View::TunnelLinker,
+                                    "🔗",
+                                    "Tunnel & Linker",
+                                    "Bi-directional duplex node tunnel & external program linker",
+                                ),
+                                (
+                                    View::Datasets,
+                                    "🗄",
+                                    "Datasets",
+                                    "Corpus scanner, binary shard tokenizer & train/val splitter",
+                                ),
+                                (
+                                    View::Training,
+                                    "⚡",
+                                    "Distributed Training",
+                                    "Pausable local & heterogeneous multi-GPU pipeline training",
+                                ),
+                                (
+                                    View::Voice,
+                                    "🎙",
+                                    "Voice Studio",
+                                    "Talk to Cora with Whisper STT & neural voice cloning",
+                                ),
+                                (
+                                    View::ImageStudio,
+                                    "🎨",
+                                    "Image Studio",
+                                    "Node-graph diffusion, video & LoRA trainer",
+                                ),
+                                (
+                                    View::Inference,
+                                    "🧪",
+                                    "Inference / WGSL",
+                                    "Text/vision generation, A/B model arena & WGSL kernel lab",
+                                ),
+                                (
+                                    View::Checkpoints,
+                                    "💾",
+                                    "Checkpoints",
+                                    "Inspect, diff, verify & resume atomic ZGS2 snapshots",
+                                ),
+                                (
+                                    View::Tokenizers,
+                                    "🏷",
+                                    "Tokenizers",
+                                    "Modular BPE / HuggingFace tokenizer creator & registry",
+                                ),
+                                (
+                                    View::ModelExport,
+                                    "📦",
+                                    "Model Export",
+                                    "Export checkpoints to GGUF, HF Safetensors, or clean .zigma",
+                                ),
+                                (
+                                    View::Planner,
+                                    "📐",
+                                    "Compute Planner",
+                                    "Auto-fit VRAM budgeting, layer split & tensor parallelism",
+                                ),
+                                (
+                                    View::Security,
+                                    "🛡",
+                                    "Security",
+                                    "SecretGuardrail, PII DP redaction, envelopes & HMAC ledger",
+                                ),
+                            ];
+
+                            for &(view, icon, label, tip) in tabs {
+                                let selected = self.state.view == view;
+                                if ui_kit::nav_tab(ui, selected, icon, label)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    self.state.view = view;
+                                }
+                            }
+                        });
+                    });
+
+                // Collapsible Runtime, CLI Attach & Global Profile Drawer
+                if runtime_controls_open {
+                    ui.add_space(6.0);
+                    ui_kit::section_card(
+                        ui,
+                        "Runtime Endpoints, CLI Process Sync & Workspace Profiles",
+                        CardTone::Neutral,
+                        |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                status_dot(
+                                    ui,
+                                    if adapter_ok {
+                                        palette::EMERALD
+                                    } else if adapter_err {
+                                        palette::AMBER
+                                    } else {
+                                        palette::TEXT_MUTED
+                                    },
+                                    false,
+                                );
+                                ui.label(format!("Adapter: {}", self.state.hardware));
+                                if ui
+                                    .button("Refresh hardware")
+                                    .on_hover_text(
+                                        "Re-probe local Metal/Vulkan GPU adapters and compute capabilities",
+                                    )
+                                    .clicked()
+                                {
+                                    self.state.probe_in_flight = true;
+                                    self.bridge.send(BridgeCommand::ProbeHardware);
+                                }
+                                ui.separator();
+                                status_dot(
+                                    ui,
+                                    if worker_ok {
+                                        palette::EMERALD
+                                    } else if worker_err {
+                                        palette::AMBER
+                                    } else {
+                                        palette::TEXT_MUTED
+                                    },
+                                    self.state.training_running,
+                                );
+                                ui.label(format!("Worker: {}", self.state.worker_status));
+                                ui.label(format!(
+                                    "Snapshot: {}",
+                                    self.state.worker_snapshot_status
+                                ));
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.state.worker_endpoint,
+                                        )
+                                        .desired_width(185.0),
+                                    )
+                                    .on_hover_text(
+                                        "Remote gRPC worker endpoint (e.g. http://10.77.0.2:50051)",
+                                    )
+                                    .changed()
+                                {
+                                    self.state.to_persisted().save();
+                                }
+                                if !self.state.recent_worker_endpoints.is_empty() {
+                                    egui::ComboBox::from_id_salt("recent-worker-ips")
+                                        .selected_text("Recent IPs")
+                                        .width(95.0)
+                                        .show_ui(ui, |ui| {
+                                            for saved_ep in
+                                                self.state.recent_worker_endpoints.clone()
+                                            {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.state.worker_endpoint == saved_ep,
+                                                        &saved_ep,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.state.worker_endpoint = saved_ep.clone();
+                                                    self.state.training.worker = saved_ep.clone();
+                                                    self.state
+                                                        .record_recent_worker_endpoint(&saved_ep);
+                                                    self.state.to_persisted().save();
+                                                    self.state.probe_in_flight = true;
+                                                    self.bridge
+                                                        .send(BridgeCommand::ProbeNode(saved_ep));
+                                                }
+                                            }
+                                        })
+                                        .response
+                                        .on_hover_text("Pick a recently probed worker IP/port");
+                                }
+                                if ui
+                                    .button("Probe node")
+                                    .on_hover_text(
+                                        "Check TCP/gRPC connectivity and active session status on the remote worker",
+                                    )
+                                    .clicked()
+                                {
+                                    let ep = self.state.worker_endpoint.trim().to_string();
+                                    self.state.record_recent_worker_endpoint(&ep);
+                                    self.state.to_persisted().save();
+                                    self.state.probe_in_flight = true;
+                                    self.bridge.send(BridgeCommand::ProbeNode(ep));
+                                }
+                            });
+
+                            ui.separator();
+
+                            ui.horizontal_wrapped(|ui| {
+                                let session_color =
+                                    if alive_count > 0 || self.state.attached_process.is_some() {
+                                        palette::EMERALD
+                                    } else {
+                                        palette::TEXT_MUTED
+                                    };
+                                status_dot(ui, session_color, alive_count > 0);
+                                ui.colored_label(
+                                    session_color,
+                                    format!("Active CLI Sessions ({alive_count})"),
+                                );
+
+                                if self.state.discovered_cli_runs.is_empty() {
+                                    ui.label(
+                                        RichText::new("No .zigma/runs manifests discovered")
+                                            .color(palette::TEXT_MUTED),
+                                    );
+                                } else {
+                                    let selected_label = self
+                                        .state
+                                        .discovered_cli_runs
+                                        .get(self.selected_discovered_run_idx)
+                                        .map(|run| {
+                                            format!(
+                                                "{} PID {} · {}/{} ({})",
+                                                if run.is_alive { "[LIVE]" } else { "[EXIT]" },
+                                                run.pid,
+                                                run.current_step,
+                                                run.max_steps,
+                                                run.status
+                                            )
+                                        })
+                                        .unwrap_or_else(|| "Select run".into());
+                                    let hovered_run = self
+                                        .state
+                                        .discovered_cli_runs
+                                        .get(self.selected_discovered_run_idx)
+                                        .cloned();
+                                    let combo_resp =
+                                        egui::ComboBox::from_id_salt("discovered-cli-runs")
+                                            .width(225.0)
+                                            .selected_text(selected_label)
+                                            .show_ui(ui, |ui| {
+                                                for (idx, run) in self
+                                                    .state
+                                                    .discovered_cli_runs
+                                                    .iter()
+                                                    .enumerate()
+                                                {
+                                                    let label = format!(
+                                                        "{} PID {} · {} · step {}/{}",
+                                                        if run.is_alive {
+                                                            "[LIVE]"
+                                                        } else {
+                                                            "[EXIT]"
+                                                        },
+                                                        run.pid,
+                                                        run.status,
+                                                        run.current_step,
+                                                        run.max_steps
+                                                    );
+                                                    ui.selectable_value(
+                                                        &mut self.selected_discovered_run_idx,
+                                                        idx,
+                                                        label,
+                                                    );
+                                                }
+                                            });
+                                    if let Some(run) = hovered_run {
+                                        combo_resp.response.on_hover_ui(|ui| {
+                                            ui.small(format!(
+                                                "Manifest: {}",
+                                                run.manifest_path.display()
+                                            ));
+                                            ui.small(format!(
+                                                "Started (unix ms): {}",
+                                                run.started_at_unix_ms
+                                            ));
+                                            ui.small(format!(
+                                                "Plan: {}",
+                                                run.plan_path.as_deref().unwrap_or("none")
+                                            ));
+                                            ui.small(format!(
+                                                "Control sock: {}",
+                                                run.control_sock
+                                            ));
+                                            if let Some(ref reason) = run.failure_reason {
+                                                ui.small(format!("Failure: {reason}"));
+                                            }
+                                            if let Some(ref recovery) = run.recovery_checkpoint {
+                                                ui.small(format!("Recovery: {recovery}"));
+                                            }
+                                        });
+                                    }
+                                    if ui
+                                        .button("Attach / Sync")
+                                        .on_hover_text(
+                                            "Attach to the selected CLI training run and stream live telemetry",
+                                        )
+                                        .clicked()
+                                    {
+                                        if let Some(run) = self
+                                            .state
+                                            .discovered_cli_runs
+                                            .get(self.selected_discovered_run_idx)
+                                            .cloned()
+                                        {
+                                            self.attach_run(run);
+                                        }
+                                    }
+                                }
+
+                                if self.state.attached_process.is_some()
+                                    && ui
+                                        .button("Detach")
+                                        .on_hover_text(
+                                            "Detach UI telemetry stream from the external CLI process",
+                                        )
+                                        .clicked()
+                                {
+                                    self.bridge.send(BridgeCommand::DetachExternalRun);
+                                }
+                                ui.checkbox(&mut self.state.attach_read_only, "Read-only")
+                                    .on_hover_text(
+                                        "Prevents sending SIGINT/pause signals to attached CLI runs",
+                                    );
+                                if ui.button("Scan runs").clicked() {
+                                    self.bridge.send(BridgeCommand::ScanExternalRuns);
+                                }
+                                if ui.button("🧹 Flush Stale").clicked() {
+                                    self.bridge.send(BridgeCommand::FlushStaleRuns);
+                                }
+                                if ui
+                                    .button(RichText::new("🛑 Kill CLI").color(palette::CORAL))
+                                    .on_hover_text(
+                                        "Force-terminate any running zigma-cli training processes and detach",
+                                    )
+                                    .clicked()
+                                {
+                                    self.state.training_running = false;
+                                    self.state.attached_process = None;
+                                    self.bridge.send(BridgeCommand::KillAllCliRuns);
+                                }
+                                ui.separator();
+                                ui.small(if is_active { "100ms" } else { "1s" });
+                                self.draw_completion_beacon(ui);
+                            });
+
+                            ui.separator();
+                            draw_global_profile_bar(
+                                ui,
+                                &mut self.state,
+                                &self.bridge,
+                                &mut self.profile_store,
+                            );
+                        },
+                    );
+                }
+            });
+
+        // -----------------------------------------------------------------
+        // TIER 3: PERSISTENT TELEMETRY FOOTER + COLLAPSIBLE CONSOLE DRAWER
+        // -----------------------------------------------------------------
+        let collapse_id = egui::Id::unique("zigma_bottom_drawer_collapsed");
+        let mut is_collapsed = ctx
+            .data(|d| d.get_temp::<bool>(collapse_id))
+            .unwrap_or(true);
+
+        let bottom_frame = egui::Frame::new()
+            .fill(palette::BG_HEADER)
+            .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+            .inner_margin(Margin::symmetric(12, 5));
+
+        let bottom_panel = if is_collapsed {
+            egui::Panel::bottom("bottom_console")
+                .frame(bottom_frame)
+                .resizable(false)
+                .exact_size(30.0)
+        } else {
+            egui::Panel::bottom("bottom_console")
+                .frame(bottom_frame)
+                .resizable(true)
+                .min_size(120.0)
+                .default_size(235.0)
+        };
+
+        bottom_panel.show(root_ui, |ui| {
+            views::fill_available_width(ui);
+            ui.horizontal(|ui| {
                 if ui
-                    .button(if runtime_controls_open { "Runtime" } else { "Runtime ▸" })
-                    .on_hover_text("Show worker, CLI session, profiles, and run controls")
+                    .small_button(if is_collapsed {
+                        "▲ Console"
+                    } else {
+                        "▼ Hide Console"
+                    })
+                    .on_hover_text("Collapse or expand the bottom Terminal & CLI Sync drawer")
                     .clicked()
                 {
-                    runtime_controls_open = !runtime_controls_open;
-                    ctx.data_mut(|d| d.insert_temp(runtime_drawer_id, runtime_controls_open));
+                    is_collapsed = !is_collapsed;
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(collapse_id, is_collapsed));
                 }
-                let alive_count = self
-                    .state
-                    .discovered_cli_runs
-                    .iter()
-                    .filter(|run| run.is_alive)
-                    .count();
-                if alive_count > 0 {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(104, 220, 150),
-                        format!("● {alive_count} active run{}", if alive_count == 1 { "" } else { "s" }),
-                    );
-                }
+
+                let term_label = if self.state.terminal_is_running {
+                    RichText::new("📟 Terminal ●")
+                        .color(palette::AMBER)
+                        .strong()
+                } else {
+                    RichText::new("📟 Terminal").strong()
+                };
+                if ui
+                    .selectable_value(
+                        &mut self.state.bottom_drawer_tab,
+                        crate::state::BottomDrawerTab::Terminal,
+                        term_label,
+                    )
+                    .on_hover_text("Integrated interactive shell & engine console")
+                    .clicked()
+                    && is_collapsed
                 {
-                    let sys = self.sysmon.snapshot();
-                    ctx.data_mut(|d| {
-                        d.insert_temp(
-                            egui::Id::new("zigma_sysmon_vram_bytes"),
-                            (sys.vram_used_bytes, sys.vram_total_bytes),
-                        );
-                    });
-                    let tint = |pct: f32| {
-                        if pct >= 90.0 {
-                            egui::Color32::from_rgb(235, 100, 100)
-                        } else if pct >= 70.0 {
-                            egui::Color32::from_rgb(235, 190, 90)
-                        } else {
-                            egui::Color32::from_rgb(140, 200, 160)
-                        }
-                    };
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new(format!("CPU {:>3.0}%", sys.cpu_percent))
-                            .monospace()
-                            .small()
-                            .color(tint(sys.cpu_percent)),
+                    is_collapsed = false;
+                    ui.ctx().data_mut(|d| d.insert_temp(collapse_id, false));
+                }
+                if ui
+                    .selectable_value(
+                        &mut self.state.bottom_drawer_tab,
+                        crate::state::BottomDrawerTab::CliSync,
+                        RichText::new("📋 CLI Sync").strong(),
+                    )
+                    .on_hover_text(
+                        "Copy equivalent zigma-cli command or paste CLI flags to hydrate the UI",
+                    )
+                    .clicked()
+                    && is_collapsed
+                {
+                    is_collapsed = false;
+                    ui.ctx().data_mut(|d| d.insert_temp(collapse_id, false));
+                }
+
+                if let Some(ref attached) = self.state.attached_process {
+                    ui_kit::status_pill(
+                        ui,
+                        &format!("SYNCED PID {}", attached.pid),
+                        CardTone::EmeraldSecure,
                     );
-                    let ram_pct = if sys.ram_total_bytes > 0 {
-                        sys.ram_used_bytes as f32 / sys.ram_total_bytes as f32 * 100.0
-                    } else {
-                        0.0
-                    };
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "RAM {}/{} GiB",
-                            crate::sysmon::fmt_gib(sys.ram_used_bytes),
-                            crate::sysmon::fmt_gib(sys.ram_total_bytes)
-                        ))
-                        .monospace()
-                        .small()
-                        .color(tint(ram_pct)),
-                    );
-                    if let Some(gpu) = sys.gpu_percent {
-                        let mem = match (sys.vram_used_bytes, sys.vram_total_bytes) {
-                            (Some(u), Some(t)) => format!(
-                                " · VRAM {}/{} GiB",
-                                crate::sysmon::fmt_gib(u),
-                                crate::sysmon::fmt_gib(t)
-                            ),
-                            (Some(u), None) => {
-                                format!(" · VRAM {} GiB", crate::sysmon::fmt_gib(u))
-                            }
-                            _ => String::new(),
-                        };
-                        ui.label(
-                            egui::RichText::new(format!("GPU {gpu:>3.0}%{mem}"))
-                                .monospace()
-                                .small()
-                                .color(tint(gpu)),
+                }
+                if let Some(err) = self.state.last_error.clone() {
+                    let short_err: String = err.chars().take(64).collect();
+                    if ui
+                        .small_button(
+                            RichText::new(format!("⚠ {short_err}  ✕")).color(palette::CORAL),
                         )
-                        .on_hover_text(format!(
-                            "{} (local). Apple GPUs use unified memory, so VRAM is the GPU's share of system RAM.",
-                            sys.gpu_name
-                        ));
+                        .on_hover_text(&err)
+                        .clicked()
+                    {
+                        self.state.last_error = None;
                     }
                 }
-                if let Some(w) = &self.worker_stats {
-                    ui.separator();
-                    let gpu = w
-                        .gpu
-                        .map(|(u, used, total)| {
-                            format!(
-                                " · GPU {u:.0}% VRAM {}/{} GiB",
-                                crate::sysmon::fmt_gib(used),
-                                crate::sysmon::fmt_gib(total)
-                            )
-                        })
-                        .unwrap_or_default();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "⛭ {} CPU {:.0}% RAM {}/{} GiB{gpu}",
-                            w.node_id,
-                            w.cpu_percent,
-                            crate::sysmon::fmt_gib(w.ram_used_bytes),
-                            crate::sysmon::fmt_gib(w.ram_total_bytes)
-                        ))
-                        .monospace()
-                        .small()
-                        .color(egui::Color32::from_rgb(150, 190, 235)),
-                    )
-                    .on_hover_text("Remote worker resource usage (reported via ProbeWorker)");
-                }
+
+                // Right-aligned live CPU / RAM / GPU / Remote Worker / Zoom / Version telemetry strip
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let version_short = format!(
                         "v{} · {}",
@@ -1332,461 +1819,225 @@ impl eframe::App for ZigmaApp {
                         env!("ZIGMA_BUILD_DATE"),
                         env!("ZIGMA_BUILD_PROFILE")
                     );
-                    let badge = egui::Button::new(
-                        egui::RichText::new(&version_short)
-                            .monospace()
-                            .small()
-                            .color(egui::Color32::from_rgb(155, 175, 200)),
-                    )
-                    .frame(false);
                     if ui
-                        .add(badge)
+                        .add(
+                            egui::Button::new(
+                                RichText::new(&version_short)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette::TEXT_MUTED),
+                            )
+                            .frame(false),
+                        )
                         .on_hover_text(format!("{version_full}\nClick to copy build version"))
                         .clicked()
                     {
                         ctx.copy_text(version_full);
                     }
                     ui.separator();
-                    ui.small(format!("Zoom {:.0}%", ctx.zoom_factor() * 100.0));
-                });
-            });
-
-            if !runtime_controls_open {
-                return;
-            }
-
-            ui.horizontal_wrapped(|ui| {
-                let adapter_color = if adapter_ok {
-                    egui::Color32::from_rgb(46, 204, 113)
-                } else if adapter_err {
-                    egui::Color32::from_rgb(230, 145, 56)
-                } else {
-                    egui::Color32::from_rgb(130, 135, 145)
-                };
-                status_dot(ui, adapter_color, false);
-                ui.label(format!("Adapter: {}", self.state.hardware));
-                if ui
-                    .button("Refresh hardware")
-                    .on_hover_text("Re-probe local Metal/Vulkan GPU adapters and compute capabilities")
-                    .clicked()
-                {
-                    self.state.probe_in_flight = true;
-                    self.bridge.send(BridgeCommand::ProbeHardware);
-                }
-                ui.separator();
-                let worker_color = if worker_ok {
-                    egui::Color32::from_rgb(46, 204, 113)
-                } else if worker_err {
-                    egui::Color32::from_rgb(230, 145, 56)
-                } else {
-                    egui::Color32::from_rgb(130, 135, 145)
-                };
-                status_dot(ui, worker_color, self.state.training_running);
-                ui.label(format!("Worker: {}", self.state.worker_status));
-                ui.label(format!("Snapshot: {}", self.state.worker_snapshot_status));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.state.worker_endpoint)
-                            .desired_width(185.0),
-                    )
-                    .on_hover_text("Remote gRPC worker endpoint (e.g. http://10.77.0.2:50051)")
-                    .changed()
-                {
-                    self.state.to_persisted().save();
-                }
-                if !self.state.recent_worker_endpoints.is_empty() {
-                    egui::ComboBox::from_id_salt("recent-worker-ips")
-                        .selected_text("Recent IPs")
-                        .width(95.0)
-                        .show_ui(ui, |ui| {
-                            for saved_ep in self.state.recent_worker_endpoints.clone() {
-                                if ui
-                                    .selectable_label(
-                                        self.state.worker_endpoint == saved_ep,
-                                        &saved_ep,
-                                    )
-                                    .clicked()
-                                {
-                                    self.state.worker_endpoint = saved_ep.clone();
-                                    self.state.training.worker = saved_ep.clone();
-                                    self.state.record_recent_worker_endpoint(&saved_ep);
-                                    self.state.to_persisted().save();
-                                    self.state.probe_in_flight = true;
-                                    self.bridge.send(BridgeCommand::ProbeNode(saved_ep));
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Pick a recently probed worker IP/port");
-                }
-                if ui
-                    .button("Probe node")
-                    .on_hover_text("Check TCP/gRPC connectivity and active session status on the remote worker")
-                    .clicked()
-                {
-                    let ep = self.state.worker_endpoint.trim().to_string();
-                    self.state.record_recent_worker_endpoint(&ep);
-                    self.state.to_persisted().save();
-                    self.state.probe_in_flight = true;
-                    self.bridge.send(BridgeCommand::ProbeNode(ep));
-                }
-            });
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                let alive_count = self
-                    .state
-                    .discovered_cli_runs
-                    .iter()
-                    .filter(|run| run.is_alive)
-                    .count();
-                let session_color = if alive_count > 0 || self.state.attached_process.is_some() {
-                    egui::Color32::from_rgb(46, 204, 113)
-                } else {
-                    egui::Color32::from_rgb(130, 135, 145)
-                };
-                status_dot(ui, session_color, alive_count > 0);
-                let badge_color = if alive_count > 0 {
-                    egui::Color32::from_rgb(80, 200, 120)
-                } else {
-                    egui::Color32::GRAY
-                };
-                ui.colored_label(badge_color, format!("Active CLI Sessions ({alive_count})"));
-
-                if self.state.discovered_cli_runs.is_empty() {
-                    ui.label("No .zigma/runs manifests discovered");
-                } else {
-                    let selected_label = self
-                        .state
-                        .discovered_cli_runs
-                        .get(self.selected_discovered_run_idx)
-                        .map(|run| {
-                            format!(
-                                "{} PID {} · {}/{} ({})",
-                                if run.is_alive { "[LIVE]" } else { "[EXIT]" },
-                                run.pid,
-                                run.current_step,
-                                run.max_steps,
-                                run.status
-                            )
-                        })
-                        .unwrap_or_else(|| "Select run".into());
-                    let hovered_run = self
-                        .state
-                        .discovered_cli_runs
-                        .get(self.selected_discovered_run_idx)
-                        .cloned();
-                    let combo_resp = egui::ComboBox::from_id_salt("discovered-cli-runs")
-                        .width(225.0)
-                        .selected_text(selected_label)
-                        .show_ui(ui, |ui| {
-                            for (idx, run) in self.state.discovered_cli_runs.iter().enumerate() {
-                                let label = format!(
-                                    "{} PID {} · {} · step {}/{}",
-                                    if run.is_alive { "[LIVE]" } else { "[EXIT]" },
-                                    run.pid,
-                                    run.status,
-                                    run.current_step,
-                                    run.max_steps
-                                );
-                                ui.selectable_value(
-                                    &mut self.selected_discovered_run_idx,
-                                    idx,
-                                    label,
-                                );
-                            }
-                        });
-                    if let Some(run) = hovered_run {
-                        combo_resp.response.on_hover_ui(|ui| {
-                            ui.small(format!("Manifest: {}", run.manifest_path.display()));
-                            ui.small(format!("Started (unix ms): {}", run.started_at_unix_ms));
-                            ui.small(format!(
-                                "Plan: {}",
-                                run.plan_path.as_deref().unwrap_or("none")
-                            ));
-                            ui.small(format!("Control sock: {}", run.control_sock));
-                            if let Some(ref reason) = run.failure_reason {
-                                ui.small(format!("Failure: {reason}"));
-                            }
-                            if let Some(ref recovery) = run.recovery_checkpoint {
-                                ui.small(format!("Recovery: {recovery}"));
-                            }
-                        });
-                    }
-                    if ui
-                        .button("Attach / Sync")
-                        .on_hover_text("Attach to the selected CLI training run and stream live telemetry")
-                        .clicked()
-                    {
-                        if let Some(run) = self
-                            .state
-                            .discovered_cli_runs
-                            .get(self.selected_discovered_run_idx)
-                            .cloned()
-                        {
-                            self.attach_run(run);
-                        }
-                    }
-                }
-
-                if self.state.attached_process.is_some()
-                    && ui
-                        .button("Detach")
-                        .on_hover_text("Detach UI telemetry stream from the external CLI process")
-                        .clicked()
-                {
-                    self.bridge.send(BridgeCommand::DetachExternalRun);
-                }
-
-                ui.checkbox(&mut self.state.attach_read_only, "Read-only")
-                    .on_hover_text("When checked, prevents the UI from sending SIGINT/pause signals to attached CLI runs");
-                if ui
-                    .button("Scan runs")
-                    .on_hover_text("Scan .zigma/runs for active or exited zigma-cli training processes")
-                    .clicked()
-                {
-                    self.bridge.send(BridgeCommand::ScanExternalRuns);
-                }
-                if ui
-                    .button("🧹 Flush Stale")
-                    .on_hover_text("Flush exited/stale CLI run records from SQLite and .zigma/runs")
-                    .clicked()
-                {
-                    self.bridge.send(BridgeCommand::FlushStaleRuns);
-                }
-                if ui
-                    .button("🛑 Kill CLI")
-                    .on_hover_text("Force-terminate any running zigma-cli training processes and detach")
-                    .clicked()
-                {
-                    self.state.training_running = false;
-                    self.state.attached_process = None;
-                    self.bridge.send(BridgeCommand::KillAllCliRuns);
-                }
-                ui.horizontal(|ui| {
-                    ui.small(if is_active { "100ms" } else { "1s" })
-                        .on_hover_text(if is_active {
-                            "UI repaint interval: 100 ms (active)"
-                        } else {
-                            "UI repaint interval: 1000 ms (idle)"
-                        });
+                    ui.label(
+                        RichText::new(format!("{:.0}%", ctx.zoom_factor() * 100.0))
+                            .monospace()
+                            .size(10.5)
+                            .color(palette::TEXT_MUTED),
+                    );
                     ui.separator();
-                    self.draw_completion_beacon(ui);
-                });
-            });
-            ui.separator();
-            draw_global_profile_bar(ui, &mut self.state, &self.bridge, &mut self.profile_store);
-        });
 
-        egui::Panel::left("navigation")
-            .resizable(true)
-            .default_size(214.0)
-            .size_range(196.0..=360.0)
-            .show(root_ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("nav_sidebar_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if let Some(ref logo) = self.logo_texture {
-                            ui.add_space(4.0);
-                            ui.add(egui::Image::new(logo).max_width(155.0));
-                            ui.add_space(6.0);
-                            ui.separator();
-                        }
-                        ui.heading("Surfaces");
-                        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                            ui.selectable_value(&mut self.state.view, View::Agent, "🤖 Agent Chat")
-                                .on_hover_text("Chat with Zigma Agent (local GGUF/LLM or Ollama/API) with built-in Zigma MCP tools");
-                            ui.selectable_value(&mut self.state.view, View::Voice, "🎙 Voice Studio")
-                                .on_hover_text("Push-to-Talk voice chat with Cora (Whisper STT + Local/Remote Cora + TTS & WAV export)");
-                            ui.selectable_value(&mut self.state.view, View::Training, "Training studio")
-                                .on_hover_text("Configure and run local or distributed Transformer training");
-                            ui.selectable_value(&mut self.state.view, View::Nodes, "🖥 Nodes")
-                                .on_hover_text("Monitor & switch between Linux CUDA, Android Tensor, and local Metal compute nodes");
-                            ui.selectable_value(&mut self.state.view, View::Checkpoints, "Checkpoints")
-                                .on_hover_text("Inspect, verify, compare, and resume atomic ZGS2 checkpoints");
-                            ui.selectable_value(&mut self.state.view, View::ModelExport, "📦 Model Export")
-                                .on_hover_text("Convert .zigma training checkpoints into deployable GGUF, HuggingFace Safetensors, or clean inference models");
-                            ui.selectable_value(&mut self.state.view, View::Datasets, "Datasets & Corpus")
-                                .on_hover_text("Scan corpora, pre-tokenize to .bin, split train/val, extract JSONL, and validate");
-                            ui.selectable_value(&mut self.state.view, View::Tokenizers, "🏷 Tokenizers")
-                                .on_hover_text("Create, label, pin, test, and arm BPE / HF tokenizers across Training & Inference");
-                            ui.selectable_value(&mut self.state.view, View::Inference, "Inference / WGSL")
-                                .on_hover_text("Run text generation, A/B model arena, and custom WGSL kernel benchmarks");
-                            ui.selectable_value(
-                                &mut self.state.view,
-                                View::ImageStudio,
-                                "Image studio (Nodes)",
-                            )
-                            .on_hover_text("Node-graph diffusion & video studio (T2I, T2V, I2V) with Candle/Metal & GTX 1070 split");
-                            ui.selectable_value(&mut self.state.view, View::Planner, "Compute planner")
-                                .on_hover_text("Model memory placement, layer/row splitting, and LoRA VRAM budgeting");
-                            ui.selectable_value(&mut self.state.view, View::Security, "Security center")
-                                .on_hover_text("SecretGuardrail, PII DP redaction, HMAC audit verification, and envelope checks");
-                        });
-                        ui.separator();
-                        ui.label("All operations run through background bridge workers.");
-                        if let Some(ref attached) = self.state.attached_process {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(80, 200, 120),
+                    if let Some(w) = &self.worker_stats {
+                        let w_gpu = w
+                            .gpu
+                            .map(|(u, used, total)| {
                                 format!(
-                                    "Synced: PID {} ({})",
-                                    attached.pid,
-                                    if self.state.attach_read_only {
-                                        "read-only"
-                                    } else {
-                                        "control"
-                                    }
-                                ),
-                            );
-                        }
-                        if let Some(error) = &self.state.last_error {
-                            ui.colored_label(egui::Color32::RED, error);
-                        }
-                    });
-            });
+                                    " · GPU {u:.0}% {}/{} GiB",
+                                    crate::sysmon::fmt_gib(used),
+                                    crate::sysmon::fmt_gib(total)
+                                )
+                            })
+                            .unwrap_or_default();
+                        ui.label(
+                            RichText::new(format!(
+                                "⛭ {} {:.0}% CPU · {}/{} GiB{w_gpu}",
+                                w.node_id,
+                                w.cpu_percent,
+                                crate::sysmon::fmt_gib(w.ram_used_bytes),
+                                crate::sysmon::fmt_gib(w.ram_total_bytes)
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(palette::CYAN),
+                        )
+                        .on_hover_text("Remote worker resource usage (reported via ProbeWorker)");
+                        ui.separator();
+                    }
 
-        let collapse_id = egui::Id::unique("zigma_bottom_drawer_collapsed");
-        let mut is_collapsed = ctx
-            .data(|d| d.get_temp::<bool>(collapse_id))
-            .unwrap_or(false);
+                    if let Some(gpu) = sys.gpu_percent {
+                        let vram_str = match (sys.vram_used_bytes, sys.vram_total_bytes) {
+                            (Some(u), Some(t)) => format!(
+                                " ({}/{} GiB)",
+                                crate::sysmon::fmt_gib(u),
+                                crate::sysmon::fmt_gib(t)
+                            ),
+                            (Some(u), None) => {
+                                format!(" ({} GiB)", crate::sysmon::fmt_gib(u))
+                            }
+                            _ => String::new(),
+                        };
+                        ui.label(
+                            RichText::new(format!("GPU {gpu:>2.0}%{vram_str}"))
+                                .monospace()
+                                .size(11.0)
+                                .color(palette::TEXT_SECONDARY),
+                        )
+                        .on_hover_text(format!(
+                            "{} (local). Apple GPUs use unified memory, so VRAM is the GPU's share of system RAM.",
+                            sys.gpu_name
+                        ));
+                        ui.separator();
+                    }
 
-        let bottom_panel = if is_collapsed {
-            egui::Panel::bottom("bottom_console")
-                .resizable(false)
-                .exact_size(28.0)
-        } else {
-            egui::Panel::bottom("bottom_console")
-                .resizable(true)
-                .min_size(36.0)
-                .default_size(220.0)
-        };
+                    ui.label(
+                        RichText::new(format!(
+                            "RAM {}/{} GiB",
+                            crate::sysmon::fmt_gib(sys.ram_used_bytes),
+                            crate::sysmon::fmt_gib(sys.ram_total_bytes)
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(palette::TEXT_SECONDARY),
+                    );
+                    ui.separator();
 
-        bottom_panel.show(root_ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui
-                    .small_button(if is_collapsed {
-                        "▲ Show Console"
-                    } else {
-                        "▼ Hide"
-                    })
-                    .on_hover_text("Collapse or expand the bottom Terminal & CLI Sync drawer")
-                    .clicked()
-                {
-                    is_collapsed = !is_collapsed;
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(collapse_id, is_collapsed));
-                }
-
-                let term_tab_label = if self.state.terminal_is_running {
-                    egui::RichText::new("📟 Terminal ●")
-                        .color(egui::Color32::from_rgb(255, 170, 0))
-                        .strong()
-                } else {
-                    egui::RichText::new("📟 Terminal").strong()
-                };
-
-                ui.selectable_value(
-                    &mut self.state.bottom_drawer_tab,
-                    crate::state::BottomDrawerTab::Terminal,
-                    term_tab_label,
-                )
-                .on_hover_text("Integrated interactive shell & engine console");
-                ui.selectable_value(
-                    &mut self.state.bottom_drawer_tab,
-                    crate::state::BottomDrawerTab::CliSync,
-                    egui::RichText::new("📋 CLI Sync & Generator").strong(),
-                )
-                .on_hover_text("Copy equivalent zigma-cli command or paste CLI flags to hydrate the UI");
+                    ui.label(
+                        RichText::new(format!("CPU {:>2.0}%", sys.cpu_percent))
+                            .monospace()
+                            .size(11.0)
+                            .color(palette::TEXT_SECONDARY),
+                    );
+                });
             });
 
             if !is_collapsed {
+                ui.add_space(4.0);
                 ui.separator();
-
+                ui.add_space(4.0);
                 match self.state.bottom_drawer_tab {
                     crate::state::BottomDrawerTab::Terminal => {
                         views::terminal::draw_compact_drawer(ui, &mut self.state, &self.bridge);
                     }
                     crate::state::BottomDrawerTab::CliSync => {
                         let command = command_line(&self.state);
-                        ui.horizontal(|ui| {
-                            if ui.button("Copy command").clicked() {
-                                ui.ctx().copy_text(command.clone());
-                            }
-                            if ui.button("Save workspace defaults").clicked() {
-                                self.state.to_persisted().save();
-                                self.state.cli_parse_status =
-                                    Some("Saved workspace settings to .zigma/zigma_ui_state.json".into());
-                            }
-                            if crate::rpc_token::is_configured() {
-                                ui.small("🔒 RPC token omitted from CLI preview (loaded from ZIGMA_RPC_TOKEN / .zigma/rpc_token)");
-                            }
-                        });
-                        ui.monospace(command);
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label("Paste CLI command to populate UI:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.state.cli_paste_buffer)
-                                    .desired_width(540.0)
-                                    .hint_text("zigma-cli --train --model-size 50m --training-backend wgpu ..."),
+                        ui_kit::console_well(ui, Some(palette::BORDER_SUBTLE), |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button("📋 Copy CLI Command").clicked() {
+                                    ui.ctx().copy_text(command.clone());
+                                }
+                                if ui.button("💾 Save Workspace Defaults").clicked() {
+                                    self.state.to_persisted().save();
+                                    self.state.cli_parse_status = Some(
+                                        "Saved workspace settings to .zigma/zigma_ui_state.json"
+                                            .into(),
+                                    );
+                                }
+                                if crate::rpc_token::is_configured() {
+                                    ui.small(
+                                        "🔒 RPC token omitted from preview (loaded from ZIGMA_RPC_TOKEN / .zigma/rpc_token)",
+                                    );
+                                }
+                            });
+                            ui.label(
+                                RichText::new(&command)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(palette::CYAN),
                             );
-                            if ui.button("Apply to UI").clicked() {
-                                let input = self.state.cli_paste_buffer.clone();
-                                match self.state.hydrate_from_command_str(&input) {
-                                    Ok(count) => {
-                                        self.state.cli_parse_status = Some(format!(
-                                            "Hydrated {count} flags into Training Studio & Planner."
-                                        ));
-                                        self.bridge.send(BridgeCommand::SetCheckpointWatchDir {
-                                            dir: PathBuf::from(self.state.checkpoints_dir.trim()),
-                                            auto_watch: self.state.auto_watch_checkpoints,
-                                        });
-                                        self.state.to_persisted().save();
-                                        self.state.view = View::Training;
-                                    }
-                                    Err(err) => {
-                                        self.state.cli_parse_status = Some(format!("Parse error: {err}"));
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("Hydrate UI from CLI:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.state.cli_paste_buffer)
+                                        .desired_width(520.0)
+                                        .hint_text(
+                                            "zigma-cli --train --model-size 50m --training-backend wgpu ...",
+                                        ),
+                                );
+                                if ui.button("Apply to Studio").clicked() {
+                                    let input = self.state.cli_paste_buffer.clone();
+                                    match self.state.hydrate_from_command_str(&input) {
+                                        Ok(count) => {
+                                            self.state.cli_parse_status = Some(format!(
+                                                "Hydrated {count} flags into Training Studio & Planner."
+                                            ));
+                                            self.bridge.send(
+                                                BridgeCommand::SetCheckpointWatchDir {
+                                                    dir: PathBuf::from(
+                                                        self.state.checkpoints_dir.trim(),
+                                                    ),
+                                                    auto_watch: self.state.auto_watch_checkpoints,
+                                                },
+                                            );
+                                            self.state.to_persisted().save();
+                                            self.state.view = View::Training;
+                                        }
+                                        Err(err) => {
+                                            self.state.cli_parse_status =
+                                                Some(format!("Parse error: {err}"));
+                                        }
                                     }
                                 }
+                            });
+                            if let Some(ref status) = self.state.cli_parse_status {
+                                ui.small(status);
                             }
                         });
-                        if let Some(ref status) = self.state.cli_parse_status {
-                            ui.small(status);
-                        }
                     }
                 }
             }
         });
 
-        egui::CentralPanel::default().show(root_ui, |ui| {
-            views::fill_available_width(ui);
-            match self.state.view {
-                View::Agent => views::agent::draw(ui, &mut self.state, &self.bridge),
-                View::Voice => views::voice::draw(ui, &mut self.state, &self.bridge),
-                View::Training => views::training::draw(ui, &mut self.state, &self.bridge),
-                View::Nodes => views::nodes::draw(ui, &mut self.state, &self.bridge),
-                View::Checkpoints => views::checkpoints::draw(ui, &mut self.state, &self.bridge),
-                View::ModelExport => views::model_export::draw(ui, &mut self.state, &self.bridge),
-                View::Datasets => views::datasets::draw(ui, &mut self.state, &self.bridge),
-                View::Tokenizers => views::tokenizers::draw(ui, &mut self.state, &self.bridge),
-                View::Inference => views::inference::draw(
-                    ui,
-                    &mut self.state,
-                    &self.bridge,
-                    self.inference_image_texture.as_ref(),
-                ),
-                View::ImageStudio => views::image_studio::draw(
-                    ui,
-                    &mut self.state,
-                    &self.bridge,
-                    self.studio_preview_texture.as_ref(),
-                    self.lora_preview_texture.as_ref(),
-                ),
-                View::Planner => views::planner::draw(ui, &mut self.state, &self.bridge),
-                View::Security => views::security::draw(ui, &mut self.state, &self.bridge),
-            }
-        });
+        // -----------------------------------------------------------------
+        // CENTRAL STUDIO SURFACE CANVAS (#0B0E14)
+        // -----------------------------------------------------------------
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(palette::BG_ABYSS)
+                    .inner_margin(Margin::same(12)),
+            )
+            .show(root_ui, |ui| {
+                views::fill_available_width(ui);
+                match self.state.view {
+                    View::Agent => views::agent::draw(ui, &mut self.state, &self.bridge),
+                    View::Voice => views::voice::draw(ui, &mut self.state, &self.bridge),
+                    View::Training => views::training::draw(ui, &mut self.state, &self.bridge),
+                    View::Nodes => views::nodes::draw(ui, &mut self.state, &self.bridge),
+                    View::TunnelLinker => views::tunnel::draw(ui, &mut self.state),
+                    View::Checkpoints => {
+                        views::checkpoints::draw(ui, &mut self.state, &self.bridge)
+                    }
+                    View::ModelExport => {
+                        views::model_export::draw(ui, &mut self.state, &self.bridge)
+                    }
+                    View::Datasets => views::datasets::draw(ui, &mut self.state, &self.bridge),
+                    View::Tokenizers => {
+                        views::tokenizers::draw(ui, &mut self.state, &self.bridge)
+                    }
+                    View::Inference => views::inference::draw(
+                        ui,
+                        &mut self.state,
+                        &self.bridge,
+                        self.inference_image_texture.as_ref(),
+                    ),
+                    View::ImageStudio => views::image_studio::draw(
+                        ui,
+                        &mut self.state,
+                        &self.bridge,
+                        self.studio_preview_texture.as_ref(),
+                        self.lora_preview_texture.as_ref(),
+                    ),
+                    View::Planner => views::planner::draw(ui, &mut self.state, &self.bridge),
+                    View::Security => views::security::draw(ui, &mut self.state, &self.bridge),
+                }
+            });
     }
 }
 
@@ -1798,26 +2049,6 @@ pub fn status_dot(ui: &mut egui::Ui, color: egui::Color32, pulse_ring: bool) {
         ui.painter().circle_filled(center, 6.0, ring_color);
     }
     ui.painter().circle_filled(center, 3.8, color);
-}
-
-fn adapter_color(ready: bool, error: bool) -> egui::Color32 {
-    if ready {
-        egui::Color32::from_rgb(104, 220, 150)
-    } else if error {
-        egui::Color32::from_rgb(240, 174, 84)
-    } else {
-        egui::Color32::from_rgb(138, 151, 169)
-    }
-}
-
-fn worker_color(ready: bool, error: bool) -> egui::Color32 {
-    if ready {
-        egui::Color32::from_rgb(104, 220, 150)
-    } else if error {
-        egui::Color32::from_rgb(240, 174, 84)
-    } else {
-        egui::Color32::from_rgb(138, 151, 169)
-    }
 }
 
 fn parse_loss(line: &str) -> Option<(usize, f32)> {
