@@ -6,7 +6,6 @@ mod file_dialog;
 mod image_graph;
 #[cfg(target_os = "macos")]
 mod macos_menu;
-#[allow(dead_code)]
 mod node_gui;
 mod profiles;
 mod rpc_token;
@@ -57,6 +56,11 @@ fn ensure_writable_workspace_cwd() {
 fn main() -> Result<(), eframe::Error> {
     ensure_writable_workspace_cwd();
     rpc_token::init();
+
+    if let Some(node_cfg) = node_gui::parse_node_gui_args(std::env::args()) {
+        return node_gui::run_node_gui(node_cfg);
+    }
+
     let icon_data = image::load_from_memory(include_bytes!("../assets/zigma_icon.png"))
         .ok()
         .map(|img| {
