@@ -423,6 +423,14 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 0.9)]
     pub(crate) top_p: f32,
 
+    /// CTRL-style repetition penalty for --generate (default: 1.12, 1.0 = disabled)
+    #[arg(long, default_value_t = 1.12)]
+    pub(crate) repeat_penalty: f32,
+
+    /// Number of recent tokens considered by --repeat-penalty (default: 64, 0 = disabled)
+    #[arg(long, default_value_t = 64)]
+    pub(crate) repeat_last_n: usize,
+
     /// Train the Vision-Language Model (ViT + Multimodal Projector + Zigma LLM)
     #[arg(long)]
     pub(crate) train_vision: bool,

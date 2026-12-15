@@ -15,6 +15,10 @@ pub struct GenerationConfig {
     pub top_k: usize,
     /// Nucleus sampling cumulative probability threshold (1.0 = disabled)
     pub top_p: f32,
+    /// CTRL-style repetition penalty applied to recent tokens (1.0 = disabled)
+    pub repeat_penalty: f32,
+    /// Number of recent tokens considered by repetition penalty (0 = disabled)
+    pub repeat_last_n: usize,
 }
 
 impl Default for GenerationConfig {
@@ -24,6 +28,8 @@ impl Default for GenerationConfig {
             temperature: 0.8,
             top_k: 40,
             top_p: 0.9,
+            repeat_penalty: 1.0,
+            repeat_last_n: 64,
         }
     }
 }
@@ -77,7 +83,7 @@ impl<'a> TextGenerator<'a> {
             crate::training::model::PagedTransformerExecutor::new(config.clone(), store)?;
         let mut last_logits = executor.prefill(&tokens[window_start..])?;
         for step in 0..gen_config.max_new_tokens {
-            let next = Self::sample_next_token(&last_logits, gen_config);
+            let next = Self::sample_next_token_with_history(&last_logits, &tokens, gen_config);
             tokens.push(next);
             if step + 1 < gen_config.max_new_tokens {
                 last_logits = executor.decode_one_token(next)?;
@@ -124,7 +130,7 @@ impl<'a> TextGenerator<'a> {
             )?;
         }
         for step in 0..config.max_new_tokens {
-            let next_tok = Self::sample_next_token(&last_logits, config);
+            let next_tok = Self::sample_next_token_with_history(&last_logits, &tokens, config);
             tokens.push(next_tok);
             if step + 1 < config.max_new_tokens {
                 let pos = prefill_len + step;
@@ -158,8 +164,11 @@ impl<'a> TextGenerator<'a> {
                 .map_err(|error| error.to_string())?;
             let seq_len = tokens.len().saturating_sub(window_start);
             let offset = (seq_len - 1) * model.config.vocab_size;
-            let next =
-                Self::sample_next_token(&logits[offset..offset + model.config.vocab_size], config);
+            let next = Self::sample_next_token_with_history(
+                &logits[offset..offset + model.config.vocab_size],
+                &tokens,
+                config,
+            );
             tokens.push(next);
         }
         Ok(tokens)
@@ -257,7 +266,7 @@ impl<'a> TextGenerator<'a> {
 
         // 2. Autoregressive decode phase: sample and append new tokens
         for step in 0..config.max_new_tokens {
-            let next_tok = Self::sample_next_token(&last_logits, config);
+            let next_tok = Self::sample_next_token_with_history(&last_logits, &tokens, config);
             tokens.push(next_tok);
             on_token(next_tok);
 
@@ -297,7 +306,7 @@ impl<'a> TextGenerator<'a> {
 
         let mut last_logits = session.prefill(&tokens).await?;
         for step in 0..config.max_new_tokens {
-            let next_tok = Self::sample_next_token(&last_logits, config);
+            let next_tok = Self::sample_next_token_with_history(&last_logits, &tokens, config);
             tokens.push(next_tok);
             on_token(next_tok);
 
@@ -362,7 +371,7 @@ impl<'a> TextGenerator<'a> {
 
         // 2. Autoregressive decode phase: sample and append new tokens on GPU
         for step in 0..config.max_new_tokens {
-            let next_tok = Self::sample_next_token(&last_logits, config);
+            let next_tok = Self::sample_next_token_with_history(&last_logits, &tokens, config);
             tokens.push(next_tok);
             on_token(next_tok);
 
@@ -400,15 +409,70 @@ impl<'a> TextGenerator<'a> {
             let last_token_offset = (seq_len - 1) * vocab_size;
             let last_token_logits = &logits[last_token_offset..last_token_offset + vocab_size];
 
-            let next_tok = Self::sample_next_token(last_token_logits, config);
+            let next_tok =
+                Self::sample_next_token_with_history(last_token_logits, &tokens, config);
             tokens.push(next_tok);
         }
 
         tokens
     }
 
+    /// Applies a CTRL-style repetition penalty in-place over the last `last_n` unique tokens.
+    pub fn apply_repetition_penalty(
+        logits: &mut [f32],
+        recent_tokens: &[u32],
+        penalty: f32,
+        last_n: usize,
+    ) {
+        if !penalty.is_finite() || penalty <= 1.0 || last_n == 0 || recent_tokens.is_empty() {
+            return;
+        }
+        let start = recent_tokens.len().saturating_sub(last_n);
+        let mut seen = std::collections::HashSet::new();
+        for &tok in &recent_tokens[start..] {
+            if !seen.insert(tok) {
+                continue;
+            }
+            if let Some(logit) = logits.get_mut(tok as usize) {
+                if *logit > 0.0 {
+                    *logit /= penalty;
+                } else {
+                    *logit *= penalty;
+                }
+            }
+        }
+    }
+
     /// Samples a single token from a logit distribution according to temperature, top-k, and top-p.
     pub fn sample_next_token(logits: &[f32], config: &GenerationConfig) -> u32 {
+        Self::sample_next_token_with_history(logits, &[], config)
+    }
+
+    /// Samples a single token after applying repetition penalty over `recent_tokens`.
+    pub fn sample_next_token_with_history(
+        logits: &[f32],
+        recent_tokens: &[u32],
+        config: &GenerationConfig,
+    ) -> u32 {
+        let penalized;
+        let logits = if config.repeat_penalty.is_finite()
+            && config.repeat_penalty > 1.0
+            && config.repeat_last_n > 0
+            && !recent_tokens.is_empty()
+        {
+            let mut copy = logits.to_vec();
+            Self::apply_repetition_penalty(
+                &mut copy,
+                recent_tokens,
+                config.repeat_penalty,
+                config.repeat_last_n,
+            );
+            penalized = copy;
+            penalized.as_slice()
+        } else {
+            logits
+        };
+
         let vocab_size = logits.len();
         if vocab_size == 0 {
             return 0;
@@ -515,6 +579,7 @@ mod tests {
             top_k: 2,
             top_p: 1.0,
             max_new_tokens: 1,
+            ..Default::default()
         };
         // Top 2 are indices 0 and 1
         for _ in 0..10 {
@@ -711,5 +776,26 @@ mod tests {
             .generate_tokens_with_runtime_lora(&prompt, &gen_cfg, &[patch])
             .unwrap();
         assert_eq!(runtime_tokens, static_tokens);
+    }
+
+    #[test]
+    fn repetition_penalty_breaks_greedy_loop_and_respects_window() {
+        let logits = vec![2.0, 1.8, -1.0, 0.5];
+        let cfg = GenerationConfig {
+            temperature: 0.0,
+            repeat_penalty: 1.5,
+            repeat_last_n: 2,
+            ..Default::default()
+        };
+        // Without history, token 0 wins (2.0 > 1.8).
+        assert_eq!(TextGenerator::sample_next_token_with_history(&logits, &[], &cfg), 0);
+        // With token 0 in the last 2 tokens, its logit drops to 2.0 / 1.5 = 1.333 < 1.8, so token 1 wins.
+        assert_eq!(TextGenerator::sample_next_token_with_history(&logits, &[3, 0], &cfg), 1);
+        // If token 0 fell outside the repeat_last_n=2 window, it is no longer penalized.
+        assert_eq!(TextGenerator::sample_next_token_with_history(&logits, &[0, 2, 3], &cfg), 0);
+
+        let mut neg_test = vec![-2.0, 1.0];
+        TextGenerator::apply_repetition_penalty(&mut neg_test, &[0, 0], 1.5, 4);
+        assert!((neg_test[0] - (-3.0)).abs() < 1e-6);
     }
 }

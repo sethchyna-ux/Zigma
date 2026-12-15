@@ -130,8 +130,8 @@ pub(crate) async fn run(
         .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
     {
         println!(
-            "Sampling Strategy:      Temp={:.2}, Top-K={}, Top-P={:.2}, Max-Tokens={}",
-            args.temperature, args.top_k, args.top_p, args.max_new_tokens
+            "Sampling Strategy:      Temp={:.2}, Top-K={}, Top-P={:.2}, RepPen={:.2} (last {}), Max-Tokens={}",
+            args.temperature, args.top_k, args.top_p, args.repeat_penalty, args.repeat_last_n, args.max_new_tokens
         );
         println!("Prompt:                 \"{}\"", args.prompt);
         println!(
@@ -189,6 +189,8 @@ pub(crate) async fn run(
         temperature: args.temperature,
         top_k: args.top_k,
         top_p: args.top_p,
+        repeat_penalty: args.repeat_penalty,
+        repeat_last_n: args.repeat_last_n,
     };
 
     let effective_paged_dir = args
@@ -219,8 +221,8 @@ pub(crate) async fn run(
             tokenizer.vocab_size()
         );
         println!(
-            "Sampling Strategy:      Temp={:.2}, Top-K={}, Top-P={:.2}, Max-Tokens={}",
-            args.temperature, args.top_k, args.top_p, args.max_new_tokens
+            "Sampling Strategy:      Temp={:.2}, Top-K={}, Top-P={:.2}, RepPen={:.2} (last {}), Max-Tokens={}",
+            args.temperature, args.top_k, args.top_p, args.repeat_penalty, args.repeat_last_n, args.max_new_tokens
         );
         println!("Prompt:                 \"{}\"", args.prompt);
         println!(
