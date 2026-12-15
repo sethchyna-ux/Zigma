@@ -8,6 +8,7 @@ cd "$ROOT_DIR"
 
 PROFILE="release"
 SKIP_BUILD=0
+FORCE=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -23,8 +24,12 @@ while [ $# -gt 0 ]; do
             SKIP_BUILD=1
             shift
             ;;
+        --force)
+            FORCE=1
+            shift
+            ;;
         -h|--help)
-            echo "Usage: $0 [--release|--debug] [--skip-build]"
+            echo "Usage: $0 [--release|--debug] [--skip-build] [--force]"
             exit 0
             ;;
         *)
@@ -33,6 +38,15 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+if [ "$FORCE" -eq 0 ] && [ "$SKIP_BUILD" -eq 0 ] && [ "$PROFILE" = "release" ] && [ -f ".zigma/metal_training.lock" ]; then
+    LOCK_PID=$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' ".zigma/metal_training.lock" | head -n 1)
+    if [ -n "$LOCK_PID" ] && kill -0 "$LOCK_PID" 2>/dev/null; then
+        echo "Refusing release LTO bundle while Metal training (PID $LOCK_PID) holds .zigma/metal_training.lock." >&2
+        echo "Pause training first, or pass --force if you are sure you have sufficient unified memory." >&2
+        exit 1
+    fi
+fi
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
     if [ "$PROFILE" = "release" ]; then

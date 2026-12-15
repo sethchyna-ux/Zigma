@@ -461,6 +461,7 @@ pub(super) fn run_generation(launch: GenerationLaunch, tx: mpsc::Sender<UiEvent>
                 top_p: launch.top_p,
                 seed: launch.seed,
                 stop_sequence: launch.stop_sequence.clone(),
+                repeat_penalty: launch.repeat_penalty,
                 adb_auto_stage: true,
             };
             let outcome = rt.block_on(
@@ -630,6 +631,7 @@ pub(super) fn run_generation(launch: GenerationLaunch, tx: mpsc::Sender<UiEvent>
                 top_p: launch.top_p,
                 seed: launch.seed,
                 stop_sequence: launch.stop_sequence.clone(),
+                repeat_penalty: launch.repeat_penalty,
             };
             let outcome = zigma_core::inference::model_loader::run_safetensors_llm_generation(
                 &llm_params,

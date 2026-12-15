@@ -215,6 +215,7 @@ pub(crate) async fn run(
         .and_then(|s| s.resume.trainer.as_ref());
     let saved_tok_id = saved_trainer_ref.and_then(|t| t.tokenizer_id.as_deref());
     let should_resolve_tokenizer = needs_text_tokenizer
+        || args.sft_jsonl.is_some()
         || explicit_tok_choice
         || saved_trainer_ref
             .is_some_and(|t| t.tokenizer_id.is_some() || t.tokenizer_sha256.is_some())
@@ -696,6 +697,7 @@ pub(crate) async fn run(
                 trainer: &mut trainer,
                 dataset: &mut dataset,
                 validation: &mut validation,
+                tokenizer: resolved_tokenizer.as_deref(),
                 telemetry_sink: &mut telemetry_sink,
                 loaded_plan: plan_ctx.loaded_plan.as_ref(),
             },

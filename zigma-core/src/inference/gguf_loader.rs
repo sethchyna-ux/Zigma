@@ -671,6 +671,17 @@ where
     let mut stop_reason: Option<String> = None;
     let t_decode = Instant::now();
     for pos in prompt_ids.len()..(prompt_ids.len() + params.max_new_tokens) {
+        if params.repeat_penalty.is_finite() && params.repeat_penalty > 1.0 {
+            let mut recent: Vec<u32> = Vec::with_capacity(prompt_ids.len() + generated_ids.len());
+            recent.extend_from_slice(&prompt_ids);
+            recent.extend_from_slice(&generated_ids);
+            crate::training::generator::TextGenerator::apply_repetition_penalty(
+                &mut logits_vec,
+                &recent,
+                params.repeat_penalty,
+                64,
+            );
+        }
         let (next_id, prob, entropy, top5) = sample_from_logits(
             &logits_vec,
             params.temperature,
@@ -893,6 +904,7 @@ mod tests {
             top_p: 0.9,
             seed: 42,
             stop_sequence: Some("<|im_end|>".into()),
+            repeat_penalty: 1.12,
         };
         let out = run_gguf_llm_generation(&params).expect("cora gguf should run");
         println!("CORA_OUT: {:?}", out.text);

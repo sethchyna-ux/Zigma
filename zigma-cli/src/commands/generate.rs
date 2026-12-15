@@ -71,6 +71,7 @@ pub(crate) async fn run(
             top_p: args.top_p,
             seed: args.seed,
             stop_sequence: None,
+            repeat_penalty: args.repeat_penalty,
             adb_auto_stage: true,
         };
         use std::io::Write;
@@ -148,6 +149,7 @@ pub(crate) async fn run(
             top_p: args.top_p,
             seed: args.seed,
             stop_sequence: None,
+            repeat_penalty: args.repeat_penalty,
         };
         use std::io::Write;
         let outcome =
@@ -375,13 +377,20 @@ pub(crate) async fn run(
         return Ok(true);
     }
 
-    // Probe for local GPU compute engine unless explicit CPU requested
+    // Probe for local GPU compute engine unless explicit CPU requested or Metal training holds the lock.
+    let metal_lock_owner = zigma_core::training::metal_lock::active_metal_training_owner();
     let gpu_opt = if args.kernel_backend == "cpu" {
         anyhow::ensure!(
             !args.compare_kernels,
             "--compare-kernels requires GPU execution (omit --kernel-backend cpu)"
         );
         println!("Execution Engine:       CPU SIMD + KV-Cache");
+        None
+    } else if let Some(owner) = metal_lock_owner {
+        println!(
+            "Execution Engine:       CPU SIMD + KV-Cache (Metal guard: PID {} '{}' is actively training)",
+            owner.pid, owner.run_label
+        );
         None
     } else {
         match if args.main_gpu == 0 {

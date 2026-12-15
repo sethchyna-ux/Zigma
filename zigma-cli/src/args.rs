@@ -111,6 +111,10 @@ pub(crate) struct Args {
     #[arg(long, value_name = "FILE")]
     pub(crate) data: Option<PathBuf>,
 
+    /// Path to JSONL chat/instruction dataset for assistant-masked distributed SFT
+    #[arg(long, value_name = "FILE")]
+    pub(crate) sft_jsonl: Option<PathBuf>,
+
     /// Scan and display all discovered training datasets in the specified directory (defaults to ./data)
     #[arg(long, value_name = "DIR")]
     pub(crate) scan_datasets: Option<Option<PathBuf>>,

@@ -1394,6 +1394,8 @@ async fn call_remote_node_llm(
         top_p: 0.9,
         seed: 42,
         stop_sequence: "<|im_end|>".into(),
+        repeat_penalty: 1.12,
+        repeat_last_n: 64,
     };
 
     match client.generate_text_stream(payload.clone()).await {
@@ -1480,6 +1482,7 @@ fn call_local_llm(
             top_p: 0.9,
             seed: 42,
             stop_sequence: Some("<|im_end|>".into()),
+            repeat_penalty: 1.12,
         };
         let mut streamed = String::new();
         let out = zigma_core::inference::model_loader::run_safetensors_llm_generation(

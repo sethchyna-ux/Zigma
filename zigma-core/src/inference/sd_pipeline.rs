@@ -57,6 +57,7 @@ struct SdCacheKey {
     model_mtime_secs: u64,
     loras: Vec<(PathBuf, u64, i32)>,
     local_vae_required: bool,
+    remote_worker_active: bool,
 }
 
 struct CachedSdModels {
@@ -425,14 +426,23 @@ fn decode_vae_on_worker(
             crate::training::distributed::DistributedCoordinatorClient::connect(endpoint)
                 .await
                 .map_err(|e| format!("Failed to connect to VAE worker {endpoint}: {e}"))?;
-        let terminated = client
-            .terminate_diffusion_worker(session_id)
-            .await
-            .map_err(|e| format!("Failed to release remote UNet before VAE decode: {e}"))?;
-        if !terminated {
-            return Err(format!(
-                "Remote worker did not release diffusion session {session_id} before VAE decode"
-            ));
+        match client.terminate_diffusion_worker(session_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(
+                    session_id,
+                    endpoint,
+                    "Remote diffusion session already released before VAE decode"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    session_id,
+                    endpoint,
+                    error = %e,
+                    "Best-effort remote UNet release before VAE decode returned error; proceeding to DecodeDiffusionVae"
+                );
+            }
         }
         client
             .decode_diffusion_vae(
@@ -1060,6 +1070,18 @@ pub(crate) fn select_candle_device() -> (Device, DType, &'static str) {
         }
     }
     (Device::Cpu, DType::F32, "CPU (Candle FP32)")
+}
+
+/// Selects the coordinator-side Candle device. When a remote diffusion worker
+/// (e.g. Arch CUDA) is active, keep coordinator orchestration strictly on CPU
+/// so macOS Metal unified memory is never allocated alongside remote offload.
+pub(crate) fn select_coordinator_device(
+    remote_worker_active: bool,
+) -> (Device, DType, &'static str) {
+    if remote_worker_active {
+        return (Device::Cpu, DType::F32, "CPU Coordinator (Remote Offload)");
+    }
+    select_candle_device()
 }
 
 pub fn select_worker_device() -> (Device, DType, &'static str) {
@@ -2530,7 +2552,8 @@ where
     let mut stage_timings = SdStageTimings::default();
     let mut fallback_events = Vec::new();
 
-    let local_vae_required = params.worker_endpoint.is_none()
+    let remote_worker_active = params.worker_endpoint.is_some();
+    let local_vae_required = !remote_worker_active
         || params.init_image.is_some()
         || (params.control_strength > 1e-3
             && params
@@ -2545,6 +2568,7 @@ where
             .map(|(p, s)| (p.clone(), file_mtime_secs(p), (*s * 1000.0).round() as i32))
             .collect(),
         local_vae_required,
+        remote_worker_active,
     };
 
     let cache_lock = SD_MODEL_CACHE.get_or_init(|| Mutex::new(None));
@@ -2559,7 +2583,8 @@ where
     if !cache_hit {
         // Drop any previous cached model first to free GPU memory before allocating new weights
         *cache_guard = None;
-        let (device, dtype, device_label) = device_override.unwrap_or_else(select_candle_device);
+        let (device, dtype, device_label) =
+            device_override.unwrap_or_else(|| select_coordinator_device(remote_worker_active));
 
         on_event(SdPipelineEvent::StageStarted {
             stage: SdPipelineStage::CheckpointLoad,
@@ -4531,5 +4556,13 @@ mod tests {
             .to_scalar::<f32>()
             .unwrap();
         assert!(max_err < 1e-5);
+    }
+
+    #[test]
+    fn select_coordinator_device_avoids_metal_when_remote_worker_active() {
+        let (dev, dtype, label) = select_coordinator_device(true);
+        assert!(matches!(dev, Device::Cpu));
+        assert_eq!(dtype, DType::F32);
+        assert!(label.contains("Remote Offload"));
     }
 }

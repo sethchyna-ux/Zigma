@@ -769,6 +769,7 @@ pub(super) fn run_image_workflow(
                         top_p: 0.9,
                         seed: launch.seed,
                         stop_sequence: Some("\n".to_string()),
+                        repeat_penalty: 1.12,
                     };
                     if let Ok(out) =
                         zigma_core::inference::model_loader::run_safetensors_llm_generation(

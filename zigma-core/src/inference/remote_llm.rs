@@ -24,6 +24,7 @@ pub struct RemoteLlmParams {
     pub top_p: f32,
     pub seed: u64,
     pub stop_sequence: Option<String>,
+    pub repeat_penalty: f32,
     pub adb_auto_stage: bool,
 }
 
@@ -676,6 +677,8 @@ where
         top_p: params.top_p,
         seed: params.seed,
         stop_sequence: params.stop_sequence.clone().unwrap_or_default(),
+        repeat_penalty: params.repeat_penalty,
+        repeat_last_n: 64,
     };
 
     match client.generate_text_stream(req.clone()).await {
@@ -934,6 +937,7 @@ mod tests {
                 top_p: 0.9,
                 seed: 42,
                 stop_sequence: None,
+                repeat_penalty: 1.12,
                 adb_auto_stage: false,
             },
             |_| {},

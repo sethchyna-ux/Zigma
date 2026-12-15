@@ -15,7 +15,8 @@ use crate::zgeneration::{
     GenerateLtxVideoRequest, GenerateMotionVideoEvent, GenerateMotionVideoRequest,
     GenerateTextEvent, GenerateTextRequest, GenerateTextResponse, InitDiffusionWorkerRequest,
     InitDiffusionWorkerResponse, InitSessionRequest, InitSessionResponse, PipelineStepRequest,
-    PreparePipelineCommitRequest, PreparePipelineCommitResponse, ProbeWorkerRequest,
+    PipelineStepResponse, PreparePipelineCommitRequest, PreparePipelineCommitResponse,
+    ProbeWorkerRequest,
     ProbeWorkerResponse, StepDiffusionUnetRequest, StepDiffusionUnetResponse,
     StreamCheckpointRequest, SynthesizeSpeechRequest, SynthesizeSpeechResponse,
     TensorParallelMatmulRequest, TensorWireDtype, TerminateDiffusionWorkerRequest,
@@ -534,6 +535,49 @@ impl DistributedCoordinatorClient {
         .await
     }
 
+    fn is_transient_rpc_error(status: &tonic::Status) -> bool {
+        if matches!(
+            status.code(),
+            tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+        ) {
+            return true;
+        }
+        let msg = status.message().to_lowercase();
+        msg.contains("transport error")
+            || msg.contains("connection reset")
+            || msg.contains("broken pipe")
+            || msg.contains("h2 protocol error")
+    }
+
+    async fn send_step_pipeline_with_retry(
+        &mut self,
+        payload: PipelineStepRequest,
+    ) -> Result<PipelineStepResponse, DistributedError> {
+        const BACKOFF_SECS: [u64; 3] = [2, 5, 10];
+        let mut attempt = 0usize;
+        loop {
+            let req = self.authorized_request(payload.clone())?;
+            match self.client.step_pipeline(req).await {
+                Ok(resp) => return Ok(resp.into_inner()),
+                Err(status)
+                    if attempt < BACKOFF_SECS.len() && Self::is_transient_rpc_error(&status) =>
+                {
+                    let wait = BACKOFF_SECS[attempt];
+                    attempt += 1;
+                    tracing::warn!(
+                        attempt,
+                        wait_secs = wait,
+                        code = ?status.code(),
+                        message = status.message(),
+                        "Transient gRPC error on StepPipeline; retrying"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                }
+                Err(status) => return Err(DistributedError::Status(status)),
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn step_pipeline_batched_with_wire_dtype(
         &mut self,
@@ -550,22 +594,23 @@ impl DistributedCoordinatorClient {
         let activations_bin =
             encode_wire_tensor(&activations, wire_dtype).map_err(DistributedError::NonFinite)?;
         let sent_wire_bytes = activations_bin.len();
-        let req = self.authorized_request(PipelineStepRequest {
-            session_id: session_id.to_string(),
-            step,
-            seq_len: seq_len as u32,
-            hidden_dim: hidden_dim as u32,
-            activations: Vec::new(),
-            activations_bf16: Vec::new(),
-            activations_bin,
-            wire_dtype: wire_dtype as i32,
-            target_tokens,
-            masked_target_tokens: Vec::new(),
-            freeze_weights: false,
-            commit_update,
-            batch_size: batch_size.max(1) as u32,
-        })?;
-        let resp = self.client.step_pipeline(req).await?.into_inner();
+        let resp = self
+            .send_step_pipeline_with_retry(PipelineStepRequest {
+                session_id: session_id.to_string(),
+                step,
+                seq_len: seq_len as u32,
+                hidden_dim: hidden_dim as u32,
+                activations: Vec::new(),
+                activations_bf16: Vec::new(),
+                activations_bin,
+                wire_dtype: wire_dtype as i32,
+                target_tokens,
+                masked_target_tokens: Vec::new(),
+                freeze_weights: false,
+                commit_update,
+                batch_size: batch_size.max(1) as u32,
+            })
+            .await?;
         let (grad_activations, recv_wire_bytes) = decode_wire_tensor_response(
             &resp.grad_activations_bin,
             resp.wire_dtype,
@@ -595,25 +640,56 @@ impl DistributedCoordinatorClient {
         freeze_weights: bool,
         wire_dtype: TensorWireDtype,
     ) -> Result<(f32, Vec<f32>, usize, usize), DistributedError> {
+        self.step_pipeline_batched_masked(
+            session_id,
+            step,
+            1,
+            seq_len,
+            hidden_dim,
+            activations,
+            masked_target_tokens,
+            commit_update,
+            freeze_weights,
+            wire_dtype,
+        )
+        .await
+    }
+
+    /// Executes a batched pipeline step with `IGNORE_INDEX` (`-100`) masked targets.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn step_pipeline_batched_masked(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        batch_size: usize,
+        seq_len: usize,
+        hidden_dim: usize,
+        activations: Vec<f32>,
+        masked_target_tokens: Vec<i64>,
+        commit_update: bool,
+        freeze_weights: bool,
+        wire_dtype: TensorWireDtype,
+    ) -> Result<(f32, Vec<f32>, usize, usize), DistributedError> {
         let activations_bin =
             encode_wire_tensor(&activations, wire_dtype).map_err(DistributedError::NonFinite)?;
         let sent_wire_bytes = activations_bin.len();
-        let req = self.authorized_request(PipelineStepRequest {
-            session_id: session_id.to_string(),
-            step,
-            seq_len: seq_len as u32,
-            hidden_dim: hidden_dim as u32,
-            activations: Vec::new(),
-            activations_bf16: Vec::new(),
-            activations_bin,
-            wire_dtype: wire_dtype as i32,
-            target_tokens: Vec::new(),
-            masked_target_tokens,
-            freeze_weights,
-            commit_update,
-            batch_size: 1,
-        })?;
-        let resp = self.client.step_pipeline(req).await?.into_inner();
+        let resp = self
+            .send_step_pipeline_with_retry(PipelineStepRequest {
+                session_id: session_id.to_string(),
+                step,
+                seq_len: seq_len as u32,
+                hidden_dim: hidden_dim as u32,
+                activations: Vec::new(),
+                activations_bf16: Vec::new(),
+                activations_bin,
+                wire_dtype: wire_dtype as i32,
+                target_tokens: Vec::new(),
+                masked_target_tokens,
+                freeze_weights,
+                commit_update,
+                batch_size: batch_size.max(1) as u32,
+            })
+            .await?;
         let (grad_activations, recv_wire_bytes) = decode_wire_tensor_response(
             &resp.grad_activations_bin,
             resp.wire_dtype,

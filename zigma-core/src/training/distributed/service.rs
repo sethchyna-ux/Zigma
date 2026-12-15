@@ -1104,6 +1104,8 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         request: Request<DecodeDiffusionVaeRequest>,
     ) -> Result<Response<DecodeDiffusionVaeResponse>, Status> {
         self.check_auth(&request)?;
+        // Ensure any prior UNet sessions on this worker are released before allocating FP32 VAE.
+        self.diffusion_workers.lock().await.clear();
         let allowed_model_dirs = self.allowed_model_dirs.clone();
         blocking_worker_rpc(async move {
             let req = request.into_inner();
@@ -1792,6 +1794,11 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                 },
                 seed: if req.seed == 0 { 42 } else { req.seed },
                 stop_sequence: (!req.stop_sequence.is_empty()).then_some(req.stop_sequence),
+                repeat_penalty: if req.repeat_penalty.is_finite() && req.repeat_penalty >= 1.0 {
+                    req.repeat_penalty
+                } else {
+                    1.10
+                },
             };
             let out =
                 crate::inference::model_loader::run_safetensors_llm_generation(&params, |_| {})
@@ -1846,6 +1853,11 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             },
             seed: if req.seed == 0 { 42 } else { req.seed },
             stop_sequence: (!req.stop_sequence.is_empty()).then_some(req.stop_sequence),
+            repeat_penalty: if req.repeat_penalty.is_finite() && req.repeat_penalty >= 1.0 {
+                req.repeat_penalty
+            } else {
+                1.10
+            },
         };
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<GenerateTextEvent, Status>>(64);

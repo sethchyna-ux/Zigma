@@ -267,6 +267,7 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
                 top_p: 0.9,
                 seed: args.seed,
                 stop_sequence: Some("\nUser:".into()),
+                repeat_penalty: args.repeat_penalty,
             };
             match zigma_core::inference::model_loader::run_safetensors_llm_generation(
                 &params,

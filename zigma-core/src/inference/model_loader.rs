@@ -94,6 +94,7 @@ pub struct SafetensorsLlmParams {
     pub top_p: f32,
     pub seed: u64,
     pub stop_sequence: Option<String>,
+    pub repeat_penalty: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -683,7 +684,11 @@ where
         let sampled = sample_logits_with_repetition_penalty(
             &current_logits,
             &generated_ids,
-            1.10,
+            if params.repeat_penalty.is_finite() && params.repeat_penalty >= 1.0 {
+                params.repeat_penalty
+            } else {
+                1.10
+            },
             params.temperature,
             params.top_k,
             params.top_p,
@@ -984,7 +989,11 @@ where
         let sampled = sample_logits_with_repetition_penalty(
             &logits,
             &generated_ids,
-            1.10,
+            if params.repeat_penalty.is_finite() && params.repeat_penalty >= 1.0 {
+                params.repeat_penalty
+            } else {
+                1.10
+            },
             params.temperature,
             params.top_k,
             params.top_p,

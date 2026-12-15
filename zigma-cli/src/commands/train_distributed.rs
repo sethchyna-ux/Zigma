@@ -177,6 +177,7 @@ pub(crate) struct DistributedTrainContext<'a> {
     pub(crate) trainer: &'a mut Trainer,
     pub(crate) dataset: &'a mut Box<dyn TokenStream>,
     pub(crate) validation: &'a mut Option<Box<dyn TokenStream>>,
+    pub(crate) tokenizer: Option<&'a dyn zigma_core::training::tokenizer::Tokenizer>,
     pub(crate) telemetry_sink: &'a mut CliTelemetrySink,
     pub(crate) loaded_plan: Option<&'a MultiGpuExecutionPlan>,
 }
@@ -287,6 +288,24 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
     );
     let requested_wire_dtype =
         parse_boundary_dtype(&ctx.args.boundary_dtype).map_err(anyhow::Error::msg)?;
+    let _metal_training_guard = if cfg!(target_os = "macos") {
+        let label = ctx
+            .args
+            .checkpoint_dir
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("distributed-train");
+        match zigma_core::training::metal_lock::MetalTrainingGuard::acquire(label) {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                eprintln!("[ZIGMA WARN] Could not write .zigma/metal_training.lock: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     println!("Cluster Topology:       Heterogeneous Distributed Pipeline");
     println!(
         "Coordinator training backend: {}",
@@ -571,6 +590,28 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         None
     };
 
+    let mut sft_dataset = if let Some(ref sft_path) = ctx.args.sft_jsonl {
+        let tok = ctx.tokenizer.ok_or_else(|| {
+            anyhow::anyhow!("--sft-jsonl requires a resolved tokenizer (--tokenizer / --tokenizer-path)")
+        })?;
+        let ds = zigma_core::training::sft::SftDataset::from_jsonl_file(
+            sft_path,
+            tok,
+            ctx.trainer.config.seq_len,
+            0,
+        )
+        .map_err(anyhow::Error::msg)?;
+        println!(
+            "  SFT Masked Mode:      {} examples ({} unmasked assistant tokens) from {}",
+            ds.len(),
+            ds.total_unmasked_tokens(),
+            sft_path.display()
+        );
+        Some(ds)
+    } else {
+        None
+    };
+
     while ctx.trainer.step < ctx.trainer.config.max_steps {
         let step_started = std::time::Instant::now();
         let step_start_cursor = ctx.dataset.cursor();
@@ -628,22 +669,33 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         for _ in 0..micro_batches {
             let mut batch_inputs = Vec::with_capacity(batch_size * seq_len);
             let mut batch_targets = Vec::with_capacity(batch_size * seq_len);
+            let mut batch_masked_targets: Option<Vec<i64>> = sft_dataset
+                .as_ref()
+                .map(|_| Vec::with_capacity(batch_size * seq_len));
             for _ in 0..batch_size {
-                let (inputs, targets) = match ctx.dataset.next_batch(seq_len) {
-                    Ok(batch) => batch,
-                    Err(err) => {
-                        loop_error = Some(anyhow::Error::from(err));
+                if let (Some(sft), Some(masked_buf)) =
+                    (sft_dataset.as_mut(), batch_masked_targets.as_mut())
+                {
+                    let (inputs, masked) = sft.next_example();
+                    batch_inputs.extend_from_slice(inputs);
+                    masked_buf.extend_from_slice(masked);
+                } else {
+                    let (inputs, targets) = match ctx.dataset.next_batch(seq_len) {
+                        Ok(batch) => batch,
+                        Err(err) => {
+                            loop_error = Some(anyhow::Error::from(err));
+                            break;
+                        }
+                    };
+                    if let Err(err) =
+                        autodiff::validate_batch(&ctx.trainer.model.config, &inputs, &targets)
+                    {
+                        loop_error = Some(anyhow::Error::msg(err));
                         break;
                     }
-                };
-                if let Err(err) =
-                    autodiff::validate_batch(&ctx.trainer.model.config, &inputs, &targets)
-                {
-                    loop_error = Some(anyhow::Error::msg(err));
-                    break;
+                    batch_inputs.extend_from_slice(&inputs);
+                    batch_targets.extend_from_slice(&targets);
                 }
-                batch_inputs.extend_from_slice(&inputs);
-                batch_targets.extend_from_slice(&targets);
             }
             if loop_error.is_some() {
                 break;
@@ -670,19 +722,36 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             let input_len = batch_inputs.len();
             let rpc_handle = tokio::spawn(async move {
                 let rpc_started = std::time::Instant::now();
-                let result = rpc_client
-                    .step_pipeline_batched_with_wire_dtype(
-                        "zigma-training-session",
-                        rpc_step,
-                        batch_size,
-                        seq_len,
-                        hidden_dim,
-                        boundary,
-                        batch_targets,
-                        false,
-                        effective_wire_dtype,
-                    )
-                    .await;
+                let result = if let Some(masked_targets) = batch_masked_targets {
+                    rpc_client
+                        .step_pipeline_batched_masked(
+                            "zigma-training-session",
+                            rpc_step,
+                            batch_size,
+                            seq_len,
+                            hidden_dim,
+                            boundary,
+                            masked_targets,
+                            false,
+                            false,
+                            effective_wire_dtype,
+                        )
+                        .await
+                } else {
+                    rpc_client
+                        .step_pipeline_batched_with_wire_dtype(
+                            "zigma-training-session",
+                            rpc_step,
+                            batch_size,
+                            seq_len,
+                            hidden_dim,
+                            boundary,
+                            batch_targets,
+                            false,
+                            effective_wire_dtype,
+                        )
+                        .await
+                };
                 let elapsed_ms = rpc_started.elapsed().as_secs_f64() * 1000.0;
                 result.map(
                     |(loss, grad_activations, sent_wire_bytes, recv_wire_bytes)| {

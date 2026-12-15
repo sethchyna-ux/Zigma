@@ -908,6 +908,7 @@ pub(super) fn handle_voice_turn(
                     top_p: 0.9,
                     seed: 42,
                     stop_sequence: Some("<|im_end|>".into()),
+                    repeat_penalty: 1.12,
                 };
                 let tx_tok = tx.clone();
                 zigma_core::inference::gguf_loader::run_gguf_llm_generation_streaming(
@@ -959,6 +960,8 @@ pub(super) fn handle_voice_turn(
                         top_p: 0.9,
                         seed: 42,
                         stop_sequence: "<|im_end|>".into(),
+                        repeat_penalty: 1.12,
+                        repeat_last_n: 64,
                     };
                     match client.generate_text_stream(payload.clone()).await {
                         Ok(mut stream) => {

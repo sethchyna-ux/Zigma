@@ -645,6 +645,8 @@ message GenerateTextRequest {
   float top_p = 8;
   uint64 seed = 9;
   string stop_sequence = 10;
+  float repeat_penalty = 11;
+  uint32 repeat_last_n = 12;
 }
 
 message GenerateTextResponse {
