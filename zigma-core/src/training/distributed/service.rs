@@ -2490,6 +2490,23 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                         ..Default::default()
                     }));
                 }
+                ImageLoraEvent::DeviceSelected {
+                    device_label,
+                    is_cpu_fallback,
+                    ..
+                } => {
+                    let mut status = format!("Device selected: {device_label}");
+                    if is_cpu_fallback {
+                        status.push_str(" (CPU fallback)");
+                    }
+                    let _ = tx_cb.blocking_send(Ok(TrainImageLoraEvent {
+                        job_id: job_id_cb.clone(),
+                        kind: ImageLoraEventKind::ImageLoraEventDeviceSelected as i32,
+                        status,
+                        device_label,
+                        ..Default::default()
+                    }));
+                }
                 ImageLoraEvent::DatasetLoaded { image_count } => {
                     let _ = tx_cb.blocking_send(Ok(TrainImageLoraEvent {
                         job_id: job_id_cb.clone(),

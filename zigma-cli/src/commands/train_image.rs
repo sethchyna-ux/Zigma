@@ -127,6 +127,16 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
                 println!("[IMAGE LORA] {status}");
                 let _ = std::io::stdout().flush();
             }
+            ImageLoraEvent::DeviceSelected {
+                device_label,
+                is_cpu_fallback,
+                ..
+            } => {
+                println!("[IMAGE LORA] Device selected: {device_label}");
+                if is_cpu_fallback {
+                    println!("[IMAGE LORA] ⚠ Training degraded to CPU fallback");
+                }
+            }
             ImageLoraEvent::DatasetLoaded { image_count } => {
                 println!("[IMAGE LORA] Dataset ready: {image_count} training image(s)");
             }
@@ -328,6 +338,9 @@ async fn run_remote_image_lora(
         match kind {
             ImageLoraEventKind::ImageLoraEventStage => {
                 println!("[REMOTE LORA] {}", ev.status);
+            }
+            ImageLoraEventKind::ImageLoraEventDeviceSelected => {
+                println!("[REMOTE LORA] Device selected: {}", ev.device_label);
             }
             ImageLoraEventKind::ImageLoraEventDatasetLoaded => {
                 println!(

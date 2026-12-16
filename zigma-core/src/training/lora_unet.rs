@@ -1081,27 +1081,51 @@ impl LoraUNet2DConditionModel {
         let time_embed_dim = b_channels * 4;
         let has_add_embedding = base_weights.contains_key("add_embedding.linear_1.weight");
 
-        // Keep the explicit storage choice consistent across the complete frozen UNet. F16 is
-        // important on 8 GiB Pascal workers: converting only LoRA linear weights still leaves
-        // the convolution/residual graph in F32 and can OOM during backward.
+        // Keep the explicit storage choice consistent across the complete frozen UNet and
+        // partition LoRA attention weights out of the VarBuilder map so we never hold two
+        // full copies of UNet weights in VRAM/unified memory during construction.
+        let is_lora_attn_key = |key: &str| -> bool {
+            (key.contains(".attn1.") || key.contains(".attn2."))
+                && (key.ends_with(".to_q.weight")
+                    || key.ends_with(".to_k.weight")
+                    || key.ends_with(".to_v.weight")
+                    || key.ends_with(".to_out.0.weight")
+                    || key.ends_with(".to_q.bias")
+                    || key.ends_with(".to_k.bias")
+                    || key.ends_with(".to_v.bias")
+                    || key.ends_with(".to_out.0.bias"))
+        };
         let mut frozen_weights: HashMap<String, Tensor> =
             HashMap::with_capacity(base_weights.len());
-        let mut raw_detached: HashMap<String, Tensor> = HashMap::with_capacity(base_weights.len());
+        let mut lora_base_weights: HashMap<String, Tensor> = HashMap::new();
         for (k, t) in base_weights {
             let det = t.detach();
-            let stored = if det.dtype() != base_storage_dtype {
-                det.to_dtype(base_storage_dtype)
-                    .map_err(|e| e.to_string())?
+            if is_lora_attn_key(&k) {
+                let target_dtype = if k.ends_with(".bias") {
+                    DType::F32
+                } else {
+                    base_storage_dtype
+                };
+                let stored = if det.dtype() != target_dtype {
+                    det.to_dtype(target_dtype).map_err(|e| e.to_string())?
+                } else {
+                    det
+                };
+                lora_base_weights.insert(k, stored);
             } else {
-                det.clone()
-            };
-            frozen_weights.insert(k.clone(), stored);
-            raw_detached.insert(k, det);
+                let stored = if det.dtype() != base_storage_dtype {
+                    det.to_dtype(base_storage_dtype)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    det
+                };
+                frozen_weights.insert(k, stored);
+            }
         }
 
         let vs = nn::VarBuilder::from_tensors(frozen_weights, base_storage_dtype, device);
         let ctx = LoraBuildContext {
-            base_weights: Arc::new(raw_detached),
+            base_weights: Arc::new(lora_base_weights),
             varmap: varmap.clone(),
             rank,
             alpha,

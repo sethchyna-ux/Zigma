@@ -350,6 +350,25 @@ fn run_image_lora_job(
                 preview_step: None,
             });
         }
+        ImageLoraEvent::DeviceSelected {
+            device_label,
+            is_cpu_fallback,
+            ..
+        } => {
+            let mut status = format!("Device selected: {device_label}");
+            if is_cpu_fallback {
+                status.push_str(" (CPU fallback)");
+            }
+            let _ = tx.send(UiEvent::ImageLoraProgress {
+                step: 0,
+                total_steps,
+                loss: None,
+                lr: None,
+                status,
+                preview_png: None,
+                preview_step: None,
+            });
+        }
         ImageLoraEvent::DatasetLoaded { image_count } => {
             let _ = tx.send(UiEvent::ImageLoraProgress {
                 step: 0,
@@ -559,6 +578,22 @@ async fn run_remote_lora(
                     loss: None,
                     lr: None,
                     status: ev.status,
+                    preview_png: None,
+                    preview_step: None,
+                });
+            }
+            ImageLoraEventKind::ImageLoraEventDeviceSelected => {
+                let status = if ev.device_label.is_empty() {
+                    ev.status.clone()
+                } else {
+                    format!("Device selected: {}", ev.device_label)
+                };
+                let _ = tx.send(UiEvent::ImageLoraProgress {
+                    step: last_step,
+                    total_steps: launch.steps,
+                    loss: None,
+                    lr: None,
+                    status,
                     preview_png: None,
                     preview_step: None,
                 });

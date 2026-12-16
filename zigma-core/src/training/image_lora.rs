@@ -22,9 +22,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex, OnceLock,
 };
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
 const SD15_VAE_SCALE: f64 = 0.18215;
 const SDXL_VAE_SCALE: f64 = 0.13025;
@@ -93,6 +93,11 @@ impl Default for ImageLoraConfig {
 pub enum ImageLoraEvent {
     Stage {
         status: String,
+    },
+    DeviceSelected {
+        device_label: String,
+        is_cpu_fallback: bool,
+        note: Option<String>,
     },
     DatasetLoaded {
         image_count: usize,
@@ -218,16 +223,27 @@ pub(crate) fn select_training_device(
 ) -> (Device, &'static str, Option<String>) {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(dev) = Device::new_metal(0) {
-            return (
-                dev,
-                if is_sdxl {
-                    "Apple M4 Metal (SDXL Candle F32 LoRA)"
-                } else {
-                    "Apple M4 Metal (Candle F32 LoRA)"
-                },
-                None,
-            );
+        // CUDA opt-in only matters on non-macOS targets.
+        let _ = prefer_cuda_sdxl;
+        match Device::new_metal(0) {
+            Ok(dev) => {
+                return (
+                    dev,
+                    if is_sdxl {
+                        "Apple M4 Metal (SDXL Candle F32 LoRA)"
+                    } else {
+                        "Apple M4 Metal (Candle F32 LoRA)"
+                    },
+                    None,
+                );
+            }
+            Err(err) => {
+                return (
+                    Device::Cpu,
+                    "CPU (Candle F32 LoRA)",
+                    Some(format!("Apple Metal device initialization failed: {err}")),
+                );
+            }
         }
     }
     #[cfg(feature = "cuda")]
@@ -244,10 +260,29 @@ pub(crate) fn select_training_device(
                     );
                 }
             }
+        } else {
+            return (
+                Device::Cpu,
+                "CPU (Candle F32 LoRA)",
+                Some(
+                    "SDXL CUDA LoRA opt-in disabled (enable 'Allow SDXL on <12GB Pascal' or pass --allow-cuda-sdxl to use GPU)"
+                        .to_string(),
+                ),
+            );
         }
     }
-    let _ = (is_sdxl, prefer_cuda_sdxl);
-    (Device::Cpu, "CPU (Candle F32 LoRA)", None)
+    #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+    {
+        let _ = (is_sdxl, prefer_cuda_sdxl);
+        (
+            Device::Cpu,
+            "CPU (Candle F32 LoRA)",
+            Some(
+                "Binary was built without Candle CUDA (`--features cuda`); LoRA training is running on CPU (~200s/step). Rebuild zigma-node with `--features native-cuda,cuda` or run locally on Apple Metal."
+                    .to_string(),
+            ),
+        )
+    }
 }
 
 fn is_supported_image(path: &Path) -> bool {
@@ -533,15 +568,26 @@ impl LoraAdamW {
         if !lr.is_finite() || lr <= 0.0 {
             return Err("LoRA learning rate must be finite and positive".into());
         }
-        let mut sum_sq = 0.0f64;
+        let mut active_names: Vec<&str> = Vec::with_capacity(self.vars.len());
+        let mut sq_terms: Vec<Tensor> = Vec::with_capacity(self.vars.len());
         for (name, _) in &self.vars {
             if let Some(g) = acc_grads.get(name) {
-                let norm_sq = g
+                let sq = g
                     .to_dtype(DType::F32)
                     .and_then(|t| t.sqr())
                     .and_then(|t| t.sum_all())
-                    .and_then(|t| t.to_scalar::<f32>())
                     .map_err(|e| format!("Grad norm failed for {name}: {e}"))?;
+                active_names.push(name.as_str());
+                sq_terms.push(sq);
+            }
+        }
+        let mut sum_sq = 0.0f64;
+        if !sq_terms.is_empty() {
+            let per_param_sq = Tensor::stack(&sq_terms, 0)
+                .and_then(|t| t.to_device(&Device::Cpu))
+                .and_then(|t| t.to_vec1::<f32>())
+                .map_err(|e| format!("Batched LoRA grad norm readback failed: {e}"))?;
+            for (name, norm_sq) in active_names.iter().zip(per_param_sq.iter().copied()) {
                 let sq_f64 = f64::from(norm_sq);
                 if !sq_f64.is_finite() {
                     return Err(format!(
@@ -637,7 +683,36 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FileHashKey {
+    path: PathBuf,
+    len: u64,
+    mtime_nanos: u128,
+}
+
+static FILE_SHA256_CACHE: OnceLock<Mutex<HashMap<FileHashKey, String>>> = OnceLock::new();
+
 pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Failed to stat {} for SHA-256: {e}", path.display()))?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = FileHashKey {
+        path: canon,
+        len: meta.len(),
+        mtime_nanos,
+    };
+    let cache = FILE_SHA256_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return Ok(hit.clone());
+        }
+    }
     let mut file = std::fs::File::open(path)
         .map_err(|e| format!("Failed to open {} for SHA-256: {e}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -651,7 +726,14 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(format!("sha256:{:x}", hasher.finalize()))
+    let digest = format!("sha256:{:x}", hasher.finalize());
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 2048 {
+            guard.clear();
+        }
+        guard.insert(key, digest.clone());
+    }
+    Ok(digest)
 }
 
 fn image_dataset_sha256(samples: &[ImageTrainingSample]) -> Result<String, String> {
@@ -692,6 +774,190 @@ fn tensor_to_f32_vec(t: &Tensor) -> Result<Vec<f32>, String> {
         .and_then(|x| x.flatten_all())
         .and_then(|x| x.to_vec1::<f32>())
         .map_err(|e| e.to_string())
+}
+
+#[derive(Serialize, Deserialize)]
+struct LoraPrepCacheMeta {
+    version: u32,
+    is_sdxl: bool,
+    resolution: usize,
+    aspect_bucketing: bool,
+    random_flip: bool,
+    uncond_text_dims: Vec<usize>,
+    uncond_pooled_dims: Option<Vec<usize>>,
+    samples: Vec<LoraPrepSampleMeta>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LoraPrepSampleMeta {
+    bucket: (usize, usize),
+    latent_dims: Vec<usize>,
+    has_flipped: bool,
+    text_dims: Vec<usize>,
+    pooled_dims: Option<Vec<usize>>,
+    time_ids_dims: Option<Vec<usize>>,
+}
+
+fn lora_prep_cache_paths(
+    image_dir: &Path,
+    base_model_sha256: &str,
+    dataset_sha256: &str,
+    resolution: usize,
+    aspect_bucketing: bool,
+    random_flip: bool,
+    is_sdxl: bool,
+) -> (PathBuf, PathBuf) {
+    let mut h = Sha256::new();
+    h.update(b"zigma-lora-prep-v1:");
+    h.update(base_model_sha256.as_bytes());
+    h.update(b":");
+    h.update(dataset_sha256.as_bytes());
+    h.update(format!(":{resolution}:{aspect_bucketing}:{random_flip}:{is_sdxl}").as_bytes());
+    let key = format!("{:x}", h.finalize());
+    let short_key = &key[..24];
+    let dir = image_dir.join(".zigma_lora_cache");
+    (
+        dir.join(format!("{short_key}.meta.json")),
+        dir.join(format!("{short_key}.zbin")),
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn try_load_lora_prep_cache(
+    meta_path: &Path,
+    bin_path: &Path,
+    expected_samples: usize,
+    is_sdxl: bool,
+    resolution: usize,
+    aspect_bucketing: bool,
+    random_flip: bool,
+    device: &Device,
+) -> Option<(Tensor, Option<Tensor>, Vec<CachedSampleEntry>)> {
+    let meta_str = std::fs::read_to_string(meta_path).ok()?;
+    let meta: LoraPrepCacheMeta = serde_json::from_str(&meta_str).ok()?;
+    if meta.version != 1
+        || meta.is_sdxl != is_sdxl
+        || meta.resolution != resolution
+        || meta.aspect_bucketing != aspect_bucketing
+        || meta.random_flip != random_flip
+        || meta.samples.len() != expected_samples
+    {
+        return None;
+    }
+    let bin = std::fs::read(bin_path).ok()?;
+    let map = unpack_weights_bin(&bin);
+    let make_tensor = |key: &str, dims: &[usize]| -> Option<Tensor> {
+        let data = map.get(key)?;
+        let expected: usize = dims.iter().copied().product();
+        if data.len() != expected {
+            return None;
+        }
+        Tensor::from_vec(data.clone(), dims, device)
+            .ok()
+            .map(|t| t.detach())
+    };
+    let uncond_text = make_tensor("uncond_text", &meta.uncond_text_dims)?;
+    let uncond_pooled = match meta.uncond_pooled_dims.as_deref() {
+        Some(dims) => Some(make_tensor("uncond_pooled", dims)?),
+        None => None,
+    };
+    let mut entries = Vec::with_capacity(meta.samples.len());
+    for (idx, sm) in meta.samples.iter().enumerate() {
+        let latent = make_tensor(&format!("s{idx}.latent"), &sm.latent_dims)?;
+        let flipped_latent = if sm.has_flipped {
+            Some(make_tensor(&format!("s{idx}.flipped"), &sm.latent_dims)?)
+        } else {
+            None
+        };
+        let text_emb = make_tensor(&format!("s{idx}.text"), &sm.text_dims)?;
+        let pooled_emb = match sm.pooled_dims.as_deref() {
+            Some(dims) => Some(make_tensor(&format!("s{idx}.pooled"), dims)?),
+            None => None,
+        };
+        let time_ids = match sm.time_ids_dims.as_deref() {
+            Some(dims) => Some(make_tensor(&format!("s{idx}.time_ids"), dims)?),
+            None => None,
+        };
+        entries.push(CachedSampleEntry {
+            latent,
+            flipped_latent,
+            text_emb,
+            pooled_emb,
+            time_ids,
+            bucket: sm.bucket,
+        });
+    }
+    Some((uncond_text, uncond_pooled, entries))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_lora_prep_cache(
+    meta_path: &Path,
+    bin_path: &Path,
+    is_sdxl: bool,
+    resolution: usize,
+    aspect_bucketing: bool,
+    random_flip: bool,
+    uncond_text: &Tensor,
+    uncond_pooled: Option<&Tensor>,
+    samples: &[CachedSampleEntry],
+) -> Result<(), String> {
+    if let Some(parent) = meta_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut map: HashMap<String, Vec<f32>> = HashMap::with_capacity(samples.len() * 4 + 2);
+    map.insert("uncond_text".into(), tensor_to_f32_vec(uncond_text)?);
+    let uncond_pooled_dims = if let Some(p) = uncond_pooled {
+        map.insert("uncond_pooled".into(), tensor_to_f32_vec(p)?);
+        Some(p.dims().to_vec())
+    } else {
+        None
+    };
+    let mut sample_metas = Vec::with_capacity(samples.len());
+    for (idx, s) in samples.iter().enumerate() {
+        map.insert(format!("s{idx}.latent"), tensor_to_f32_vec(&s.latent)?);
+        let has_flipped = if let Some(ref f) = s.flipped_latent {
+            map.insert(format!("s{idx}.flipped"), tensor_to_f32_vec(f)?);
+            true
+        } else {
+            false
+        };
+        map.insert(format!("s{idx}.text"), tensor_to_f32_vec(&s.text_emb)?);
+        let pooled_dims = if let Some(ref p) = s.pooled_emb {
+            map.insert(format!("s{idx}.pooled"), tensor_to_f32_vec(p)?);
+            Some(p.dims().to_vec())
+        } else {
+            None
+        };
+        let time_ids_dims = if let Some(ref t) = s.time_ids {
+            map.insert(format!("s{idx}.time_ids"), tensor_to_f32_vec(t)?);
+            Some(t.dims().to_vec())
+        } else {
+            None
+        };
+        sample_metas.push(LoraPrepSampleMeta {
+            bucket: s.bucket,
+            latent_dims: s.latent.dims().to_vec(),
+            has_flipped,
+            text_dims: s.text_emb.dims().to_vec(),
+            pooled_dims,
+            time_ids_dims,
+        });
+    }
+    let bin_bytes = pack_weights_bin(&map);
+    write_file_atomic(bin_path, &bin_bytes)?;
+    let meta = LoraPrepCacheMeta {
+        version: 1,
+        is_sdxl,
+        resolution,
+        aspect_bucketing,
+        random_flip,
+        uncond_text_dims: uncond_text.dims().to_vec(),
+        uncond_pooled_dims,
+        samples: sample_metas,
+    };
+    let meta_json = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
+    write_file_atomic(meta_path, meta_json.as_bytes())
 }
 
 fn save_lora_resume_state(
@@ -1052,11 +1318,20 @@ where
 
     let (device, device_label, device_note) =
         select_training_device(is_sdxl, config.prefer_cuda_sdxl);
+    let is_cpu_fallback = matches!(device, Device::Cpu);
+    let _metal_guard = if matches!(device, Device::Metal(_)) {
+        crate::training::metal_lock::MetalTrainingGuard::acquire("image-lora").ok()
+    } else {
+        None
+    };
+    on_event(ImageLoraEvent::DeviceSelected {
+        device_label: device_label.to_string(),
+        is_cpu_fallback,
+        note: device_note.clone(),
+    });
     if let Some(note) = device_note {
         on_event(ImageLoraEvent::Stage {
-            status: format!(
-                "{note}; falling back to CPU. Check the worker CUDA runtime before training."
-            ),
+            status: format!("⚠ {note}"),
         });
     }
     on_event(ImageLoraEvent::Stage {
@@ -1067,246 +1342,306 @@ where
         ),
     });
 
-    // 1. Pre-encode unique captions + empty unconditional "" prompt with CLIP (sequential for SDXL), then drop CLIP.
-    on_event(ImageLoraEvent::Stage {
-        status: if is_sdxl {
-            "Encoding captions sequentially with dual SDXL CLIP-L + OpenCLIP-G...".to_string()
-        } else {
-            "Encoding captions + unconditional dropout prompt with CLIP...".to_string()
-        },
-    });
-    let sd_cfg = if is_sdxl {
-        StableDiffusionConfig::sdxl(Some(1), Some(resolution), Some(resolution))
+    let (cache_meta_path, cache_bin_path) = lora_prep_cache_paths(
+        &config.image_dir,
+        &base_model_sha256,
+        &dataset_sha256,
+        resolution,
+        config.aspect_bucketing,
+        config.random_flip,
+        is_sdxl,
+    );
+    let (uncond_text, uncond_pooled, cached_samples) = if let Some(cached) =
+        try_load_lora_prep_cache(
+            &cache_meta_path,
+            &cache_bin_path,
+            samples.len(),
+            is_sdxl,
+            resolution,
+            config.aspect_bucketing,
+            config.random_flip,
+            &device,
+        ) {
+        on_event(ImageLoraEvent::Stage {
+            status: format!(
+                "Loaded cached CLIP + VAE latents for {} image(s) from disk (skipped CLIP & VAE).",
+                samples.len()
+            ),
+        });
+        cached
     } else {
-        StableDiffusionConfig::v1_5(None, Some(resolution), Some(resolution))
-    };
-    let tokenizer = load_clip_tokenizer()?;
-    let mut clip1_map = HashMap::new();
-    for name in &all_names {
-        if let Some(rest) = name
-            .strip_prefix("cond_stage_model.transformer.")
-            .or_else(|| name.strip_prefix("conditioner.embedders.0.transformer."))
-        {
-            let t = mmap
-                .load(name, &device)
-                .and_then(|t| t.to_dtype(DType::F32))
-                .map_err(|e| e.to_string())?;
-            clip1_map.insert(rest.to_string(), t);
-        }
-    }
-    let clip1 = ClipTextTransformer::new(
-        VarBuilder::from_tensors(clip1_map, DType::F32, &device),
-        &sd_cfg.clip,
-    )
-    .map_err(|e| format!("Failed to build CLIP-1 text encoder: {e}"))?;
-
-    let mut unique_captions: Vec<String> = Vec::new();
-    unique_captions.push(String::new());
-    for s in &samples {
-        if !unique_captions.iter().any(|c| c == &s.caption) {
-            unique_captions.push(s.caption.clone());
-        }
-    }
-
-    let mut clip1_cache: HashMap<String, Tensor> = HashMap::with_capacity(unique_captions.len());
-    for caption in &unique_captions {
-        if check_cancelled(&config.cancel_flag) {
-            return Err("Image LoRA training cancelled during CLIP encoding".into());
-        }
-        let emb = if is_sdxl {
-            encode_clip_penultimate(&tokenizer, &clip1, caption, &device)?.0
+        // 1. Pre-encode unique captions + empty unconditional "" prompt with CLIP (sequential for SDXL), then drop CLIP.
+        on_event(ImageLoraEvent::Stage {
+            status: if is_sdxl {
+                "Encoding captions sequentially with dual SDXL CLIP-L + OpenCLIP-G...".to_string()
+            } else {
+                "Encoding captions + unconditional dropout prompt with CLIP...".to_string()
+            },
+        });
+        let sd_cfg = if is_sdxl {
+            StableDiffusionConfig::sdxl(Some(1), Some(resolution), Some(resolution))
         } else {
-            encode_clip_prompt(&tokenizer, &clip1, caption, &device)?
-        }
-        .to_dtype(DType::F32)
-        .map_err(|e| e.to_string())?
-        .detach();
-        clip1_cache.insert(caption.clone(), emb);
-    }
-    drop(clip1);
-
-    let mut text_cache: HashMap<String, (Tensor, Option<Tensor>)> =
-        HashMap::with_capacity(unique_captions.len());
-    if is_sdxl {
-        let clip2_cfg = sd_cfg
-            .clip2
-            .as_ref()
-            .ok_or_else(|| "SDXL config missing clip2 specification".to_string())?;
-        let mut clip2_map = HashMap::new();
-        let mut text_proj: Option<Tensor> = None;
+            StableDiffusionConfig::v1_5(None, Some(resolution), Some(resolution))
+        };
+        let tokenizer = load_clip_tokenizer()?;
+        let mut clip1_map = HashMap::new();
         for name in &all_names {
-            if name == "conditioner.embedders.1.model.text_projection" {
-                let t = mmap
-                    .load(name, &device)
-                    .and_then(|t| t.to_dtype(DType::F32))
-                    .map_err(|e| e.to_string())?
-                    .detach();
-                text_proj = Some(t);
-            } else if name.starts_with("conditioner.embedders.1.model.") {
+            if let Some(rest) = name
+                .strip_prefix("cond_stage_model.transformer.")
+                .or_else(|| name.strip_prefix("conditioner.embedders.0.transformer."))
+            {
                 let t = mmap
                     .load(name, &device)
                     .and_then(|t| t.to_dtype(DType::F32))
                     .map_err(|e| e.to_string())?;
-                insert_sdxl_clip2_tensor(&mut clip2_map, name, t)?;
+                clip1_map.insert(rest.to_string(), t);
             }
         }
-        let clip2 = ClipTextTransformer::new(
-            VarBuilder::from_tensors(clip2_map, DType::F32, &device),
-            clip2_cfg,
+        let clip1 = ClipTextTransformer::new(
+            VarBuilder::from_tensors(clip1_map, DType::F32, &device),
+            &sd_cfg.clip,
         )
-        .map_err(|e| format!("Failed to build SDXL OpenCLIP-G: {e}"))?;
+        .map_err(|e| format!("Failed to build CLIP-1 text encoder: {e}"))?;
+
+        let mut unique_captions: Vec<String> = Vec::new();
+        unique_captions.push(String::new());
+        for s in &samples {
+            if !unique_captions.iter().any(|c| c == &s.caption) {
+                unique_captions.push(s.caption.clone());
+            }
+        }
+
+        let mut clip1_cache: HashMap<String, Tensor> =
+            HashMap::with_capacity(unique_captions.len());
         for caption in &unique_captions {
             if check_cancelled(&config.cancel_flag) {
-                return Err("Image LoRA training cancelled during SDXL CLIP-2 encoding".into());
+                return Err("Image LoRA training cancelled during CLIP encoding".into());
             }
-            let emb1 = clip1_cache
-                .get(caption)
-                .ok_or_else(|| format!("Missing cached CLIP-1 embedding for '{caption}'"))?;
-            let (emb2, pooled) = encode_sdxl_clip2_penultimate_and_pooled(
-                &tokenizer,
-                &clip2,
-                text_proj.as_ref(),
-                caption,
-                &device,
-            )?;
-            let combined = Tensor::cat(&[emb1, &emb2], D::Minus1)
-                .and_then(|t| t.to_dtype(DType::F32))
-                .map_err(|e| e.to_string())?
-                .detach();
-            let pooled = pooled
-                .to_dtype(DType::F32)
-                .map_err(|e| e.to_string())?
-                .detach();
-            text_cache.insert(caption.clone(), (combined, Some(pooled)));
-        }
-        drop(clip2);
-    } else {
-        for (caption, emb) in clip1_cache {
-            text_cache.insert(caption, (emb, None));
-        }
-    }
-
-    let (uncond_text, uncond_pooled) = text_cache
-        .get("")
-        .cloned()
-        .ok_or_else(|| "Missing pre-cached empty unconditional CLIP embedding".to_string())?;
-
-    // 2. Pre-encode all training images with VAE strictly in DType::F32, then drop VAE.
-    on_event(ImageLoraEvent::Stage {
-        status: format!(
-            "Encoding {} images into F32 VAE latents (aspect_bucketing={}, flip={})...",
-            samples.len(),
-            config.aspect_bucketing,
-            config.random_flip
-        ),
-    });
-    let mut vae_map = HashMap::new();
-    for name in &all_names {
-        if name.starts_with("first_stage_model.") {
-            let t = mmap
-                .load(name, &device)
-                .and_then(|t| t.to_dtype(DType::F32))
-                .map_err(|e| e.to_string())?;
-            vae_map.insert(remap_vae_key(name), t);
-        }
-    }
-    let vae_cfg = AutoEncoderKLConfig {
-        block_out_channels: vec![128, 256, 512, 512],
-        layers_per_block: 2,
-        latent_channels: 4,
-        norm_num_groups: 32,
-        use_quant_conv: true,
-        use_post_quant_conv: true,
-    };
-    let vae = AutoEncoderKL::new(
-        VarBuilder::from_tensors(vae_map, DType::F32, &device),
-        3,
-        3,
-        vae_cfg,
-    )
-    .map_err(|e| format!("Failed to build VAE: {e}"))?;
-    let vae_scale = if is_sdxl {
-        SDXL_VAE_SCALE
-    } else {
-        SD15_VAE_SCALE
-    };
-
-    let mut cached_samples = Vec::with_capacity(samples.len());
-    for sample in &samples {
-        if check_cancelled(&config.cancel_flag) {
-            return Err("Image LoRA training cancelled during VAE encoding".into());
-        }
-        let dims = image::image_dimensions(&sample.path).map_err(|e| {
-            format!(
-                "Failed reading dimensions of {}: {e}",
-                sample.path.display()
-            )
-        })?;
-        let (target_w, target_h, center_square) = if config.aspect_bucketing {
-            let (bw, bh) = compute_aspect_bucket(dims.0, dims.1, resolution);
-            (bw, bh, false)
-        } else {
-            (resolution, resolution, true)
-        };
-        let (cropped_img, time_ids_arr) =
-            preprocess_image_with_bucket(&sample.path, target_w, target_h, center_square)?;
-        let img_t = dyn_image_to_tensor(&cropped_img, &device)?;
-        let dist = vae
-            .encode(&img_t)
-            .map_err(|e| format!("VAE encode failed for {}: {e}", sample.path.display()))?;
-        let latent = (dist.sample().map_err(|e| e.to_string())? * vae_scale)
-            .map_err(|e| e.to_string())?
+            let emb = if is_sdxl {
+                encode_clip_penultimate(&tokenizer, &clip1, caption, &device)?.0
+            } else {
+                encode_clip_prompt(&tokenizer, &clip1, caption, &device)?
+            }
             .to_dtype(DType::F32)
             .map_err(|e| e.to_string())?
             .detach();
+            clip1_cache.insert(caption.clone(), emb);
+        }
+        drop(clip1);
 
-        let flipped_latent = if config.random_flip {
-            let fliph_img = cropped_img.fliph();
-            let fliph_t = dyn_image_to_tensor(&fliph_img, &device)?;
-            let f_dist = vae
-                .encode(&fliph_t)
-                .map_err(|e| format!("Flipped VAE encode failed: {e}"))?;
-            Some(
-                (f_dist.sample().map_err(|e| e.to_string())? * vae_scale)
+        let mut text_cache: HashMap<String, (Tensor, Option<Tensor>)> =
+            HashMap::with_capacity(unique_captions.len());
+        if is_sdxl {
+            let clip2_cfg = sd_cfg
+                .clip2
+                .as_ref()
+                .ok_or_else(|| "SDXL config missing clip2 specification".to_string())?;
+            let mut clip2_map = HashMap::new();
+            let mut text_proj: Option<Tensor> = None;
+            for name in &all_names {
+                if name == "conditioner.embedders.1.model.text_projection" {
+                    let t = mmap
+                        .load(name, &device)
+                        .and_then(|t| t.to_dtype(DType::F32))
+                        .map_err(|e| e.to_string())?
+                        .detach();
+                    text_proj = Some(t);
+                } else if name.starts_with("conditioner.embedders.1.model.") {
+                    let t = mmap
+                        .load(name, &device)
+                        .and_then(|t| t.to_dtype(DType::F32))
+                        .map_err(|e| e.to_string())?;
+                    insert_sdxl_clip2_tensor(&mut clip2_map, name, t)?;
+                }
+            }
+            let clip2 = ClipTextTransformer::new(
+                VarBuilder::from_tensors(clip2_map, DType::F32, &device),
+                clip2_cfg,
+            )
+            .map_err(|e| format!("Failed to build SDXL OpenCLIP-G: {e}"))?;
+            for caption in &unique_captions {
+                if check_cancelled(&config.cancel_flag) {
+                    return Err("Image LoRA training cancelled during SDXL CLIP-2 encoding".into());
+                }
+                let emb1 = clip1_cache
+                    .get(caption)
+                    .ok_or_else(|| format!("Missing cached CLIP-1 embedding for '{caption}'"))?;
+                let (emb2, pooled) = encode_sdxl_clip2_penultimate_and_pooled(
+                    &tokenizer,
+                    &clip2,
+                    text_proj.as_ref(),
+                    caption,
+                    &device,
+                )?;
+                let combined = Tensor::cat(&[emb1, &emb2], D::Minus1)
+                    .and_then(|t| t.to_dtype(DType::F32))
                     .map_err(|e| e.to_string())?
+                    .detach();
+                let pooled = pooled
                     .to_dtype(DType::F32)
                     .map_err(|e| e.to_string())?
-                    .detach(),
-            )
+                    .detach();
+                text_cache.insert(caption.clone(), (combined, Some(pooled)));
+            }
+            drop(clip2);
         } else {
-            None
-        };
+            for (caption, emb) in clip1_cache {
+                text_cache.insert(caption, (emb, None));
+            }
+        }
 
-        let (text_emb, pooled_emb) = text_cache.get(&sample.caption).cloned().ok_or_else(|| {
-            format!(
-                "Missing cached CLIP embedding for {}",
-                sample.path.display()
-            )
-        })?;
-        let time_ids = if is_sdxl {
-            Some(
-                Tensor::from_vec(time_ids_arr.to_vec(), (1, 6), &device)
-                    .map_err(|e| e.to_string())?
-                    .detach(),
-            )
-        } else {
-            None
-        };
+        let (uncond_text, uncond_pooled) = text_cache
+            .get("")
+            .cloned()
+            .ok_or_else(|| "Missing pre-cached empty unconditional CLIP embedding".to_string())?;
 
-        cached_samples.push(CachedSampleEntry {
-            latent,
-            flipped_latent,
-            text_emb,
-            pooled_emb,
-            time_ids,
-            bucket: (target_w, target_h),
+        // 2. Pre-encode all training images with VAE strictly in DType::F32, then drop VAE.
+        on_event(ImageLoraEvent::Stage {
+            status: format!(
+                "Encoding {} images into F32 VAE latents on {device_label} (aspect_bucketing={}, flip={})...",
+                samples.len(),
+                config.aspect_bucketing,
+                config.random_flip
+            ),
         });
-    }
-    drop(vae);
+        let mut vae_map = HashMap::new();
+        for name in &all_names {
+            if name.starts_with("first_stage_model.") {
+                let t = mmap
+                    .load(name, &device)
+                    .and_then(|t| t.to_dtype(DType::F32))
+                    .map_err(|e| e.to_string())?;
+                vae_map.insert(remap_vae_key(name), t);
+            }
+        }
+        let vae_cfg = AutoEncoderKLConfig {
+            block_out_channels: vec![128, 256, 512, 512],
+            layers_per_block: 2,
+            latent_channels: 4,
+            norm_num_groups: 32,
+            use_quant_conv: true,
+            use_post_quant_conv: true,
+        };
+        let vae = AutoEncoderKL::new(
+            VarBuilder::from_tensors(vae_map, DType::F32, &device),
+            3,
+            3,
+            vae_cfg,
+        )
+        .map_err(|e| format!("Failed to build VAE: {e}"))?;
+        let vae_scale = if is_sdxl {
+            SDXL_VAE_SCALE
+        } else {
+            SD15_VAE_SCALE
+        };
+
+        let mut cached_samples = Vec::with_capacity(samples.len());
+        for (sample_idx, sample) in samples.iter().enumerate() {
+            if check_cancelled(&config.cancel_flag) {
+                return Err("Image LoRA training cancelled during VAE encoding".into());
+            }
+            if sample_idx > 0 && (sample_idx + 1).is_multiple_of(16) {
+                on_event(ImageLoraEvent::Stage {
+                    status: format!(
+                        "VAE encoding {}/{} images on {device_label}...",
+                        sample_idx + 1,
+                        samples.len()
+                    ),
+                });
+            }
+            let dims = image::image_dimensions(&sample.path).map_err(|e| {
+                format!(
+                    "Failed reading dimensions of {}: {e}",
+                    sample.path.display()
+                )
+            })?;
+            let (target_w, target_h, center_square) = if config.aspect_bucketing {
+                let (bw, bh) = compute_aspect_bucket(dims.0, dims.1, resolution);
+                (bw, bh, false)
+            } else {
+                (resolution, resolution, true)
+            };
+            let (cropped_img, time_ids_arr) =
+                preprocess_image_with_bucket(&sample.path, target_w, target_h, center_square)?;
+            let img_t = dyn_image_to_tensor(&cropped_img, &device)?;
+            let dist = vae
+                .encode(&img_t)
+                .map_err(|e| format!("VAE encode failed for {}: {e}", sample.path.display()))?;
+            let latent = (dist.sample().map_err(|e| e.to_string())? * vae_scale)
+                .map_err(|e| e.to_string())?
+                .to_dtype(DType::F32)
+                .map_err(|e| e.to_string())?
+                .detach();
+
+            let flipped_latent = if config.random_flip {
+                let fliph_img = cropped_img.fliph();
+                let fliph_t = dyn_image_to_tensor(&fliph_img, &device)?;
+                let f_dist = vae
+                    .encode(&fliph_t)
+                    .map_err(|e| format!("Flipped VAE encode failed: {e}"))?;
+                Some(
+                    (f_dist.sample().map_err(|e| e.to_string())? * vae_scale)
+                        .map_err(|e| e.to_string())?
+                        .to_dtype(DType::F32)
+                        .map_err(|e| e.to_string())?
+                        .detach(),
+                )
+            } else {
+                None
+            };
+
+            let (text_emb, pooled_emb) = text_cache.get(&sample.caption).cloned().ok_or_else(|| {
+                format!(
+                    "Missing cached CLIP embedding for {}",
+                    sample.path.display()
+                )
+            })?;
+            let time_ids = if is_sdxl {
+                Some(
+                    Tensor::from_vec(time_ids_arr.to_vec(), (1, 6), &device)
+                        .map_err(|e| e.to_string())?
+                        .detach(),
+                )
+            } else {
+                None
+            };
+
+            cached_samples.push(CachedSampleEntry {
+                latent,
+                flipped_latent,
+                text_emb,
+                pooled_emb,
+                time_ids,
+                bucket: (target_w, target_h),
+            });
+        }
+        drop(vae);
+        save_lora_prep_cache(
+            &cache_meta_path,
+            &cache_bin_path,
+            is_sdxl,
+            resolution,
+            config.aspect_bucketing,
+            config.random_flip,
+            &uncond_text,
+            uncond_pooled.as_ref(),
+            &cached_samples,
+        )?;
+        (uncond_text, uncond_pooled, cached_samples)
+    };
 
     // 3. Build persistent LoraUNet2DConditionModel ONCE before the training loop.
+    let base_storage_dtype = if config.base_storage_f16 {
+        DType::F16
+    } else {
+        DType::F32
+    };
+    let model_dtype = base_storage_dtype;
     on_event(ImageLoraEvent::Stage {
-        status: "Building persistent LoraUNet2DConditionModel...".to_string(),
+        status: format!(
+            "Building persistent LoraUNet2DConditionModel ({:?}) on {device_label}...",
+            base_storage_dtype
+        ),
     });
     let mut base_unet = HashMap::new();
     for name in &all_names {
@@ -1324,16 +1659,79 @@ where
             } else {
                 remap_unet_key(name)
             };
+            let is_lora_bias = (mapped.contains(".attn1.") || mapped.contains(".attn2."))
+                && (mapped.ends_with(".to_q.bias")
+                    || mapped.ends_with(".to_k.bias")
+                    || mapped.ends_with(".to_v.bias")
+                    || mapped.ends_with(".to_out.0.bias"));
+            let target_dtype = if is_lora_bias {
+                DType::F32
+            } else {
+                base_storage_dtype
+            };
+            if t.dtype() != target_dtype {
+                t = t.to_dtype(target_dtype).map_err(|e| e.to_string())?;
+            }
             base_unet.insert(mapped, t.detach());
         }
     }
 
-    let base_storage_dtype = if config.base_storage_f16 {
-        DType::F16
+    // Pre-cast cached latents & text conditioning once to model_dtype to avoid per-step casts.
+    let uncond_text = if uncond_text.dtype() == model_dtype {
+        uncond_text
     } else {
-        DType::F32
+        uncond_text
+            .to_dtype(model_dtype)
+            .map_err(|e| e.to_string())?
+            .detach()
     };
-    let model_dtype = base_storage_dtype;
+    let uncond_pooled = uncond_pooled
+        .map(|p| {
+            if p.dtype() == model_dtype {
+                Ok(p)
+            } else {
+                p.to_dtype(model_dtype)
+                    .map(|t| t.detach())
+                    .map_err(|e| e.to_string())
+            }
+        })
+        .transpose()?;
+    let mut cached_samples = cached_samples;
+    if model_dtype != DType::F32 {
+        for entry in &mut cached_samples {
+            entry.latent = entry
+                .latent
+                .to_dtype(model_dtype)
+                .map_err(|e| e.to_string())?
+                .detach();
+            if let Some(ref f) = entry.flipped_latent {
+                entry.flipped_latent = Some(
+                    f.to_dtype(model_dtype)
+                        .map_err(|e| e.to_string())?
+                        .detach(),
+                );
+            }
+            entry.text_emb = entry
+                .text_emb
+                .to_dtype(model_dtype)
+                .map_err(|e| e.to_string())?
+                .detach();
+            if let Some(ref p) = entry.pooled_emb {
+                entry.pooled_emb = Some(
+                    p.to_dtype(model_dtype)
+                        .map_err(|e| e.to_string())?
+                        .detach(),
+                );
+            }
+            if let Some(ref t) = entry.time_ids {
+                entry.time_ids = Some(
+                    t.to_dtype(model_dtype)
+                        .map_err(|e| e.to_string())?
+                        .detach(),
+                );
+            }
+        }
+    }
     let unet_cfg = if is_sdxl {
         sdxl_unet_config(Some(1))
     } else {
@@ -1547,6 +1945,19 @@ where
                 .map_err(|e| e.to_string())?
                 .to_dtype(DType::F32)
                 .map_err(|e| e.to_string())?;
+            if step == start_step + 1 {
+                on_event(ImageLoraEvent::Stage {
+                    status: format!(
+                        "Step {step}: backward {}/{}...",
+                        micro_batch + 1,
+                        config.micro_batches
+                    ),
+                });
+            }
+            // Queue backward before syncing scalar loss back to CPU so forward+backward fuse on GPU.
+            let grads = loss_scalar
+                .backward()
+                .map_err(|e| format!("LoRA UNet backward error: {e}"))?;
             let mb_loss = loss_scalar.to_scalar::<f32>().map_err(|e| e.to_string())?;
             if !mb_loss.is_finite() {
                 return Err(format!(
@@ -1554,17 +1965,6 @@ where
                 ));
             }
             step_loss_sum += f64::from(mb_loss);
-
-            on_event(ImageLoraEvent::Stage {
-                status: format!(
-                    "Step {step}: backward {}/{}...",
-                    micro_batch + 1,
-                    config.micro_batches
-                ),
-            });
-            let grads = loss_scalar
-                .backward()
-                .map_err(|e| format!("LoRA UNet backward error: {e}"))?;
             for (name, var) in unet.lora_vars() {
                 if let Some(g) = grads.get(&var) {
                     let g_f32 = g.to_dtype(DType::F32).map_err(|e| e.to_string())?.detach();
