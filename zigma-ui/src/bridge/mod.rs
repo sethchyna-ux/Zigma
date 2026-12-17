@@ -533,6 +533,25 @@ pub enum UiEvent {
         negative_prompt: Option<String>,
         mode: String,
     },
+    AgentControlTraining {
+        action: String,
+    },
+    AgentSetTrainingField {
+        field: String,
+        value: String,
+    },
+    AgentNavigate {
+        view: String,
+    },
+    AgentInvokeAction {
+        action: String,
+        params: serde_json::Value,
+    },
+    AgentSetUiField {
+        section: String,
+        field: String,
+        value: serde_json::Value,
+    },
     AgentTurnFinished {
         turn_id: u64,
         final_text: String,

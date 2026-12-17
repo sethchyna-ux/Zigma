@@ -1775,6 +1775,10 @@ fn config_from_form(form: &crate::state::TrainingForm) -> Result<TransformerConf
         .map(|_| config)
 }
 
+pub fn start_training_public(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm_start: bool) {
+    start_training(state, bridge, exact_resume, warm_start);
+}
+
 fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm_start: bool) {
     let parse = |value: &str| value.parse::<usize>().unwrap_or(0);
     let learning_rate = match state

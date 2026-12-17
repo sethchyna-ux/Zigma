@@ -494,6 +494,221 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
 
     reg.register_tool(
         McpToolDefinition {
+            name: "get_training_config".into(),
+            description: Some(
+                "Read the current Training Studio configuration (mode, model, data, checkpoint, lr, steps, distributed/VLM fields).".into(),
+            ),
+            input_schema: serde_json::json!({"type":"object","properties":{}}),
+        },
+        |_| async move {
+            let (cfg, running, attached) = read_training_snapshot();
+            let text = serde_json::to_string_pretty(&serde_json::json!({
+                "training_running": running,
+                "attached_run": attached,
+                "config": cfg
+            })).unwrap_or_else(|_| "{}".into());
+            Ok(McpToolResult::success(vec![McpContent::text(text)]))
+        },
+    )
+    .await;
+
+    let tx_train2 = tx.clone();
+    reg.register_tool(
+        McpToolDefinition {
+            name: "set_training_config".into(),
+            description: Some(
+                "Set one or more Training Studio fields before starting. Keys: data,val_data,vision_data,val_vision_data,checkpoint_dir,resume,warm_start,execution_plan,worker,tokenizer_path,vision_checkpoint,clip_vision_model,model_size,backend,training_mode,tokenizer,split_mode,gradient_checkpointing,boundary_dtype,amp,worker_backend,learning_rate,grad_clip,steps,interval,keep,seq_len,batch_size,micro_batches,eval_interval,eval_steps,d_model,layers,heads,d_ff,vocab_size,seed,vision_lr,llm_lr,vision_image_size,vision_patch_size,vision_dim,vision_layers,vision_heads,stage_split_layer,tensor_split,distributed,freeze_llm.".into(),
+            ),
+            input_schema: serde_json::json!({
+                "type":"object",
+                "properties":{"fields":{"type":"object","description":"Map of field name to string/bool/number value"}},
+                "required":["fields"]
+            }),
+        },
+        move |args| {
+            let tx_inner = tx_train2.clone();
+            async move {
+                let Some(fields) = args.get("fields").and_then(|v| v.as_object()) else {
+                    return Ok(McpToolResult::error("Missing 'fields' object"));
+                };
+                let mut applied = Vec::new();
+                for (k, v) in fields {
+                    let val = match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::Bool(b) => if *b { "true".into() } else { "false".into() },
+                        serde_json::Value::Number(n) => n.to_string(),
+                        _ => continue,
+                    };
+                    let _ = tx_inner.send(UiEvent::AgentSetTrainingField { field: k.clone(), value: val });
+                    applied.push(k.clone());
+                }
+                Ok(McpToolResult::success(vec![McpContent::text(format!(
+                    "Applied training config fields: {}. (UI state updated; call start_training when ready.)",
+                    if applied.is_empty() { "(none)".into() } else { applied.join(", ") }
+                ))]))
+            }
+        },
+    )
+    .await;
+
+    let tx_train3 = tx.clone();
+    reg.register_tool(
+        McpToolDefinition {
+            name: "start_training".into(),
+            description: Some(
+                "Start a training run using the current Training Studio config. action: 'start' (fresh), 'resume' (exact resume from training.resume), or 'warm_start' (from training.warm_start). Only call after the user has clearly asked to start/resume training; set confirm=true.".into(),
+            ),
+            input_schema: serde_json::json!({
+                "type":"object",
+                "properties":{
+                    "action":{"type":"string","enum":["start","resume","warm_start"]},
+                    "confirm":{"type":"boolean","description":"Must be true to actually start. If false/omitted, returns a dry-run."}
+                },
+                "required":["action"]
+            }),
+        },
+        move |args| {
+            let tx_inner = tx_train3.clone();
+            async move {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("start").to_string();
+                let confirm = args.get("confirm").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !matches!(action.as_str(), "start" | "resume" | "warm_start") {
+                    return Ok(McpToolResult::error("action must be start|resume|warm_start"));
+                }
+                if !confirm {
+                    return Ok(McpToolResult::success(vec![McpContent::text(format!(
+                        "DRY RUN: would start training (action='{action}'). Ask the user to confirm, then call start_training again with confirm=true."
+                    ))]));
+                }
+                let _ = tx_inner.send(UiEvent::AgentControlTraining { action: action.clone() });
+                Ok(McpToolResult::success(vec![McpContent::text(format!(
+                    "Requested training action '{action}'. Check Agent status / Training view for result."
+                ))]))
+            }
+        },
+    )
+    .await;
+
+    let tx_train4 = tx.clone();
+    reg.register_tool(
+        McpToolDefinition {
+            name: "pause_training".into(),
+            description: Some("Pause the active/attached training run and save checkpoint. Only call when the user asked to pause; set confirm=true.".into()),
+            input_schema: serde_json::json!({
+                "type":"object",
+                "properties":{"confirm":{"type":"boolean","description":"Must be true to actually pause."}}
+            }),
+        },
+        move |args| {
+            let tx_inner = tx_train4.clone();
+            async move {
+                let confirm = args.get("confirm").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !confirm {
+                    return Ok(McpToolResult::success(vec![McpContent::text(
+                        "DRY RUN: would pause training. Ask the user to confirm, then call pause_training with confirm=true.".to_string(),
+                    )]));
+                }
+                let _ = tx_inner.send(UiEvent::AgentControlTraining { action: "pause".into() });
+                Ok(McpToolResult::success(vec![McpContent::text(
+                    "Requested pause_training. Check Agent status / Training view.".to_string(),
+                )]))
+            }
+        },
+    )
+    .await;
+
+    let tx_nav = tx.clone();
+    reg.register_tool(
+        McpToolDefinition {
+            name: "navigate_ui".into(),
+            description: Some("Switch the Zigma Studio view. view: agent|voice|training|nodes|tunnel|checkpoints|model_export|datasets|tokenizers|inference|image_studio|planner|security".into()),
+            input_schema: serde_json::json!({"type":"object","properties":{"view":{"type":"string"}},"required":["view"]}),
+        },
+        move |args| {
+            let tx_inner = tx_nav.clone();
+            async move {
+                let view = args.get("view").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let _ = tx_inner.send(UiEvent::AgentNavigate { view: view.clone() });
+                Ok(McpToolResult::success(vec![McpContent::text(format!("Navigated to {view}."))]))
+            }
+        },
+    )
+    .await;
+
+    let tx_act = tx.clone();
+    reg.register_tool(
+        McpToolDefinition {
+            name: "invoke_ui_action".into(),
+            description: Some("Invoke a Zigma Studio action. Actions: probe_hardware, scan_checkpoints{dir?}, scan_datasets{dir?}, load_image_history, load_security_audits, scan_secrets{path?}, verify_security_audit_ledger, run_kernel_probe, run_cubecl_probe, run_deterministic_suite, clear_diffusion_cache, probe_voice_env, run_watchdog, export_agent_sft, kill_all_cli_runs, flush_stale_runs, scan_external_runs, detach_external_run, stop_worker_host, start_worker_host{listen?}, probe_node{endpoint}, load_latest_db_run{preset?}, inspect_checkpoint_for_export{path}, planner_load{path}, tokenize_dataset{input,output,tokenizer_path?,vocab_size?,worker_endpoint?}, validate_dataset{path,vocab_size?}, save_persisted_state.".into()),
+            input_schema: serde_json::json!({"type":"object","properties":{"action":{"type":"string"},"params":{"type":"object"}},"required":["action"]}),
+        },
+        move |args| {
+            let tx_inner = tx_act.clone();
+            async move {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let params = args.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
+                let _ = tx_inner.send(UiEvent::AgentInvokeAction { action: action.clone(), params });
+                Ok(McpToolResult::success(vec![McpContent::text(format!("Invoked action '{action}'. Check Agent status/logs for result."))]))
+            }
+        },
+    )
+    .await;
+
+    let tx_set = tx.clone();
+    reg.register_tool(
+        McpToolDefinition {
+            name: "set_ui_field".into(),
+            description: Some("Set a Zigma Studio UI field. section: training|inference|image_studio|model_export|planner|agent|settings. field/value follow the section's state (e.g. training.data, inference.prompt, image_studio.model_path, settings.worker_endpoint).".into()),
+            input_schema: serde_json::json!({"type":"object","properties":{"section":{"type":"string"},"field":{"type":"string"},"value":{}},"required":["section","field","value"]}),
+        },
+        move |args| {
+            let tx_inner = tx_set.clone();
+            async move {
+                let section = args.get("section").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let field = args.get("field").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let value = args.get("value").cloned().unwrap_or(serde_json::Value::Null);
+                let _ = tx_inner.send(UiEvent::AgentSetUiField { section: section.clone(), field: field.clone(), value });
+                Ok(McpToolResult::success(vec![McpContent::text(format!("Requested set {section}.{field}."))]))
+            }
+        },
+    )
+    .await;
+
+    let tx_state = tx.clone();
+    reg.register_tool(
+        McpToolDefinition {
+            name: "get_ui_state".into(),
+            description: Some("Read current Zigma Studio UI state snapshot (training/inference/image_studio/model_export/planner/agent/settings + runtime flags). Use to understand what the program is configured to do.".into()),
+            input_schema: serde_json::json!({"type":"object","properties":{"section":{"type":"string","description":"optional: training|inference|image_studio|model_export|planner|agent|settings|all"}}}),
+        },
+        move |args| {
+            let _ = tx_state.clone();
+            async move {
+                let section = args.get("section").and_then(|v| v.as_str()).unwrap_or("all");
+                let (cfg, running, attached) = read_training_snapshot();
+                let mut root = serde_json::json!({
+                    "training_config": cfg,
+                    "training_running_lock_or_db": running,
+                    "attached_run_hint": attached,
+                });
+                // also include full persisted ui state if present
+                if let Ok(raw) = std::fs::read_to_string(".zigma/zigma_ui_state.json") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        root["persisted_ui_state"] = v;
+                    }
+                }
+                let out = if section == "all" { root } else { root.get(section).cloned().unwrap_or(root) };
+                let text = serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into());
+                // keep bounded
+                let trimmed: String = text.chars().take(12000).collect();
+                Ok(McpToolResult::success(vec![McpContent::text(trimmed)]))
+            }
+        },
+    )
+    .await;
+
+    reg.register_tool(
+        McpToolDefinition {
             name: "search_workspace".into(),
             description: Some(
                 "Search Rust, Zig, Proto, TOML, and Markdown files in the Zigma workspace".into(),
@@ -1026,6 +1241,38 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
     .await;
 
     reg
+}
+
+fn read_training_snapshot() -> (serde_json::Value, bool, Option<String>) {
+    let mut cfg = serde_json::json!({});
+    let mut running = false;
+    let mut attached: Option<String> = None;
+    // Best-effort: read persisted UI training form
+    if let Ok(raw) = std::fs::read_to_string(".zigma/zigma_ui_state.json") {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(t) = v.get("training") { cfg = t.clone(); }
+        }
+    }
+    // Metal training lock indicates active metal training
+    if let Ok(raw) = std::fs::read_to_string(".zigma/metal_training.lock") {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            running = true;
+            attached = v.get("run_label").and_then(|x| x.as_str()).map(|s| s.to_string());
+        }
+    }
+    // Also check recent running runs in zircon db
+    if let Ok(db) = zigma_core::db::ZirconDb::open_default() {
+        if let Ok(runs) = db.list_recent_runs(5) {
+            for (r, _) in runs {
+                if r.status == "running" {
+                    running = true;
+                    if attached.is_none() { attached = Some(r.run_id.clone()); }
+                    break;
+                }
+            }
+        }
+    }
+    (cfg, running, attached)
 }
 
 fn safe_workspace_path(raw: &str) -> Result<PathBuf, McpError> {

@@ -547,6 +547,159 @@ impl ZigmaApp {
                     self.state.agent.status_line =
                         "Pushed prompt to Image Studio — switch to Image Studio to run!".into();
                 }
+                UiEvent::AgentControlTraining { action } => {
+                    match action.as_str() {
+                        "start" => {
+                            if self.state.training_running || self.state.attached_process.is_some() {
+                                self.state.agent.status_line =
+                                    "Training already running/attached; pause first.".into();
+                            } else {
+                                crate::views::training::start_training_public(&mut self.state, &self.bridge, false, false);
+                                self.state.agent.status_line = "Training start requested by Agent.".into();
+                            }
+                        }
+                        "pause" => {
+                            let can_pause_external = self
+                                .state
+                                .attached_process
+                                .as_ref()
+                                .filter(|_| !self.state.attach_read_only)
+                                .map(|p| p.pid);
+                            if self.state.training_running {
+                                self.bridge.send(crate::bridge::BridgeCommand::PauseTraining);
+                                self.state.agent.status_line = "Pause requested by Agent.".into();
+                            } else if let Some(pid) = can_pause_external {
+                                self.bridge.send(crate::bridge::BridgeCommand::PauseExternalRun(pid));
+                                self.state.agent.status_line = "Pause requested for attached run by Agent.".into();
+                            } else {
+                                self.state.agent.status_line = "No running training to pause.".into();
+                            }
+                        }
+                        "resume" => {
+                            if self.state.training_running || self.state.attached_process.is_some() {
+                                self.state.agent.status_line = "Training already running/attached.".into();
+                            } else if !self.state.training.resume.trim().is_empty() {
+                                crate::views::training::start_training_public(&mut self.state, &self.bridge, true, false);
+                                self.state.agent.status_line = "Exact resume requested by Agent.".into();
+                            } else {
+                                self.state.agent.status_line = "No resume checkpoint path set (set training.resume first).".into();
+                            }
+                        }
+                        "warm_start" => {
+                            if self.state.training_running || self.state.attached_process.is_some() {
+                                self.state.agent.status_line = "Training already running/attached.".into();
+                            } else if !self.state.training.warm_start.trim().is_empty() {
+                                crate::views::training::start_training_public(&mut self.state, &self.bridge, false, true);
+                                self.state.agent.status_line = "Warm start requested by Agent.".into();
+                            } else {
+                                self.state.agent.status_line = "No warm_start checkpoint path set.".into();
+                            }
+                        }
+                        other => {
+                            self.state.agent.status_line = format!("Unknown training action: {other}");
+                        }
+                    }
+                }
+                UiEvent::AgentSetTrainingField { field, value } => {
+                    let v = value.trim();
+                    let ok = match field.as_str() {
+                        "data" => { self.state.training.data = value; true }
+                        "val_data" => { self.state.training.val_data = value; true }
+                        "vision_data" => { self.state.training.vision_data = value; true }
+                        "val_vision_data" => { self.state.training.val_vision_data = value; true }
+                        "checkpoint_dir" => { self.state.training.checkpoint_dir = value; true }
+                        "resume" => { self.state.training.resume = value; true }
+                        "warm_start" => { self.state.training.warm_start = value; true }
+                        "execution_plan" => { self.state.training.execution_plan = value; true }
+                        "worker" => { self.state.training.worker = value; true }
+                        "tokenizer_path" => { self.state.training.tokenizer_path = value; true }
+                        "vision_checkpoint" => { self.state.training.vision_checkpoint = value; true }
+                        "clip_vision_model" => { self.state.training.clip_vision_model = value; true }
+                        "model_size" => { self.state.training.model_size = value; true }
+                        "backend" => { self.state.training.backend = value; true }
+                        "training_mode" => { self.state.training.training_mode = value; true }
+                        "tokenizer" => { self.state.training.tokenizer = value; true }
+                        "split_mode" => { self.state.training.split_mode = value; true }
+                        "gradient_checkpointing" => { self.state.training.gradient_checkpointing = value; true }
+                        "boundary_dtype" => { self.state.training.boundary_dtype = value; true }
+                        "amp" => { self.state.training.amp = value; true }
+                        "worker_backend" => { self.state.training.worker_backend = value; true }
+                        "learning_rate" => { self.state.training.learning_rate = value; true }
+                        "grad_clip" => { self.state.training.grad_clip = value; true }
+                        "steps" => { self.state.training.steps = value; true }
+                        "interval" => { self.state.training.interval = value; true }
+                        "keep" => { self.state.training.keep = value; true }
+                        "seq_len" => { self.state.training.seq_len = value; true }
+                        "batch_size" => { self.state.training.batch_size = value; true }
+                        "micro_batches" => { self.state.training.micro_batches = value; true }
+                        "eval_interval" => { self.state.training.eval_interval = value; true }
+                        "eval_steps" => { self.state.training.eval_steps = value; true }
+                        "d_model" => { self.state.training.d_model = value; true }
+                        "layers" => { self.state.training.layers = value; true }
+                        "heads" => { self.state.training.heads = value; true }
+                        "d_ff" => { self.state.training.d_ff = value; true }
+                        "vocab_size" => { self.state.training.vocab_size = value; true }
+                        "seed" => { self.state.training.seed = value; true }
+                        "vision_lr" => { self.state.training.vision_lr = value; true }
+                        "llm_lr" => { self.state.training.llm_lr = value; true }
+                        "vision_image_size" => { self.state.training.vision_image_size = value; true }
+                        "vision_patch_size" => { self.state.training.vision_patch_size = value; true }
+                        "vision_dim" => { self.state.training.vision_dim = value; true }
+                        "vision_layers" => { self.state.training.vision_layers = value; true }
+                        "vision_heads" => { self.state.training.vision_heads = value; true }
+                        "stage_split_layer" => { self.state.training.stage_split_layer = value; true }
+                        "tensor_split" => { self.state.training.tensor_split = value; true }
+                        "distributed" => { self.state.training.distributed = matches!(v, "1"|"true"|"yes"|"on"); true }
+                        "freeze_llm" => { self.state.training.freeze_llm = matches!(v, "1"|"true"|"yes"|"on"); true }
+                        _ => false,
+                    };
+                    if ok {
+                        self.state.to_persisted().save();
+                        self.state.agent.status_line = format!("Set training.{field}.");
+                    } else {
+                        self.state.agent.status_line = format!("Unknown/unsupported training field: {field}");
+                    }
+                }
+                UiEvent::AgentNavigate { view } => {
+                    let target = match view.as_str() {
+                        "agent" => Some(crate::state::View::Agent),
+                        "voice" => Some(crate::state::View::Voice),
+                        "training" => Some(crate::state::View::Training),
+                        "nodes" => Some(crate::state::View::Nodes),
+                        "tunnel" => Some(crate::state::View::TunnelLinker),
+                        "checkpoints" => Some(crate::state::View::Checkpoints),
+                        "model_export" => Some(crate::state::View::ModelExport),
+                        "datasets" => Some(crate::state::View::Datasets),
+                        "tokenizers" => Some(crate::state::View::Tokenizers),
+                        "inference" => Some(crate::state::View::Inference),
+                        "image_studio" => Some(crate::state::View::ImageStudio),
+                        "planner" => Some(crate::state::View::Planner),
+                        "security" => Some(crate::state::View::Security),
+                        _ => None,
+                    };
+                    if let Some(vv) = target {
+                        self.state.view = vv;
+                        self.state.agent.status_line = format!("Navigated to {}.", vv.label());
+                    } else {
+                        self.state.agent.status_line = format!("Unknown view: {view}");
+                    }
+                }
+                UiEvent::AgentInvokeAction { action, params } => {
+                    if let Err(e) = self.handle_agent_invoke_action(&action, params) {
+                        self.state.agent.status_line = format!("Agent action error: {e}");
+                    }
+                }
+                UiEvent::AgentSetUiField { section, field, value } => {
+                    match self.apply_agent_ui_field(&section, &field, &value) {
+                        Ok(()) => {
+                            self.state.to_persisted().save();
+                            self.state.agent.status_line = format!("Set {section}.{field}.");
+                        }
+                        Err(e) => {
+                            self.state.agent.status_line = format!("Set field error: {e}");
+                        }
+                    }
+                }
                 UiEvent::AgentTurnFinished {
                     turn_id,
                     final_text,
@@ -935,6 +1088,209 @@ impl ZigmaApp {
                 data.gradient_norm
             ));
         }
+    }
+
+    fn handle_agent_invoke_action(&mut self, action: &str, params: serde_json::Value) -> Result<(), String> {
+        use crate::bridge::BridgeCommand;
+        let p = &params;
+        let s = |k:&str| p.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let _b = |k:&str, d:bool| p.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+        let u = |k:&str, d:usize| p.get(k).and_then(|v| v.as_u64()).unwrap_or(d as u64) as usize;
+        match action {
+            "probe_hardware" => { self.bridge.send(BridgeCommand::ProbeHardware); self.state.agent.status_line="Probing hardware…".into(); }
+            "scan_checkpoints" => {
+                let dir = s("dir");
+                let dir = if dir.trim().is_empty() { std::path::PathBuf::from(self.state.training.checkpoint_dir.clone()) } else { std::path::PathBuf::from(dir) };
+                self.bridge.send(BridgeCommand::ScanCheckpoints(dir));
+                self.state.agent.status_line="Scanning checkpoints…".into();
+            }
+            "scan_datasets" => {
+                let dir = s("dir");
+                let dir = if dir.trim().is_empty() { std::path::PathBuf::from(".") } else { std::path::PathBuf::from(dir) };
+                self.bridge.send(BridgeCommand::ScanDatasets(dir));
+                self.state.agent.status_line="Scanning datasets…".into();
+            }
+            "load_image_history" => { self.bridge.send(BridgeCommand::LoadImageHistory); self.state.agent.status_line="Loading image history…".into(); }
+            "load_security_audits" => { self.bridge.send(BridgeCommand::LoadSecurityAudits); self.state.agent.status_line="Loading security audits…".into(); }
+            "scan_secrets" => { let pth = std::path::PathBuf::from(if s("path").is_empty() { ".".into() } else { s("path") }); self.bridge.send(BridgeCommand::ScanSecrets(pth)); self.state.agent.status_line="Scanning secrets…".into(); }
+            "verify_security_audit_ledger" => { self.bridge.send(BridgeCommand::VerifySecurityAuditLedger); self.state.agent.status_line="Verifying audit ledger…".into(); }
+            "run_kernel_probe" => { self.bridge.send(BridgeCommand::RunKernelProbe); self.state.agent.status_line="Running kernel probe…".into(); }
+            "run_cubecl_probe" => { self.bridge.send(BridgeCommand::RunCubeclProbe); self.state.agent.status_line="Running CubeCL probe…".into(); }
+            "run_deterministic_suite" => { self.bridge.send(BridgeCommand::RunDeterministicSuite); self.state.agent.status_line="Running deterministic suite…".into(); }
+            "clear_diffusion_cache" => { self.bridge.send(BridgeCommand::ClearDiffusionCache); self.state.agent.status_line="Clearing diffusion cache…".into(); }
+            "probe_voice_env" => { self.bridge.send(BridgeCommand::ProbeVoiceEnv); self.state.agent.status_line="Probing voice env…".into(); }
+            "run_watchdog" => {
+                let request_id = self.state.agent.next_watchdog_req_id();
+                let run_id = self.state.attached_process.as_ref().map(|p| p.run_id.clone());
+                let worker = (!self.state.worker_endpoint.trim().is_empty()).then(|| self.state.worker_endpoint.trim().to_string());
+                self.bridge.send(BridgeCommand::RunAgentWatchdog { request_id, active_run_id: run_id, worker_endpoint: worker });
+                self.state.agent.status_line="Running watchdog…".into();
+            }
+            "export_agent_sft" => { self.bridge.send(BridgeCommand::ExportAgentSftDataset); self.state.agent.status_line="Exporting agent SFT…".into(); }
+            "kill_all_cli_runs" => { self.bridge.send(BridgeCommand::KillAllCliRuns); self.state.training_running=false; self.state.attached_process=None; self.state.agent.status_line="Killed CLI runs.".into(); }
+            "flush_stale_runs" => { self.bridge.send(BridgeCommand::FlushStaleRuns); self.state.agent.status_line="Flushing stale runs…".into(); }
+            "scan_external_runs" => { self.bridge.send(BridgeCommand::ScanExternalRuns); self.state.agent.status_line="Scanning external runs…".into(); }
+            "detach_external_run" => { self.bridge.send(BridgeCommand::DetachExternalRun); self.state.agent.status_line="Detach requested.".into(); }
+            "stop_worker_host" => { self.bridge.send(BridgeCommand::StopWorkerHost); self.state.agent.status_line="Stopping worker host…".into(); }
+            "start_worker_host" => { let listen = if s("listen").is_empty() { "0.0.0.0:50051".into() } else { s("listen") }; self.bridge.send(BridgeCommand::StartWorkerHost { listen }); self.state.agent.status_line="Starting worker host…".into(); }
+            "probe_node" => { let ep = s("endpoint"); if ep.is_empty() { return Err("endpoint required".into()); } self.bridge.send(BridgeCommand::ProbeNode(ep)); self.state.agent.status_line="Probing node…".into(); }
+            "load_latest_db_run" => { let preset = if s("preset").is_empty() { "vlm".into() } else { s("preset") }; self.bridge.send(BridgeCommand::LoadLatestDbRun { preset }); self.state.agent.status_line="Loading latest DB run…".into(); }
+            "inspect_checkpoint_for_export" => {
+                let path = s("path");
+                if path.is_empty() { return Err("path required".into()); }
+                self.bridge.send(BridgeCommand::InspectCheckpointForExport(std::path::PathBuf::from(path)));
+                self.state.agent.status_line="Inspecting checkpoint…".into();
+            }
+            "planner_load" => {
+                let path = s("path");
+                if path.is_empty() { return Err("path required".into()); }
+                self.bridge.send(BridgeCommand::LoadPlan(std::path::PathBuf::from(path)));
+                self.state.agent.status_line="Loading plan…".into();
+            }
+            "tokenize_dataset" => {
+                let input = s("input"); let output = s("output");
+                if input.is_empty() || output.is_empty() { return Err("input and output required".into()); }
+                self.bridge.send(BridgeCommand::TokenizeDataset {
+                    input: std::path::PathBuf::from(input),
+                    output: std::path::PathBuf::from(output),
+                    tokenizer_path: if s("tokenizer_path").is_empty() { None } else { Some(std::path::PathBuf::from(s("tokenizer_path"))) },
+                    vocab_size: u("vocab_size", 8192),
+                    worker_endpoint: if s("worker_endpoint").is_empty() { None } else { Some(s("worker_endpoint")) },
+                });
+                self.state.agent.status_line="Tokenizing dataset…".into();
+            }
+            "validate_dataset" => {
+                let path = s("path"); if path.is_empty() { return Err("path required".into()); }
+                self.bridge.send(BridgeCommand::ValidateDataset { path: std::path::PathBuf::from(path), vocab_size: u("vocab_size", 8192) });
+                self.state.agent.status_line="Validating dataset…".into();
+            }
+            "save_persisted_state" => { self.state.to_persisted().save(); self.state.agent.status_line="Saved UI state.".into(); }
+            _ => return Err(format!("unknown action: {action}")),
+        }
+        Ok(())
+    }
+
+    fn apply_agent_ui_field(&mut self, section: &str, field: &str, value: &serde_json::Value) -> Result<(), String> {
+        let vs = match value {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Bool(b) => if *b { "true".into() } else { "false".into() },
+            serde_json::Value::Number(n) => n.to_string(),
+            _ => return Err("value must be string/bool/number".into()),
+        };
+        let vb = match value { serde_json::Value::Bool(b)=>*b, serde_json::Value::String(s)=>matches!(s.as_str(),"1"|"true"|"yes"|"on"), _=>false };
+        match section {
+            "training" => {
+                let t = &mut self.state.training;
+                match field {
+                    "data"=>t.data=vs, "val_data"=>t.val_data=vs, "vision_data"=>t.vision_data=vs, "val_vision_data"=>t.val_vision_data=vs,
+                    "checkpoint_dir"=>t.checkpoint_dir=vs, "resume"=>t.resume=vs, "warm_start"=>t.warm_start=vs, "execution_plan"=>t.execution_plan=vs,
+                    "worker"=>t.worker=vs, "tokenizer_path"=>t.tokenizer_path=vs, "vision_checkpoint"=>t.vision_checkpoint=vs, "clip_vision_model"=>t.clip_vision_model=vs,
+                    "model_size"=>t.model_size=vs, "backend"=>t.backend=vs, "training_mode"=>t.training_mode=vs, "tokenizer"=>t.tokenizer=vs,
+                    "split_mode"=>t.split_mode=vs, "gradient_checkpointing"=>t.gradient_checkpointing=vs, "boundary_dtype"=>t.boundary_dtype=vs, "amp"=>t.amp=vs,
+                    "worker_backend"=>t.worker_backend=vs, "learning_rate"=>t.learning_rate=vs, "grad_clip"=>t.grad_clip=vs, "steps"=>t.steps=vs, "interval"=>t.interval=vs,
+                    "keep"=>t.keep=vs, "seq_len"=>t.seq_len=vs, "batch_size"=>t.batch_size=vs, "micro_batches"=>t.micro_batches=vs, "eval_interval"=>t.eval_interval=vs,
+                    "eval_steps"=>t.eval_steps=vs, "d_model"=>t.d_model=vs, "layers"=>t.layers=vs, "heads"=>t.heads=vs, "d_ff"=>t.d_ff=vs, "vocab_size"=>t.vocab_size=vs,
+                    "seed"=>t.seed=vs, "vision_lr"=>t.vision_lr=vs, "llm_lr"=>t.llm_lr=vs, "vision_image_size"=>t.vision_image_size=vs, "vision_patch_size"=>t.vision_patch_size=vs,
+                    "vision_dim"=>t.vision_dim=vs, "vision_layers"=>t.vision_layers=vs, "vision_heads"=>t.vision_heads=vs, "stage_split_layer"=>t.stage_split_layer=vs,
+                    "tensor_split"=>t.tensor_split=vs, "expected_data_sha256"=>t.expected_data_sha256=vs,
+                    "distributed"=>t.distributed=vb, "freeze_llm"=>t.freeze_llm=vb,
+                    _=>return Err(format!("unknown training field: {field}")),
+                }
+            }
+            "inference" => {
+                let i = &mut self.state;
+                match field {
+                    "inference_prompt"|"prompt"=>i.inference_prompt=vs,
+                    "inference_checkpoint"|"checkpoint"=>i.inference_checkpoint=vs,
+                    "inference_tokenizer_path"|"tokenizer_path"=>i.inference_tokenizer_path=vs,
+                    "inference_image_path"|"image_path"=>i.inference_image_path=vs,
+                    "inference_vision_checkpoint"|"vision_checkpoint"=>i.inference_vision_checkpoint=vs,
+                    "inference_worker_endpoint"|"remote_worker_endpoint"=>i.inference_worker_endpoint=vs,
+                    "inference_tokens"|"max_tokens"=>i.inference_tokens=vs,
+                    "inference_temperature"|"temperature"=>i.inference_temperature=vs,
+                    "inference_top_k"|"top_k"=>i.inference_top_k=vs,
+                    "inference_top_p"|"top_p"=>i.inference_top_p=vs,
+                    "inference_repeat_penalty"|"repeat_penalty"=>i.inference_repeat_penalty=vs,
+                    "inference_seed"|"seed"=>i.inference_seed=vs,
+                    "inference_stop_sequence"|"stop_sequence"=>i.inference_stop_sequence=vs,
+                    "inference_kernel_backend"|"kernel_backend"=>i.inference_kernel_backend=vs,
+                    "inference_compare_kernels"=>i.inference_compare_kernels=vb,
+                    "inference_stop_on_double_newline"=>i.inference_stop_on_double_newline=vb,
+                    _=>return Err(format!("unknown inference field: {field}")),
+                }
+            }
+            "image_studio" => {
+                let s0 = &mut self.state.image_studio;
+                match field {
+                    "prompt"=>s0.prompt=vs,
+                    "negative_prompt"=>s0.negative_prompt=vs,
+                    "workflow_mode"=>s0.workflow_mode=vs,
+                    "seed"=>s0.seed=vs,
+                    "width"=>s0.width=vs,
+                    "height"=>s0.height=vs,
+                    "steps"=>s0.steps=vs,
+                    "cfg_scale"=>s0.cfg_scale=vs,
+                    "sampler"=>s0.sampler=vs,
+                    "scheduler"=>s0.scheduler=vs,
+                    _=>return Err(format!("unknown image_studio field: {field} (supported: prompt,negative_prompt,workflow_mode,seed,width,height,steps,cfg_scale,sampler,scheduler)")),
+                }
+            }
+            "model_export" => {
+                let m = &mut self.state.model_export;
+                match field {
+                    "checkpoint_path"=>m.checkpoint_path=vs, "model_name"=>m.model_name=vs, "output_path"=>m.output_path=vs, "tokenizer_path"=>m.tokenizer_path=vs,
+                    "overwrite"=>m.overwrite=vb,
+                    "format"=> {
+                        m.format = match vs.as_str() {
+                            "gguf_f32" => zigma_core::inference::model_exporter::ExportFormat::GgufF32,
+                            "gguf_q8_0" => zigma_core::inference::model_exporter::ExportFormat::GgufQ8_0,
+                            "safetensors_f16" => zigma_core::inference::model_exporter::ExportFormat::SafetensorsF16,
+                            "safetensors_f32" => zigma_core::inference::model_exporter::ExportFormat::SafetensorsF32,
+                            _=>return Err("unknown format (gguf_f32|gguf_q8_0|safetensors_f16|safetensors_f32)".into()),
+                        };
+                    }
+                    _=>return Err(format!("unknown model_export field: {field}")),
+                }
+            }
+            "planner" => {
+                let p0 = &mut self.state;
+                match field {
+                    "planner_model"=>p0.planner_model=vs, "planner_split_mode"=>p0.planner_split_mode=vs, "planner_split_layer"=>p0.planner_split_layer=vs,
+                    "planner_tensor_split"=>p0.planner_tensor_split=vs, "planner_layers"=>p0.planner_layers=vs, "planner_heads"=>p0.planner_heads=vs,
+                    "planner_kv_heads"=>p0.planner_kv_heads=vs, "planner_hidden"=>p0.planner_hidden=vs, "planner_ff"=>p0.planner_ff=vs,
+                    "planner_vocab_size"=>p0.planner_vocab_size=vs, "planner_batch"=>p0.planner_batch=vs, "planner_seq"=>p0.planner_seq=vs,
+                    "planner_coordinator_vram"=>p0.planner_coordinator_vram=vs, "planner_coordinator_free"=>p0.planner_coordinator_free=vs,
+                    "planner_worker_vram"=>p0.planner_worker_vram=vs, "planner_worker_free"=>p0.planner_worker_free=vs,
+                    "planner_worker_adapter"=>p0.planner_worker_adapter=vs, "planner_link_bandwidth"=>p0.planner_link_bandwidth=vs,
+                    "planner_link_latency"=>p0.planner_link_latency=vs, "planner_link_p2p"=>p0.planner_link_p2p=vb,
+                    "planner_lora_rank"=>p0.planner_lora_rank=vs, "planner_lora_alpha"=>p0.planner_lora_alpha=vs, "planner_lora_targets"=>p0.planner_lora_targets=vs,
+                    "planner_lora_mode"=>p0.planner_lora_mode=vs, "planner_plan_path"=>p0.planner_plan_path=vs, "planner_output"=>p0.planner_output=vs,
+                    _=>return Err(format!("unknown planner field: {field}")),
+                }
+            }
+            "agent" => {
+                let a = &mut self.state.agent;
+                match field {
+                    "persona"=>a.persona=vs, "backend_mode"=>a.backend_mode=vs, "local_model_path"=>a.local_model_path=vs, "local_tokenizer_path"=>a.local_tokenizer_path=vs,
+                    "remote_node_endpoint"=>a.remote_node_endpoint=vs, "remote_model_name"=>a.remote_model_name=vs, "api_base_url"=>a.api_base_url=vs, "api_model"=>a.api_model=vs,
+                    "api_key"=>a.api_key=vs, "temperature"=>a.temperature=vs, "max_tokens"=>a.max_tokens=vs,
+                    "tools_enabled"=>a.tools_enabled=vb, "attach_active_context"=>a.attach_active_context=vb, "auto_learn_enabled"=>a.auto_learn_enabled=vb,
+                    _=>return Err(format!("unknown agent field: {field}")),
+                }
+            }
+            "settings" => {
+                match field {
+                    "checkpoint_dir"=>self.state.training.checkpoint_dir = vs,
+                    "worker_endpoint"=>self.state.worker_endpoint = vs,
+                    "preflight_security_gate"=>self.state.preflight_security_gate = vb,
+                    "circuit_breaker_enabled"=>self.state.circuit_breaker_enabled = vb,
+                    "attach_read_only"=>self.state.attach_read_only = vb,
+                    _=>return Err(format!("unknown settings field: {field}")),
+                }
+            }
+            _ => return Err(format!("unknown section: {section} (use training|inference|image_studio|model_export|planner|agent|settings)")),
+        }
+        Ok(())
     }
 
     fn trigger_completion_signal(&mut self, label: &str, rgb: [u8; 3], is_error: bool) {
