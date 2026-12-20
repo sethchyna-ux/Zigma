@@ -336,6 +336,7 @@ fn tampered_worker_manifest_hash_rejects_exact_resume() {
             worker_snapshot_hash: Some("sha256:tampered".into()),
             execution_plan_hash: None,
             worker: Some(worker),
+            ..Default::default()
         },
         step: 0,
         epoch: 0,

@@ -957,6 +957,7 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     worker_snapshot_hash: None,
                     execution_plan_hash: None,
                     worker: Some(snapshot),
+                    ..Default::default()
                 },
                 step: worker.step,
                 epoch: 0,

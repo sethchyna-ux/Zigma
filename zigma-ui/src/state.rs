@@ -448,6 +448,22 @@ fn default_training_mode() -> String {
     "text".into()
 }
 
+fn default_denoise_mode() -> String {
+    "off".into()
+}
+
+fn default_denoise_mask_ratio() -> String {
+    "0.15".into()
+}
+
+fn default_patch_stride() -> String {
+    "4".into()
+}
+
+fn default_patch_layout() -> String {
+    "byte-grid".into()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -501,6 +517,16 @@ pub struct TrainingForm {
     pub grad_clip: String,
     pub tokenizer: String,
     pub tokenizer_path: String,
+    #[serde(default = "default_denoise_mode")]
+    pub denoise_mode: String,
+    #[serde(default = "default_denoise_mask_ratio")]
+    pub denoise_mask_ratio: String,
+    #[serde(default = "default_patch_stride")]
+    pub patch_stride: String,
+    #[serde(default = "default_patch_layout")]
+    pub patch_layout: String,
+    #[serde(default = "default_true")]
+    pub patch_utf8_safe: bool,
     pub distributed: bool,
     pub split_mode: String,
     pub stage_split_layer: String,
@@ -570,6 +596,11 @@ impl Default for TrainingForm {
             grad_clip: default_grad_clip(),
             tokenizer: "byte".into(),
             tokenizer_path: String::new(),
+            denoise_mode: default_denoise_mode(),
+            denoise_mask_ratio: default_denoise_mask_ratio(),
+            patch_stride: default_patch_stride(),
+            patch_layout: default_patch_layout(),
+            patch_utf8_safe: true,
             distributed: false,
             split_mode: "layer".into(),
             stage_split_layer: "1".into(),
@@ -1480,6 +1511,28 @@ impl UiState {
                 "--tokenizer" => {
                     let value = take_val(&mut index)?;
                     self.training.tokenizer = value;
+                    applied_flags += 1;
+                }
+                "--denoise" => {
+                    self.training.denoise_mode = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--denoise-mask-ratio" => {
+                    self.training.denoise_mask_ratio = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--patch-stride" => {
+                    self.training.patch_stride = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--patch-layout" => {
+                    self.training.patch_layout = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--patch-utf8-safe" => {
+                    self.training.patch_utf8_safe = take_val(&mut index)?
+                        .parse::<bool>()
+                        .unwrap_or(true);
                     applied_flags += 1;
                 }
                 "--tokenizer-path" => {
@@ -2847,6 +2900,35 @@ mod tests {
         assert_eq!(state.planner_vocab_size, "8192");
         assert_eq!(state.planner_batch, "4");
         assert_eq!(state.planner_seq, "256");
+    }
+
+    #[test]
+    fn hydrates_byte_patch_training_flags_with_legacy_defaults() {
+        let mut state = UiState::default();
+        let cmd = r#"zigma-cli --train --tokenizer byte-patch --patch-layout byte-grid --patch-stride 6 --patch-utf8-safe false --denoise noisy-byte --denoise-mask-ratio 0.2"#;
+        let parsed = state.hydrate_from_command_str(cmd).expect("parse byte-patch");
+        assert!(parsed >= 5);
+        assert_eq!(state.training.tokenizer, "byte-patch");
+        assert_eq!(state.training.patch_layout, "byte-grid");
+        assert_eq!(state.training.patch_stride, "6");
+        assert!(!state.training.patch_utf8_safe);
+        assert_eq!(state.training.denoise_mode, "noisy-byte");
+        assert_eq!(state.training.denoise_mask_ratio, "0.2");
+
+        // Legacy persisted TrainingForm JSON without byte-patch fields still parses.
+        let legacy: super::TrainingForm =
+            serde_json::from_str("{\"tokenizer\":\"byte\"}").expect("legacy form");
+        assert_eq!(legacy.patch_layout, "byte-grid");
+        assert_eq!(legacy.patch_stride, "4");
+        assert!(legacy.patch_utf8_safe);
+        assert_eq!(legacy.denoise_mode, "off");
+        assert_eq!(legacy.denoise_mask_ratio, "0.15");
+
+        let mut pooled = UiState::default();
+        pooled
+            .hydrate_from_command_str("zigma-cli --train --tokenizer byte-patch --patch-layout patch-pooled")
+            .expect("parse pooled");
+        assert_eq!(pooled.training.patch_layout, "patch-pooled");
     }
 
     #[test]

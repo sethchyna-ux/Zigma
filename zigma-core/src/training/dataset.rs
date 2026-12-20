@@ -1,3 +1,4 @@
+use crate::training::midtraining::{ReplayCoverage, SourceDescriptor, TrainingAccounting};
 use crate::training::tokenizer::Tokenizer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,7 +14,9 @@ pub enum DatasetError {
     #[error("invalid dataset sequence length {seq_len} (must be > 0)")]
     InvalidSeqLen { seq_len: usize },
 
-    #[error("insufficient dataset data in {path}: have {available} {unit}, require at least {required} for seq_len={seq_len}")]
+    #[error(
+        "insufficient dataset data in {path}: have {available} {unit}, require at least {required} for seq_len={seq_len}"
+    )]
     InsufficientData {
         path: String,
         available: u64,
@@ -81,6 +84,34 @@ pub trait TokenStream {
 
     /// Fetches the next training batch: (inputs [seq_len], targets [seq_len]).
     fn next_batch(&mut self, seq_len: usize) -> Result<(Vec<u32>, Vec<u32>), DatasetError>;
+
+    /// Source descriptors used for mixture hashing and exposure accounting.
+    fn source_descriptors(&self) -> Vec<SourceDescriptor> {
+        vec![SourceDescriptor {
+            source_id: crate::training::midtraining::PRIMARY_SOURCE_ID.into(),
+            identity: self.identity(),
+            source_path: self.source_path().map(|p| p.display().to_string()),
+            cursor: self.cursor(),
+        }]
+    }
+
+    /// Source id that served the most recent batch, if the stream tracks multiple sources.
+    fn last_batch_source(&self) -> Option<String> {
+        None
+    }
+
+    /// Replay guarantee/coverage reported by replay-guarded streams.
+    fn replay_coverage(&self) -> Option<ReplayCoverage> {
+        None
+    }
+
+    /// Restores per-source cursors from persisted checkpoint accounting.
+    fn restore_source_cursors(
+        &mut self,
+        _accounting: &TrainingAccounting,
+    ) -> Result<(), DatasetError> {
+        Ok(())
+    }
 }
 
 /// In-memory synthetic token stream with predictable arithmetic patterns.
@@ -642,7 +673,7 @@ impl TokenizedTextStream {
                     return Err(DatasetError::Io {
                         path: path_str,
                         source,
-                    })
+                    });
                 }
             };
             if n == 0 {
@@ -781,7 +812,7 @@ fn hash_open_file(file: &mut std::fs::File, path_str: &str) -> Result<String, Da
                 return Err(DatasetError::Io {
                     path: path_str.to_string(),
                     source,
-                })
+                });
             }
         }
     }
@@ -922,6 +953,37 @@ pub struct BinaryDatasetMeta {
 }
 
 impl BinaryDatasetMeta {
+    /// True when the sidecar was written for the tokenizer-free byte-patch codec.
+    pub fn is_byte_patch(&self) -> bool {
+        self.tokenizer_id.starts_with("byte-patch:")
+    }
+
+    /// Sidecar for a raw-byte (`byte-patch`) token file.
+    pub fn for_byte_patch(token_count: u64, bin_sha256: String) -> Self {
+        Self {
+            version: 1,
+            vocab_size: crate::training::byte_patch::BYTE_PATCH_VOCAB_SIZE,
+            tokenizer_id: crate::training::byte_patch::BYTE_PATCH_IDENTITY.into(),
+            tokenizer_kind: "byte-patch".into(),
+            token_count,
+            bin_sha256,
+        }
+    }
+
+    /// A pre-tokenized `.bin` may feed the byte-patch codec only if it holds raw bytes:
+    /// a byte-patch sidecar or the legacy `byte:` identity. BPE/char/HF corpora are
+    /// rejected so a subword id stream is never reinterpreted as bytes.
+    pub fn validate_for_byte_patch(&self) -> Result<(), String> {
+        if self.tokenizer_id.starts_with("byte-patch:") || self.tokenizer_id.starts_with("byte:") {
+            Ok(())
+        } else {
+            Err(format!(
+                "binary dataset tokenizer '{}' is not a raw-byte stream; the byte-patch codec requires byte-patch:* or byte:* data (or a raw text file)",
+                self.tokenizer_id
+            ))
+        }
+    }
+
     pub fn meta_path_for(bin_path: &Path) -> PathBuf {
         let mut os = bin_path.as_os_str().to_os_string();
         os.push(".meta.json");
@@ -1789,11 +1851,11 @@ impl DatasetManager {
                 (_, None | Some(50257)) => "gpt2".to_string(),
                 (_, Some(other)) => {
                     return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!(
-                                "Cannot remotely pre-tokenize for vocab_size={other} without a tokenizer.json path"
-                            ),
-                        ));
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "Cannot remotely pre-tokenize for vocab_size={other} without a tokenizer.json path"
+                        ),
+                    ));
                 }
             };
             (
@@ -2053,12 +2115,12 @@ impl DatasetManager {
 
             if total_tokens == 0 {
                 return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "Remote tokenization produced zero tokens from {} (skipped_lines={skipped_lines}); refusing to create empty binary dataset",
-                            in_ref.display()
-                        ),
-                    ));
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "Remote tokenization produced zero tokens from {} (skipped_lines={skipped_lines}); refusing to create empty binary dataset",
+                        in_ref.display()
+                    ),
+                ));
             }
 
             writer.flush()?;
@@ -3217,9 +3279,11 @@ mod tests {
 
         // Test scan_directory
         let scanned = DatasetManager::scan_directory(&temp_dir);
-        assert!(scanned
-            .iter()
-            .any(|d| d.format == DatasetFormat::PretokenizedBin));
+        assert!(
+            scanned
+                .iter()
+                .any(|d| d.format == DatasetFormat::PretokenizedBin)
+        );
         assert!(scanned.iter().any(|d| d.format == DatasetFormat::RawText));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -3823,9 +3887,11 @@ mod tests {
                 .format,
             DatasetFormat::DatasetManifest
         );
-        assert!(BinaryDatasetMeta::load_for(&result.tokenized_path)
-            .unwrap()
-            .is_some());
+        assert!(
+            BinaryDatasetMeta::load_for(&result.tokenized_path)
+                .unwrap()
+                .is_some()
+        );
 
         let collision = DatasetManager::import_and_tokenize(
             &source,
@@ -3877,12 +3943,14 @@ mod tests {
             result.manifest.tokenizer_artifact,
             Some(PathBuf::from("custom-tokenizer.json"))
         );
-        assert!(!result
-            .manifest
-            .tokenizer_artifact
-            .as_ref()
-            .unwrap()
-            .is_absolute());
+        assert!(
+            !result
+                .manifest
+                .tokenizer_artifact
+                .as_ref()
+                .unwrap()
+                .is_absolute()
+        );
         let copied = result
             .dataset_dir
             .join(result.manifest.tokenizer_artifact.as_ref().unwrap());
@@ -3925,5 +3993,63 @@ mod scan_ignore_tests {
             .collect();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(names, vec!["corpus.txt".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod byte_patch_dataset_tests {
+    use super::*;
+    use crate::training::byte_patch::{BYTE_PATCH_VOCAB_SIZE, ByteCodec};
+
+    #[test]
+    fn file_stream_yields_contiguous_byte_windows_that_round_trip() {
+        let dir = std::env::temp_dir().join(format!("zigma-bp-stream-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("corpus.txt");
+        let text = "ascii é日本語🦀 mixed corpus line.\n".repeat(8);
+        std::fs::write(&path, &text).unwrap();
+
+        let mut stream = FileTokenStream::open(&path, BYTE_PATCH_VOCAB_SIZE).unwrap();
+        let mut rebuilt: Vec<u32> = Vec::new();
+        for _ in 0..4 {
+            let (inputs, targets) = stream.next_batch(16).unwrap();
+            // Contiguity is what the denoising objectives rely on.
+            assert_eq!(&targets[..15], &inputs[1..]);
+            rebuilt.extend_from_slice(&inputs);
+        }
+        assert_eq!(
+            rebuilt,
+            ByteCodec.encode_with_specials(&text, false, false)[..rebuilt.len()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn byte_patch_sidecar_helpers_gate_incompatible_corpora() {
+        let meta = BinaryDatasetMeta::for_byte_patch(10, "sha256:abc".into());
+        assert!(meta.is_byte_patch());
+        assert_eq!(meta.vocab_size, 261);
+        assert!(meta.validate_for_byte_patch().is_ok());
+
+        let legacy_byte = BinaryDatasetMeta {
+            tokenizer_id: "byte:v1:256".into(),
+            tokenizer_kind: "byte".into(),
+            vocab_size: 256,
+            ..meta.clone()
+        };
+        assert!(!legacy_byte.is_byte_patch());
+        assert!(legacy_byte.validate_for_byte_patch().is_ok());
+
+        let bpe = BinaryDatasetMeta {
+            tokenizer_id: "gpt2-bpe:v1:50257".into(),
+            tokenizer_kind: "gpt2-bpe".into(),
+            vocab_size: 50257,
+            ..meta
+        };
+        assert!(
+            bpe.validate_for_byte_patch()
+                .unwrap_err()
+                .contains("raw-byte")
+        );
     }
 }

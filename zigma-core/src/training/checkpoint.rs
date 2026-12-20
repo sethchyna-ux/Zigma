@@ -25,7 +25,9 @@ pub enum CheckpointError {
     #[error("Resume configuration mismatch: {0}")]
     ResumeConfigMismatch(String),
 
-    #[error("Insufficient disk space to persist checkpoint: required {required_bytes} bytes, available {available_bytes} bytes")]
+    #[error(
+        "Insufficient disk space to persist checkpoint: required {required_bytes} bytes, available {available_bytes} bytes"
+    )]
     InsufficientDiskSpace {
         required_bytes: u64,
         available_bytes: u64,
@@ -72,6 +74,35 @@ pub struct ResumeState {
     #[serde(default)]
     pub execution_plan_hash: Option<String>,
     pub worker: Option<WorkerSnapshot>,
+    /// Explicit averaged-artifact lineage (`model-soup`); absent for single-step checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_lineage: Option<super::lineage::ArtifactLineage>,
+    /// Per-source exposure/index accounting for deterministic resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<super::midtraining::TrainingAccounting>,
+    /// Dataset mixture hash validated on exact resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixture_hash: Option<String>,
+    /// Schedule phase observed at save time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsd_phase: Option<super::schedule::SchedulePhase>,
+    /// Observed replay fraction at save time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_ratio: Option<f64>,
+    /// Bounded recent step diagnostics (flight recorder).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flight_recorder: Vec<super::health::FlightEvent>,
+}
+
+/// Borrowed subset of optional run-state extensions persisted in `ResumeState`.
+#[derive(Debug, Clone, Default)]
+pub struct ResumeExtensions {
+    pub artifact_lineage: Option<super::lineage::ArtifactLineage>,
+    pub accounting: Option<super::midtraining::TrainingAccounting>,
+    pub mixture_hash: Option<String>,
+    pub wsd_phase: Option<super::schedule::SchedulePhase>,
+    pub replay_ratio: Option<f64>,
+    pub flight_recorder: Vec<super::health::FlightEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +148,19 @@ pub struct CheckpointMetadata {
     pub tensors_file: Option<String>,
     #[serde(default)]
     pub tensors_sha256: Option<String>,
+    /// Averaged-artifact lineage (`kind=model-soup`), absent for single-step checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_lineage: Option<super::lineage::ArtifactLineage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<super::midtraining::TrainingAccounting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixture_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsd_phase: Option<super::schedule::SchedulePhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flight_recorder: Vec<super::health::FlightEvent>,
 }
 
 /// Result of verifying a checkpoint manifest and its binary tensor payload.
@@ -159,6 +203,7 @@ pub struct BorrowedCheckpoint<'a, W = Vec<f32>> {
     pub optimizer_m: &'a HashMap<String, Vec<f32>>,
     pub optimizer_v: &'a HashMap<String, Vec<f32>>,
     pub timestamp_utc: &'a str,
+    pub extensions: ResumeExtensions,
 }
 
 const ZCKP_MAGIC: &[u8; 8] = b"ZCKP0001";
@@ -206,9 +251,7 @@ fn is_safe_relative_filename(rel: &str) -> bool {
 }
 
 fn is_safe_relative_tensor_name(rel: &str) -> bool {
-    is_safe_relative_filename(rel)
-        && rel != CHECKPOINT_JSON_FILENAME
-        && rel != MANIFEST_FILENAME
+    is_safe_relative_filename(rel) && rel != CHECKPOINT_JSON_FILENAME && rel != MANIFEST_FILENAME
 }
 
 fn is_managed_tensor_filename(name: &str) -> bool {
@@ -341,7 +384,9 @@ fn checked_parameter_count(config: &TransformerConfig) -> Result<usize, Checkpoi
             )
         })?;
     let per_layer_norm = config.d_model.checked_mul(2).ok_or_else(|| {
-        CheckpointError::CorruptedCheckpoint("checkpoint config norm parameter count overflow".into())
+        CheckpointError::CorruptedCheckpoint(
+            "checkpoint config norm parameter count overflow".into(),
+        )
     })?;
     let q_dim = config.num_heads.checked_mul(head_dim).ok_or_else(|| {
         CheckpointError::CorruptedCheckpoint("checkpoint config q_dim overflow".into())
@@ -350,14 +395,20 @@ fn checked_parameter_count(config: &TransformerConfig) -> Result<usize, Checkpoi
         CheckpointError::CorruptedCheckpoint("checkpoint config kv_dim overflow".into())
     })?;
     let q_params = config.d_model.checked_mul(q_dim).ok_or_else(|| {
-        CheckpointError::CorruptedCheckpoint("checkpoint config attention parameter overflow".into())
+        CheckpointError::CorruptedCheckpoint(
+            "checkpoint config attention parameter overflow".into(),
+        )
     })?;
     let k_params = config.d_model.checked_mul(kv_dim).ok_or_else(|| {
-        CheckpointError::CorruptedCheckpoint("checkpoint config attention parameter overflow".into())
+        CheckpointError::CorruptedCheckpoint(
+            "checkpoint config attention parameter overflow".into(),
+        )
     })?;
     let v_params = k_params;
     let out_params = q_dim.checked_mul(config.d_model).ok_or_else(|| {
-        CheckpointError::CorruptedCheckpoint("checkpoint config attention parameter overflow".into())
+        CheckpointError::CorruptedCheckpoint(
+            "checkpoint config attention parameter overflow".into(),
+        )
     })?;
     let attn_params = q_params
         .checked_add(k_params)
@@ -369,10 +420,14 @@ fn checked_parameter_count(config: &TransformerConfig) -> Result<usize, Checkpoi
             )
         })?;
     let ffn_single = config.d_model.checked_mul(config.d_ff).ok_or_else(|| {
-        CheckpointError::CorruptedCheckpoint("checkpoint config FFN parameter count overflow".into())
+        CheckpointError::CorruptedCheckpoint(
+            "checkpoint config FFN parameter count overflow".into(),
+        )
     })?;
     let ffn_params = ffn_single.checked_mul(3).ok_or_else(|| {
-        CheckpointError::CorruptedCheckpoint("checkpoint config FFN parameter count overflow".into())
+        CheckpointError::CorruptedCheckpoint(
+            "checkpoint config FFN parameter count overflow".into(),
+        )
     })?;
     let per_layer = per_layer_norm
         .checked_add(attn_params)
@@ -383,7 +438,9 @@ fn checked_parameter_count(config: &TransformerConfig) -> Result<usize, Checkpoi
             )
         })?;
     let layers_total = per_layer.checked_mul(config.num_layers).ok_or_else(|| {
-        CheckpointError::CorruptedCheckpoint("checkpoint config total layer parameter overflow".into())
+        CheckpointError::CorruptedCheckpoint(
+            "checkpoint config total layer parameter overflow".into(),
+        )
     })?;
     embedding_params
         .checked_add(layers_total)
@@ -503,6 +560,18 @@ struct CompactResumeState<'a> {
     worker_snapshot_hash: Option<&'a str>,
     execution_plan_hash: Option<&'a str>,
     worker: Option<()>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artifact_lineage: Option<&'a super::lineage::ArtifactLineage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accounting: Option<&'a super::midtraining::TrainingAccounting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mixture_hash: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wsd_phase: Option<super::schedule::SchedulePhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    flight_recorder: &'a [super::health::FlightEvent],
 }
 
 #[derive(Serialize)]
@@ -570,7 +639,35 @@ impl CheckpointMetadata {
                 || disk.resume.worker_snapshot_hash.is_some(),
             tensors_file: disk.tensors_file.clone(),
             tensors_sha256: disk.tensors_sha256.clone(),
+            artifact_lineage: disk.resume.artifact_lineage.clone(),
+            accounting: disk.resume.accounting.clone(),
+            mixture_hash: disk.resume.mixture_hash.clone(),
+            wsd_phase: disk.resume.wsd_phase,
+            replay_ratio: disk.resume.replay_ratio,
+            flight_recorder: disk.resume.flight_recorder.clone(),
         }
+    }
+
+    /// Input codec, layout, patcher and denoising settings recorded when this checkpoint
+    /// was saved. Checkpoints from before the byte-patch path report the legacy default.
+    pub fn byte_mode(&self) -> super::byte_patch::ByteModeConfig {
+        self.trainer
+            .as_ref()
+            .map(|t| t.byte_patch.clone())
+            .unwrap_or_default()
+    }
+
+    /// Explicit layout tag for byte-patch checkpoints (`None` for legacy BPE runs).
+    pub fn byte_layout(&self) -> Option<super::byte_patch::SequenceLayout> {
+        self.byte_mode().layout
+    }
+
+    /// Optional build/git provenance recorded with the trainer configuration.
+    pub fn build_lineage(&self) -> Option<&super::lineage::BuildLineage> {
+        self.trainer
+            .as_ref()
+            .and_then(|t| t.build_lineage.as_ref())
+            .filter(|lineage| !lineage.is_empty())
     }
 }
 
@@ -1015,9 +1112,8 @@ fn read_tensor_entry_header<R: Read>(
     file_len: u64,
 ) -> Result<(String, u64, u64), CheckpointError> {
     let name_len_u32 = read_u32_from_reader(r)?;
-    let name_len = usize::try_from(name_len_u32).map_err(|_| {
-        CheckpointError::CorruptedCheckpoint("tensor name length overflow".into())
-    })?;
+    let name_len = usize::try_from(name_len_u32)
+        .map_err(|_| CheckpointError::CorruptedCheckpoint("tensor name length overflow".into()))?;
     if name_len == 0 {
         return Err(CheckpointError::CorruptedCheckpoint(
             "empty tensor name in binary checkpoint".into(),
@@ -1100,7 +1196,8 @@ fn skip_exact_bytes<R: Read>(
     scratch: &mut [u8],
 ) -> Result<(), CheckpointError> {
     while remaining > 0 {
-        let chunk_len = usize::try_from(remaining.min(scratch.len() as u64)).unwrap_or(scratch.len());
+        let chunk_len =
+            usize::try_from(remaining.min(scratch.len() as u64)).unwrap_or(scratch.len());
         read_exact_or_truncated(r, &mut scratch[..chunk_len])?;
         remaining -= chunk_len as u64;
     }
@@ -1191,7 +1288,7 @@ fn load_binary_payload(
             other => {
                 return Err(CheckpointError::CorruptedCheckpoint(format!(
                     "invalid worker flag {other}"
-                )))
+                )));
             }
         };
         if expected_has_worker && worker.is_none() {
@@ -1290,7 +1387,7 @@ fn verify_binary_payload_streaming(
                 other => {
                     return Err(CheckpointError::CorruptedCheckpoint(format!(
                         "invalid worker flag {other}"
-                    )))
+                    )));
                 }
             }
             if reader.bytes_read() != file_len {
@@ -1434,6 +1531,12 @@ fn write_compact_json_temp<W: AsRef<[f32]>>(
             worker_snapshot_hash: ckpt.worker_snapshot_hash,
             execution_plan_hash: ckpt.execution_plan_hash,
             worker: None,
+            artifact_lineage: ckpt.extensions.artifact_lineage.as_ref(),
+            accounting: ckpt.extensions.accounting.as_ref(),
+            mixture_hash: ckpt.extensions.mixture_hash.as_deref(),
+            wsd_phase: ckpt.extensions.wsd_phase,
+            replay_ratio: ckpt.extensions.replay_ratio,
+            flight_recorder: ckpt.extensions.flight_recorder.as_slice(),
         },
         step: ckpt.step,
         epoch: ckpt.epoch,
@@ -1554,6 +1657,14 @@ impl CheckpointManager {
             optimizer_m: &ckpt.optimizer_m,
             optimizer_v: &ckpt.optimizer_v,
             timestamp_utc: &ckpt.timestamp_utc,
+            extensions: ResumeExtensions {
+                artifact_lineage: ckpt.resume.artifact_lineage.clone(),
+                accounting: ckpt.resume.accounting.clone(),
+                mixture_hash: ckpt.resume.mixture_hash.clone(),
+                wsd_phase: ckpt.resume.wsd_phase,
+                replay_ratio: ckpt.resume.replay_ratio,
+                flight_recorder: ckpt.resume.flight_recorder.clone(),
+            },
         })
     }
 
@@ -1897,22 +2008,22 @@ impl CheckpointManager {
 
             let outcome =
                 match verify_binary_payload_streaming(&tensors_path, loaded_json.disk.has_worker) {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    return Ok(CheckpointIntegrityReport::from_metadata(
-                        display_path,
-                        meta,
-                        parameters,
-                        None,
-                        false,
-                        format!(
-                            "Failed reading tensor sidecar {}: {err}",
-                            tensors_path.display()
-                        ),
-                        loaded_json.file_len,
-                    ));
-                }
-            };
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        return Ok(CheckpointIntegrityReport::from_metadata(
+                            display_path,
+                            meta,
+                            parameters,
+                            None,
+                            false,
+                            format!(
+                                "Failed reading tensor sidecar {}: {err}",
+                                tensors_path.display()
+                            ),
+                            loaded_json.file_len,
+                        ));
+                    }
+                };
 
             let total_bytes = loaded_json.file_len.saturating_add(outcome.file_len);
             let actual_prefixed = format_prefixed_sha256(&outcome.actual_sha256_hex);
@@ -2098,8 +2209,7 @@ impl CheckpointManager {
                     "invalid tensor sidecar path '{rel}'"
                 )));
             }
-            let tensors_path =
-                resolve_contained_child_file(ckpt_dir, &rel, "binary tensor file")?;
+            let tensors_path = resolve_contained_child_file(ckpt_dir, &rel, "binary tensor file")?;
             let raw_expected_sha = disk.tensors_sha256.as_deref().ok_or_else(|| {
                 CheckpointError::CorruptedCheckpoint(format!(
                     "missing tensors_sha256 digest for binary tensor file '{rel}'"
@@ -2297,6 +2407,69 @@ mod tests {
     }
 
     #[test]
+    fn byte_patch_settings_round_trip_and_legacy_checkpoints_default() {
+        use crate::training::byte_patch::{ByteModeConfig, InputCodec, SequenceLayout};
+        use crate::training::denoise::{DenoiseConfig, DenoiseMode};
+
+        let guard = TempDirGuard::new("test_ckpt_byte_patch");
+        let manager = CheckpointManager::new(guard.path()).expect("Create manager");
+
+        let mode = ByteModeConfig {
+            codec: InputCodec::BytePatch,
+            layout: Some(SequenceLayout::ByteGrid),
+            denoise: DenoiseConfig {
+                mode: DenoiseMode::BlockByte,
+                mask_ratio: 0.25,
+                seed: 99,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let lineage = crate::training::lineage::BuildLineage {
+            git_sha: Some("abc1234".into()),
+            git_dirty: Some(false),
+            build_date: Some("2026-12-19".into()),
+            build_profile: Some("test".into()),
+        };
+        let mut ckpt = sample_checkpoint(7);
+        ckpt.resume = ResumeState {
+            version: 3,
+            trainer: Some(super::super::trainer::TrainerConfig {
+                byte_patch: mode.clone(),
+                build_lineage: Some(lineage.clone()),
+                tokenizer_id: Some("byte-patch:v1:261".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let saved = manager.save(&ckpt).expect("save byte-patch checkpoint");
+        let meta = CheckpointManager::load_metadata(&saved).expect("metadata");
+        assert_eq!(meta.byte_mode(), mode);
+        assert_eq!(meta.byte_layout(), Some(SequenceLayout::ByteGrid));
+        assert_eq!(meta.build_lineage(), Some(&lineage));
+        let loaded = CheckpointManager::load(&saved).expect("load");
+        assert_eq!(loaded.resume.version, 3);
+        let trainer = loaded.resume.trainer.expect("trainer");
+        assert_eq!(trainer.byte_patch, mode);
+        assert_eq!(trainer.build_lineage, Some(lineage));
+
+        // Legacy path: default settings are omitted from JSON, and old JSON still parses.
+        let legacy = super::super::trainer::TrainerConfig::default();
+        let json = serde_json::to_string(&legacy).expect("serialize");
+        assert!(
+            !json.contains("byte_patch"),
+            "default must not change JSON: {json}"
+        );
+        let parsed: super::super::trainer::TrainerConfig =
+            serde_json::from_str(&json).expect("legacy JSON parses");
+        assert!(parsed.byte_patch.is_default());
+        let plain = CheckpointManager::new(guard.path().join("plain")).expect("manager");
+        let plain_path = plain.save(&sample_checkpoint(3)).expect("save legacy");
+        let plain_meta = CheckpointManager::load_metadata(&plain_path).expect("metadata");
+        assert!(plain_meta.byte_mode().is_default());
+    }
+
+    #[test]
     fn test_checkpoint_save_and_resume_roundtrip() {
         let guard = TempDirGuard::new("test_ckpt");
         let manager = CheckpointManager::new(guard.path()).expect("Create manager");
@@ -2480,10 +2653,11 @@ mod tests {
         assert_eq!(meta.config.vocab_size, cfg.vocab_size);
         assert_eq!(meta.config.d_model, cfg.d_model);
         assert!(!meta.has_worker);
-        assert!(meta
-            .tensors_sha256
-            .as_deref()
-            .is_some_and(|s| s.starts_with("sha256:")));
+        assert!(
+            meta.tensors_sha256
+                .as_deref()
+                .is_some_and(|s| s.starts_with("sha256:"))
+        );
     }
 
     #[test]
@@ -2535,7 +2709,9 @@ mod tests {
             CHECKPOINT_JSON_FILENAME,
             MANIFEST_FILENAME,
         ] {
-            let escape_dir = guard.path().join(format!("escape_{}", uuid::Uuid::new_v4()));
+            let escape_dir = guard
+                .path()
+                .join(format!("escape_{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&escape_dir).expect("Create escape checkpoint dir");
             let traversal_json = serde_json::json!({
                 "resume": ResumeState::default(),
@@ -2672,7 +2848,8 @@ mod tests {
                 optimizer_m: &m_fresh,
                 optimizer_v: &v_fresh,
                 timestamp_utc: "2026-11-20T00:00:00Z",
-            };
+            extensions: Default::default(),
+        };
             let err = manager
                 .save_borrowed_with_hook(&borrowed, |p| {
                     if p == point {
@@ -2714,6 +2891,7 @@ mod tests {
             optimizer_m: &m1,
             optimizer_v: &v1,
             timestamp_utc: "2026-11-20T00:00:01Z",
+            extensions: Default::default(),
         };
         manager.save_borrowed(&ckpt_w1).expect("save baseline W1");
         let step10_dir = guard.path().join("step_00000010");
@@ -2724,13 +2902,25 @@ mod tests {
         //    W1 must remain intact, loadable, and hash/manifest-verified with zero leaked temps.
         let (w2, m2, v2) = make_borrowed(20.0);
         let ckpt_w2 = BorrowedCheckpoint {
+            version: 2,
+            trainer: None,
+            dataset_identity: None,
+            dataset_path: None,
+            worker_snapshot_hash: None,
+            execution_plan_hash: None,
+            worker: None,
+            step: 10,
+            epoch: 1,
             loss: 1.0,
+            validation_loss: None,
+            learning_rate: 1e-3,
             dataset_cursor: 64,
+            config: &cfg,
             weights: &w2,
             optimizer_m: &m2,
             optimizer_v: &v2,
             timestamp_utc: "2026-11-20T00:00:02Z",
-            ..ckpt_w1
+            extensions: Default::default(),
         };
         for point in pre_commit_points {
             manager
@@ -2750,7 +2940,10 @@ mod tests {
             let meta = CheckpointManager::load_metadata(&step10_dir).expect("meta W1");
             assert_eq!(meta.tensors_file.as_deref(), Some(w1_gen_file.as_str()));
             let report = CheckpointManager::verify_integrity(&step10_dir).expect("verify W1");
-            assert!(report.verified_ok, "W1 must remain verified after {point:?}");
+            assert!(
+                report.verified_ok,
+                "W1 must remain verified after {point:?}"
+            );
             let leftover_temps: Vec<String> = fs::read_dir(&step10_dir)
                 .expect("read step dir")
                 .flatten()
@@ -2783,13 +2976,25 @@ mod tests {
         // 5. Subsequent clean save of step 10 GCs superseded generations.
         let (w3, m3, v3) = make_borrowed(30.0);
         let ckpt_w3 = BorrowedCheckpoint {
+            version: 2,
+            trainer: None,
+            dataset_identity: None,
+            dataset_path: None,
+            worker_snapshot_hash: None,
+            execution_plan_hash: None,
+            worker: None,
+            step: 10,
+            epoch: 1,
             loss: 0.5,
+            validation_loss: None,
+            learning_rate: 1e-3,
             dataset_cursor: 96,
+            config: &cfg,
             weights: &w3,
             optimizer_m: &m3,
             optimizer_v: &v3,
             timestamp_utc: "2026-11-20T00:00:03Z",
-            ..ckpt_w1
+            extensions: Default::default(),
         };
         manager.save_borrowed(&ckpt_w3).expect("save clean W3");
         let zbin_files: Vec<String> = fs::read_dir(&step10_dir)
@@ -2983,6 +3188,7 @@ mod tests {
             optimizer_m: &empty_opt,
             optimizer_v: &empty_opt,
             timestamp_utc: "2026-12-11T00:00:00Z",
+            extensions: Default::default(),
         };
         let ckpt_file = BorrowedCheckpoint {
             version: 2,
@@ -3003,6 +3209,7 @@ mod tests {
             optimizer_m: &empty_opt,
             optimizer_v: &empty_opt,
             timestamp_utc: "2026-12-11T00:00:00Z",
+            extensions: Default::default(),
         };
 
         let p_mem = mem_mgr.save_borrowed(&ckpt_mem).expect("save in-memory");
@@ -3066,7 +3273,9 @@ mod tests {
         let report = CheckpointManager::verify_integrity(step_dir).expect("verify tampered json");
         assert!(!report.verified_ok);
         assert!(
-            report.verification_detail.contains("Manifest verification failed"),
+            report
+                .verification_detail
+                .contains("Manifest verification failed"),
             "unexpected detail: {}",
             report.verification_detail
         );
@@ -3092,9 +3301,11 @@ mod tests {
         let report =
             CheckpointManager::verify_integrity(step_dir).expect("verify tampered manifest");
         assert!(!report.verified_ok);
-        assert!(report
-            .verification_detail
-            .contains("Manifest verification failed"));
+        assert!(
+            report
+                .verification_detail
+                .contains("Manifest verification failed")
+        );
     }
 
     #[test]
@@ -3146,15 +3357,17 @@ mod tests {
             ),
             (
                 "blank line inside manifest",
-                format!("{json_sha}  {CHECKPOINT_JSON_FILENAME}\n\n{tensors_sha}  {tensors_name}\n"),
+                format!(
+                    "{json_sha}  {CHECKPOINT_JSON_FILENAME}\n\n{tensors_sha}  {tensors_name}\n"
+                ),
             ),
             ("unparseable line", "just_one_token\n".to_string()),
         ];
 
         for (label, content) in bad_manifests {
             fs::write(step_dir.join(MANIFEST_FILENAME), &content).expect("write bad manifest");
-            let err = CheckpointManager::load(step_dir)
-                .expect_err(&format!("load must reject {label}"));
+            let err =
+                CheckpointManager::load(step_dir).expect_err(&format!("load must reject {label}"));
             assert!(
                 matches!(err, CheckpointError::CorruptedCheckpoint(_)),
                 "{label}: expected CorruptedCheckpoint, got {err:?}"
@@ -3182,9 +3395,11 @@ mod tests {
         )
         .expect("write compatible manifest");
         assert!(CheckpointManager::load(step_dir).is_ok());
-        assert!(CheckpointManager::verify_integrity(step_dir)
-            .expect("verify compatible")
-            .verified_ok);
+        assert!(
+            CheckpointManager::verify_integrity(step_dir)
+                .expect("verify compatible")
+                .verified_ok
+        );
     }
 
     #[test]
@@ -3205,9 +3420,11 @@ mod tests {
         )
         .expect("write manifest");
         assert!(CheckpointManager::load(&step_dir).is_ok());
-        assert!(CheckpointManager::verify_integrity(&step_dir)
-            .expect("verify")
-            .verified_ok);
+        assert!(
+            CheckpointManager::verify_integrity(&step_dir)
+                .expect("verify")
+                .verified_ok
+        );
 
         // Extra entry on legacy inline JSON checkpoint is rejected.
         fs::write(
@@ -3275,8 +3492,7 @@ mod tests {
             matches!(err, CheckpointError::CorruptedCheckpoint(ref m) if m.contains("escapes")),
             "unexpected error: {err:?}"
         );
-        let report =
-            CheckpointManager::verify_integrity(&step_dir).expect("verify symlink escape");
+        let report = CheckpointManager::verify_integrity(&step_dir).expect("verify symlink escape");
         assert!(!report.verified_ok);
         assert!(report.verification_detail.contains("escapes"));
 
@@ -3285,8 +3501,8 @@ mod tests {
         let manager = CheckpointManager::new(guard.path()).expect("mgr");
         let ckpt = sample_checkpoint(2);
         manager.save(&ckpt).expect("save step 2");
-        let real_manifest = fs::read_to_string(step_dir_2.join(MANIFEST_FILENAME))
-            .expect("read step 2 manifest");
+        let real_manifest =
+            fs::read_to_string(step_dir_2.join(MANIFEST_FILENAME)).expect("read step 2 manifest");
         let outside_manifest = guard.path().join("outside_manifest.sha256");
         fs::write(&outside_manifest, real_manifest).expect("write outside manifest");
         fs::remove_file(step_dir_2.join(MANIFEST_FILENAME)).expect("remove manifest");
@@ -3295,7 +3511,9 @@ mod tests {
 
         let err = CheckpointManager::load(&step_dir_2)
             .expect_err("escaping manifest symlink must fail load");
-        assert!(matches!(err, CheckpointError::CorruptedCheckpoint(ref m) if m.contains("escapes")));
+        assert!(
+            matches!(err, CheckpointError::CorruptedCheckpoint(ref m) if m.contains("escapes"))
+        );
         assert!(
             !CheckpointManager::verify_integrity(&step_dir_2)
                 .expect("verify")
@@ -3449,8 +3667,7 @@ mod tests {
         // 1. Truncated JSON
         let trunc_dir = guard.path().join("trunc");
         fs::create_dir_all(&trunc_dir).expect("mkdir");
-        fs::write(trunc_dir.join(CHECKPOINT_JSON_FILENAME), b"{\"step\": 1,")
-            .expect("write trunc");
+        fs::write(trunc_dir.join(CHECKPOINT_JSON_FILENAME), b"{\"step\": 1,").expect("write trunc");
         assert!(matches!(
             CheckpointManager::load(&trunc_dir),
             Err(CheckpointError::SerializationError(_))
@@ -3762,7 +3979,10 @@ mod tests {
         });
         fs::write(
             step_dir.join(CHECKPOINT_JSON_FILENAME),
-            format!("{}\n", serde_json::to_string(&older_json).expect("serialize")),
+            format!(
+                "{}\n",
+                serde_json::to_string(&older_json).expect("serialize")
+            ),
         )
         .expect("write older json");
 
@@ -3812,8 +4032,7 @@ mod tests {
             .parent()
             .expect("parent b")
             .join(meta_b.tensors_file.expect("zbin name"));
-        let loaded_via_zbin =
-            CheckpointManager::load(&zbin_b).expect("load by passing .zbin path");
+        let loaded_via_zbin = CheckpointManager::load(&zbin_b).expect("load by passing .zbin path");
         assert_eq!(loaded_via_zbin.step, 100_000_000);
 
         // Non-existent path returns NotFound.
@@ -3848,6 +4067,7 @@ mod tests {
             optimizer_m: &empty,
             optimizer_v: &empty,
             timestamp_utc: "2026-12-13T00:00:00Z",
+            extensions: Default::default(),
         };
         let missing_worker = guard.path().join("nonexistent.zgs2");
         let err = manager

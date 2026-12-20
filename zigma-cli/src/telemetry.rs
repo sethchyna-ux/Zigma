@@ -313,6 +313,27 @@ impl CliTelemetrySink {
         }
     }
 
+    /// Records structured byte-patch layout / patch-sizing metadata and build lineage in the
+    /// run manifest (no-op for legacy default BPE runs so their manifests stay unchanged).
+    pub(crate) fn record_run_lineage(
+        &mut self,
+        byte_patch: &zigma_core::training::ByteModeConfig,
+        build_lineage: Option<&zigma_core::training::BuildLineage>,
+    ) {
+        if let Some(ref mut reg) = self.registry {
+            if !byte_patch.is_default() {
+                if let Err(error) = reg.set_input_config(byte_patch) {
+                    eprintln!(
+                        "[ZIGMA WARN] Unable to record input codec in run manifest: {error}"
+                    );
+                }
+            }
+            if let Err(error) = reg.set_build_lineage(build_lineage) {
+                eprintln!("[ZIGMA WARN] Unable to record build lineage in run manifest: {error}");
+            }
+        }
+    }
+
     pub(crate) fn telemetry_path(&self) -> Option<&std::path::Path> {
         self.registry
             .as_ref()

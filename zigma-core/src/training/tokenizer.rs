@@ -8,6 +8,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 use tiktoken_rs::CoreBPE;
 
+use super::byte_patch::{BYTE_PATCH_VOCAB_SIZE, ByteCodec};
+
 /// Universal Tokenizer trait for text encoding and decoding.
 pub trait Tokenizer: Send + Sync {
     /// Encodes a textual string into a sequence of token IDs.
@@ -53,6 +55,8 @@ pub enum TokenizerKind {
     Unigram,
     WordLevel,
     CorpusBpe,
+    /// Opt-in tokenizer-free raw-UTF-8 byte alphabet with PAD/BOS/EOS/MASK/CTRL ids.
+    BytePatch,
 }
 
 impl TokenizerKind {
@@ -68,6 +72,7 @@ impl TokenizerKind {
         "unigram",
         "wordlevel",
         "corpus-bpe",
+        "byte-patch",
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -83,6 +88,7 @@ impl TokenizerKind {
             Self::Unigram => "unigram",
             Self::WordLevel => "wordlevel",
             Self::CorpusBpe => "corpus-bpe",
+            Self::BytePatch => "byte-patch",
         }
     }
 }
@@ -109,6 +115,7 @@ impl FromStr for TokenizerKind {
             "unigram" | "hf-unigram" | "sentencepiece" | "sentence-piece" => Ok(Self::Unigram),
             "wordlevel" | "word-level" | "hf-wordlevel" => Ok(Self::WordLevel),
             "corpus-bpe" | "custom-bpe" => Ok(Self::CorpusBpe),
+            "byte-patch" | "bytepatch" | "byte_patch" => Ok(Self::BytePatch),
             other => Err(format!(
                 "Unsupported tokenizer strategy '{other}'; expected one of: {}",
                 Self::CLI_VALUES.join(", ")
@@ -582,6 +589,15 @@ impl TokenizerRegistry {
                 }
                 Ok(Arc::new(ByteTokenizer))
             }
+            TokenizerKind::BytePatch => {
+                if config.artifact.is_some() {
+                    return Err(
+                        "The byte-patch codec is tokenizer-free and does not accept --tokenizer-path"
+                            .into(),
+                    );
+                }
+                Ok(Arc::new(ByteCodec))
+            }
             TokenizerKind::Char => {
                 let path = Self::artifact(config)?;
                 CharTokenizer::from_file(path)
@@ -761,6 +777,8 @@ pub fn resolve_inference_tokenizer(
     } else if let Some(expected_id) = spec.checkpoint_tokenizer_id {
         if expected_id.starts_with("byte:") {
             (Arc::new(ByteTokenizer) as Arc<dyn Tokenizer>, None)
+        } else if expected_id.starts_with("byte-patch:") {
+            (Arc::new(ByteCodec) as Arc<dyn Tokenizer>, None)
         } else if expected_id.starts_with("gpt2-bpe:") {
             let bpe = BpeTokenizer::new_gpt2()
                 .map_err(|e| format!("Failed to initialize GPT-2 BPE tokenizer: {e}"))?;
@@ -775,26 +793,28 @@ pub fn resolve_inference_tokenizer(
             }
         } else {
             return Err(format!(
-                    "Unsupported checkpoint tokenizer identity '{expected_id}'; pass --tokenizer-path FILE"
-                ));
+                "Unsupported checkpoint tokenizer identity '{expected_id}'; pass --tokenizer-path FILE"
+            ));
         }
     } else if let Some((tok, sha)) = find_adjacent_inference_artifact(spec) {
         (tok, Some(sha))
     } else if let Some(expected_sha) = spec.checkpoint_tokenizer_sha256 {
         return Err(format!(
-                "Checkpoint requires tokenizer artifact matching {expected_sha}; pass --tokenizer-path FILE"
-            ));
+            "Checkpoint requires tokenizer artifact matching {expected_sha}; pass --tokenizer-path FILE"
+        ));
     } else if spec.model_vocab_size == 50257 {
         let bpe = BpeTokenizer::new_gpt2()
             .map_err(|e| format!("Failed to initialize GPT-2 BPE tokenizer: {e}"))?;
         (Arc::new(bpe) as Arc<dyn Tokenizer>, None)
     } else if spec.model_vocab_size == 256 {
         (Arc::new(ByteTokenizer) as Arc<dyn Tokenizer>, None)
+    } else if spec.model_vocab_size == BYTE_PATCH_VOCAB_SIZE {
+        (Arc::new(ByteCodec) as Arc<dyn Tokenizer>, None)
     } else {
         return Err(format!(
-                "Cannot infer tokenizer for model with vocab_size={}; place tokenizer.json/vocab.json beside the checkpoint or pass --tokenizer-path FILE",
-                spec.model_vocab_size
-            ));
+            "Cannot infer tokenizer for model with vocab_size={}; place tokenizer.json/vocab.json beside the checkpoint or pass --tokenizer-path FILE",
+            spec.model_vocab_size
+        ));
     };
 
     if let Some(expected_sha) = spec.checkpoint_tokenizer_sha256 {
@@ -1020,6 +1040,36 @@ mod tests {
     }
 
     #[test]
+    fn byte_patch_tokenizer_resolves_without_artifact_and_roundtrips_utf8() {
+        let tok = resolve_training_tokenizer("byte-patch", None, true)
+            .expect("resolve byte-patch tokenizer");
+        assert_eq!(tok.kind(), "byte-patch");
+        assert_eq!(tok.identity(), crate::training::BYTE_PATCH_IDENTITY);
+        assert_eq!(tok.vocab_size(), crate::training::BYTE_PATCH_VOCAB_SIZE);
+        let text = "Zigma café 日本語 🦀";
+        let ids = tok.encode(text);
+        assert_eq!(tok.decode(&ids), text);
+        assert!(resolve_training_tokenizer(
+            "byte-patch",
+            Some(std::path::Path::new("tokenizer.json")),
+            true
+        )
+        .is_err());
+
+        let inferred = resolve_inference_tokenizer(&InferenceTokenizerSpec {
+            explicit_path: None,
+            explicit_strategy: None,
+            checkpoint_path: None,
+            model_vocab_size: crate::training::BYTE_PATCH_VOCAB_SIZE,
+            checkpoint_tokenizer_id: Some(crate::training::BYTE_PATCH_IDENTITY),
+            checkpoint_tokenizer_sha256: None,
+        })
+        .expect("infer byte-patch tokenizer");
+        assert_eq!(inferred.identity(), crate::training::BYTE_PATCH_IDENTITY);
+        assert_eq!(inferred.decode(&inferred.encode(text)), text);
+    }
+
+    #[test]
     fn char_tokenizer_encode_checked_rejects_unknown_char() {
         let tok = CharTokenizer::from_chars(&['a', 'b', 'c']);
         assert_eq!(tok.encode_checked("cab").unwrap(), vec![2, 0, 1]);
@@ -1077,11 +1127,13 @@ mod tests {
 
         let byte = ModularTokenizer::load(TokenizerConfig::new(TokenizerKind::Auto, None)).unwrap();
         assert_eq!(byte.kind(), "byte");
-        assert!(ModularTokenizer::load(TokenizerConfig::new(
-            TokenizerKind::Gpt2Bpe,
-            Some(dir.join("tokenizer.json")),
-        ))
-        .is_err());
+        assert!(
+            ModularTokenizer::load(TokenizerConfig::new(
+                TokenizerKind::Gpt2Bpe,
+                Some(dir.join("tokenizer.json")),
+            ))
+            .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1152,25 +1204,29 @@ mod tests {
         assert_eq!(resolved.identity(), bpe.identity());
 
         // Mismatched hash or explicit wrong strategy is rejected.
-        assert!(resolve_inference_tokenizer(&InferenceTokenizerSpec {
-            explicit_path: Some(&tok_path),
-            explicit_strategy: None,
-            checkpoint_path: Some(&ckpt_file),
-            model_vocab_size: bpe.vocab_size(),
-            checkpoint_tokenizer_id: None,
-            checkpoint_tokenizer_sha256: Some("sha256:deadbeef"),
-        })
-        .is_err());
+        assert!(
+            resolve_inference_tokenizer(&InferenceTokenizerSpec {
+                explicit_path: Some(&tok_path),
+                explicit_strategy: None,
+                checkpoint_path: Some(&ckpt_file),
+                model_vocab_size: bpe.vocab_size(),
+                checkpoint_tokenizer_id: None,
+                checkpoint_tokenizer_sha256: Some("sha256:deadbeef"),
+            })
+            .is_err()
+        );
 
-        assert!(resolve_inference_tokenizer(&InferenceTokenizerSpec {
-            explicit_path: None,
-            explicit_strategy: Some("bpe"),
-            checkpoint_path: Some(&ckpt_file),
-            model_vocab_size: bpe.vocab_size(),
-            checkpoint_tokenizer_id: Some(&bpe.identity()),
-            checkpoint_tokenizer_sha256: None,
-        })
-        .is_err());
+        assert!(
+            resolve_inference_tokenizer(&InferenceTokenizerSpec {
+                explicit_path: None,
+                explicit_strategy: Some("bpe"),
+                checkpoint_path: Some(&ckpt_file),
+                model_vocab_size: bpe.vocab_size(),
+                checkpoint_tokenizer_id: Some(&bpe.identity()),
+                checkpoint_tokenizer_sha256: None,
+            })
+            .is_err()
+        );
 
         // 256-vocab byte model works out of the box.
         let byte_tok = resolve_inference_tokenizer(&InferenceTokenizerSpec {

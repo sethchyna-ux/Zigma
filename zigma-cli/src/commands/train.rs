@@ -2,14 +2,18 @@ use crate::args::Args;
 use crate::commands::{
     cli_provided, open_token_stream, plan::LoadedPlanContext, validate_and_resolve_plan_lora,
 };
-use crate::telemetry::{verify_dataset_sha256, CliTelemetrySink, StepTelemetryInput};
+use crate::telemetry::{CliTelemetrySink, StepTelemetryInput, verify_dataset_sha256};
 use clap::ArgMatches;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use zigma_core::training::{
-    resolve_training_tokenizer, BinaryDatasetMeta, CheckpointManager, ResumeOverridePolicy,
-    SyntheticTokenDataset, TokenStream, TrainExitStatus, Trainer, TrainerConfig, TransformerConfig,
-    TransformerLm,
+    BinaryDatasetMeta, CheckpointManager, ResumeOverridePolicy, SyntheticTokenDataset, TokenStream,
+    TrainExitStatus, Trainer, TrainerConfig, TransformerConfig, TransformerLm,
+    resolve_training_tokenizer,
+};
+use zigma_core::training::{
+    BuildLineage, ByteModeConfig, DenoiseConfig, DenoiseMode, InputCodec, PatcherConfig,
+    PatcherKind, SequenceLayout,
 };
 
 pub(crate) async fn run(
@@ -97,46 +101,46 @@ pub(crate) async fn run(
         if cli_provided(matches, "d_model") {
             if let Some(d) = args.d_model {
                 anyhow::ensure!(
-                        d == snapshot.config.d_model,
-                        "--d-model ({d}) conflicts with checkpoint d_model ({}); use --warm-start to change model architecture",
-                        snapshot.config.d_model
-                    );
+                    d == snapshot.config.d_model,
+                    "--d-model ({d}) conflicts with checkpoint d_model ({}); use --warm-start to change model architecture",
+                    snapshot.config.d_model
+                );
             }
         }
         if cli_provided(matches, "num_layers") {
             if let Some(l) = args.num_layers {
                 anyhow::ensure!(
-                        l == snapshot.config.num_layers,
-                        "--num-layers ({l}) conflicts with checkpoint num_layers ({}); use --warm-start to change model architecture",
-                        snapshot.config.num_layers
-                    );
+                    l == snapshot.config.num_layers,
+                    "--num-layers ({l}) conflicts with checkpoint num_layers ({}); use --warm-start to change model architecture",
+                    snapshot.config.num_layers
+                );
             }
         }
         if cli_provided(matches, "num_heads") {
             if let Some(h) = args.num_heads {
                 anyhow::ensure!(
-                        h == snapshot.config.num_heads,
-                        "--num-heads ({h}) conflicts with checkpoint num_heads ({}); use --warm-start to change model architecture",
-                        snapshot.config.num_heads
-                    );
+                    h == snapshot.config.num_heads,
+                    "--num-heads ({h}) conflicts with checkpoint num_heads ({}); use --warm-start to change model architecture",
+                    snapshot.config.num_heads
+                );
             }
         }
         if cli_provided(matches, "d_ff") {
             if let Some(ff) = args.d_ff {
                 anyhow::ensure!(
-                        ff == snapshot.config.d_ff,
-                        "--d-ff ({ff}) conflicts with checkpoint d_ff ({}); use --warm-start to change model architecture",
-                        snapshot.config.d_ff
-                    );
+                    ff == snapshot.config.d_ff,
+                    "--d-ff ({ff}) conflicts with checkpoint d_ff ({}); use --warm-start to change model architecture",
+                    snapshot.config.d_ff
+                );
             }
         }
         if cli_provided(matches, "vocab_size") {
             if let Some(v) = args.vocab_size {
                 anyhow::ensure!(
-                        v == snapshot.config.vocab_size,
-                        "--vocab-size ({v}) conflicts with checkpoint vocab_size ({}); use --warm-start to change vocabulary",
-                        snapshot.config.vocab_size
-                    );
+                    v == snapshot.config.vocab_size,
+                    "--vocab-size ({v}) conflicts with checkpoint vocab_size ({}); use --warm-start to change vocabulary",
+                    snapshot.config.vocab_size
+                );
             }
         }
         if cli_provided(matches, "stage_split_layer") {
@@ -144,10 +148,10 @@ pub(crate) async fn run(
                 (args.stage_split_layer, snapshot.resume.worker.as_ref())
             {
                 anyhow::ensure!(
-                        split == worker.start_layer,
-                        "--stage-split-layer ({split}) conflicts with checkpoint worker split ({}); use --warm-start to change pipeline split",
-                        worker.start_layer
-                    );
+                    split == worker.start_layer,
+                    "--stage-split-layer ({split}) conflicts with checkpoint worker split ({}); use --warm-start to change pipeline split",
+                    worker.start_layer
+                );
             }
         }
         if cli_provided(matches, "model_size") {
@@ -167,14 +171,14 @@ pub(crate) async fn run(
                 }
             };
             anyhow::ensure!(
-                    preset_cfg.d_model == snapshot.config.d_model
-                        && preset_cfg.num_layers == snapshot.config.num_layers
-                        && preset_cfg.num_heads == snapshot.config.num_heads
-                        && preset_cfg.d_ff == snapshot.config.d_ff
-                        && preset_cfg.vocab_size == snapshot.config.vocab_size,
-                    "--model-size '{}' conflicts with checkpoint architecture; use --warm-start to change model architecture",
-                    args.model_size
-                );
+                preset_cfg.d_model == snapshot.config.d_model
+                    && preset_cfg.num_layers == snapshot.config.num_layers
+                    && preset_cfg.num_heads == snapshot.config.num_heads
+                    && preset_cfg.d_ff == snapshot.config.d_ff
+                    && preset_cfg.vocab_size == snapshot.config.vocab_size,
+                "--model-size '{}' conflicts with checkpoint architecture; use --warm-start to change model architecture",
+                args.model_size
+            );
         }
     }
 
@@ -193,16 +197,21 @@ pub(crate) async fn run(
     };
     if let (Some(train_meta), Some(val_meta)) = (data_bin_meta.as_ref(), val_bin_meta.as_ref()) {
         anyhow::ensure!(
-                train_meta.tokenizer_id == val_meta.tokenizer_id
-                    && train_meta.vocab_size == val_meta.vocab_size,
-                "Training dataset tokenizer ('{}', vocab={}) does not match validation dataset tokenizer ('{}', vocab={})",
-                train_meta.tokenizer_id,
-                train_meta.vocab_size,
-                val_meta.tokenizer_id,
-                val_meta.vocab_size
-            );
+            train_meta.tokenizer_id == val_meta.tokenizer_id
+                && train_meta.vocab_size == val_meta.vocab_size,
+            "Training dataset tokenizer ('{}', vocab={}) does not match validation dataset tokenizer ('{}', vocab={})",
+            train_meta.tokenizer_id,
+            train_meta.vocab_size,
+            val_meta.tokenizer_id,
+            val_meta.vocab_size
+        );
     }
     let active_bin_meta = data_bin_meta.as_ref().or(val_bin_meta.as_ref());
+    if args.tokenizer.eq_ignore_ascii_case("byte-patch") {
+        for meta in data_bin_meta.iter().chain(val_bin_meta.iter()) {
+            meta.validate_for_byte_patch().map_err(anyhow::Error::msg)?;
+        }
+    }
 
     let needs_text_tokenizer = args.data.as_deref().is_some_and(is_text_path)
         || args.val_data.as_deref().is_some_and(is_text_path);
@@ -231,14 +240,16 @@ pub(crate) async fn run(
                 if let Some(id) = saved_tok_id {
                     if id.starts_with("hf:") {
                         anyhow::bail!(
-                                "Checkpoint requires tokenizer '{id}'; pass matching --tokenizer-path / --vocab-file"
-                            );
+                            "Checkpoint requires tokenizer '{id}'; pass matching --tokenizer-path / --vocab-file"
+                        );
                     } else if id.starts_with("char:") {
                         "char"
                     } else if id.starts_with("gpt2-bpe:") {
                         "bpe"
                     } else if id.starts_with("byte:") {
                         "byte"
+                    } else if id.starts_with("byte-patch:") {
+                        "byte-patch"
                     } else {
                         args.tokenizer.as_str()
                     }
@@ -273,6 +284,143 @@ pub(crate) async fn run(
     };
 
     let defaults = TrainerConfig::default();
+    let saved_byte_mode = loaded_resume
+        .as_ref()
+        .and_then(|s| s.resume.trainer.as_ref())
+        .map(|t| &t.byte_patch);
+    let codec = if args.tokenizer.eq_ignore_ascii_case("byte-patch")
+        || (!cli_provided(matches, "tokenizer")
+            && saved_byte_mode.is_some_and(|mode| mode.codec == InputCodec::BytePatch))
+    {
+        InputCodec::BytePatch
+    } else {
+        InputCodec::Bpe
+    };
+    let layout = if codec == InputCodec::BytePatch {
+        if loaded_resume.is_some() && !cli_provided(matches, "patch_layout") {
+            saved_byte_mode
+                .and_then(|mode| mode.layout)
+                .or(Some(SequenceLayout::ByteGrid))
+        } else {
+            Some(args.patch_layout.parse().map_err(anyhow::Error::msg)?)
+        }
+    } else {
+        None
+    };
+    let denoise_cli_touched = [
+        "denoise",
+        "denoise_mask_ratio",
+        "denoise_swap_prob",
+        "denoise_drop_prob",
+        "denoise_typo_prob",
+        "denoise_latent_sigma",
+        "denoise_latent_dropout",
+        "denoise_masked_loss_only",
+        "denoise_seed",
+    ]
+    .iter()
+    .any(|name| cli_provided(matches, name));
+    let saved_denoise = saved_byte_mode
+        .map(|mode| mode.denoise.clone())
+        .unwrap_or_default();
+    let denoise_mode: DenoiseMode = if loaded_resume.is_some() && !cli_provided(matches, "denoise")
+    {
+        saved_denoise.mode
+    } else {
+        args.denoise.parse().map_err(anyhow::Error::msg)?
+    };
+    anyhow::ensure!(
+        denoise_mode == DenoiseMode::Off || codec == InputCodec::BytePatch,
+        "--denoise requires --tokenizer byte-patch"
+    );
+    let patcher_cli_touched = [
+        "patch_stride",
+        "patch_utf8_safe",
+        "patcher",
+        "patch_threshold",
+        "patch_min",
+        "patch_max",
+    ]
+    .iter()
+    .any(|name| cli_provided(matches, name));
+    let patcher = if loaded_resume.is_some() && !patcher_cli_touched {
+        saved_byte_mode
+            .map(|mode| mode.patcher.clone())
+            .unwrap_or_default()
+    } else {
+        PatcherConfig {
+            kind: args.patcher.parse::<PatcherKind>().map_err(anyhow::Error::msg)?,
+            stride: args.patch_stride,
+            utf8_safe: args.patch_utf8_safe,
+            threshold: args.patch_threshold,
+            min_patch: args.patch_min,
+            max_patch: args.patch_max,
+        }
+    };
+    let denoise = if loaded_resume.is_some() && !denoise_cli_touched {
+        saved_denoise
+    } else {
+        let base = if loaded_resume.is_some() {
+            saved_denoise
+        } else {
+            DenoiseConfig::default()
+        };
+        let pick = |touched: bool, value: f32, saved: f32| if touched { value } else { saved };
+        let pick_u64 = |touched: bool, value: u64, saved: u64| if touched { value } else { saved };
+        let pick_bool = |touched: bool, value: bool, saved: bool| if touched { value } else { saved };
+        DenoiseConfig {
+            mode: denoise_mode,
+            mask_ratio: pick(
+                cli_provided(matches, "denoise_mask_ratio"),
+                args.denoise_mask_ratio,
+                base.mask_ratio,
+            ),
+            swap_prob: pick(
+                cli_provided(matches, "denoise_swap_prob"),
+                args.denoise_swap_prob,
+                base.swap_prob,
+            ),
+            drop_prob: pick(
+                cli_provided(matches, "denoise_drop_prob"),
+                args.denoise_drop_prob,
+                base.drop_prob,
+            ),
+            typo_prob: pick(
+                cli_provided(matches, "denoise_typo_prob"),
+                args.denoise_typo_prob,
+                base.typo_prob,
+            ),
+            latent_sigma: pick(
+                cli_provided(matches, "denoise_latent_sigma"),
+                args.denoise_latent_sigma,
+                base.latent_sigma,
+            ),
+            latent_dropout: pick(
+                cli_provided(matches, "denoise_latent_dropout"),
+                args.denoise_latent_dropout,
+                base.latent_dropout,
+            ),
+            masked_loss_only: pick_bool(
+                cli_provided(matches, "denoise_masked_loss_only"),
+                args.denoise_masked_loss_only,
+                base.masked_loss_only,
+            ),
+            seed: pick_u64(
+                cli_provided(matches, "denoise_seed"),
+                args.denoise_seed,
+                base.seed,
+            ),
+        }
+    };
+    let byte_patch = ByteModeConfig {
+        codec,
+        layout,
+        patcher,
+        denoise,
+    };
+    byte_patch.denoise.validate().map_err(anyhow::Error::msg)?;
+    byte_patch.patcher.validate().map_err(|e| anyhow::Error::msg(e.to_string()))?;
+    let build_lineage = BuildLineage::resolve(args.git_sha.as_deref());
     let saved_trainer = loaded_resume
         .as_ref()
         .and_then(|s| s.resume.trainer.as_ref());
@@ -398,6 +546,8 @@ pub(crate) async fn run(
         auto_snapshot_on_failure: effective_auto_snapshot,
         loss_spike_multiplier: effective_loss_spike_multiplier,
         amp_fp16: args.amp == "fp16",
+        byte_patch,
+        build_lineage,
     };
 
     // Determine vocabulary size
@@ -432,25 +582,25 @@ pub(crate) async fn run(
     } else if let Some(meta) = active_bin_meta {
         if let Some(ref tok) = resolved_tokenizer {
             anyhow::ensure!(
-                    tok.identity() == meta.tokenizer_id,
-                    "Selected tokenizer '{}' conflicts with binary dataset metadata '{}' (vocab_size={})",
-                    tok.identity(),
-                    meta.tokenizer_id,
-                    meta.vocab_size
-                );
+                tok.identity() == meta.tokenizer_id,
+                "Selected tokenizer '{}' conflicts with binary dataset metadata '{}' (vocab_size={})",
+                tok.identity(),
+                meta.tokenizer_id,
+                meta.vocab_size
+            );
         }
         if let Some(explicit) = args.vocab_size {
             anyhow::ensure!(
-                    explicit >= meta.vocab_size,
-                    "--vocab-size ({explicit}) is smaller than binary dataset metadata '{}' vocabulary ({})",
-                    meta.tokenizer_id,
-                    meta.vocab_size
-                );
+                explicit >= meta.vocab_size,
+                "--vocab-size ({explicit}) is smaller than binary dataset metadata '{}' vocabulary ({})",
+                meta.tokenizer_id,
+                meta.vocab_size
+            );
             if explicit > meta.vocab_size && meta.tokenizer_kind != "byte" {
                 eprintln!(
-                        "Note: using binary dataset metadata vocabulary ({}) instead of --vocab-size ({explicit}).",
-                        meta.vocab_size
-                    );
+                    "Note: using binary dataset metadata vocabulary ({}) instead of --vocab-size ({explicit}).",
+                    meta.vocab_size
+                );
                 meta.vocab_size
             } else {
                 explicit
@@ -482,8 +632,8 @@ pub(crate) async fn run(
         v
     } else if args.data.is_some() || args.val_data.is_some() {
         anyhow::bail!(
-                "Binary dataset lacks metadata sidecar (.bin.meta.json); pass --vocab-size N (or --tokenizer / --tokenizer-path) explicitly instead of guessing vocab_size=256"
-            );
+            "Binary dataset lacks metadata sidecar (.bin.meta.json); pass --vocab-size N (or --tokenizer / --tokenizer-path) explicitly instead of guessing vocab_size=256"
+        );
     } else {
         1000
     };
@@ -551,16 +701,16 @@ pub(crate) async fn run(
         let (restored, report) =
             Trainer::resume_from_loaded_with_policy(ckpt, train_cfg, &ckpt_dir, policy)?;
         println!(
-                "[ZIGMA RESUME] Restored step={} cursor={} | backend={} seq_len={} batch_size={} micro_batches={} grad_clip={} max_steps={}",
-                report.checkpoint_step,
-                report.dataset_cursor,
-                report.effective_config.backend,
-                report.effective_config.seq_len,
-                report.effective_config.batch_size,
-                report.effective_config.gradient_accumulation_steps,
-                report.effective_config.grad_clip_norm,
-                report.effective_config.max_steps
-            );
+            "[ZIGMA RESUME] Restored step={} cursor={} | backend={} seq_len={} batch_size={} micro_batches={} grad_clip={} max_steps={}",
+            report.checkpoint_step,
+            report.dataset_cursor,
+            report.effective_config.backend,
+            report.effective_config.seq_len,
+            report.effective_config.batch_size,
+            report.effective_config.gradient_accumulation_steps,
+            report.effective_config.grad_clip_norm,
+            report.effective_config.max_steps
+        );
         if !report.preserved_fields.is_empty() {
             println!(
                 "[ZIGMA RESUME] Preserved checkpoint fields: {}",
@@ -621,12 +771,12 @@ pub(crate) async fn run(
             let mut snapshot = CheckpointManager::load(path)?;
             if let Some(ref tok) = resolved_tokenizer {
                 anyhow::ensure!(
-                        tok.vocab_size() <= snapshot.config.vocab_size,
-                        "Selected tokenizer '{}' (vocab_size={}) exceeds warm-start checkpoint vocab_size ({})",
-                        tok.identity(),
-                        tok.vocab_size(),
-                        snapshot.config.vocab_size
-                    );
+                    tok.vocab_size() <= snapshot.config.vocab_size,
+                    "Selected tokenizer '{}' (vocab_size={}) exceeds warm-start checkpoint vocab_size ({})",
+                    tok.identity(),
+                    tok.vocab_size(),
+                    snapshot.config.vocab_size
+                );
             }
             // RoPE has no learned position table to resize when extending context.
             snapshot.config.max_seq_len = snapshot.config.max_seq_len.max(train_cfg.seq_len);
@@ -650,9 +800,9 @@ pub(crate) async fn run(
             );
         } else {
             anyhow::ensure!(
-                    trainer.execution_plan_hash.is_none(),
-                    "Exact resume requires the original --from-plan artifact; use --warm-start to omit it"
-                );
+                trainer.execution_plan_hash.is_none(),
+                "Exact resume requires the original --from-plan artifact; use --warm-start to omit it"
+            );
         }
     }
     trainer.execution_plan_hash = plan_ctx.loaded_plan_hash.clone();
@@ -688,6 +838,10 @@ pub(crate) async fn run(
         &ckpt_dir,
         trainer.config.max_steps,
         tokens_per_step,
+    );
+    telemetry_sink.record_run_lineage(
+        &trainer.config.byte_patch,
+        trainer.config.build_lineage.as_ref(),
     );
 
     if let Some(ref arch_addr) = args.arch_worker {

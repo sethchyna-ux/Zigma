@@ -215,6 +215,7 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                     "unigram",
                     "wordlevel",
                     "corpus-bpe",
+                    "byte-patch",
                 ] {
                     if ui
                         .selectable_value(&mut state.training.tokenizer, value.into(), value)
@@ -224,6 +225,10 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                             "byte" => {
                                 state.training.tokenizer_path.clear();
                                 state.training.vocab_size = "256".into();
+                            }
+                            "byte-patch" => {
+                                state.training.tokenizer_path.clear();
+                                state.training.vocab_size = "261".into();
                             }
                             "bpe" | "gpt2-bpe" => {
                                 if state.training.tokenizer_path.trim().is_empty() {
@@ -245,6 +250,51 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
             })
             .response
             .on_hover_text("Tokenization mode: byte (256), char, or BPE (tokenizer.json / GPT-2)");
+        if state.training.tokenizer == "byte-patch" {
+            ui.horizontal(|ui| {
+                ui.label("Layout");
+                egui::ComboBox::from_id_salt("training-byte-layout")
+                    .selected_text(state.training.patch_layout.clone())
+                    .show_ui(ui, |ui| {
+                        for layout in ["byte-grid", "patch-pooled"] {
+                            ui.selectable_value(
+                                &mut state.training.patch_layout,
+                                layout.into(),
+                                layout,
+                            );
+                        }
+                    });
+                ui.label("Patch stride");
+                ui.add(egui::TextEdit::singleline(&mut state.training.patch_stride).desired_width(52.0));
+                ui.checkbox(&mut state.training.patch_utf8_safe, "UTF-8 safe boundaries");
+            });
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("training-byte-denoise")
+                    .selected_text(format!("Denoising: {}", state.training.denoise_mode))
+                    .show_ui(ui, |ui| {
+                        for mode in [
+                            "off",
+                            "patch-span",
+                            "block-byte",
+                            "noisy-byte",
+                            "latent-patch",
+                        ] {
+                            ui.selectable_value(
+                                &mut state.training.denoise_mode,
+                                mode.into(),
+                                mode,
+                            );
+                        }
+                    });
+                if state.training.denoise_mode != "off" {
+                    ui.label("Mask ratio");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.training.denoise_mask_ratio)
+                            .desired_width(52.0),
+                    );
+                }
+            });
+        }
         ui.label("Boundary");
         let prev_boundary = state.training.boundary_dtype.clone();
         egui::ComboBox::from_id_salt("training-boundary-dtype")
@@ -1908,6 +1958,22 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
         grad_clip,
         allow_resume_overrides,
         tokenizer: state.training.tokenizer.clone(),
+        denoise_mode: state.training.denoise_mode.clone(),
+        denoise_mask_ratio: state
+            .training
+            .denoise_mask_ratio
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            .unwrap_or(0.15),
+        patch_layout: if state.training.patch_layout.trim().is_empty() {
+            "byte-grid".into()
+        } else {
+            state.training.patch_layout.trim().to_string()
+        },
+        patch_stride: state.training.patch_stride.trim().parse::<usize>().unwrap_or(4).clamp(1, 4096),
+        patch_utf8_safe: state.training.patch_utf8_safe,
         tokenizer_path: (!state.training.tokenizer_path.trim().is_empty())
             .then(|| PathBuf::from(state.training.tokenizer_path.trim())),
         data: (!state.training.data.trim().is_empty())

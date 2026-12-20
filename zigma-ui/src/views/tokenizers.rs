@@ -5,14 +5,13 @@ use crate::bridge::{Bridge, BridgeCommand};
 use crate::file_dialog;
 use crate::state::UiState;
 use crate::tokenizer_registry::{
-    apply_entry_to_all, apply_entry_to_inference, apply_entry_to_training,
-    inspect_tokenizer_artifact, normalize_display_path, slugify_label, TokenizerEntry,
-    TOKENIZER_DOMAINS,
+    TOKENIZER_DOMAINS, TokenizerEntry, apply_entry_to_all, apply_entry_to_inference,
+    apply_entry_to_training, inspect_tokenizer_artifact, normalize_display_path, slugify_label,
 };
 use eframe::egui::{self, Color32, RichText, TextEdit};
 use std::path::{Path, PathBuf};
 use zigma_core::training::{
-    ModularTokenizer, Tokenizer, TokenizerConfig, TokenizerKind, MAX_BINARY_VOCAB,
+    MAX_BINARY_VOCAB, ModularTokenizer, Tokenizer, TokenizerConfig, TokenizerKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +169,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             );
         },
     );
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Tokenizer-free byte-patch").strong());
+        ui.label("is available for text training via CLI: --tokenizer byte-patch");
+        ui.label(
+            "Optional objectives: --denoise patch-span | block-byte | noisy-byte | latent-patch.",
+        );
+    });
 
     // Header bar showing currently armed tokenizers across Studio.
     ui.horizontal_wrapped(|ui| {
