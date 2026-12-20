@@ -24,7 +24,15 @@ fn main() -> anyhow::Result<()> {
         std::env::set_var("ZIGMA_RPC_TOKEN", token);
     }
 
-    tracing_subscriber::fmt::init();
+    if args.mcp_serve_stdio {
+        // Strict MCP stdio framing: never emit logs onto stdout.
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .init();
+    } else {
+        tracing_subscriber::fmt::init();
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

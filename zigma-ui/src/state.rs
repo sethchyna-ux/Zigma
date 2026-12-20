@@ -448,6 +448,38 @@ fn default_training_mode() -> String {
     "text".into()
 }
 
+fn default_denoise_mode() -> String {
+    "off".into()
+}
+
+fn default_denoise_mask_ratio() -> String {
+    "0.15".into()
+}
+
+fn default_patch_stride() -> String {
+    "4".into()
+}
+
+fn default_denoise_swap_prob() -> String {
+    "0.05".into()
+}
+
+fn default_denoise_drop_prob() -> String {
+    "0.05".into()
+}
+
+fn default_denoise_typo_prob() -> String {
+    "0.05".into()
+}
+
+fn default_denoise_latent_sigma() -> String {
+    "0.1".into()
+}
+
+fn default_denoise_latent_dropout() -> String {
+    "0.0".into()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -501,6 +533,24 @@ pub struct TrainingForm {
     pub grad_clip: String,
     pub tokenizer: String,
     pub tokenizer_path: String,
+    #[serde(default = "default_denoise_mode")]
+    pub denoise_mode: String,
+    #[serde(default = "default_denoise_mask_ratio")]
+    pub denoise_mask_ratio: String,
+    #[serde(default = "default_denoise_swap_prob")]
+    pub denoise_swap_prob: String,
+    #[serde(default = "default_denoise_drop_prob")]
+    pub denoise_drop_prob: String,
+    #[serde(default = "default_denoise_typo_prob")]
+    pub denoise_typo_prob: String,
+    #[serde(default = "default_denoise_latent_sigma")]
+    pub denoise_latent_sigma: String,
+    #[serde(default = "default_denoise_latent_dropout")]
+    pub denoise_latent_dropout: String,
+    #[serde(default = "default_patch_stride")]
+    pub patch_stride: String,
+    #[serde(default = "default_true")]
+    pub patch_utf8_safe: bool,
     pub distributed: bool,
     pub split_mode: String,
     pub stage_split_layer: String,
@@ -570,6 +620,15 @@ impl Default for TrainingForm {
             grad_clip: default_grad_clip(),
             tokenizer: "byte".into(),
             tokenizer_path: String::new(),
+            denoise_mode: default_denoise_mode(),
+            denoise_mask_ratio: default_denoise_mask_ratio(),
+            denoise_swap_prob: default_denoise_swap_prob(),
+            denoise_drop_prob: default_denoise_drop_prob(),
+            denoise_typo_prob: default_denoise_typo_prob(),
+            denoise_latent_sigma: default_denoise_latent_sigma(),
+            denoise_latent_dropout: default_denoise_latent_dropout(),
+            patch_stride: default_patch_stride(),
+            patch_utf8_safe: true,
             distributed: false,
             split_mode: "layer".into(),
             stage_split_layer: "1".into(),
@@ -1480,6 +1539,44 @@ impl UiState {
                 "--tokenizer" => {
                     let value = take_val(&mut index)?;
                     self.training.tokenizer = value;
+                    applied_flags += 1;
+                }
+                "--denoise" => {
+                    self.training.denoise_mode = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--denoise-mask-ratio" => {
+                    self.training.denoise_mask_ratio = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--denoise-swap-prob" => {
+                    self.training.denoise_swap_prob = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--denoise-drop-prob" => {
+                    self.training.denoise_drop_prob = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--denoise-typo-prob" => {
+                    self.training.denoise_typo_prob = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--denoise-latent-sigma" => {
+                    self.training.denoise_latent_sigma = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--denoise-latent-dropout" => {
+                    self.training.denoise_latent_dropout = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--patch-stride" => {
+                    self.training.patch_stride = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--patch-utf8-safe" => {
+                    self.training.patch_utf8_safe = take_val(&mut index)?
+                        .parse::<bool>()
+                        .unwrap_or(true);
                     applied_flags += 1;
                 }
                 "--tokenizer-path" => {

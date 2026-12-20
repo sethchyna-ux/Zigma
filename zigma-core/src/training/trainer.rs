@@ -1,12 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use crate::training::byte_patch::ByteModeConfig;
 use crate::training::checkpoint::{CheckpointError, CheckpointManager, TrainingCheckpoint};
 use crate::training::dataset::TokenStream;
+use crate::training::denoise::ByteBatchPlan;
 use crate::training::model::TransformerLm;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +41,10 @@ pub struct TrainerConfig {
     pub loss_spike_multiplier: f64,
     #[serde(default)]
     pub amp_fp16: bool,
+    /// Opt-in tokenizer-free byte-patch codec, patcher and denoising settings. The
+    /// default (legacy BPE path) is omitted from serialized checkpoints.
+    #[serde(default, skip_serializing_if = "ByteModeConfig::is_default")]
+    pub byte_patch: ByteModeConfig,
 }
 
 fn default_backend() -> String {
@@ -82,6 +88,7 @@ impl Default for TrainerConfig {
             auto_snapshot_on_failure: default_auto_snapshot_on_failure(),
             loss_spike_multiplier: 0.0,
             amp_fp16: false,
+            byte_patch: ByteModeConfig::default(),
         }
     }
 }
@@ -429,6 +436,21 @@ impl Trainer {
             (Some(_), Some(_)) | (None, None) => {}
         }
 
+        // Input codec and patcher geometry define the token stream itself: never silently
+        // resume across them (use --warm-start to change representation).
+        if restored.byte_patch.codec != config.byte_patch.codec {
+            return Err(CheckpointError::ResumeConfigMismatch(format!(
+                "Checkpoint input codec is '{}' but resume requested '{}' (pass --codec {} or use --warm-start)",
+                restored.byte_patch.codec, config.byte_patch.codec, restored.byte_patch.codec
+            )));
+        }
+        if restored.byte_patch.patcher != config.byte_patch.patcher {
+            return Err(CheckpointError::ResumeConfigMismatch(format!(
+                "Checkpoint patcher {:?} differs from requested {:?}; use --warm-start to change patching",
+                restored.byte_patch.patcher, config.byte_patch.patcher
+            )));
+        }
+
         let mut mismatches: Vec<String> = Vec::new();
         let mut preserved_fields: Vec<&'static str> = Vec::new();
         let mut applied_overrides: Vec<ConfigOverrideRecord> = Vec::new();
@@ -670,6 +692,27 @@ impl Trainer {
             preserved_fields.push("eps");
         }
 
+        if restored.byte_patch.denoise != config.byte_patch.denoise {
+            if !policy.allow_optimizer_hparam_change {
+                mismatches.push(format!(
+                    "denoise: saved={:?}, requested={:?}",
+                    restored.byte_patch.denoise, config.byte_patch.denoise
+                ));
+            } else {
+                applied_overrides.push(ConfigOverrideRecord {
+                    field: "denoise",
+                    saved: restored.byte_patch.denoise.mode.to_string(),
+                    effective: config.byte_patch.denoise.mode.to_string(),
+                });
+                restored.byte_patch.denoise = config.byte_patch.denoise.clone();
+            }
+        } else {
+            preserved_fields.push("denoise");
+        }
+        if let Err(e) = restored.byte_patch.validate(ckpt.config.vocab_size) {
+            mismatches.push(format!("byte-patch: {e}"));
+        }
+
         if !mismatches.is_empty() {
             return Err(CheckpointError::ResumeConfigMismatch(format!(
                 "{} (pass --allow-resume-overrides or --warm-start)",
@@ -853,6 +896,16 @@ impl Trainer {
         let mut last_saved: Option<(usize, PathBuf)> = None;
         let mut loss_history: VecDeque<f64> = VecDeque::with_capacity(20);
 
+        let byte_plan =
+            match ByteBatchPlan::new(&self.config.byte_patch, self.model.config.vocab_size) {
+                Ok(plan) => plan,
+                Err(e) => {
+                    return TrainExitStatus::Aborted(format!(
+                        "Invalid byte-patch configuration: {e}"
+                    ));
+                }
+            };
+
         if matches!(self.config.backend.as_str(), "metal" | "native-cuda") {
             return self.train_native_gpu_with_validation_and_telemetry(
                 dataset,
@@ -901,10 +954,15 @@ impl Trainer {
                     Ok(g) => g,
                     Err(e) => return TrainExitStatus::Aborted(e),
                 };
-                for _ in 0..accumulation_steps {
+                for micro in 0..accumulation_steps {
                     let mut batch_inputs = Vec::with_capacity(batch_size * self.config.seq_len);
                     let mut batch_targets = Vec::with_capacity(batch_size * self.config.seq_len);
-                    for _ in 0..batch_size {
+                    // Only populated when a byte-patch denoising objective is active.
+                    let mut batch_masked: Vec<i64> = Vec::new();
+                    let mut latent_scale: Vec<f32> = Vec::new();
+                    let mut latent_add: Vec<f32> = Vec::new();
+                    for seq in 0..batch_size {
+                        let seq_cursor = dataset.cursor();
                         let (inputs, targets) = match dataset.next_batch(self.config.seq_len) {
                             Ok(batch) => batch,
                             Err(e) => return TrainExitStatus::Aborted(e.to_string()),
@@ -916,24 +974,63 @@ impl Trainer {
                         ) {
                             return TrainExitStatus::Aborted(e);
                         }
-                        batch_inputs.extend_from_slice(&inputs);
-                        batch_targets.extend_from_slice(&targets);
+                        if let Some(plan) = byte_plan.as_ref() {
+                            let prepared = match plan.prepare_sequence(
+                                seq_cursor,
+                                self.step as u64,
+                                (micro * batch_size + seq) as u64,
+                                &inputs,
+                                &targets,
+                                self.model.config.d_model,
+                            ) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    return TrainExitStatus::Aborted(format!(
+                                        "byte-patch denoising failed: {e}"
+                                    ));
+                                }
+                            };
+                            batch_inputs.extend_from_slice(&prepared.inputs);
+                            batch_masked.extend_from_slice(&prepared.targets);
+                            if let Some(latent) = prepared.latent {
+                                latent_scale.extend(latent.scale);
+                                latent_add.extend(latent.add);
+                            }
+                        } else {
+                            batch_inputs.extend_from_slice(&inputs);
+                            batch_targets.extend_from_slice(&targets);
+                        }
+                    }
+                    let mut embedded = graph.embeddings(&batch_inputs);
+                    if !latent_scale.is_empty() {
+                        let rows = batch_inputs.len();
+                        let d_model = self.model.config.d_model;
+                        embedded = embedded * graph.tensor(&latent_scale, rows, d_model)
+                            + graph.tensor(&latent_add, rows, d_model);
                     }
                     let hidden = graph.layers_batched(
-                        graph.embeddings(&batch_inputs),
+                        embedded,
                         batch_size,
                         self.config.seq_len,
                         0,
                         self.model.config.num_layers,
                     );
-                    let loss = graph.loss(graph.head(hidden), &batch_targets);
+                    let logits = graph.head(hidden);
+                    let loss = if byte_plan.is_some() {
+                        match graph.loss_masked(logits, &batch_masked) {
+                            Ok(loss) => loss,
+                            Err(e) => return TrainExitStatus::Aborted(e),
+                        }
+                    } else {
+                        graph.loss(logits, &batch_targets)
+                    };
                     let loss_value = {
                         let loss_probe = loss.clone();
                         match crate::training::autodiff::values(loss_probe) {
                             Ok(v) => match v.first().copied() {
                                 Some(val) => val,
                                 None => {
-                                    return TrainExitStatus::Aborted("Missing scalar loss".into())
+                                    return TrainExitStatus::Aborted("Missing scalar loss".into());
                                 }
                             },
                             Err(e) => return TrainExitStatus::Aborted(e),
@@ -1167,6 +1264,25 @@ impl Trainer {
             ));
         }
 
+        let byte_plan =
+            match ByteBatchPlan::new(&self.config.byte_patch, self.model.config.vocab_size) {
+                Ok(plan) => plan,
+                Err(e) => {
+                    return TrainExitStatus::Aborted(format!(
+                        "Invalid byte-patch configuration: {e}"
+                    ));
+                }
+            };
+        if byte_plan
+            .as_ref()
+            .is_some_and(|plan| !plan.supports_native_backend())
+        {
+            return TrainExitStatus::Aborted(format!(
+                "--denoise {} perturbs device-resident embeddings and is only supported on the cpu/wgpu training backends",
+                self.config.byte_patch.denoise.mode
+            ));
+        }
+
         let initial_weights = self.model.export_weights();
         let accumulation_steps = self.config.gradient_accumulation_steps.max(1);
         let batch_size = self.config.batch_size.max(1);
@@ -1242,10 +1358,11 @@ impl Trainer {
             let mut accumulated_loss = 0.0f32;
             let mut tripped_non_finite: Option<(FailureKind, String)> = None;
 
-            for _ in 0..accumulation_steps {
+            for micro in 0..accumulation_steps {
                 let mut batch_inputs = Vec::with_capacity(batch_size * self.config.seq_len);
                 let mut batch_masked = Vec::with_capacity(batch_size * self.config.seq_len);
-                for _ in 0..batch_size {
+                for seq in 0..batch_size {
+                    let seq_cursor = dataset.cursor();
                     let (inputs, targets) = match dataset.next_batch(self.config.seq_len) {
                         Ok(batch) => batch,
                         Err(e) => return TrainExitStatus::Aborted(e.to_string()),
@@ -1257,8 +1374,28 @@ impl Trainer {
                     ) {
                         return TrainExitStatus::Aborted(e);
                     }
-                    batch_inputs.extend_from_slice(&inputs);
-                    batch_masked.extend(targets.into_iter().map(i64::from));
+                    if let Some(plan) = byte_plan.as_ref() {
+                        let prepared = match plan.prepare_sequence(
+                            seq_cursor,
+                            self.step as u64,
+                            (micro * batch_size + seq) as u64,
+                            &inputs,
+                            &targets,
+                            self.model.config.d_model,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                return TrainExitStatus::Aborted(format!(
+                                    "byte-patch denoising failed: {e}"
+                                ));
+                            }
+                        };
+                        batch_inputs.extend_from_slice(&prepared.inputs);
+                        batch_masked.extend_from_slice(&prepared.targets);
+                    } else {
+                        batch_inputs.extend_from_slice(&inputs);
+                        batch_masked.extend(targets.into_iter().map(i64::from));
+                    }
                 }
                 let loss_value = match native.forward_backward_full_tokens_batched(
                     &batch_inputs,
@@ -1821,12 +1958,16 @@ mod tests {
         ));
         assert_eq!(train_losses.len(), 40);
         assert_eq!(validation_losses.len(), 8);
-        assert!(train_losses
-            .last()
-            .is_some_and(|loss| *loss < train_losses[0] * 0.25));
-        assert!(validation_losses
-            .last()
-            .is_some_and(|loss| *loss < validation_losses[0] * 0.25));
+        assert!(
+            train_losses
+                .last()
+                .is_some_and(|loss| *loss < train_losses[0] * 0.25)
+        );
+        assert!(
+            validation_losses
+                .last()
+                .is_some_and(|loss| *loss < validation_losses[0] * 0.25)
+        );
         assert!(trainer.is_state_finite());
 
         let _ = std::fs::remove_dir_all(&temp_dir);

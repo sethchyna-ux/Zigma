@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::governance::circuit_breaker::{
@@ -7,8 +8,12 @@ use crate::governance::circuit_breaker::{
 use crate::governance::diagnostics::DiagnosticState;
 use crate::governance::drift::{DriftError, PersonaVector, SpiritProfile};
 use crate::governance::flight_recorder::FlightRecorder;
-use crate::mcp::protocol::{McpContent, McpToolCall};
+use crate::mcp::protocol::{parse_namespaced_tool_id, McpContent, McpToolCall, McpToolResult};
 use crate::mcp::runtime::McpToolExecutor;
+use crate::mcp::skills::SkillSchema;
+use crate::security::guardrail::SecretGuardrail;
+use crate::security::privacy::{MaskingStrategy, PrivacyFilter};
+use crate::security::tenant::TenantContext;
 
 /// A reasoning decision produced by an LLM reasoning engine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +76,12 @@ pub struct GovernedAgentLoop {
     reasoning_engine: Arc<dyn ReasoningEngine>,
     spirit_profile: Option<SpiritProfile>,
     flight_recorder: Option<Arc<FlightRecorder>>,
+    active_skill: Option<SkillSchema>,
+    tenant: Option<TenantContext>,
+    require_approval: bool,
+    approved_tools: HashSet<String>,
+    guardrail: SecretGuardrail,
+    privacy: PrivacyFilter,
     task_id: String,
     session_id: String,
 }
@@ -88,9 +99,74 @@ impl GovernedAgentLoop {
             reasoning_engine,
             spirit_profile: None,
             flight_recorder: None,
+            active_skill: None,
+            tenant: None,
+            require_approval: false,
+            approved_tools: HashSet::new(),
+            guardrail: SecretGuardrail::new(),
+            privacy: PrivacyFilter::new(10.0, 1e-5),
             task_id: task_id.clone(),
             session_id: format!("session-{}", task_id),
         }
+    }
+
+    /// Binds an active skill schema whose `allowed_tools` / `allowed_mcp_servers` govern calls.
+    pub fn with_active_skill(mut self, skill: SkillSchema) -> Self {
+        self.active_skill = Some(skill);
+        self
+    }
+
+    /// Binds a tenant context verified before every tool invocation.
+    pub fn with_tenant(mut self, tenant: TenantContext) -> Self {
+        self.tenant = Some(tenant);
+        self
+    }
+
+    /// Enables HITL approval gating: tools requiring approval are denied unless explicitly listed.
+    pub fn with_approval_policy(
+        mut self,
+        require_approval: bool,
+        approved_tools: HashSet<String>,
+    ) -> Self {
+        self.require_approval = require_approval;
+        self.approved_tools = approved_tools;
+        self
+    }
+
+    fn redact_text(&self, raw: &str) -> String {
+        let no_secrets = self.guardrail.redact_secrets(raw);
+        self.privacy
+            .redact_text(&no_secrets, &MaskingStrategy::Redact)
+            .sanitized_text
+    }
+
+    fn redact_json(&self, val: &serde_json::Value) -> serde_json::Value {
+        match val {
+            serde_json::Value::String(s) => serde_json::Value::String(self.redact_text(s)),
+            serde_json::Value::Array(arr) => {
+                serde_json::Value::Array(arr.iter().map(|v| self.redact_json(v)).collect())
+            }
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), self.redact_json(v)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    fn tool_lineage(&self, tool_name: &str) -> Vec<String> {
+        let mut tags = vec![format!("tool={tool_name}")];
+        if let Some((srv, _)) = parse_namespaced_tool_id(tool_name) {
+            tags.push(format!("mcp_server={srv}"));
+        }
+        if let Some(ref skill) = self.active_skill {
+            tags.push(format!("skill={}@{}", skill.id, skill.version));
+        }
+        if let Some(ref tenant) = self.tenant {
+            tags.push(format!("tenant={}", tenant.tenant_id));
+        }
+        tags
     }
 
     pub fn with_spirit_profile(mut self, profile: SpiritProfile) -> Self {
@@ -316,12 +392,77 @@ impl GovernedAgentLoop {
                 }
                 AgentReasoningOutput::ToolCall { call, .. } => {
                     let tool_name = call.name.clone();
-                    let exec_result = self.tool_executor.execute_tool(&call).await;
+                    let lineage = self.tool_lineage(&tool_name);
+                    let redacted_call = McpToolCall {
+                        name: tool_name.clone(),
+                        arguments: self.redact_json(&call.arguments),
+                        meta: call.meta.clone(),
+                    };
+
+                    // Pre-execution governance gates (tenant, skill allowlist, HITL approval)
+                    let denial: Option<String> = if let Some(ref tenant) = self.tenant {
+                        tenant.assert_active().err().map(|e| e.to_string())
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        self.active_skill.as_ref().and_then(|skill| {
+                            (!skill.permits_tool(&tool_name)).then(|| {
+                                format!(
+                                    "Tool '{tool_name}' denied by active skill '{}'",
+                                    skill.id
+                                )
+                            })
+                        })
+                    });
+
+                    let denial = if denial.is_none() && self.require_approval {
+                        match self.tool_executor.list_tools().await {
+                            Ok(defs) => defs.iter().find(|d| d.name == tool_name).and_then(|d| {
+                                (d.requires_approval() && !self.approved_tools.contains(&tool_name))
+                                    .then(|| {
+                                        format!(
+                                            "Tool '{tool_name}' requires explicit human approval"
+                                        )
+                                    })
+                            }),
+                            Err(_) => None,
+                        }
+                    } else {
+                        denial
+                    };
+
+                    let exec_result = if let Some(reason) = denial {
+                        Ok(McpToolResult::error(reason))
+                    } else {
+                        self.tool_executor.execute_tool(&call).await
+                    };
                     let latency_ms = start_step.elapsed().as_millis() as u64;
 
                     match exec_result {
                         Ok(tool_res) => {
-                            let text_observation = tool_res
+                            let sanitized_content: Vec<McpContent> = tool_res
+                                .content
+                                .into_iter()
+                                .map(|c| match c {
+                                    McpContent::Text { text } => McpContent::Text {
+                                        text: self.redact_text(&text),
+                                    },
+                                    McpContent::Resource { uri, text, blob } => {
+                                        McpContent::Resource {
+                                            uri: self.redact_text(&uri),
+                                            text: text.map(|t| self.redact_text(&t)),
+                                            blob,
+                                        }
+                                    }
+                                    other => other,
+                                })
+                                .collect();
+                            let sanitized_res = McpToolResult {
+                                content: sanitized_content,
+                                is_error: tool_res.is_error,
+                            };
+                            let text_observation = sanitized_res
                                 .content
                                 .iter()
                                 .filter_map(McpContent::as_text)
@@ -334,10 +475,10 @@ impl GovernedAgentLoop {
                                     &self.session_id,
                                     iteration,
                                     "ToolCall",
-                                    vec![],
+                                    lineage,
                                     format!("Tool: {}", tool_name),
-                                    vec![call.clone()],
-                                    vec![tool_res.clone()],
+                                    vec![redacted_call],
+                                    vec![sanitized_res],
                                     drift_score,
                                     prompt_tok.saturating_add(comp_tok),
                                     latency_ms,

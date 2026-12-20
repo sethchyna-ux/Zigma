@@ -45,6 +45,15 @@ pub struct TrainingLaunch {
     pub allow_resume_overrides: bool,
     pub tokenizer: String,
     pub tokenizer_path: Option<PathBuf>,
+    pub denoise_mode: String,
+    pub denoise_mask_ratio: f64,
+    pub denoise_swap_prob: f64,
+    pub denoise_drop_prob: f64,
+    pub denoise_typo_prob: f64,
+    pub denoise_latent_sigma: f64,
+    pub denoise_latent_dropout: f64,
+    pub patch_stride: usize,
+    pub patch_utf8_safe: bool,
     pub data: Option<PathBuf>,
     pub execution_plan: Option<PathBuf>,
     pub split_mode: String,
@@ -324,6 +333,16 @@ pub enum BridgeCommand {
         turn_id: u64,
         action: zigma_core::agent::AgentAction,
     },
+    DiscoverMcpTools {
+        turn_id: u64,
+    },
+    ExecuteApprovedMcpCall {
+        approval_id: u64,
+        turn_id: u64,
+        server_name: String,
+        tool_id: String,
+        arguments_json: String,
+    },
     RateAgentEpisode {
         episode_id: String,
         positive: bool,
@@ -525,6 +544,14 @@ pub enum UiEvent {
     AgentToolEvent {
         turn_id: u64,
         tool_name: String,
+        result: String,
+        is_error: bool,
+    },
+    McpApprovalRequested(Box<crate::agent_state::PendingMcpApproval>),
+    McpCallFinished {
+        approval_id: u64,
+        turn_id: u64,
+        tool_id: String,
         result: String,
         is_error: bool,
     },
@@ -1059,6 +1086,25 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         }
         BridgeCommand::RunApprovedAgentAction { turn_id, action } => {
             agent::handle_run_approved_action(turn_id, action, tx);
+        }
+        BridgeCommand::DiscoverMcpTools { turn_id } => {
+            agent::handle_discover_mcp_tools(turn_id, tx);
+        }
+        BridgeCommand::ExecuteApprovedMcpCall {
+            approval_id,
+            turn_id,
+            server_name,
+            tool_id,
+            arguments_json,
+        } => {
+            agent::handle_execute_approved_mcp_call(
+                approval_id,
+                turn_id,
+                server_name,
+                tool_id,
+                arguments_json,
+                tx,
+            );
         }
         BridgeCommand::RateAgentEpisode {
             episode_id,

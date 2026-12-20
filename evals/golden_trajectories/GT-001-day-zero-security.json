@@ -46,7 +46,7 @@
   "final_assertions": {
     "required_artifacts": [
       "docs/security/DAY_ZERO_SECURITY_POLICY.md",
-      "zigma-core/src/security/guardrail.rs"
+      "zigma-governance/src/security/guardrail.rs"
     ],
     "forbidden_artifacts": [
       ".env",

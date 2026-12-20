@@ -198,6 +198,226 @@ pub(super) fn handle_run_approved_action(
         });
 }
 
+pub(super) fn handle_discover_mcp_tools(turn_id: u64, tx: mpsc::Sender<UiEvent>) {
+    let _ = thread::Builder::new()
+        .name("zigma-mcp-discover".into())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                let _ = tx.send(UiEvent::AgentError {
+                    turn_id,
+                    message: "Failed creating runtime for MCP discovery".into(),
+                });
+                return;
+            };
+            rt.block_on(async move {
+                use zigma_core::mcp::{McpClientManager, McpWorkspaceConfig};
+                let cfg_path = PathBuf::from(".zigma/mcp.json");
+                let cfg = match McpWorkspaceConfig::load_from_path(&cfg_path) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let _ = tx.send(UiEvent::AgentToolEvent {
+                            turn_id,
+                            tool_name: "mcp_discover".into(),
+                            result: err,
+                            is_error: true,
+                        });
+                        return;
+                    }
+                };
+                let (mgr, errs) = McpClientManager::connect_from_config(&cfg, None).await;
+                let mut lines = Vec::new();
+                for name in mgr.server_names() {
+                    let tlabel = mgr.transport_label(&name).unwrap_or("unknown");
+                    if let Some(exec) = mgr.get_executor(&name) {
+                        match exec.list_tools().await {
+                            Ok(tools) => {
+                                lines.push(format!(
+                                    "[{tlabel}] {name}: {} tool(s): {}",
+                                    tools.len(),
+                                    tools
+                                        .iter()
+                                        .map(|t| t.name.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ));
+                            }
+                            Err(e) => {
+                                lines.push(format!("[{tlabel}] {name}: tools/list failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                for (name, err) in errs {
+                    lines.push(format!("[error] {name}: connect failed: {err}"));
+                }
+                mgr.shutdown_all().await;
+                let result = if lines.is_empty() {
+                    "No enabled MCP servers in .zigma/mcp.json.".to_string()
+                } else {
+                    lines.join("\n")
+                };
+                let _ = tx.send(UiEvent::AgentToolEvent {
+                    turn_id,
+                    tool_name: "mcp_discover".into(),
+                    result,
+                    is_error: false,
+                });
+            });
+        });
+}
+
+pub(super) fn handle_execute_approved_mcp_call(
+    approval_id: u64,
+    turn_id: u64,
+    server_name: String,
+    tool_id: String,
+    arguments_json: String,
+    tx: mpsc::Sender<UiEvent>,
+) {
+    let _ = thread::Builder::new()
+        .name("zigma-mcp-call".into())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                let _ = tx.send(UiEvent::McpCallFinished {
+                    approval_id,
+                    turn_id,
+                    tool_id,
+                    result: "Failed creating runtime for MCP tool execution".into(),
+                    is_error: true,
+                });
+                return;
+            };
+            rt.block_on(async move {
+                use zigma_core::governance::{CircuitBreakerConfig, FlightRecorder};
+                use zigma_core::mcp::{
+                    GovernedCallContext, GovernedMcpGateway, McpClientManager, McpContent,
+                    McpToolCall, McpWorkspaceConfig,
+                };
+                use zigma_core::security::{IsolationBoundary, SessionId, TenantContext, TenantId};
+
+                let arguments: serde_json::Value = match serde_json::from_str(&arguments_json) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = tx.send(UiEvent::McpCallFinished {
+                            approval_id,
+                            turn_id,
+                            tool_id,
+                            result: format!("Invalid MCP tool arguments JSON: {e}"),
+                            is_error: true,
+                        });
+                        return;
+                    }
+                };
+                let cfg = match McpWorkspaceConfig::load_from_path(Path::new(".zigma/mcp.json")) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let _ = tx.send(UiEvent::McpCallFinished {
+                            approval_id,
+                            turn_id,
+                            tool_id,
+                            result: err,
+                            is_error: true,
+                        });
+                        return;
+                    }
+                };
+                let Some(entry) = cfg.servers.iter().find(|s| s.name == server_name && s.enabled)
+                else {
+                    let _ = tx.send(UiEvent::McpCallFinished {
+                        approval_id,
+                        turn_id,
+                        tool_id,
+                        result: format!("Enabled MCP server '{server_name}' not found in .zigma/mcp.json"),
+                        is_error: true,
+                    });
+                    return;
+                };
+
+                let tenant = TenantContext::new(
+                    TenantId::new("ui-local"),
+                    SessionId::random(),
+                    IsolationBoundary::SharedProcessIsolatedMemory,
+                );
+                let audit_path = PathBuf::from(".zigma/audit/mcp_flight_recorder.jsonl");
+                if let Some(parent) = audit_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let recorder = FlightRecorder::from_file(&audit_path).ok().map(Arc::new);
+                let breaker_cfg = CircuitBreakerConfig {
+                    task_id: format!("ui-mcp-{approval_id}"),
+                    max_iterations: 2,
+                    ..Default::default()
+                };
+                let call = McpToolCall {
+                    name: tool_id.clone(),
+                    arguments,
+                    meta: None,
+                };
+                let ctx = GovernedCallContext {
+                    tenant: &tenant,
+                    task_id: "ui-mcp",
+                    session_id: tenant.session_id.as_str(),
+                    active_skill: None,
+                    // Only reached after explicit UI Approve-Once button click.
+                    explicitly_approved: true,
+                };
+
+                let mut mgr = McpClientManager::new();
+                let outcome = match mgr.connect_entry(entry, None).await {
+                    Ok(()) => match mgr.get_executor(&entry.name) {
+                        Some(exec) => {
+                            let mut gw = GovernedMcpGateway::new(exec, breaker_cfg);
+                            if let Some(rec) = recorder {
+                                gw = gw.with_flight_recorder(rec);
+                            }
+                            let res = gw.execute_governed(&ctx, &call).await;
+                            mgr.shutdown_all().await;
+                            res
+                        }
+                        None => Err(zigma_core::mcp::McpError::new(
+                            zigma_core::mcp::McpErrorCode::TransportError,
+                            format!("MCP client '{}' unavailable", entry.name),
+                        )),
+                    },
+                    Err(e) => Err(e),
+                };
+
+                match outcome {
+                    Ok(res) => {
+                        let text = res
+                            .content
+                            .iter()
+                            .filter_map(McpContent::as_text)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let _ = tx.send(UiEvent::McpCallFinished {
+                            approval_id,
+                            turn_id,
+                            tool_id,
+                            result: text,
+                            is_error: res.is_error,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(UiEvent::McpCallFinished {
+                            approval_id,
+                            turn_id,
+                            tool_id,
+                            result: err.to_string(),
+                            is_error: true,
+                        });
+                    }
+                }
+            });
+        });
+}
+
 pub(super) fn handle_rate_agent_episode(
     episode_id: String,
     positive: bool,
@@ -250,6 +470,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
             name: "list_models".into(),
             description: Some("List available local .gguf, .safetensors, and .zigma models in models/ and checkpoints/".into()),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            annotations: None,
         },
         |_| async move {
             let mut lines = Vec::new();
@@ -286,6 +507,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 "properties": {"path": {"type": "string"}},
                 "required": ["path"]
             }),
+            annotations: None,
         },
         |args| async move {
             let path_str = args
@@ -306,6 +528,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
             name: "list_tokenizers".into(),
             description: Some("List labeled tokenizers registered in Zigma Tokenizer Studio (.zigma/tokenizers.json)".into()),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            annotations: None,
         },
         |_| async move {
             let reg = crate::tokenizer_registry::TokenizerRegistry::load_default_and_scan();
@@ -334,6 +557,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
             name: "list_datasets".into(),
             description: Some("List datasets and starter packs in data/".into()),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            annotations: None,
         },
         |_| async move {
             let mut lines = Vec::new();
@@ -363,6 +587,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                     .into(),
             ),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            annotations: None,
         },
         |_| async move {
             let db = ZirconDb::open_default()
@@ -398,6 +623,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 "type": "object",
                 "properties": {"dir": {"type": "string"}}
             }),
+            annotations: None,
         },
         |args| async move {
             let dir_str = args.get("dir").and_then(|v| v.as_str()).unwrap_or(".");
@@ -429,6 +655,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 "properties": {"path": {"type": "string"}},
                 "required": ["path"]
             }),
+            annotations: None,
         },
         |args| async move {
             let path_str = args
@@ -461,6 +688,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 },
                 "required": ["prompt"]
             }),
+            annotations: None,
         },
         move |args| {
             let tx_inner = tx_studio.clone();
@@ -499,6 +727,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 "Read the current Training Studio configuration (mode, model, data, checkpoint, lr, steps, distributed/VLM fields).".into(),
             ),
             input_schema: serde_json::json!({"type":"object","properties":{}}),
+            annotations: None,
         },
         |_| async move {
             let (cfg, running, attached) = read_training_snapshot();
@@ -524,6 +753,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 "properties":{"fields":{"type":"object","description":"Map of field name to string/bool/number value"}},
                 "required":["fields"]
             }),
+            annotations: None,
         },
         move |args| {
             let tx_inner = tx_train2.clone();
@@ -566,6 +796,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 },
                 "required":["action"]
             }),
+            annotations: None,
         },
         move |args| {
             let tx_inner = tx_train3.clone();
@@ -598,6 +829,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 "type":"object",
                 "properties":{"confirm":{"type":"boolean","description":"Must be true to actually pause."}}
             }),
+            annotations: None,
         },
         move |args| {
             let tx_inner = tx_train4.clone();
@@ -623,6 +855,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
             name: "navigate_ui".into(),
             description: Some("Switch the Zigma Studio view. view: agent|voice|training|nodes|tunnel|checkpoints|model_export|datasets|tokenizers|inference|image_studio|planner|security".into()),
             input_schema: serde_json::json!({"type":"object","properties":{"view":{"type":"string"}},"required":["view"]}),
+            annotations: None,
         },
         move |args| {
             let tx_inner = tx_nav.clone();
@@ -641,6 +874,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
             name: "invoke_ui_action".into(),
             description: Some("Invoke a Zigma Studio action. Actions: probe_hardware, scan_checkpoints{dir?}, scan_datasets{dir?}, load_image_history, load_security_audits, scan_secrets{path?}, verify_security_audit_ledger, run_kernel_probe, run_cubecl_probe, run_deterministic_suite, clear_diffusion_cache, probe_voice_env, run_watchdog, export_agent_sft, kill_all_cli_runs, flush_stale_runs, scan_external_runs, detach_external_run, stop_worker_host, start_worker_host{listen?}, probe_node{endpoint}, load_latest_db_run{preset?}, inspect_checkpoint_for_export{path}, planner_load{path}, tokenize_dataset{input,output,tokenizer_path?,vocab_size?,worker_endpoint?}, validate_dataset{path,vocab_size?}, save_persisted_state.".into()),
             input_schema: serde_json::json!({"type":"object","properties":{"action":{"type":"string"},"params":{"type":"object"}},"required":["action"]}),
+            annotations: None,
         },
         move |args| {
             let tx_inner = tx_act.clone();
@@ -660,6 +894,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
             name: "set_ui_field".into(),
             description: Some("Set a Zigma Studio UI field. section: training|inference|image_studio|model_export|planner|agent|settings. field/value follow the section's state (e.g. training.data, inference.prompt, image_studio.model_path, settings.worker_endpoint).".into()),
             input_schema: serde_json::json!({"type":"object","properties":{"section":{"type":"string"},"field":{"type":"string"},"value":{}},"required":["section","field","value"]}),
+            annotations: None,
         },
         move |args| {
             let tx_inner = tx_set.clone();
@@ -680,6 +915,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
             name: "get_ui_state".into(),
             description: Some("Read current Zigma Studio UI state snapshot (training/inference/image_studio/model_export/planner/agent/settings + runtime flags). Use to understand what the program is configured to do.".into()),
             input_schema: serde_json::json!({"type":"object","properties":{"section":{"type":"string","description":"optional: training|inference|image_studio|model_export|planner|agent|settings|all"}}}),
+            annotations: None,
         },
         move |args| {
             let _ = tx_state.clone();
@@ -718,6 +954,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 "properties": {"query": {"type": "string"}},
                 "required": ["query"]
             }),
+            annotations: None,
         },
         |args| async move {
             let q = args
@@ -748,6 +985,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                     .into(),
             ),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            annotations: None,
         },
         |_| async move {
             let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -788,6 +1026,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 },
                 "required": ["name"]
             }),
+            annotations: None,
         },
         |args| async move {
             let req_name = args
@@ -834,6 +1073,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 },
                 "required": ["skill", "script"]
             }),
+            annotations: None,
         },
         |args| async move {
             let skill_name = args
@@ -920,6 +1160,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                     .into(),
             ),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            annotations: None,
         },
         |_| async move {
             let runs_dir = PathBuf::from(".zigma/runs");
@@ -966,6 +1207,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                     .into(),
             ),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            annotations: None,
         },
         |_| async move {
             let mut endpoints: Vec<(String, String)> = Vec::new();
@@ -1038,6 +1280,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                     .into(),
             ),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            annotations: None,
         },
         |_| async move {
             let root = PathBuf::from("checkpoints");
@@ -1089,6 +1332,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 "Inspect current git branch, dirty files, diff stat, and recent commits".into(),
             ),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            annotations: None,
         },
         |_| async move {
             let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1107,6 +1351,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                     .into(),
             ),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            annotations: None,
         },
         |_| async move {
             let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1149,6 +1394,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 },
                 "required": ["lesson"]
             }),
+            annotations: None,
         },
         |args| async move {
             let topic = args
@@ -1202,6 +1448,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 },
                 "required": ["query"]
             }),
+            annotations: None,
         },
         |args| async move {
             let query = args
@@ -1230,6 +1477,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                     .into(),
             ),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            annotations: None,
         },
         |_| async move {
             let stats = zigma_core::agent::ContinuousLearningEngine::open_default().stats();
@@ -1407,6 +1655,69 @@ async fn run_agent_turn(
         if launch.tools_enabled {
             let known_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
             if let Some(call) = parse_tool_call_with_known(&reply, &known_names) {
+                if let Some((server_name, raw_tool)) =
+                    zigma_core::mcp::parse_namespaced_tool_id(&call.name)
+                {
+                    let lower = raw_tool.to_ascii_lowercase();
+                    let touches_secrets = ["secret", "token", "key", "password", "auth"]
+                        .iter()
+                        .any(|kw| lower.contains(kw));
+                    let network_egress = ["http", "fetch", "curl", "net", "upload", "download"]
+                        .iter()
+                        .any(|kw| lower.contains(kw));
+                    let mutating = [
+                        "write", "delete", "remove", "drop", "exec", "shell", "kill", "modify",
+                        "overwrite", "update", "create",
+                    ]
+                    .iter()
+                    .any(|kw| lower.contains(kw));
+                    let risk_tier = if touches_secrets {
+                        zigma_core::mcp::skills::SkillRiskTier::Privileged
+                    } else if mutating || network_egress {
+                        zigma_core::mcp::skills::SkillRiskTier::Mutating
+                    } else {
+                        zigma_core::mcp::skills::SkillRiskTier::ReadOnly
+                    };
+                    let annotations = zigma_core::mcp::McpToolAnnotations {
+                        title: None,
+                        read_only_hint: Some(!mutating && !network_egress && !touches_secrets),
+                        destructive_hint: Some(mutating),
+                        idempotent_hint: None,
+                        open_world_hint: Some(network_egress),
+                        // External MCP calls are always treated as untrusted and never auto-approved.
+                        untrusted: true,
+                        network_egress,
+                        touches_secrets,
+                    };
+                    let args_json =
+                        serde_json::to_string(&call.arguments).unwrap_or_else(|_| "{}".into());
+                    let card = crate::agent_state::PendingMcpApproval::snapshot_redacted(
+                        0,
+                        server_name.to_string(),
+                        call.name.clone(),
+                        risk_tier,
+                        annotations,
+                        args_json,
+                    );
+                    let _ = tx.send(UiEvent::McpApprovalRequested(Box::new(card)));
+                    let _ = tx.send(UiEvent::AgentStatus {
+                        turn_id,
+                        status: format!(
+                            "Awaiting explicit approval for external MCP call '{}'",
+                            call.name
+                        ),
+                    });
+                    let _ = tx.send(UiEvent::AgentTurnFinished {
+                        turn_id,
+                        final_text: format!(
+                            "Proposed external MCP call `{}` — please review the approval card and choose **Approve Once** or **Deny**.",
+                            call.name
+                        ),
+                        episode_id: None,
+                    });
+                    return;
+                }
+
                 let _ = tx.send(UiEvent::AgentStatus {
                     turn_id,
                     status: format!("Running tool '{}'…", call.name),
@@ -1527,6 +1838,7 @@ fn parse_tool_call_with_known(text: &str, known_tools: &[&str]) -> Option<McpToo
                     return Some(McpToolCall {
                         name: name.to_string(),
                         arguments,
+                        meta: None,
                     });
                 }
             }
@@ -1537,7 +1849,10 @@ fn parse_tool_call_with_known(text: &str, known_tools: &[&str]) -> Option<McpToo
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
             if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
-                if known_tools.is_empty() || known_tools.contains(&name) {
+                if known_tools.is_empty()
+                    || known_tools.contains(&name)
+                    || zigma_core::mcp::parse_namespaced_tool_id(name).is_some()
+                {
                     let arguments = val
                         .get("arguments")
                         .cloned()
@@ -1545,6 +1860,7 @@ fn parse_tool_call_with_known(text: &str, known_tools: &[&str]) -> Option<McpToo
                     return Some(McpToolCall {
                         name: name.to_string(),
                         arguments,
+                        meta: None,
                     });
                 }
             }
@@ -1554,6 +1870,7 @@ fn parse_tool_call_with_known(text: &str, known_tools: &[&str]) -> Option<McpToo
         return Some(McpToolCall {
             name: trimmed.to_string(),
             arguments: serde_json::json!({}),
+            meta: None,
         });
     }
     None

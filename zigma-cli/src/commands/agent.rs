@@ -61,11 +61,16 @@ async fn probe_worker_snapshot(
 }
 
 pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
+    let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    if let Some(handled) = run_skills_and_mcp_commands(args, &workspace_root).await? {
+        return Ok(handled);
+    }
+
     if !args.agent_watchdog && !args.agent_preflight && !args.agent_chat {
         return Ok(false);
     }
 
-    let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let db = ZirconDb::open_default().ok();
     let worker_snap = probe_worker_snapshot(
         args.arch_worker.as_deref(),
@@ -301,4 +306,291 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
     }
 
     Ok(true)
+}
+
+fn load_mcp_workspace_config(
+    args: &Args,
+    workspace_root: &std::path::Path,
+) -> anyhow::Result<zigma_core::mcp::McpWorkspaceConfig> {
+    if let Some(ref path) = args.mcp_config {
+        return zigma_core::mcp::McpWorkspaceConfig::load_from_path(path)
+            .map_err(anyhow::Error::msg);
+    }
+    let default_path = workspace_root.join(".zigma/mcp.json");
+    if default_path.is_file() {
+        return zigma_core::mcp::McpWorkspaceConfig::load_from_path(&default_path)
+            .map_err(anyhow::Error::msg);
+    }
+    Ok(zigma_core::mcp::McpWorkspaceConfig::default())
+}
+
+async fn run_skills_and_mcp_commands(
+    args: &Args,
+    workspace_root: &std::path::Path,
+) -> anyhow::Result<Option<bool>> {
+    use std::sync::Arc;
+    use zigma_core::governance::{CircuitBreakerConfig, FlightRecorder};
+    use zigma_core::mcp::{
+        parse_namespaced_tool_id, serve_stdio_loop, start_streamable_http_server,
+        DiagnosticSeverity, GovernedCallContext, GovernedMcpGateway, McpClientManager, McpContent,
+        McpToolCall, McpToolExecutor, SkillRegistry, StreamableHttpServerConfig,
+    };
+    use zigma_core::mcp_server::{ReadOnlyMcpExecutor, ZigmaReadOnlyMcpServer};
+    use zigma_core::security::{IsolationBoundary, SessionId, TenantContext, TenantId};
+
+    if args.skills_list {
+        let mut reg = SkillRegistry::new();
+        reg.reload(workspace_root);
+        if args.agent_json {
+            println!("{}", serde_json::to_string_pretty(&reg.skills)?);
+        } else if reg.skills.is_empty() {
+            println!("No skills discovered in .zigma/skills, .agents/skills, or ~/.zigma/skills.");
+        } else {
+            print!("{}", reg.compact_catalog());
+            println!(
+                "({} skill(s), {} error(s), {} warning(s))",
+                reg.skills.len(),
+                reg.error_count(),
+                reg.warning_count()
+            );
+        }
+        return Ok(Some(true));
+    }
+
+    if args.skills_validate {
+        let mut reg = SkillRegistry::new();
+        reg.reload(workspace_root);
+        if args.agent_json {
+            println!("{}", serde_json::to_string_pretty(&reg.diagnostics)?);
+        } else {
+            println!(
+                "Validated {} skill(s): {} error(s), {} warning(s).",
+                reg.skills.len(),
+                reg.error_count(),
+                reg.warning_count()
+            );
+            for d in &reg.diagnostics {
+                let badge = match d.severity {
+                    DiagnosticSeverity::Error => "ERROR",
+                    DiagnosticSeverity::Warning => "WARN",
+                };
+                println!("[{badge}] {} ({}): {}", d.skill_id, d.field, d.message);
+            }
+        }
+        if reg.error_count() > 0 {
+            anyhow::bail!("Skill validation failed with {} error(s)", reg.error_count());
+        }
+        return Ok(Some(true));
+    }
+
+    if let Some(ref skill_id) = args.skill_show {
+        let mut reg = SkillRegistry::new();
+        reg.reload(workspace_root);
+        let activated = reg.activate(skill_id).map_err(anyhow::Error::msg)?;
+        if args.agent_json {
+            println!("{}", serde_json::to_string_pretty(&activated)?);
+        } else {
+            println!("{}", activated.prompt_block);
+        }
+        return Ok(Some(true));
+    }
+
+    if args.mcp_serve_stdio {
+        let handler = Arc::new(ZigmaReadOnlyMcpServer::new(workspace_root.to_path_buf()));
+        let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+        let stdout = tokio::io::stdout();
+        serve_stdio_loop(stdin, stdout, handler).await?;
+        return Ok(Some(true));
+    }
+
+    if args.mcp_serve_http {
+        let bind_addr: std::net::SocketAddr = args
+            .mcp_http_bind
+            .parse()
+            .map_err(|e| anyhow::anyhow!("Invalid --mcp-http-bind '{}': {e}", args.mcp_http_bind))?;
+        let bearer_token = args
+            .mcp_auth_token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .and_then(|env_name| std::env::var(env_name).ok())
+            .filter(|v| !v.is_empty());
+        let cfg = StreamableHttpServerConfig {
+            bind_addr,
+            path: args.mcp_http_path.clone(),
+            allowed_origins: args.mcp_allowed_origins.clone(),
+            allow_non_loopback_bind: args.mcp_allow_non_loopback,
+            bearer_token,
+            ..StreamableHttpServerConfig::loopback_default()
+        };
+        let handler = Arc::new(ZigmaReadOnlyMcpServer::new(workspace_root.to_path_buf()));
+        let handle = start_streamable_http_server(cfg, handler)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        eprintln!(
+            "Zigma read-only MCP Streamable HTTP server listening on {}",
+            handle.endpoint_url(&args.mcp_http_path)
+        );
+        let _ = tokio::signal::ctrl_c().await;
+        handle.shutdown();
+        return Ok(Some(true));
+    }
+
+    if let Some(ref server_name) = args.mcp_test_server {
+        let cfg = load_mcp_workspace_config(args, workspace_root)?;
+        let entry = cfg
+            .servers
+            .iter()
+            .find(|s| s.name == *server_name)
+            .ok_or_else(|| anyhow::anyhow!("MCP server '{server_name}' not found in config"))?;
+        let mut mgr = McpClientManager::new();
+        mgr.connect_entry(entry, args.mcp_auth_token_env.as_deref())
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let tools = match mgr.get_executor(&entry.name) {
+            Some(exec) => exec.list_tools().await.map_err(anyhow::Error::msg)?,
+            None => Vec::new(),
+        };
+        let info = mgr.server_info(&entry.name).await;
+        let stderr = mgr.recent_stderr(&entry.name);
+        let transport = mgr.transport_label(&entry.name).unwrap_or("unknown");
+        mgr.shutdown_all().await;
+        let mut payload = serde_json::json!({
+            "server": entry.name,
+            "transport": transport,
+            "server_info": info,
+            "tool_count": tools.len(),
+            "tools": tools.iter().map(|t| &t.name).collect::<Vec<_>>(),
+        });
+        if transport == "stdio" {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("stderr_tail".to_string(), serde_json::json!(stderr));
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(Some(true));
+    }
+
+    if args.mcp_list_tools {
+        let local = Arc::new(ZigmaReadOnlyMcpServer::new(workspace_root.to_path_buf()));
+        let mut all_tools = zigma_core::mcp::McpServerHandler::list_tools(local.as_ref())
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let cfg = load_mcp_workspace_config(args, workspace_root)?;
+        let (mgr, errs) =
+            McpClientManager::connect_from_config(&cfg, args.mcp_auth_token_env.as_deref()).await;
+        for (name, err) in errs {
+            eprintln!("[MCP WARN] Skipping server '{name}': {err}");
+        }
+        if let Ok(remote_tools) = mgr.list_tools().await {
+            all_tools.extend(remote_tools);
+        }
+        mgr.shutdown_all().await;
+        if args.agent_json {
+            println!("{}", serde_json::to_string_pretty(&all_tools)?);
+        } else {
+            for t in &all_tools {
+                let ro = t
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.read_only_hint)
+                    .unwrap_or(false);
+                let untrusted = t
+                    .annotations
+                    .as_ref()
+                    .map(|a| a.untrusted)
+                    .unwrap_or(false);
+                println!(
+                    "- {} [read_only={ro}, untrusted={untrusted}] {}",
+                    t.name,
+                    t.description.as_deref().unwrap_or("")
+                );
+            }
+        }
+        return Ok(Some(true));
+    }
+
+    if let Some(ref tool_name) = args.mcp_call {
+        let arguments: serde_json::Value = match args.mcp_args.as_deref() {
+            Some(raw) => serde_json::from_str(raw)
+                .map_err(|e| anyhow::anyhow!("Invalid --mcp-args JSON: {e}"))?,
+            None => serde_json::json!({}),
+        };
+        let tenant = TenantContext::new(
+            TenantId::new("cli-local"),
+            SessionId::random(),
+            IsolationBoundary::SharedProcessIsolatedMemory,
+        );
+        let audit_path = workspace_root.join(".zigma/audit/mcp_flight_recorder.jsonl");
+        if let Some(parent) = audit_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let recorder = FlightRecorder::from_file(&audit_path).ok().map(Arc::new);
+        let breaker_cfg = CircuitBreakerConfig {
+            task_id: format!("cli-mcp-{tool_name}"),
+            max_iterations: 4,
+            ..Default::default()
+        };
+        let call = McpToolCall {
+            name: tool_name.clone(),
+            arguments,
+            meta: None,
+        };
+        let ctx = GovernedCallContext {
+            tenant: &tenant,
+            task_id: "cli-mcp",
+            session_id: tenant.session_id.as_str(),
+            active_skill: None,
+            explicitly_approved: args.mcp_approve,
+        };
+
+        let result = if let Some((srv_name, _)) = parse_namespaced_tool_id(tool_name) {
+            let cfg = load_mcp_workspace_config(args, workspace_root)?;
+            let entry = cfg
+                .servers
+                .iter()
+                .find(|s| s.name == srv_name && s.enabled)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Enabled MCP server '{srv_name}' not found in config")
+                })?;
+            let mut mgr = McpClientManager::new();
+            mgr.connect_entry(entry, args.mcp_auth_token_env.as_deref())
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let exec = mgr
+                .get_executor(&entry.name)
+                .ok_or_else(|| anyhow::anyhow!("MCP client '{}' unavailable", entry.name))?;
+            let mut gw = GovernedMcpGateway::new(exec, breaker_cfg);
+            if let Some(rec) = recorder {
+                gw = gw.with_flight_recorder(rec);
+            }
+            let res = gw.execute_governed(&ctx, &call).await;
+            mgr.shutdown_all().await;
+            res.map_err(anyhow::Error::msg)?
+        } else {
+            let local = Arc::new(ReadOnlyMcpExecutor(Arc::new(ZigmaReadOnlyMcpServer::new(
+                workspace_root.to_path_buf(),
+            ))));
+            let mut gw = GovernedMcpGateway::new(local as Arc<dyn McpToolExecutor>, breaker_cfg);
+            if let Some(rec) = recorder {
+                gw = gw.with_flight_recorder(rec);
+            }
+            gw.execute_governed(&ctx, &call)
+                .await
+                .map_err(anyhow::Error::msg)?
+        };
+
+        if args.agent_json {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        } else {
+            for item in &result.content {
+                if let Some(t) = McpContent::as_text(item) {
+                    println!("{t}");
+                }
+            }
+        }
+        return Ok(Some(true));
+    }
+
+    Ok(None)
 }

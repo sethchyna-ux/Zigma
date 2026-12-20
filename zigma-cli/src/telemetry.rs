@@ -313,6 +313,15 @@ impl CliTelemetrySink {
         }
     }
 
+    /// Records the codec/patcher/denoise summary in the run manifest (no-op for BPE runs).
+    pub(crate) fn record_input_codec(&mut self, summary: &str) {
+        if let Some(ref mut reg) = self.registry {
+            if let Err(error) = reg.set_input_codec(summary) {
+                eprintln!("[ZIGMA WARN] Unable to record input codec in run manifest: {error}");
+            }
+        }
+    }
+
     pub(crate) fn telemetry_path(&self) -> Option<&std::path::Path> {
         self.registry
             .as_ref()

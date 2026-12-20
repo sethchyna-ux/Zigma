@@ -191,10 +191,39 @@ pub(crate) struct Args {
             "wordpiece",
             "unigram",
             "wordlevel",
-            "corpus-bpe"
+            "corpus-bpe",
+            "byte-patch"
         ]
     )]
     pub(crate) tokenizer: String,
+
+    /// Byte-patch denoising objective (requires --tokenizer byte-patch).
+    #[arg(long, default_value="off", value_parser=["off","patch-span","block-byte","noisy-byte","latent-patch"])]
+    pub(crate) denoise: String,
+    /// Fraction of patches/codepoints masked by masked byte objectives.
+    #[arg(long, default_value_t = 0.15)]
+    pub(crate) denoise_mask_ratio: f32,
+    /// Maximum byte stride for fixed byte-patch boundaries.
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(usize))]
+    pub(crate) patch_stride: usize,
+    /// Keep patch boundaries on UTF-8 codepoint boundaries.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub(crate) patch_utf8_safe: bool,
+    /// Noisy-byte corruption probabilities (applied typo -> swap -> drop).
+    #[arg(long, default_value_t = 0.05)]
+    pub(crate) denoise_swap_prob: f32,
+    /// Fraction of codepoints dropped by --denoise noisy-byte.
+    #[arg(long, default_value_t = 0.05)]
+    pub(crate) denoise_drop_prob: f32,
+    /// Fraction of codepoints replaced by a random typo by --denoise noisy-byte.
+    #[arg(long, default_value_t = 0.05)]
+    pub(crate) denoise_typo_prob: f32,
+    /// Gaussian noise sigma for --denoise latent-patch.
+    #[arg(long, default_value_t = 0.1)]
+    pub(crate) denoise_latent_sigma: f32,
+    /// Whole-patch dropout probability for --denoise latent-patch.
+    #[arg(long, default_value_t = 0.0)]
+    pub(crate) denoise_latent_dropout: f32,
 
     /// Path to a vocab.json file (for character tokenizer or custom vocabulary)
     #[arg(long, value_name = "FILE")]
@@ -674,6 +703,70 @@ pub(crate) struct Args {
     /// Output structured JSON for --agent-watchdog or --agent-preflight
     #[arg(long)]
     pub(crate) agent_json: bool,
+
+    /// List discovered Agent skills using compact Progressive Disclosure metadata
+    #[arg(long)]
+    pub(crate) skills_list: bool,
+
+    /// Validate discovered Agent skills and report schema diagnostics
+    #[arg(long)]
+    pub(crate) skills_validate: bool,
+
+    /// Activate and print full instructions for one validated Agent skill
+    #[arg(long, value_name = "SKILL_ID")]
+    pub(crate) skill_show: Option<String>,
+
+    /// Serve Zigma's read-only MCP server over stdio (strict JSON-RPC 2.0 on stdout; logs on stderr)
+    #[arg(long)]
+    pub(crate) mcp_serve_stdio: bool,
+
+    /// Path to workspace MCP server configuration JSON (default: .zigma/mcp.json)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) mcp_config: Option<PathBuf>,
+
+    /// List tools exposed by configured stdio MCP servers (or built-in read-only server)
+    #[arg(long)]
+    pub(crate) mcp_list_tools: bool,
+
+    /// Connect to, handshake, and probe one configured stdio MCP server by name
+    #[arg(long, value_name = "SERVER_NAME")]
+    pub(crate) mcp_test_server: Option<String>,
+
+    /// Invoke one MCP tool (built-in name or namespaced mcp.<server>.<tool>) through GovernedMcpGateway
+    #[arg(long, value_name = "TOOL")]
+    pub(crate) mcp_call: Option<String>,
+
+    /// JSON arguments object for --mcp-call (default: {})
+    #[arg(long, value_name = "JSON")]
+    pub(crate) mcp_args: Option<String>,
+
+    /// Explicitly approve a non-read-only or external MCP tool call invoked via --mcp-call
+    #[arg(long)]
+    pub(crate) mcp_approve: bool,
+
+    /// Serve Zigma's read-only MCP server over Streamable HTTP POST (no deprecated HTTP+SSE)
+    #[arg(long)]
+    pub(crate) mcp_serve_http: bool,
+
+    /// Bind address for --mcp-serve-http (defaults to loopback 127.0.0.1:8787)
+    #[arg(long, default_value = "127.0.0.1:8787", value_name = "ADDR")]
+    pub(crate) mcp_http_bind: String,
+
+    /// Endpoint path for --mcp-serve-http
+    #[arg(long, default_value = "/mcp", value_name = "PATH")]
+    pub(crate) mcp_http_path: String,
+
+    /// Explicitly permit --mcp-serve-http to bind a non-loopback interface
+    #[arg(long)]
+    pub(crate) mcp_allow_non_loopback: bool,
+
+    /// Allowed HTTP Origin header(s) for --mcp-serve-http (repeatable)
+    #[arg(long = "mcp-allowed-origin", value_name = "ORIGIN")]
+    pub(crate) mcp_allowed_origins: Vec<String>,
+
+    /// Environment variable name holding an optional Bearer token for Streamable HTTP MCP (never pass raw secrets in argv)
+    #[arg(long, value_name = "ENV_VAR")]
+    pub(crate) mcp_auth_token_env: Option<String>,
 }
 
 impl Args {
@@ -706,6 +799,14 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
         (args.agent_watchdog, "--agent-watchdog"),
         (args.agent_preflight, "--agent-preflight"),
         (args.agent_chat, "--agent-chat"),
+        (args.skills_list, "--skills-list"),
+        (args.skills_validate, "--skills-validate"),
+        (args.skill_show.is_some(), "--skill-show"),
+        (args.mcp_serve_stdio, "--mcp-serve-stdio"),
+        (args.mcp_serve_http, "--mcp-serve-http"),
+        (args.mcp_list_tools, "--mcp-list-tools"),
+        (args.mcp_test_server.is_some(), "--mcp-test-server"),
+        (args.mcp_call.is_some(), "--mcp-call"),
         (args.inspect_gguf.is_some(), "--inspect-gguf"),
         (args.generate, "--generate"),
         (args.cubecl_probe, "--cubecl-probe"),

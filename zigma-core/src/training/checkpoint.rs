@@ -25,7 +25,9 @@ pub enum CheckpointError {
     #[error("Resume configuration mismatch: {0}")]
     ResumeConfigMismatch(String),
 
-    #[error("Insufficient disk space to persist checkpoint: required {required_bytes} bytes, available {available_bytes} bytes")]
+    #[error(
+        "Insufficient disk space to persist checkpoint: required {required_bytes} bytes, available {available_bytes} bytes"
+    )]
     InsufficientDiskSpace {
         required_bytes: u64,
         available_bytes: u64,
@@ -206,9 +208,7 @@ fn is_safe_relative_filename(rel: &str) -> bool {
 }
 
 fn is_safe_relative_tensor_name(rel: &str) -> bool {
-    is_safe_relative_filename(rel)
-        && rel != CHECKPOINT_JSON_FILENAME
-        && rel != MANIFEST_FILENAME
+    is_safe_relative_filename(rel) && rel != CHECKPOINT_JSON_FILENAME && rel != MANIFEST_FILENAME
 }
 
 fn is_managed_tensor_filename(name: &str) -> bool {
@@ -341,7 +341,9 @@ fn checked_parameter_count(config: &TransformerConfig) -> Result<usize, Checkpoi
             )
         })?;
     let per_layer_norm = config.d_model.checked_mul(2).ok_or_else(|| {
-        CheckpointError::CorruptedCheckpoint("checkpoint config norm parameter count overflow".into())
+        CheckpointError::CorruptedCheckpoint(
+            "checkpoint config norm parameter count overflow".into(),
+        )
     })?;
     let q_dim = config.num_heads.checked_mul(head_dim).ok_or_else(|| {
         CheckpointError::CorruptedCheckpoint("checkpoint config q_dim overflow".into())
@@ -350,14 +352,20 @@ fn checked_parameter_count(config: &TransformerConfig) -> Result<usize, Checkpoi
         CheckpointError::CorruptedCheckpoint("checkpoint config kv_dim overflow".into())
     })?;
     let q_params = config.d_model.checked_mul(q_dim).ok_or_else(|| {
-        CheckpointError::CorruptedCheckpoint("checkpoint config attention parameter overflow".into())
+        CheckpointError::CorruptedCheckpoint(
+            "checkpoint config attention parameter overflow".into(),
+        )
     })?;
     let k_params = config.d_model.checked_mul(kv_dim).ok_or_else(|| {
-        CheckpointError::CorruptedCheckpoint("checkpoint config attention parameter overflow".into())
+        CheckpointError::CorruptedCheckpoint(
+            "checkpoint config attention parameter overflow".into(),
+        )
     })?;
     let v_params = k_params;
     let out_params = q_dim.checked_mul(config.d_model).ok_or_else(|| {
-        CheckpointError::CorruptedCheckpoint("checkpoint config attention parameter overflow".into())
+        CheckpointError::CorruptedCheckpoint(
+            "checkpoint config attention parameter overflow".into(),
+        )
     })?;
     let attn_params = q_params
         .checked_add(k_params)
@@ -369,10 +377,14 @@ fn checked_parameter_count(config: &TransformerConfig) -> Result<usize, Checkpoi
             )
         })?;
     let ffn_single = config.d_model.checked_mul(config.d_ff).ok_or_else(|| {
-        CheckpointError::CorruptedCheckpoint("checkpoint config FFN parameter count overflow".into())
+        CheckpointError::CorruptedCheckpoint(
+            "checkpoint config FFN parameter count overflow".into(),
+        )
     })?;
     let ffn_params = ffn_single.checked_mul(3).ok_or_else(|| {
-        CheckpointError::CorruptedCheckpoint("checkpoint config FFN parameter count overflow".into())
+        CheckpointError::CorruptedCheckpoint(
+            "checkpoint config FFN parameter count overflow".into(),
+        )
     })?;
     let per_layer = per_layer_norm
         .checked_add(attn_params)
@@ -383,7 +395,9 @@ fn checked_parameter_count(config: &TransformerConfig) -> Result<usize, Checkpoi
             )
         })?;
     let layers_total = per_layer.checked_mul(config.num_layers).ok_or_else(|| {
-        CheckpointError::CorruptedCheckpoint("checkpoint config total layer parameter overflow".into())
+        CheckpointError::CorruptedCheckpoint(
+            "checkpoint config total layer parameter overflow".into(),
+        )
     })?;
     embedding_params
         .checked_add(layers_total)
@@ -571,6 +585,15 @@ impl CheckpointMetadata {
             tensors_file: disk.tensors_file.clone(),
             tensors_sha256: disk.tensors_sha256.clone(),
         }
+    }
+
+    /// Input codec, patcher and denoising settings recorded when this checkpoint was
+    /// saved. Checkpoints from before the byte-patch path report the legacy default.
+    pub fn byte_mode(&self) -> super::byte_patch::ByteModeConfig {
+        self.trainer
+            .as_ref()
+            .map(|t| t.byte_patch.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -1015,9 +1038,8 @@ fn read_tensor_entry_header<R: Read>(
     file_len: u64,
 ) -> Result<(String, u64, u64), CheckpointError> {
     let name_len_u32 = read_u32_from_reader(r)?;
-    let name_len = usize::try_from(name_len_u32).map_err(|_| {
-        CheckpointError::CorruptedCheckpoint("tensor name length overflow".into())
-    })?;
+    let name_len = usize::try_from(name_len_u32)
+        .map_err(|_| CheckpointError::CorruptedCheckpoint("tensor name length overflow".into()))?;
     if name_len == 0 {
         return Err(CheckpointError::CorruptedCheckpoint(
             "empty tensor name in binary checkpoint".into(),
@@ -1100,7 +1122,8 @@ fn skip_exact_bytes<R: Read>(
     scratch: &mut [u8],
 ) -> Result<(), CheckpointError> {
     while remaining > 0 {
-        let chunk_len = usize::try_from(remaining.min(scratch.len() as u64)).unwrap_or(scratch.len());
+        let chunk_len =
+            usize::try_from(remaining.min(scratch.len() as u64)).unwrap_or(scratch.len());
         read_exact_or_truncated(r, &mut scratch[..chunk_len])?;
         remaining -= chunk_len as u64;
     }
@@ -1191,7 +1214,7 @@ fn load_binary_payload(
             other => {
                 return Err(CheckpointError::CorruptedCheckpoint(format!(
                     "invalid worker flag {other}"
-                )))
+                )));
             }
         };
         if expected_has_worker && worker.is_none() {
@@ -1290,7 +1313,7 @@ fn verify_binary_payload_streaming(
                 other => {
                     return Err(CheckpointError::CorruptedCheckpoint(format!(
                         "invalid worker flag {other}"
-                    )))
+                    )));
                 }
             }
             if reader.bytes_read() != file_len {
@@ -1897,22 +1920,22 @@ impl CheckpointManager {
 
             let outcome =
                 match verify_binary_payload_streaming(&tensors_path, loaded_json.disk.has_worker) {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    return Ok(CheckpointIntegrityReport::from_metadata(
-                        display_path,
-                        meta,
-                        parameters,
-                        None,
-                        false,
-                        format!(
-                            "Failed reading tensor sidecar {}: {err}",
-                            tensors_path.display()
-                        ),
-                        loaded_json.file_len,
-                    ));
-                }
-            };
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        return Ok(CheckpointIntegrityReport::from_metadata(
+                            display_path,
+                            meta,
+                            parameters,
+                            None,
+                            false,
+                            format!(
+                                "Failed reading tensor sidecar {}: {err}",
+                                tensors_path.display()
+                            ),
+                            loaded_json.file_len,
+                        ));
+                    }
+                };
 
             let total_bytes = loaded_json.file_len.saturating_add(outcome.file_len);
             let actual_prefixed = format_prefixed_sha256(&outcome.actual_sha256_hex);
@@ -2098,8 +2121,7 @@ impl CheckpointManager {
                     "invalid tensor sidecar path '{rel}'"
                 )));
             }
-            let tensors_path =
-                resolve_contained_child_file(ckpt_dir, &rel, "binary tensor file")?;
+            let tensors_path = resolve_contained_child_file(ckpt_dir, &rel, "binary tensor file")?;
             let raw_expected_sha = disk.tensors_sha256.as_deref().ok_or_else(|| {
                 CheckpointError::CorruptedCheckpoint(format!(
                     "missing tensors_sha256 digest for binary tensor file '{rel}'"
@@ -2297,6 +2319,60 @@ mod tests {
     }
 
     #[test]
+    fn byte_patch_settings_round_trip_and_legacy_checkpoints_default() {
+        use crate::training::byte_patch::{ByteModeConfig, InputCodec};
+        use crate::training::denoise::{DenoiseConfig, DenoiseMode};
+
+        let guard = TempDirGuard::new("test_ckpt_byte_patch");
+        let manager = CheckpointManager::new(guard.path()).expect("Create manager");
+
+        let mode = ByteModeConfig {
+            codec: InputCodec::BytePatch,
+            denoise: DenoiseConfig {
+                mode: DenoiseMode::BlockByte,
+                mask_ratio: 0.25,
+                seed: 99,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ckpt = sample_checkpoint(7);
+        ckpt.resume = ResumeState {
+            version: 2,
+            trainer: Some(super::super::trainer::TrainerConfig {
+                byte_patch: mode.clone(),
+                tokenizer_id: Some("byte-patch:v1:261".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let saved = manager.save(&ckpt).expect("save byte-patch checkpoint");
+        let meta = CheckpointManager::load_metadata(&saved).expect("metadata");
+        assert_eq!(meta.byte_mode(), mode);
+        let loaded = CheckpointManager::load(&saved).expect("load");
+        assert_eq!(
+            loaded.resume.trainer.expect("trainer").byte_patch,
+            mode,
+            "codec/patcher/denoise must survive a full save/load round-trip"
+        );
+
+        // Legacy path: default settings are omitted from JSON, and old JSON still parses.
+        let legacy = super::super::trainer::TrainerConfig::default();
+        let json = serde_json::to_string(&legacy).expect("serialize");
+        assert!(
+            !json.contains("byte_patch"),
+            "default must not change JSON: {json}"
+        );
+        let parsed: super::super::trainer::TrainerConfig =
+            serde_json::from_str(&json).expect("legacy JSON parses");
+        assert!(parsed.byte_patch.is_default());
+        let plain = CheckpointManager::new(guard.path().join("plain")).expect("manager");
+        let plain_path = plain.save(&sample_checkpoint(3)).expect("save legacy");
+        let plain_meta = CheckpointManager::load_metadata(&plain_path).expect("metadata");
+        assert!(plain_meta.byte_mode().is_default());
+    }
+
+    #[test]
     fn test_checkpoint_save_and_resume_roundtrip() {
         let guard = TempDirGuard::new("test_ckpt");
         let manager = CheckpointManager::new(guard.path()).expect("Create manager");
@@ -2480,10 +2556,11 @@ mod tests {
         assert_eq!(meta.config.vocab_size, cfg.vocab_size);
         assert_eq!(meta.config.d_model, cfg.d_model);
         assert!(!meta.has_worker);
-        assert!(meta
-            .tensors_sha256
-            .as_deref()
-            .is_some_and(|s| s.starts_with("sha256:")));
+        assert!(
+            meta.tensors_sha256
+                .as_deref()
+                .is_some_and(|s| s.starts_with("sha256:"))
+        );
     }
 
     #[test]
@@ -2535,7 +2612,9 @@ mod tests {
             CHECKPOINT_JSON_FILENAME,
             MANIFEST_FILENAME,
         ] {
-            let escape_dir = guard.path().join(format!("escape_{}", uuid::Uuid::new_v4()));
+            let escape_dir = guard
+                .path()
+                .join(format!("escape_{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&escape_dir).expect("Create escape checkpoint dir");
             let traversal_json = serde_json::json!({
                 "resume": ResumeState::default(),
@@ -2750,7 +2829,10 @@ mod tests {
             let meta = CheckpointManager::load_metadata(&step10_dir).expect("meta W1");
             assert_eq!(meta.tensors_file.as_deref(), Some(w1_gen_file.as_str()));
             let report = CheckpointManager::verify_integrity(&step10_dir).expect("verify W1");
-            assert!(report.verified_ok, "W1 must remain verified after {point:?}");
+            assert!(
+                report.verified_ok,
+                "W1 must remain verified after {point:?}"
+            );
             let leftover_temps: Vec<String> = fs::read_dir(&step10_dir)
                 .expect("read step dir")
                 .flatten()
@@ -3066,7 +3148,9 @@ mod tests {
         let report = CheckpointManager::verify_integrity(step_dir).expect("verify tampered json");
         assert!(!report.verified_ok);
         assert!(
-            report.verification_detail.contains("Manifest verification failed"),
+            report
+                .verification_detail
+                .contains("Manifest verification failed"),
             "unexpected detail: {}",
             report.verification_detail
         );
@@ -3092,9 +3176,11 @@ mod tests {
         let report =
             CheckpointManager::verify_integrity(step_dir).expect("verify tampered manifest");
         assert!(!report.verified_ok);
-        assert!(report
-            .verification_detail
-            .contains("Manifest verification failed"));
+        assert!(
+            report
+                .verification_detail
+                .contains("Manifest verification failed")
+        );
     }
 
     #[test]
@@ -3146,15 +3232,17 @@ mod tests {
             ),
             (
                 "blank line inside manifest",
-                format!("{json_sha}  {CHECKPOINT_JSON_FILENAME}\n\n{tensors_sha}  {tensors_name}\n"),
+                format!(
+                    "{json_sha}  {CHECKPOINT_JSON_FILENAME}\n\n{tensors_sha}  {tensors_name}\n"
+                ),
             ),
             ("unparseable line", "just_one_token\n".to_string()),
         ];
 
         for (label, content) in bad_manifests {
             fs::write(step_dir.join(MANIFEST_FILENAME), &content).expect("write bad manifest");
-            let err = CheckpointManager::load(step_dir)
-                .expect_err(&format!("load must reject {label}"));
+            let err =
+                CheckpointManager::load(step_dir).expect_err(&format!("load must reject {label}"));
             assert!(
                 matches!(err, CheckpointError::CorruptedCheckpoint(_)),
                 "{label}: expected CorruptedCheckpoint, got {err:?}"
@@ -3182,9 +3270,11 @@ mod tests {
         )
         .expect("write compatible manifest");
         assert!(CheckpointManager::load(step_dir).is_ok());
-        assert!(CheckpointManager::verify_integrity(step_dir)
-            .expect("verify compatible")
-            .verified_ok);
+        assert!(
+            CheckpointManager::verify_integrity(step_dir)
+                .expect("verify compatible")
+                .verified_ok
+        );
     }
 
     #[test]
@@ -3205,9 +3295,11 @@ mod tests {
         )
         .expect("write manifest");
         assert!(CheckpointManager::load(&step_dir).is_ok());
-        assert!(CheckpointManager::verify_integrity(&step_dir)
-            .expect("verify")
-            .verified_ok);
+        assert!(
+            CheckpointManager::verify_integrity(&step_dir)
+                .expect("verify")
+                .verified_ok
+        );
 
         // Extra entry on legacy inline JSON checkpoint is rejected.
         fs::write(
@@ -3275,8 +3367,7 @@ mod tests {
             matches!(err, CheckpointError::CorruptedCheckpoint(ref m) if m.contains("escapes")),
             "unexpected error: {err:?}"
         );
-        let report =
-            CheckpointManager::verify_integrity(&step_dir).expect("verify symlink escape");
+        let report = CheckpointManager::verify_integrity(&step_dir).expect("verify symlink escape");
         assert!(!report.verified_ok);
         assert!(report.verification_detail.contains("escapes"));
 
@@ -3285,8 +3376,8 @@ mod tests {
         let manager = CheckpointManager::new(guard.path()).expect("mgr");
         let ckpt = sample_checkpoint(2);
         manager.save(&ckpt).expect("save step 2");
-        let real_manifest = fs::read_to_string(step_dir_2.join(MANIFEST_FILENAME))
-            .expect("read step 2 manifest");
+        let real_manifest =
+            fs::read_to_string(step_dir_2.join(MANIFEST_FILENAME)).expect("read step 2 manifest");
         let outside_manifest = guard.path().join("outside_manifest.sha256");
         fs::write(&outside_manifest, real_manifest).expect("write outside manifest");
         fs::remove_file(step_dir_2.join(MANIFEST_FILENAME)).expect("remove manifest");
@@ -3295,7 +3386,9 @@ mod tests {
 
         let err = CheckpointManager::load(&step_dir_2)
             .expect_err("escaping manifest symlink must fail load");
-        assert!(matches!(err, CheckpointError::CorruptedCheckpoint(ref m) if m.contains("escapes")));
+        assert!(
+            matches!(err, CheckpointError::CorruptedCheckpoint(ref m) if m.contains("escapes"))
+        );
         assert!(
             !CheckpointManager::verify_integrity(&step_dir_2)
                 .expect("verify")
@@ -3449,8 +3542,7 @@ mod tests {
         // 1. Truncated JSON
         let trunc_dir = guard.path().join("trunc");
         fs::create_dir_all(&trunc_dir).expect("mkdir");
-        fs::write(trunc_dir.join(CHECKPOINT_JSON_FILENAME), b"{\"step\": 1,")
-            .expect("write trunc");
+        fs::write(trunc_dir.join(CHECKPOINT_JSON_FILENAME), b"{\"step\": 1,").expect("write trunc");
         assert!(matches!(
             CheckpointManager::load(&trunc_dir),
             Err(CheckpointError::SerializationError(_))
@@ -3762,7 +3854,10 @@ mod tests {
         });
         fs::write(
             step_dir.join(CHECKPOINT_JSON_FILENAME),
-            format!("{}\n", serde_json::to_string(&older_json).expect("serialize")),
+            format!(
+                "{}\n",
+                serde_json::to_string(&older_json).expect("serialize")
+            ),
         )
         .expect("write older json");
 
@@ -3812,8 +3907,7 @@ mod tests {
             .parent()
             .expect("parent b")
             .join(meta_b.tensors_file.expect("zbin name"));
-        let loaded_via_zbin =
-            CheckpointManager::load(&zbin_b).expect("load by passing .zbin path");
+        let loaded_via_zbin = CheckpointManager::load(&zbin_b).expect("load by passing .zbin path");
         assert_eq!(loaded_via_zbin.step, 100_000_000);
 
         // Non-existent path returns NotFound.

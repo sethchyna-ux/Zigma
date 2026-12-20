@@ -1011,3 +1011,89 @@ fn collect_strided_eval_batches_spans_full_stream_and_bin_direct_seek() {
     assert_eq!(bin_stream.cursor(), 0);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn mcp_call_denies_untrusted_tool_without_approve_flag() {
+    use crate::args::Args;
+    use clap::{CommandFactory, FromArgMatches};
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use zigma_core::mcp::{start_streamable_http_server, StreamableHttpServerConfig};
+    use zigma_core::mcp_server::ZigmaReadOnlyMcpServer;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "zigma_cli_mcp_deny_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("data")).expect("mkdir data");
+    std::fs::write(tmp_dir.join("data/sample.txt"), "hello").expect("write sample");
+
+    let server = Arc::new(
+        ZigmaReadOnlyMcpServer::new(tmp_dir.clone()).with_run_dir(tmp_dir.join(".zigma/runs")),
+    );
+    let cfg = StreamableHttpServerConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        ..StreamableHttpServerConfig::loopback_default()
+    };
+    let handle = start_streamable_http_server(cfg, server)
+        .await
+        .expect("start http server");
+    let mcp_cfg_path = tmp_dir.join("mcp.json");
+    let mcp_cfg = serde_json::json!({
+        "servers": [{
+            "name": "local-http",
+            "transport": "streamable_http",
+            "endpoint": handle.endpoint_url("/mcp"),
+            "trusted": false,
+            "timeout_ms": 5000
+        }]
+    });
+    std::fs::write(
+        &mcp_cfg_path,
+        serde_json::to_string_pretty(&mcp_cfg).expect("serialize mcp cfg"),
+    )
+    .expect("write mcp.json");
+
+    // Non-interactive denial when --mcp-approve is omitted
+    let deny_matches = Args::command()
+        .try_get_matches_from([
+            "zigma-cli",
+            "--mcp-config",
+            mcp_cfg_path.to_str().expect("utf8 path"),
+            "--mcp-call",
+            "mcp.local-http.zigma_dataset_hygiene",
+            "--mcp-args",
+            "{\"dir\":\"data\"}",
+        ])
+        .expect("parse args");
+    let deny_args = Args::from_arg_matches(&deny_matches).expect("from matches");
+    let err = crate::commands::agent::run(&deny_args)
+        .await
+        .expect_err("untrusted MCP call must fail closed without --mcp-approve");
+    assert!(
+        err.to_string().contains("requires explicit user approval"),
+        "unexpected error: {err}"
+    );
+
+    // Explicit --mcp-approve allows execution
+    let allow_matches = Args::command()
+        .try_get_matches_from([
+            "zigma-cli",
+            "--mcp-config",
+            mcp_cfg_path.to_str().expect("utf8 path"),
+            "--mcp-call",
+            "mcp.local-http.zigma_dataset_hygiene",
+            "--mcp-args",
+            "{\"dir\":\"data\"}",
+            "--mcp-approve",
+        ])
+        .expect("parse allow args");
+    let allow_args = Args::from_arg_matches(&allow_matches).expect("from allow matches");
+    assert!(crate::commands::agent::run(&allow_args)
+        .await
+        .expect("approved call succeeds"));
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

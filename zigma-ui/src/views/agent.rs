@@ -415,10 +415,21 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                     if ui.small_button("🔄 Rescan").clicked() {
                                         let ws = std::env::current_dir()
                                             .unwrap_or_else(|_| PathBuf::from("."));
-                                        state.agent.skills =
-                                            crate::agent_skills::discover_skills(&ws);
+                                        let (skills, diags) =
+                                            crate::agent_skills::discover_skills_with_diagnostics(
+                                                &ws,
+                                            );
+                                        let errs = diags
+                                            .iter()
+                                            .filter(|d| {
+                                                d.severity
+                                                    == crate::agent_skills::DiagnosticSeverity::Error
+                                            })
+                                            .count();
+                                        let warns = diags.len().saturating_sub(errs);
+                                        state.agent.skills = skills;
                                         state.agent.skills_status = Some(format!(
-                                            "Found {} skill(s)",
+                                            "Found {} skill(s) ({errs} err, {warns} warn)",
                                             state.agent.skills.len()
                                         ));
                                     }
@@ -429,18 +440,37 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         let mut trigger_skill: Option<String> = None;
                         for skill in &mut state.agent.skills {
                             ui.horizontal(|ui| {
+                                let risk_badge = match skill.schema.risk_tier {
+                                    crate::agent_skills::SkillRiskTier::ReadOnly => "RO",
+                                    crate::agent_skills::SkillRiskTier::Mutating => "MUT",
+                                    crate::agent_skills::SkillRiskTier::Privileged => "PRIV",
+                                };
                                 let hover = if skill.scripts.is_empty() {
-                                    format!("{} ({})", skill.description, skill.source)
+                                    format!(
+                                        "{} (id={} v{}, risk={}, src={})",
+                                        skill.description,
+                                        skill.schema.id,
+                                        skill.schema.version,
+                                        skill.schema.risk_tier,
+                                        skill.source
+                                    )
                                 } else {
                                     format!(
-                                        "{} ({}) · scripts: {}",
+                                        "{} (id={} v{}, risk={}, src={}) · scripts: {}",
                                         skill.description,
+                                        skill.schema.id,
+                                        skill.schema.version,
+                                        skill.schema.risk_tier,
                                         skill.source,
                                         skill.scripts.join(", ")
                                     )
                                 };
-                                ui.checkbox(&mut skill.enabled, &skill.name)
-                                    .on_hover_text(hover);
+                                let err_tag = if skill.has_errors { " ⚠" } else { "" };
+                                ui.checkbox(
+                                    &mut skill.enabled,
+                                    format!("{} [{risk_badge}]{err_tag}", skill.name),
+                                )
+                                .on_hover_text(hover);
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -501,6 +531,53 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         if let Some(ref st) = state.agent.skills_status {
                             ui.small(RichText::new(st).color(Color32::from_rgb(130, 210, 170)));
                         }
+                    });
+
+                    ui.add_space(6.0);
+                    egui::CollapsingHeader::new(
+                        RichText::new("🔌 MCP (stdio + Streamable HTTP)").strong().small(),
+                    )
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let mcp_path = PathBuf::from(".zigma/mcp.json");
+                        match zigma_core::mcp::McpWorkspaceConfig::load_from_path(&mcp_path) {
+                            Ok(cfg) => {
+                                let enabled = cfg.servers.iter().filter(|s| s.enabled).count();
+                                ui.horizontal(|ui| {
+                                    ui.small(format!(
+                                        ".zigma/mcp.json ({enabled}/{} enabled)",
+                                        cfg.servers.len()
+                                    ));
+                                    if ui.small_button("🔍 Discover").clicked() {
+                                        bridge.send(BridgeCommand::DiscoverMcpTools {
+                                            turn_id: state.agent.active_turn_id,
+                                        });
+                                    }
+                                });
+                                for srv in &cfg.servers {
+                                    let tlabel = match &srv.transport {
+                                        zigma_core::mcp::McpServerTransportConfig::Stdio { .. } => "stdio",
+                                        zigma_core::mcp::McpServerTransportConfig::StreamableHttp { .. } => "http",
+                                    };
+                                    let trust = if srv.trusted { "trusted" } else { "untrusted" };
+                                    ui.small(format!(
+                                        "• {} [{tlabel}, {trust}{}]",
+                                        srv.name,
+                                        if srv.enabled { "" } else { ", disabled" }
+                                    ));
+                                }
+                            }
+                            Err(_) => {
+                                ui.small(
+                                    RichText::new("No .zigma/mcp.json configured (built-in read-only server available via --mcp-serve-stdio / --mcp-serve-http).")
+                                        .weak(),
+                                );
+                            }
+                        }
+                        ui.small(
+                            RichText::new("External mutating, network-egress, secret-touching, and untrusted MCP calls always require explicit approval.")
+                                .weak(),
+                        );
                     });
                 });
         });
@@ -669,6 +746,106 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         if ui.small_button("❌ Reject").clicked() {
                             let _ = state.agent.take_pending_approval();
                             state.agent.status_line = "Action rejected by user.".into();
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        }
+
+        // Interactive External MCP Tool Approval Cards (Approve Once / Deny / Scoped Retry)
+        let mcp_cards = state.agent.pending_mcp_approvals.clone();
+        for card in mcp_cards {
+            let tier_badge = match card.risk_tier {
+                crate::agent_skills::SkillRiskTier::ReadOnly => "RO",
+                crate::agent_skills::SkillRiskTier::Mutating => "MUT",
+                crate::agent_skills::SkillRiskTier::Privileged => "PRIV",
+            };
+            let mut flags = Vec::new();
+            if card.annotations.untrusted {
+                flags.push("untrusted");
+            }
+            if card.annotations.destructive_hint.unwrap_or(false) {
+                flags.push("mutating");
+            }
+            if card.annotations.network_egress {
+                flags.push("network");
+            }
+            if card.annotations.touches_secrets {
+                flags.push("secret");
+            }
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(42, 34, 24))
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "🔐 MCP Approval [{tier_badge}] {} ({})",
+                                card.tool_id, card.server_name
+                            ))
+                            .strong()
+                            .color(Color32::from_rgb(250, 210, 110)),
+                        );
+                        if !flags.is_empty() {
+                            ui.small(
+                                RichText::new(format!("[{}]", flags.join(", ")))
+                                    .color(Color32::from_rgb(255, 160, 120)),
+                            );
+                        }
+                        ui.small(
+                            RichText::new(format!(
+                                "attempt {}/{}",
+                                card.attempt_count, card.max_attempts
+                            ))
+                            .weak(),
+                        );
+                    });
+                    if !card.redacted_args_summary.is_empty() {
+                        ui.small(
+                            RichText::new(format!("args (redacted): {}", card.redacted_args_summary))
+                                .monospace()
+                                .weak(),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        match &card.status {
+                            crate::agent_state::McpApprovalStatus::Pending => {
+                                if ui.small_button("✅ Approve Once").clicked() {
+                                    if let Some(claimed) = state.agent.claim_mcp_approval(card.id) {
+                                        bridge.send(BridgeCommand::ExecuteApprovedMcpCall {
+                                            approval_id: claimed.id,
+                                            turn_id: state.agent.active_turn_id,
+                                            server_name: claimed.server_name,
+                                            tool_id: claimed.tool_id,
+                                            arguments_json: claimed.arguments_json,
+                                        });
+                                    }
+                                }
+                                if ui.small_button("❌ Deny").clicked() {
+                                    state.agent.deny_mcp_approval(card.id);
+                                    state.agent.status_line =
+                                        format!("Denied MCP call '{}'.", card.tool_id);
+                                }
+                            }
+                            crate::agent_state::McpApprovalStatus::Running => {
+                                ui.small(
+                                    RichText::new("⏳ Running through GovernedMcpGateway…")
+                                        .color(Color32::from_rgb(130, 200, 250)),
+                                );
+                            }
+                            crate::agent_state::McpApprovalStatus::Failed(err) => {
+                                ui.small(
+                                    RichText::new(format!("Failed: {err}"))
+                                        .color(Color32::from_rgb(255, 130, 130)),
+                                );
+                                if card.can_retry() && ui.small_button("↻ Retry (Scoped)").clicked()
+                                {
+                                    state.agent.retry_mcp_approval(card.id);
+                                }
+                                if ui.small_button("❌ Dismiss").clicked() {
+                                    state.agent.deny_mcp_approval(card.id);
+                                }
+                            }
                         }
                     });
                 });
