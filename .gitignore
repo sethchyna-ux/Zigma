@@ -29,6 +29,7 @@ Zircon.app/Contents/Resources/icon.icns
 #*#
 Thumbs.db
 **/_CodeSignature/
+.tmp.driveupload/
 
 # Local notes & IDE/agent state
 PROJECT_MEMORY.md

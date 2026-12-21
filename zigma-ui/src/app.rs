@@ -2366,7 +2366,13 @@ impl eframe::App for ZigmaApp {
                     View::Voice => views::voice::draw(ui, &mut self.state, &self.bridge),
                     View::Training => views::training::draw(ui, &mut self.state, &self.bridge),
                     View::Nodes => views::nodes::draw(ui, &mut self.state, &self.bridge),
-                    View::TunnelLinker => views::tunnel::draw(ui, &mut self.state),
+                    View::TunnelLinker => views::tunnel::draw(
+                        ui,
+                        &mut self.state,
+                        &self.bridge,
+                        &sys,
+                        self.worker_stats.as_ref(),
+                    ),
                     View::Checkpoints => {
                         views::checkpoints::draw(ui, &mut self.state, &self.bridge)
                     }

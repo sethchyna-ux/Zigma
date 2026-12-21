@@ -16,6 +16,7 @@ pub mod tunnel;
 mod voice;
 mod worker_host;
 
+pub use agent::ZIGMA_MCP_TOOL_COUNT;
 #[allow(unused_imports)]
 pub use probes::format_adapter_summary;
 pub use voice::{VoiceTranscribeFileRequest, VoiceTurnRequest};

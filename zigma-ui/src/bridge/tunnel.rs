@@ -95,12 +95,26 @@ impl RemoteTransportState {
 /// Node target entry shown in the Tunnel sidebar Node Selector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelNodeOption {
+    pub tunnel_id: String,
     pub label: String,
     pub endpoint: String,
     pub summary: String,
     pub role: String,
     pub online: Option<bool>,
     pub rtt_ms: Option<u32>,
+}
+
+/// Live host & cluster telemetry snapshot fed into `TunnelUiBridge::sync_live_telemetry`.
+pub struct TunnelLiveTelemetry<'a> {
+    pub sys: &'a crate::sysmon::SysSample,
+    pub worker_stats: Option<&'a crate::bridge::WorkerStatsSnapshot>,
+    pub worker_endpoint: &'a str,
+    pub mcp_tool_count: usize,
+    pub training_running: bool,
+    pub current_step: usize,
+    pub target_steps: usize,
+    pub inference_running: bool,
+    pub agent_busy: bool,
 }
 
 enum RemoteTunnelEvent {
@@ -267,7 +281,9 @@ impl TunnelUiBridge {
                 .rtt_ms
                 .map(|ms| format!(" | {:.1}ms", ms))
                 .unwrap_or_default();
+            let tid = tunnel_id_for_node(&node.label, &node.endpoint);
             options.push(TunnelNodeOption {
+                tunnel_id: tid.clone(),
                 label: node.label.clone(),
                 endpoint: node.endpoint.clone(),
                 summary: format!("{} | {}{}", backend_txt, status_txt, rtt_str),
@@ -276,7 +292,6 @@ impl TunnelUiBridge {
                 rtt_ms: node.rtt_ms.map(|v| v.max(0.0).round() as u32),
             });
 
-            let tid = tunnel_id_for_node(&node.label, &node.endpoint);
             let existing = self.hub.get_connection(&tid);
             let clean_addr = strip_scheme(&node.endpoint);
             let node_id = if node.node_id.trim().is_empty() {
@@ -379,6 +394,7 @@ impl TunnelUiBridge {
             };
             let clean_ep = strip_scheme(&fallback_ep);
             options.push(TunnelNodeOption {
+                tunnel_id: "zt-local-loopback-01".to_string(),
                 label: "Local Loopback Node".to_string(),
                 endpoint: fallback_ep,
                 summary: format!("{} | loopback starter", clean_ep),
@@ -726,6 +742,116 @@ impl TunnelUiBridge {
             .iter()
             .filter(|c| matches!(c.state, LinkState::Active | LinkState::Linked))
             .count()
+    }
+
+    /// Selects a node from `available_nodes` and switches `selected_tunnel_id` to match.
+    pub fn select_node(&mut self, index: usize) {
+        if let Some(node) = self.available_nodes.get(index) {
+            self.selected_node_index = index;
+            if self.hub.get_connection(&node.tunnel_id).is_some() {
+                self.selected_tunnel_id = node.tunnel_id.clone();
+            }
+        }
+    }
+
+    /// Selects a tunnel connection and updates `selected_node_index` if it maps to a cluster node.
+    pub fn select_tunnel(&mut self, tunnel_id: &str) {
+        self.selected_tunnel_id = tunnel_id.to_string();
+        if let Some(idx) = self
+            .available_nodes
+            .iter()
+            .position(|n| n.tunnel_id == tunnel_id)
+        {
+            self.selected_node_index = idx;
+        }
+    }
+
+    /// Returns the currently selected node's endpoint, if any.
+    pub fn selected_node_endpoint(&self) -> Option<String> {
+        self.available_nodes
+            .get(self.selected_node_index)
+            .map(|n| n.endpoint.clone())
+    }
+
+    /// Synchronizes live host CPU/RAM/VRAM, remote worker stats, MCP tool count, and active
+    /// studio task status into `TunnelHub` connections so the UI reflects real telemetry.
+    pub fn sync_live_telemetry(&mut self, ctx: TunnelLiveTelemetry<'_>) {
+        const GIB: f32 = (1024.0 * 1024.0 * 1024.0) as f32;
+        let prog_mem_gb = ctx.sys.ram_used_bytes as f32 / GIB;
+        let local_vram_used_gb = ctx
+            .sys
+            .vram_used_bytes
+            .map(|b| b as f32 / GIB)
+            .unwrap_or(0.0);
+        let local_vram_total_gb = ctx
+            .sys
+            .vram_total_bytes
+            .or(Some(ctx.sys.ram_total_bytes))
+            .map(|b| b as f32 / GIB)
+            .unwrap_or(0.0);
+        let local_gpu_label = match (ctx.sys.gpu_name.is_empty(), ctx.sys.gpu_percent) {
+            (false, Some(pct)) => format!("{} ({:.0}%)", ctx.sys.gpu_name, pct),
+            (false, None) => ctx.sys.gpu_name.clone(),
+            (true, Some(pct)) => format!("GPU ({:.0}%)", pct),
+            (true, None) => "CPU".to_string(),
+        };
+        let clean_worker_ep = strip_scheme(ctx.worker_endpoint);
+
+        let active_task = if ctx.training_running {
+            if ctx.target_steps > 0 {
+                format!("Training step {}/{}", ctx.current_step, ctx.target_steps)
+            } else {
+                format!("Training step {}", ctx.current_step)
+            }
+        } else if ctx.inference_running {
+            "Running Inference".to_string()
+        } else if ctx.agent_busy {
+            "Running Agent Turn".to_string()
+        } else {
+            "Idle / Ready".to_string()
+        };
+
+        let conns = self.hub.list_connections();
+        for conn in conns {
+            let is_local = conn.node_ip.starts_with("127.0.0.1")
+                || conn.node_ip.starts_with("localhost")
+                || conn.node_id == "local-loopback";
+            let matches_worker = !clean_worker_ep.is_empty() && conn.node_ip == clean_worker_ep;
+
+            let _ = self.hub.update_connection(&conn.tunnel_id, |c| {
+                c.program_cpu_pct = ctx.sys.cpu_percent;
+                c.program_mem_gb = prog_mem_gb;
+                c.mcp_tool_count = Some(ctx.mcp_tool_count);
+
+                if matches_worker {
+                    if let Some(w) = ctx.worker_stats {
+                        if let Some((util, used, total)) = w.gpu {
+                            c.node_vram_used_gb = used as f32 / GIB;
+                            c.node_vram_total_gb = total as f32 / GIB;
+                            c.node_active_gpus = format!("GPU {:.0}%", util);
+                        } else {
+                            c.node_vram_used_gb = w.ram_used_bytes as f32 / GIB;
+                            c.node_vram_total_gb = w.ram_total_bytes as f32 / GIB;
+                            c.node_active_gpus = format!("CPU {:.0}%", w.cpu_percent);
+                        }
+                    }
+                    c.live_node_task = active_task.clone();
+                } else if is_local {
+                    c.node_vram_used_gb = local_vram_used_gb;
+                    c.node_vram_total_gb = local_vram_total_gb;
+                    c.node_active_gpus = local_gpu_label.clone();
+                    c.live_node_task = active_task.clone();
+                }
+            });
+        }
+    }
+
+    pub fn record_program_info(&self, badge: &str, msg: &str) {
+        self.hub.record_program_log(badge, msg);
+    }
+
+    pub fn record_node_info(&self, badge: &str, msg: &str) {
+        self.hub.record_node_log(badge, msg);
     }
 
     pub fn is_selected_link_animating(&self) -> bool {
@@ -1129,5 +1255,56 @@ mod tests {
             serde_json::from_str("{}").expect("empty object should deserialize with defaults");
         assert!(parsed.custom_links.is_empty());
         assert!(parsed.guardrails.pii_redaction_active);
+    }
+
+    #[test]
+    fn select_node_and_sync_live_telemetry_update_connection_fields() {
+        let mut bridge = TunnelUiBridge::new();
+        let nodes = vec![
+            ClusterNodeEntry::new("Mac Local", "http://127.0.0.1:50051", "coordinator"),
+            ClusterNodeEntry::new("Arch GTX 1070", "http://10.77.0.2:50051", "worker"),
+        ];
+        bridge.sync_from_cluster_nodes(&nodes, "http://10.77.0.2:50051");
+
+        bridge.select_node(1);
+        let active = bridge.active_connection().expect("active connection");
+        assert_eq!(active.node_ip, "10.77.0.2:50051");
+
+        let sys = crate::sysmon::SysSample {
+            cpu_percent: 42.5,
+            ram_used_bytes: 8 * 1024 * 1024 * 1024,
+            ram_total_bytes: 16 * 1024 * 1024 * 1024,
+            gpu_percent: Some(30.0),
+            vram_used_bytes: Some(2 * 1024 * 1024 * 1024),
+            vram_total_bytes: None,
+            gpu_name: "Apple GPU".into(),
+        };
+        let worker = crate::bridge::WorkerStatsSnapshot {
+            node_id: "arch-1070".into(),
+            cpu_percent: 18.0,
+            ram_used_bytes: 4 * 1024 * 1024 * 1024,
+            ram_total_bytes: 32 * 1024 * 1024 * 1024,
+            gpu: Some((75.0, 6 * 1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024)),
+        };
+
+        bridge.sync_live_telemetry(TunnelLiveTelemetry {
+            sys: &sys,
+            worker_stats: Some(&worker),
+            worker_endpoint: "http://10.77.0.2:50051",
+            mcp_tool_count: 28,
+            training_running: true,
+            current_step: 120,
+            target_steps: 500,
+            inference_running: false,
+            agent_busy: false,
+        });
+
+        let updated = bridge.active_connection().expect("updated connection");
+        assert!((updated.program_cpu_pct - 42.5).abs() < 0.01);
+        assert!((updated.program_mem_gb - 8.0).abs() < 0.01);
+        assert_eq!(updated.mcp_tool_count, Some(28));
+        assert!((updated.node_vram_used_gb - 6.0).abs() < 0.01);
+        assert!((updated.node_vram_total_gb - 8.0).abs() < 0.01);
+        assert_eq!(updated.live_node_task, "Training step 120/500");
     }
 }

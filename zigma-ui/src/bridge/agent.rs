@@ -242,6 +242,9 @@ pub(super) fn handle_export_agent_sft(tx: mpsc::Sender<UiEvent>) {
         });
 }
 
+/// Total number of Zigma MCP tools registered by `build_zigma_mcp_registry`.
+pub const ZIGMA_MCP_TOOL_COUNT: usize = 28;
+
 async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegistry {
     let reg = InMemoryMcpRegistry::new();
 

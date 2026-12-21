@@ -6,6 +6,7 @@
 //! real-time duplex event logs — backed by live Tonic gRPC `OpenDuplexTunnel`
 //! or automatic in-process fallback.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use eframe::egui::{
@@ -14,8 +15,12 @@ use eframe::egui::{
 };
 use zigma_core::tunnel::{LinkState, TunnelConnectionInfo, TunnelProtocol};
 
-use crate::bridge::tunnel::{RemoteTransportState, TunnelUiBridge};
+use crate::bridge::tunnel::{RemoteTransportState, TunnelLiveTelemetry, TunnelUiBridge};
+use crate::bridge::{
+    Bridge, BridgeCommand, GenerationLaunch, WorkerStatsSnapshot, ZIGMA_MCP_TOOL_COUNT,
+};
 use crate::state::UiState;
+use crate::sysmon::SysSample;
 use crate::theme::palette;
 use crate::ui_kit::{self, CardTone};
 
@@ -38,27 +43,214 @@ const STATUS_RED: Color32 = palette::CORAL;
 const TEXT_PRIMARY: Color32 = palette::TEXT_PRIMARY;
 const TEXT_MUTED: Color32 = palette::TEXT_SECONDARY;
 
+enum TunnelUiAction {
+    ProbeSelectedNode,
+    RunInference,
+    RunAgentWatchdog,
+    HaltExecution,
+    ProgramRepl(String),
+    NodeCli(String),
+}
+
 /// Top-level entry point called from `ZigmaApp` when `View::TunnelLinker` is active.
-pub fn draw(ui: &mut Ui, state: &mut UiState) {
+pub fn draw(
+    ui: &mut Ui,
+    state: &mut UiState,
+    app_bridge: &Bridge,
+    sys: &SysSample,
+    worker_stats: Option<&WorkerStatsSnapshot>,
+) {
     let cluster_nodes = state.cluster_nodes.clone();
     let worker_endpoint = state.worker_endpoint.clone();
     state
         .tunnel_bridge
         .sync_from_cluster_nodes(&cluster_nodes, &worker_endpoint);
     state.tunnel_bridge.poll_remote_events();
+    state.tunnel_bridge.sync_live_telemetry(TunnelLiveTelemetry {
+        sys,
+        worker_stats,
+        worker_endpoint: &worker_endpoint,
+        mcp_tool_count: ZIGMA_MCP_TOOL_COUNT,
+        training_running: state.training_running,
+        current_step: state.current_step,
+        target_steps: state.target_steps,
+        inference_running: state.inference_running,
+        agent_busy: !state.agent.streaming_buffer.is_empty(),
+    });
 
     let mut persist_needed = false;
-    render_tunnel_linker_view(ui, &mut state.tunnel_bridge, &mut persist_needed);
+    let mut actions = Vec::new();
+    render_tunnel_linker_view(ui, &mut state.tunnel_bridge, &mut persist_needed, &mut actions);
+    for action in actions {
+        execute_tunnel_action(action, state, app_bridge);
+    }
     if persist_needed {
         state.to_persisted().save();
     }
 }
 
+fn execute_tunnel_action(action: TunnelUiAction, state: &mut UiState, app_bridge: &Bridge) {
+    match action {
+        TunnelUiAction::ProbeSelectedNode => {
+            if let Some(ep) = state.tunnel_bridge.selected_node_endpoint() {
+                let idx = state.tunnel_bridge.selected_node_index;
+                if idx < state.cluster_nodes.len() {
+                    state.cluster_nodes[idx].probing = true;
+                }
+                app_bridge.send(BridgeCommand::ProbeClusterNode {
+                    index: idx,
+                    endpoint: ep.clone(),
+                });
+                app_bridge.send(BridgeCommand::PollWorkerStats(ep.clone()));
+                state
+                    .tunnel_bridge
+                    .record_program_info("PROBE", &format!("Probing node {}", ep));
+            }
+        }
+        TunnelUiAction::RunInference => {
+            dispatch_tunnel_inference(state, app_bridge);
+        }
+        TunnelUiAction::RunAgentWatchdog => {
+            let next_req_id = state.agent.active_watchdog_req_id.saturating_add(1);
+            state.agent.active_watchdog_req_id = next_req_id;
+            let active_run_id = state
+                .attached_process
+                .as_ref()
+                .map(|p| p.run_id.clone());
+            let worker_ep = state.tunnel_bridge.selected_node_endpoint().or_else(|| {
+                let trimmed = state.worker_endpoint.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            });
+            app_bridge.send(BridgeCommand::RunAgentWatchdog {
+                request_id: next_req_id,
+                active_run_id,
+                worker_endpoint: worker_ep,
+            });
+            state
+                .tunnel_bridge
+                .record_node_info("AGENT", "Dispatched live Agent Watchdog check.");
+        }
+        TunnelUiAction::HaltExecution => {
+            if state.training_running {
+                app_bridge.send(BridgeCommand::PauseTraining);
+                state
+                    .tunnel_bridge
+                    .record_node_info("HALT", "Sent PauseTraining to active training run.");
+            }
+            if !state.agent.streaming_buffer.is_empty() || state.agent.active_turn_id > 0 {
+                app_bridge.send(BridgeCommand::CancelAgentTurn);
+                state
+                    .tunnel_bridge
+                    .record_node_info("HALT", "Cancelled active Agent turn.");
+            }
+        }
+        TunnelUiAction::ProgramRepl(expr) => {
+            let lower = expr.to_ascii_lowercase();
+            if lower.contains("probe") {
+                execute_tunnel_action(TunnelUiAction::ProbeSelectedNode, state, app_bridge);
+            } else if lower.contains("pause") || lower.contains("halt") {
+                execute_tunnel_action(TunnelUiAction::HaltExecution, state, app_bridge);
+            } else if lower.contains("inference") || lower.contains("generate") {
+                execute_tunnel_action(TunnelUiAction::RunInference, state, app_bridge);
+            }
+        }
+        TunnelUiAction::NodeCli(cmd) => {
+            if cmd.contains("--probe") {
+                execute_tunnel_action(TunnelUiAction::ProbeSelectedNode, state, app_bridge);
+            } else if cmd.contains("--pause") {
+                execute_tunnel_action(TunnelUiAction::HaltExecution, state, app_bridge);
+            }
+        }
+    }
+}
+
+fn dispatch_tunnel_inference(state: &mut UiState, app_bridge: &Bridge) {
+    let ckpt = state.inference_checkpoint.trim().to_string();
+    if ckpt.is_empty() {
+        state.tunnel_bridge.record_node_info(
+            "INFER",
+            "No checkpoint selected in Inference view; configure one to run live generation.",
+        );
+        return;
+    }
+    if state.inference_running {
+        state.tunnel_bridge.record_node_info(
+            "INFER",
+            "Inference is already running; wait for completion.",
+        );
+        return;
+    }
+
+    let endpoint = state
+        .tunnel_bridge
+        .selected_node_endpoint()
+        .filter(|ep| !ep.contains("127.0.0.1") && !ep.contains("localhost"))
+        .or_else(|| {
+            let trimmed = state.inference_worker_endpoint.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+
+    let launch = GenerationLaunch {
+        checkpoint: PathBuf::from(&ckpt),
+        tokenizer_path: {
+            let p = state.inference_tokenizer_path.trim();
+            if p.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(p))
+            }
+        },
+        image_path: None,
+        vision_checkpoint: None,
+        prompt: if state.inference_prompt.trim().is_empty() {
+            "Hello from Zigma Tunnel".to_string()
+        } else {
+            state.inference_prompt.clone()
+        },
+        tokens: state.inference_tokens.trim().parse::<usize>().unwrap_or(64),
+        custom: state.inference_custom,
+        compare_kernels: state.inference_compare_kernels,
+        kernel_tile: state.inference_kernel_tile.trim().parse::<u32>().unwrap_or(16),
+        temperature: state.inference_temperature.trim().parse::<f32>().unwrap_or(0.8),
+        top_k: state.inference_top_k.trim().parse::<usize>().unwrap_or(40),
+        top_p: state.inference_top_p.trim().parse::<f32>().unwrap_or(0.95),
+        repeat_penalty: state
+            .inference_repeat_penalty
+            .trim()
+            .parse::<f32>()
+            .unwrap_or(1.1),
+        seed: state.inference_seed.trim().parse::<u64>().unwrap_or(42),
+        stop_sequence: if state.inference_stop_sequence.trim().is_empty() {
+            None
+        } else {
+            Some(state.inference_stop_sequence.clone())
+        },
+        worker_endpoint: endpoint,
+    };
+
+    state.inference_running = true;
+    state.inference_output.clear();
+    app_bridge.send(BridgeCommand::Generate(launch));
+    state.tunnel_bridge.record_node_info(
+        "INFER",
+        &format!("Dispatched live GenerationLaunch on {}", ckpt),
+    );
+}
+
 /// Renders the complete Bi-Directional Node Tunnel & Program Linker surface.
-pub fn render_tunnel_linker_view(
+fn render_tunnel_linker_view(
     ui: &mut Ui,
     bridge: &mut TunnelUiBridge,
     persist_needed: &mut bool,
+    actions: &mut Vec<TunnelUiAction>,
 ) {
     // Only request 30 FPS repaints while an active link animation or live connect is in progress.
     if bridge.is_selected_link_animating()
@@ -108,9 +300,9 @@ pub fn render_tunnel_linker_view(
                     .id_salt("tunnel_stacked_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        render_left_directory_sidebar(ui, bridge, persist_needed);
+                        render_left_directory_sidebar(ui, bridge, persist_needed, actions);
                         ui.add_space(10.0);
-                        render_bidirectional_pipeline_panel(ui, bridge);
+                        render_bidirectional_pipeline_panel(ui, bridge, actions);
                         ui.add_space(10.0);
                         render_bidirectional_logs_panel(ui, bridge);
                     });
@@ -129,7 +321,7 @@ pub fn render_tunnel_linker_view(
                                 .id_salt("tunnel_sidebar_scroll")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    render_left_directory_sidebar(ui, bridge, persist_needed);
+                                    render_left_directory_sidebar(ui, bridge, persist_needed, actions);
                                 });
                         },
                     );
@@ -145,7 +337,7 @@ pub fn render_tunnel_linker_view(
                                 .id_salt("tunnel_workspace_scroll")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    render_bidirectional_pipeline_panel(ui, bridge);
+                                    render_bidirectional_pipeline_panel(ui, bridge, actions);
                                     ui.add_space(10.0);
                                     render_bidirectional_logs_panel(ui, bridge);
                                 });
@@ -257,6 +449,7 @@ fn render_left_directory_sidebar(
     ui: &mut Ui,
     bridge: &mut TunnelUiBridge,
     persist_needed: &mut bool,
+    actions: &mut Vec<TunnelUiAction>,
 ) {
     Frame::new()
         .fill(BG_PANEL)
@@ -288,18 +481,18 @@ fn render_left_directory_sidebar(
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
+                    let mut selected_idx = bridge.selected_node_index;
                     egui::ComboBox::from_id_salt("tunnel_node_selector")
                         .selected_text(RichText::new(&curr_node_name).strong().color(TEXT_PRIMARY))
                         .width((ui.available_width() - 8.0).max(140.0))
                         .show_ui(ui, |ui| {
                             for (idx, node) in bridge.available_nodes.iter().enumerate() {
-                                ui.selectable_value(
-                                    &mut bridge.selected_node_index,
-                                    idx,
-                                    &node.label,
-                                );
+                                ui.selectable_value(&mut selected_idx, idx, &node.label);
                             }
                         });
+                    if selected_idx != bridge.selected_node_index {
+                        bridge.select_node(selected_idx);
+                    }
                     ui.label(RichText::new(curr_node_sub).size(10.5).color(TEXT_MUTED));
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -314,6 +507,9 @@ fn render_left_directory_sidebar(
                             }
                         } else if ui.small_button("Connect Live gRPC").clicked() {
                             bridge.connect_selected_node_live();
+                        }
+                        if ui.small_button("Probe").clicked() {
+                            actions.push(TunnelUiAction::ProbeSelectedNode);
                         }
                     });
                 });
@@ -390,7 +586,7 @@ fn render_left_directory_sidebar(
                     .response;
 
                 if resp.interact(Sense::click()).clicked() {
-                    bridge.selected_tunnel_id = conn.tunnel_id.clone();
+                    bridge.select_tunnel(&conn.tunnel_id);
                 }
                 ui.add_space(6.0);
             }
@@ -510,7 +706,11 @@ fn render_left_directory_sidebar(
         });
 }
 
-fn render_bidirectional_pipeline_panel(ui: &mut Ui, bridge: &mut TunnelUiBridge) {
+fn render_bidirectional_pipeline_panel(
+    ui: &mut Ui,
+    bridge: &mut TunnelUiBridge,
+    actions: &mut Vec<TunnelUiAction>,
+) {
     let Some(conn) = bridge.active_connection() else {
         ui.label("Select or create a tunnel connection.");
         return;
@@ -533,11 +733,11 @@ fn render_bidirectional_pipeline_panel(ui: &mut Ui, bridge: &mut TunnelUiBridge)
 
             let total_w = ui.available_width();
             if total_w < 740.0 {
-                render_program_end_card(ui, bridge, &conn);
+                render_program_end_card(ui, bridge, &conn, actions);
                 ui.add_space(8.0);
                 render_center_routing_hub(ui, bridge, &conn, (total_w - 8.0).max(200.0));
                 ui.add_space(8.0);
-                render_node_end_card(ui, bridge, &conn);
+                render_node_end_card(ui, bridge, &conn, actions);
             } else {
                 let card_w = ((total_w - 20.0) * 0.36).max(240.0);
                 let center_w = (total_w - card_w * 2.0 - 20.0).max(190.0);
@@ -548,7 +748,7 @@ fn render_bidirectional_pipeline_panel(ui: &mut Ui, bridge: &mut TunnelUiBridge)
                         Vec2::new(card_w, 0.0),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            render_program_end_card(ui, bridge, &conn);
+                            render_program_end_card(ui, bridge, &conn, actions);
                         },
                     );
 
@@ -570,7 +770,7 @@ fn render_bidirectional_pipeline_panel(ui: &mut Ui, bridge: &mut TunnelUiBridge)
                         Vec2::new(card_w, 0.0),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            render_node_end_card(ui, bridge, &conn);
+                            render_node_end_card(ui, bridge, &conn, actions);
                         },
                     );
                 });
@@ -582,6 +782,7 @@ fn render_program_end_card(
     ui: &mut Ui,
     bridge: &mut TunnelUiBridge,
     conn: &TunnelConnectionInfo,
+    actions: &mut Vec<TunnelUiAction>,
 ) {
     Frame::new()
         .fill(BG_CARD_DARK)
@@ -649,12 +850,14 @@ fn render_program_end_card(
                     .clicked()
                 {
                     bridge.program_run_remote_inference();
+                    actions.push(TunnelUiAction::RunInference);
                 }
                 if ui
                     .add_sized([btn_w, 25.0], egui::Button::new("⚙ Agent Task"))
                     .clicked()
                 {
                     bridge.program_trigger_agent_task();
+                    actions.push(TunnelUiAction::RunAgentWatchdog);
                 }
             });
             ui.add_space(4.0);
@@ -750,7 +953,9 @@ fn render_program_end_card(
                         if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                             || ui.small_button("Send").clicked()
                         {
+                            let expr = bridge.program_repl_input.clone();
                             bridge.submit_program_repl();
+                            actions.push(TunnelUiAction::ProgramRepl(expr));
                         }
                     });
                 });
@@ -898,7 +1103,12 @@ fn render_center_routing_hub(
     });
 }
 
-fn render_node_end_card(ui: &mut Ui, bridge: &mut TunnelUiBridge, conn: &TunnelConnectionInfo) {
+fn render_node_end_card(
+    ui: &mut Ui,
+    bridge: &mut TunnelUiBridge,
+    conn: &TunnelConnectionInfo,
+    actions: &mut Vec<TunnelUiAction>,
+) {
     Frame::new()
         .fill(BG_CARD_DARK)
         .stroke(Stroke::new(1.5, ACCENT_NODE_CYAN))
@@ -988,6 +1198,7 @@ fn render_node_end_card(ui: &mut Ui, bridge: &mut TunnelUiBridge, conn: &TunnelC
                     .clicked()
                 {
                     bridge.node_halt_program_client();
+                    actions.push(TunnelUiAction::HaltExecution);
                 }
             });
 
@@ -1061,7 +1272,9 @@ fn render_node_end_card(ui: &mut Ui, bridge: &mut TunnelUiBridge, conn: &TunnelC
                         if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                             || ui.small_button("Run").clicked()
                         {
+                            let cmd = bridge.node_cli_input.clone();
                             bridge.submit_node_cli();
+                            actions.push(TunnelUiAction::NodeCli(cmd));
                         }
                     });
                 });
