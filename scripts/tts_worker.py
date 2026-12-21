@@ -19,7 +19,14 @@ import subprocess
 import sys
 
 
-def try_chatterbox(text: str, out_wav: str, ref_wav: str | None, speed: float = 1.0) -> bool:
+def try_chatterbox(
+    text: str,
+    out_wav: str,
+    ref_wav: str | None,
+    speed: float = 1.0,
+    exaggeration: float = 0.75,
+    cfg_weight: float = 0.30,
+) -> bool:
     try:
         import perth
         import torch
@@ -33,15 +40,17 @@ def try_chatterbox(text: str, out_wav: str, ref_wav: str | None, speed: float = 
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = ChatterboxTTS.from_pretrained(device=device)
+    exag = max(0.0, min(1.5, float(exaggeration)))
+    cfg_w = max(0.0, min(1.0, float(cfg_weight)))
     if ref_wav and os.path.isfile(ref_wav):
         wav = model.generate(
             text,
             audio_prompt_path=ref_wav,
-            exaggeration=0.62,
-            cfg_weight=0.32,
+            exaggeration=exag,
+            cfg_weight=cfg_w,
         )
     else:
-        wav = model.generate(text, exaggeration=0.62, cfg_weight=0.32)
+        wav = model.generate(text, exaggeration=exag, cfg_weight=cfg_w)
     if abs(speed - 1.0) > 0.03 and shutil.which("ffmpeg"):
         raw_tmp = out_wav + ".raw.wav"
         torchaudio.save(raw_tmp, wav.cpu(), model.sr)
@@ -149,13 +158,22 @@ def main() -> int:
     parser.add_argument("--speed", type=float, default=1.0)
     parser.add_argument("--reference-wav", default="")
     parser.add_argument("--reference-text", default="")
+    parser.add_argument("--exaggeration", type=float, default=0.75)
+    parser.add_argument("--cfg-weight", type=float, default=0.30)
     args = parser.parse_args()
 
     engine = args.engine.strip().lower()
     ref_wav = args.reference_wav.strip() or None
 
     if engine == "voice_clone" or ref_wav:
-        if try_chatterbox(args.text, args.out, ref_wav, args.speed):
+        if try_chatterbox(
+            args.text,
+            args.out,
+            ref_wav,
+            args.speed,
+            args.exaggeration,
+            args.cfg_weight,
+        ):
             return 0
         if engine == "voice_clone":
             print(

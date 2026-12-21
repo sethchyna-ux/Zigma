@@ -97,6 +97,8 @@ pub struct VoiceStudioState {
     pub reference_text: String,
     pub clone_script_text: String,
     pub clone_speed: f32,
+    pub clone_exaggeration: f32,
+    pub clone_cfg_weight: f32,
     pub clone_kokoro_voice: String,
     pub is_recording_reference: bool,
 
@@ -159,6 +161,8 @@ impl Default for VoiceStudioState {
             reference_text: String::new(),
             clone_script_text: "Hello! This is Cora speaking with my custom Celtic neural voice on Zigma.".into(),
             clone_speed: 0.96,
+            clone_exaggeration: 0.75,
+            clone_cfg_weight: 0.30,
             clone_kokoro_voice: "cora_celtic_2".into(),
             is_recording_reference: false,
 

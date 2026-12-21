@@ -1707,7 +1707,24 @@ async fn run_agent_turn(
     }
 
     let registry = build_zigma_mcp_registry(tx.clone()).await;
-    let tools = registry.list_tools().await.unwrap_or_default();
+    let mut tools = registry.list_tools().await.unwrap_or_default();
+    if launch.tools_enabled {
+        let mcp_cfg_path = Path::new(".zigma/mcp.json");
+        if let Ok(cfg) = zigma_core::mcp::McpWorkspaceConfig::load_from_path(mcp_cfg_path) {
+            if cfg.servers.iter().any(|s| s.enabled) {
+                let (mgr, _errs) =
+                    zigma_core::mcp::McpClientManager::connect_from_config(&cfg, None).await;
+                for srv_name in mgr.server_names() {
+                    if let Some(exec) = mgr.get_executor(&srv_name) {
+                        if let Ok(ext_tools) = exec.list_tools().await {
+                            tools.extend(ext_tools);
+                        }
+                    }
+                }
+                mgr.shutdown_all().await;
+            }
+        }
+    }
 
     let mut system_full = launch.system_prompt.clone();
     if launch.auto_learn && !last_user_prompt.is_empty() {
@@ -1720,6 +1737,7 @@ async fn run_agent_turn(
     if launch.tools_enabled && !tools.is_empty() {
         system_full.push_str(
             "\n\nTools: Only call a tool when the user asks for live workspace data; otherwise answer directly in natural language.\n\
+             If a skill in <available_skills> matches the task, call load_skill({\"name\": \"<skill>\"}) first to read its procedure.\n\
              Format: <tool_call>{\"name\": \"list_models\", \"arguments\": {}}</tool_call>\n\
              Available tools:\n",
         );

@@ -2099,6 +2099,16 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             } else {
                 req.speed.clamp(0.5, 2.0)
             };
+            let exaggeration = if req.exaggeration <= 0.0 || !req.exaggeration.is_finite() {
+                0.75f32
+            } else {
+                req.exaggeration.clamp(0.0, 1.5)
+            };
+            let cfg_weight = if req.cfg_weight <= 0.0 || !req.cfg_weight.is_finite() {
+                0.30f32
+            } else {
+                req.cfg_weight.clamp(0.0, 1.0)
+            };
 
             let tmp_dir = std::env::temp_dir().join(format!("zigma_tts_{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&tmp_dir)
@@ -2143,6 +2153,8 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                         &out_wav,
                         &engine,
                         speed,
+                        exaggeration,
+                        cfg_weight,
                         &voice,
                         ref_wav_path.as_deref(),
                         &reference_text,
@@ -3136,11 +3148,13 @@ fn build_neural_tts_args(
     out_wav: &Path,
     engine: &str,
     speed: f32,
+    exaggeration: f32,
+    cfg_weight: f32,
     voice: &str,
     ref_wav_path: Option<&Path>,
     reference_text: &str,
 ) -> Vec<std::ffi::OsString> {
-    let mut args = Vec::with_capacity(14);
+    let mut args = Vec::with_capacity(18);
     args.push(script.as_os_str().to_os_string());
     args.push(std::ffi::OsString::from(format!("--text={text}")));
     args.push(std::ffi::OsString::from("--out"));
@@ -3153,6 +3167,10 @@ fn build_neural_tts_args(
     }));
     args.push(std::ffi::OsString::from("--speed"));
     args.push(std::ffi::OsString::from(format!("{speed:.2}")));
+    args.push(std::ffi::OsString::from("--exaggeration"));
+    args.push(std::ffi::OsString::from(format!("{exaggeration:.2}")));
+    args.push(std::ffi::OsString::from("--cfg-weight"));
+    args.push(std::ffi::OsString::from(format!("{cfg_weight:.2}")));
     if !voice.is_empty() {
         args.push(std::ffi::OsString::from("--voice"));
         args.push(std::ffi::OsString::from(voice));
@@ -3579,6 +3597,8 @@ mod security_tests {
             out,
             "kokoro",
             1.0,
+            0.75,
+            0.30,
             "af_heart",
             None,
             "--evil-ref",

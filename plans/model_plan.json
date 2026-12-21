@@ -1,42 +1,48 @@
 {
-  "split_mode": "row",
+  "split_mode": "layer",
   "model_name": "",
   "memory_plan": {
-    "split_mode": "row",
+    "split_mode": "layer",
     "devices": [
       {
         "device_id": 0,
         "device_name": "Apple M4",
-        "weight_bytes": 357104640,
-        "scratch_buffer_bytes": 31457280,
-        "communication_buffer_bytes": 19660800,
+        "weight_bytes": 64377600,
+        "scratch_buffer_bytes": 46661632,
+        "communication_buffer_bytes": 0,
         "safety_reserve_bytes": 536870912,
-        "total_accounted_bytes": 945093632,
-        "available_free_bytes": 13824425984,
-        "remaining_headroom_bytes": 12879332352,
+        "total_accounted_bytes": 647910144,
+        "available_free_bytes": 12884901888,
+        "remaining_headroom_bytes": 12236991744,
         "is_oom": false,
-        "assigned_layer_range": null,
-        "row_split_fraction": 0.5
+        "assigned_layer_range": [
+          0,
+          0
+        ],
+        "row_split_fraction": null
       },
       {
         "device_id": 1,
         "device_name": "arch-worker-nvidia (native-cuda)",
-        "weight_bytes": 306769920,
-        "scratch_buffer_bytes": 31457280,
-        "communication_buffer_bytes": 19660800,
+        "weight_bytes": 549849600,
+        "scratch_buffer_bytes": 46661632,
+        "communication_buffer_bytes": 4505600,
         "safety_reserve_bytes": 536870912,
-        "total_accounted_bytes": 894758912,
-        "available_free_bytes": 6979321856,
-        "remaining_headroom_bytes": 6084562944,
+        "total_accounted_bytes": 1137887744,
+        "available_free_bytes": 6442450944,
+        "remaining_headroom_bytes": 5304563200,
         "is_oom": false,
-        "assigned_layer_range": null,
-        "row_split_fraction": 0.5
+        "assigned_layer_range": [
+          1,
+          9
+        ],
+        "row_split_fraction": null
       }
     ],
-    "total_weights_bytes": 663874560,
-    "total_allocated_bytes": 1839852544,
+    "total_weights_bytes": 614227200,
+    "total_allocated_bytes": 1785797888,
     "fits_in_vram": true,
-    "conservative_accounting_applied": true
+    "conservative_accounting_applied": false
   },
   "topology": {
     "links": {
@@ -44,1507 +50,193 @@
         "source_gpu_id": 0,
         "target_gpu_id": 1,
         "link_type": "HostBridge",
-        "bandwidth_gbps": 1.0,
+        "bandwidth_gbps": 2.0,
         "p2p_supported": true,
-        "latency_us": 42.0
+        "latency_us": 43.0
       },
       "1->0": {
         "source_gpu_id": 1,
         "target_gpu_id": 0,
         "link_type": "HostBridge",
-        "bandwidth_gbps": 1.0,
+        "bandwidth_gbps": 2.0,
         "p2p_supported": true,
-        "latency_us": 42.0
+        "latency_us": 43.0
       }
     },
-    "min_bandwidth_gbps": 1.0,
-    "min_latency_us": 42.0,
+    "min_bandwidth_gbps": 2.0,
+    "min_latency_us": 43.0,
     "all_pairs_p2p": true
   },
-  "topology_warnings": [
-    {
-      "RowSplitSuboptimalBandwidth": {
-        "min_detected_gbps": 1,
-        "recommended_gbps": 50,
-        "message": "Interconnect bandwidth is below NVLink/PCIe-Gen5 thresholds. Row-split will incur severe GPU idle bubbles during per-matmul all-reduce operations. Consider using --split-mode layer instead."
-      }
-    },
-    {
-      "RowSplitHighLatency": {
-        "min_detected_us": 42,
-        "recommended_us": 10,
-        "message": "Per-matmul synchronization will amplify transport latency; prefer layer split unless the link is a low-latency accelerator fabric."
-      }
-    }
-  ],
+  "topology_warnings": [],
   "lora_plan": {
     "requested_mode": "runtime",
-    "split_mode": "row",
+    "split_mode": "layer",
     "adapter_name": "zircon-planner-lora",
     "scaling_factor": 1.0,
     "resolutions": [
       {
         "tensor_name": "model.layers.0.self_attn.q_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.0.self_attn.v_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.1.self_attn.q_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.1.self_attn.v_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.2.self_attn.q_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.2.self_attn.v_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.3.self_attn.q_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.3.self_attn.v_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.4.self_attn.q_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.4.self_attn.v_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.5.self_attn.q_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.5.self_attn.v_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.6.self_attn.q_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.6.self_attn.v_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.7.self_attn.q_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.7.self_attn.v_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.8.self_attn.q_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.8.self_attn.v_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.9.self_attn.q_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       },
       {
         "tensor_name": "model.layers.9.self_attn.v_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.10.self_attn.q_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.10.self_attn.v_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.11.self_attn.q_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.11.self_attn.v_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.12.self_attn.q_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.12.self_attn.v_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.13.self_attn.q_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.13.self_attn.v_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.14.self_attn.q_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.14.self_attn.v_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.15.self_attn.q_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.15.self_attn.v_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.16.self_attn.q_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.16.self_attn.v_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.17.self_attn.q_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.17.self_attn.v_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.18.self_attn.q_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.18.self_attn.v_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.19.self_attn.q_proj.weight",
-        "is_row_split": true,
-        "action": "EvaluatedAtRuntime",
-        "effective_mode": "runtime"
-      },
-      {
-        "tensor_name": "model.layers.19.self_attn.v_proj.weight",
-        "is_row_split": true,
+        "is_row_split": false,
         "action": "EvaluatedAtRuntime",
         "effective_mode": "runtime"
       }
     ],
     "warnings": [],
     "static_patches_count": 0,
-    "runtime_evaluations_count": 40,
+    "runtime_evaluations_count": 20,
     "skipped_count": 0
   },
   "auto_fit_plan": null,
   "execution_stages": [
     {
-      "TensorParallelMatmul": {
-        "layer_index": 0,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
+      "SequentialLayerBlock": {
+        "device_id": 0,
+        "start_layer": 0,
+        "end_layer": 0
       }
     },
     {
-      "TensorParallelMatmul": {
-        "layer_index": 0,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
+      "ResidualTransfer": {
+        "from_device_id": 0,
+        "to_device_id": 1,
+        "bytes": 4505600
       }
     },
     {
-      "CrossDeviceAllReduce": {
-        "layer_index": 0,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 0,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 0,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 0,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 1,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 1,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 1,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 1,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 1,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 1,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 2,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 2,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 2,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 2,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 2,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 2,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 3,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 3,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 3,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 3,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 3,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 3,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 4,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 4,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 4,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 4,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 4,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 4,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 5,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 5,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 5,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 5,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 5,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 5,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 6,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 6,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 6,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 6,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 6,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 6,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 7,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 7,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 7,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 7,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 7,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 7,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 8,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 8,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 8,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 8,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 8,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 8,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 9,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 9,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 9,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 9,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 9,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 9,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 10,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 10,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 10,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 10,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 10,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 10,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 11,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 11,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 11,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 11,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 11,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 11,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 12,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 12,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 12,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 12,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 12,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 12,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 13,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 13,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 13,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 13,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 13,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 13,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 14,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 14,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 14,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 14,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 14,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 14,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 15,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 15,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 15,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 15,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 15,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 15,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 16,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 16,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 16,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 16,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 16,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 16,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 17,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 17,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 17,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 17,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 17,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 17,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 18,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 18,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 18,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 18,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 18,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 18,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 19,
-        "op_name": "self_attn.qkv",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 19,
-        "op_name": "self_attn.out_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 19,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 19,
-        "op_name": "mlp.gate_up",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "TensorParallelMatmul": {
-        "layer_index": 19,
-        "op_name": "mlp.down_proj",
-        "participating_devices": [
-          0,
-          1
-        ]
-      }
-    },
-    {
-      "CrossDeviceAllReduce": {
-        "layer_index": 19,
-        "reduction_bytes": 19660800,
-        "participating_devices": [
-          0,
-          1
-        ]
+      "SequentialLayerBlock": {
+        "device_id": 1,
+        "start_layer": 1,
+        "end_layer": 9
       }
     }
   ],
   "model_spec": {
     "model_name": "",
-    "num_layers": 20,
-    "hidden_dim": 768,
-    "intermediate_dim": 2304,
-    "num_attention_heads": 12,
-    "num_kv_heads": 12,
+    "num_layers": 10,
+    "hidden_dim": 1600,
+    "intermediate_dim": 1048,
+    "num_attention_heads": 16,
+    "num_kv_heads": 16,
     "bytes_per_param": 4.0,
-    "vocab_size": 8192,
-    "non_layer_weights_bytes": 50334720,
-    "bytes_per_layer": 30676992,
-    "single_layer_scratch_bytes": 31457280
+    "vocab_size": 256,
+    "non_layer_weights_bytes": 3283200,
+    "bytes_per_layer": 61094400,
+    "single_layer_scratch_bytes": 46661632
   },
-  "batch_size": 8,
-  "seq_len": 800
+  "batch_size": 1,
+  "seq_len": 704
 }

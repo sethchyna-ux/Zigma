@@ -359,6 +359,8 @@ fn render_top_telemetry_header(ui: &mut Ui, bridge: &TunnelUiBridge) {
         .as_ref()
         .map(|c| c.throughput_mb_s)
         .unwrap_or(0.0);
+    let bytes_sent = active_conn.as_ref().map(|c| c.bytes_sent).unwrap_or(0);
+    let bytes_recv = active_conn.as_ref().map(|c| c.bytes_received).unwrap_or(0);
     let state_label = active_conn
         .as_ref()
         .map(|c| c.state.label().to_uppercase())
@@ -400,6 +402,17 @@ fn render_top_telemetry_header(ui: &mut Ui, bridge: &TunnelUiBridge) {
                             BG_CARD_DARK
                         },
                         if sec_ok { STATUS_GREEN } else { STATUS_AMBER },
+                    );
+                    ui.add_space(4.0);
+                    status_pill(
+                        ui,
+                        &format!(
+                            "DATA: ↑ {} / ↓ {}",
+                            format_bytes(bytes_sent),
+                            format_bytes(bytes_recv)
+                        ),
+                        BG_CARD_DARK,
+                        ACCENT_NODE_CYAN,
                     );
                     ui.add_space(4.0);
                     status_pill(
@@ -582,6 +595,20 @@ fn render_left_directory_sidebar(
                                 );
                             }
                         });
+                        if conn.bytes_sent > 0 || conn.bytes_received > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "↑ {} ({}) · ↓ {} ({})",
+                                    format_bytes(conn.bytes_sent),
+                                    conn.packets_sent,
+                                    format_bytes(conn.bytes_received),
+                                    conn.packets_received
+                                ))
+                                .size(10.0)
+                                .monospace()
+                                .color(TEXT_MUTED),
+                            );
+                        }
                     })
                     .response;
 
@@ -1051,6 +1078,28 @@ fn render_center_routing_hub(
         FontId::monospace(10.0),
         TEXT_PRIMARY,
     );
+    painter.text(
+        Pos2::new(rect.center().x, rect.top() + 12.0),
+        egui::Align2::CENTER_CENTER,
+        format!(
+            "↑ Sent: {} ({} pkts)",
+            format_bytes(conn.bytes_sent),
+            conn.packets_sent
+        ),
+        FontId::monospace(10.0),
+        ACCENT_PROGRAM_PURPLE,
+    );
+    painter.text(
+        Pos2::new(rect.center().x, rect.bottom() - 12.0),
+        egui::Align2::CENTER_CENTER,
+        format!(
+            "↓ Recv: {} ({} pkts)",
+            format_bytes(conn.bytes_received),
+            conn.packets_received
+        ),
+        FontId::monospace(10.0),
+        ACCENT_NODE_CYAN,
+    );
 
     ui.add_space(8.0);
 
@@ -1464,4 +1513,20 @@ fn render_new_link_modal(
                 }
             });
         });
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.2} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
 }

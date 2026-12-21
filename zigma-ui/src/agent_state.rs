@@ -232,6 +232,9 @@ pub struct AgentChatState {
     pub temperature: String,
     pub max_tokens: String,
     pub composer_input: String,
+    pub composer_history: Vec<String>,
+    pub composer_history_idx: Option<usize>,
+    pub composer_draft: String,
     pub is_generating: bool,
     pub streaming_buffer: String,
     pub status_line: String,
@@ -302,6 +305,9 @@ impl Default for AgentChatState {
             temperature: "0.70".into(),
             max_tokens: "512".into(),
             composer_input: String::new(),
+            composer_history: Vec::new(),
+            composer_history_idx: None,
+            composer_draft: String::new(),
             is_generating: false,
             streaming_buffer: String::new(),
             status_line:
@@ -333,6 +339,58 @@ impl Default for AgentChatState {
 impl AgentChatState {
     pub fn active_session(&self) -> Option<&AgentChatSession> {
         self.store.sessions.get(self.active_session_idx)
+    }
+
+    pub fn record_composer_history(&mut self, entry: &str) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.composer_history.last().map(String::as_str) != Some(trimmed) {
+            self.composer_history.push(trimmed.to_string());
+            if self.composer_history.len() > 50 {
+                let excess = self.composer_history.len() - 50;
+                self.composer_history.drain(0..excess);
+            }
+        }
+        self.composer_history_idx = None;
+        self.composer_draft.clear();
+    }
+
+    /// Navigates composer input history (`delta = -1` for older / Up, `+1` for newer / Down).
+    pub fn navigate_composer_history(&mut self, delta: isize) -> bool {
+        if self.composer_history.is_empty() {
+            return false;
+        }
+        match (self.composer_history_idx, delta) {
+            (None, d) if d < 0 => {
+                self.composer_draft = self.composer_input.clone();
+                let idx = self.composer_history.len() - 1;
+                self.composer_history_idx = Some(idx);
+                self.composer_input = self.composer_history[idx].clone();
+                true
+            }
+            (Some(idx), d) if d < 0 => {
+                if idx > 0 {
+                    let next = idx - 1;
+                    self.composer_history_idx = Some(next);
+                    self.composer_input = self.composer_history[next].clone();
+                }
+                true
+            }
+            (Some(idx), d) if d > 0 => {
+                if idx + 1 < self.composer_history.len() {
+                    let next = idx + 1;
+                    self.composer_history_idx = Some(next);
+                    self.composer_input = self.composer_history[next].clone();
+                } else {
+                    self.composer_history_idx = None;
+                    self.composer_input = std::mem::take(&mut self.composer_draft);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn active_session_mut(&mut self) -> Option<&mut AgentChatSession> {

@@ -380,6 +380,10 @@ impl TunnelUiBridge {
                     .or_else(|| existing.as_ref().map(|c| c.latency_ms))
                     .unwrap_or(0.0),
                 throughput_mb_s: existing.as_ref().map(|c| c.throughput_mb_s).unwrap_or(0.0),
+                bytes_sent: existing.as_ref().map(|c| c.bytes_sent).unwrap_or(0),
+                bytes_received: existing.as_ref().map(|c| c.bytes_received).unwrap_or(0),
+                packets_sent: existing.as_ref().map(|c| c.packets_sent).unwrap_or(0),
+                packets_received: existing.as_ref().map(|c| c.packets_received).unwrap_or(0),
                 key_epoch: existing.as_ref().map(|c| c.key_epoch).unwrap_or(1),
             };
             self.hub.upsert_connection(info);
@@ -428,6 +432,10 @@ impl TunnelUiBridge {
                     node_vram_total_gb: 0.0,
                     latency_ms: 0.0,
                     throughput_mb_s: 0.0,
+                    bytes_sent: 0,
+                    bytes_received: 0,
+                    packets_sent: 0,
+                    packets_received: 0,
                     key_epoch: 1,
                 };
                 self.hub.upsert_connection(starter);
@@ -1096,6 +1104,10 @@ impl TunnelUiBridge {
             node_vram_total_gb: 0.0,
             latency_ms: 0.0,
             throughput_mb_s: 0.0,
+            bytes_sent: 0,
+            bytes_received: 0,
+            packets_sent: 0,
+            packets_received: 0,
             key_epoch: 1,
         };
 

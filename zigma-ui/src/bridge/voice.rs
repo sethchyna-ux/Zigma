@@ -26,6 +26,8 @@ pub struct VoiceTurnRequest {
     pub reference_text: String,
     pub voice_name: String,
     pub speech_rate_wpm: u32,
+    pub exaggeration: f32,
+    pub cfg_weight: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -424,6 +426,8 @@ fn synthesize_remote_wav(
     engine: &str,
     voice: &str,
     speed: f32,
+    exaggeration: f32,
+    cfg_weight: f32,
     reference_wav: Option<&Path>,
     reference_text: &str,
     out_wav: &Path,
@@ -446,6 +450,8 @@ fn synthesize_remote_wav(
         speed,
         reference_wav: ref_bytes,
         reference_text: reference_text.to_string(),
+        exaggeration,
+        cfg_weight,
     };
     let resp = rt.block_on(async move {
         let mut client =
@@ -481,6 +487,8 @@ pub(super) fn handle_speak_only(
     voice: String,
     rate_wpm: u32,
     speed: f32,
+    exaggeration: f32,
+    cfg_weight: f32,
     reference_wav: Option<PathBuf>,
     reference_text: String,
     export_path: Option<PathBuf>,
@@ -510,6 +518,8 @@ pub(super) fn handle_speak_only(
                         "kokoro",
                         &voice,
                         speed,
+                        exaggeration,
+                        cfg_weight,
                         None,
                         "",
                         &out_wav,
@@ -522,6 +532,8 @@ pub(super) fn handle_speak_only(
                 "voice_clone",
                 &voice,
                 speed,
+                exaggeration,
+                cfg_weight,
                 reference_wav.as_deref(),
                 &reference_text,
                 &out_wav,
@@ -1035,6 +1047,8 @@ pub(super) fn handle_voice_turn(
                             "kokoro",
                             &req.voice_name,
                             spd,
+                            req.exaggeration,
+                            req.cfg_weight,
                             None,
                             "",
                             &out_wav,
@@ -1048,6 +1062,8 @@ pub(super) fn handle_voice_turn(
                     "voice_clone",
                     &req.voice_name,
                     (req.speech_rate_wpm as f32 / 195.0).clamp(0.6, 1.6),
+                    req.exaggeration,
+                    req.cfg_weight,
                     req.reference_wav_path.as_deref(),
                     &req.reference_text,
                     &out_wav,

@@ -678,6 +678,8 @@ fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         voice: active_tts_voice(state),
                         rate_wpm: state.voice.speech_rate_wpm,
                         speed: state.voice.clone_speed,
+                        exaggeration: state.voice.clone_exaggeration,
+                        cfg_weight: state.voice.clone_cfg_weight,
                         reference_wav: ref_wav,
                         reference_text: state.voice.reference_text.clone(),
                         export_path: None,
@@ -708,6 +710,8 @@ fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             voice: active_tts_voice(state),
                             rate_wpm: state.voice.speech_rate_wpm,
                             speed: state.voice.clone_speed,
+                            exaggeration: state.voice.clone_exaggeration,
+                            cfg_weight: state.voice.clone_cfg_weight,
                             reference_wav: ref_wav,
                             reference_text: state.voice.reference_text.clone(),
                             export_path: Some(wav_out),
@@ -881,6 +885,22 @@ fn draw_voice_cloning(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 .suffix("x"),
                         );
                         ui.end_row();
+
+                        ui.label("Exaggeration (Pitch):");
+                        ui.add(
+                            egui::Slider::new(&mut state.voice.clone_exaggeration, 0.0..=1.5)
+                                .fixed_decimals(2),
+                        )
+                        .on_hover_text("Higher values (0.75–1.10) increase pitch fluctuations and vocal expressiveness on Chatterbox Voice Clone");
+                        ui.end_row();
+
+                        ui.label("CFG Weight (Cadence):");
+                        ui.add(
+                            egui::Slider::new(&mut state.voice.clone_cfg_weight, 0.0..=1.0)
+                                .fixed_decimals(2),
+                        )
+                        .on_hover_text("Lower values (0.20–0.35) allow freer, more dynamic prosody vs sticking tightly to the reference clip");
+                        ui.end_row();
                     });
 
                 ui.add_space(6.0);
@@ -915,6 +935,8 @@ fn draw_voice_cloning(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             voice: active_tts_voice(state),
                             rate_wpm: state.voice.speech_rate_wpm,
                             speed: state.voice.clone_speed,
+                            exaggeration: state.voice.clone_exaggeration,
+                            cfg_weight: state.voice.clone_cfg_weight,
                             reference_wav: ref_wav,
                             reference_text: state.voice.reference_text.clone(),
                             export_path: None,
@@ -941,6 +963,8 @@ fn draw_voice_cloning(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             voice: active_tts_voice(state),
                             rate_wpm: state.voice.speech_rate_wpm,
                             speed: state.voice.clone_speed,
+                            exaggeration: state.voice.clone_exaggeration,
+                            cfg_weight: state.voice.clone_cfg_weight,
                             reference_wav: ref_wav,
                             reference_text: state.voice.reference_text.clone(),
                             export_path: Some(wav_out),
@@ -1117,6 +1141,8 @@ fn build_voice_turn_request(
         } else {
             (state.voice.clone_speed * 195.0).round().clamp(110.0, 300.0) as u32
         },
+        exaggeration: state.voice.clone_exaggeration,
+        cfg_weight: state.voice.clone_cfg_weight,
     }
 }
 

@@ -696,6 +696,8 @@ message SynthesizeSpeechRequest {
   float speed = 4;
   bytes reference_wav = 5;
   string reference_text = 6;
+  float exaggeration = 7;
+  float cfg_weight = 8;
 }
 
 message SynthesizeSpeechResponse {

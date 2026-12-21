@@ -612,20 +612,91 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
 
                 ui.add_space(4.0);
 
+                // Slash Command Autocomplete Bar when typing `/`
+                let trimmed_start = state.agent.composer_input.trim_start();
+                let mut slash_suggestions: Vec<(&'static str, String, &'static str)> = Vec::new();
+                if trimmed_start.starts_with('/') && !trimmed_start.contains('\n') {
+                    let query = trimmed_start.to_ascii_lowercase();
+                    for (cmd, desc) in [
+                        ("/help", "List available slash commands"),
+                        ("/status", "Check active training status & loss"),
+                        ("/nodes", "Probe all Zigma cluster nodes"),
+                        ("/models", "List local workspace models"),
+                        ("/checkpoints", "List saved training checkpoints"),
+                        ("/skills", "List discovered SKILL.md skills"),
+                        ("/mcp", "Show configured .zigma/mcp.json servers"),
+                        ("/clear", "Clear current chat messages"),
+                    ] {
+                        if query == "/" || cmd.starts_with(&query) {
+                            slash_suggestions.push((cmd, format!("{cmd} "), desc));
+                        }
+                    }
+                    for sk in &state.agent.skills {
+                        let cmd = format!("/skill {}", sk.name);
+                        if query == "/"
+                            || cmd.to_ascii_lowercase().starts_with(&query)
+                            || query.starts_with("/skill")
+                                && sk
+                                    .name
+                                    .to_ascii_lowercase()
+                                    .contains(query.trim_start_matches("/skill").trim())
+                        {
+                            slash_suggestions.push(("skill", format!("{cmd} "), "Activate skill"));
+                        }
+                    }
+                }
+                if !slash_suggestions.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(RichText::new("Commands:").weak());
+                        for (_, fill, desc) in slash_suggestions.iter().take(8) {
+                            if ui
+                                .small_button(fill.trim())
+                                .on_hover_text(*desc)
+                                .clicked()
+                            {
+                                state.agent.composer_input = fill.clone();
+                                ui.ctx()
+                                    .memory_mut(|m| m.request_focus(egui::Id::unique("agent_composer_input")));
+                            }
+                        }
+                    });
+                    ui.add_space(2.0);
+                }
+
                 // Composer Box
+                let composer_id = egui::Id::unique("agent_composer_input");
+                let composer_focused = ui.ctx().memory(|m| m.has_focus(composer_id));
                 let mut send_triggered = false;
+                if composer_focused {
+                    ui.ctx().input_mut(|i| {
+                        // Enter (or Cmd+Enter) sends; Shift+Enter inserts a newline.
+                        if (i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
+                            || (i.modifiers.command && i.key_pressed(egui::Key::Enter))
+                        {
+                            i.consume_key(i.modifiers, egui::Key::Enter);
+                            send_triggered = true;
+                        } else if !state.agent.composer_input.contains('\n') {
+                            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                                state.agent.navigate_composer_history(-1);
+                            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                                state.agent.navigate_composer_history(1);
+                            } else if !slash_suggestions.is_empty()
+                                && i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                            {
+                                state.agent.composer_input = slash_suggestions[0].1.clone();
+                            }
+                        }
+                    });
+                }
+
                 ui.horizontal(|ui| {
-                    let input_resp = ui.add(
+                    let _input_resp = ui.add(
                         TextEdit::multiline(&mut state.agent.composer_input)
+                            .id(composer_id)
                             .desired_width((ui.available_width() - 105.0).max(120.0))
                             .desired_rows(3)
-                            .hint_text("Message Zigma Agent… (Cmd+Enter to send)"),
+                            .hint_text("Message Zigma Agent… (Enter to send, Shift+Enter newline, ↑/↓ history, / commands)"),
                     );
-                    if input_resp.has_focus()
-                        && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter))
-                    {
-                        send_triggered = true;
-                    }
                     ui.vertical(|ui| {
                         if !state.agent.is_generating {
                             if ui
@@ -1105,6 +1176,8 @@ fn speak_agent_text(state: &UiState, bridge: &Bridge, text: String) {
         },
         rate_wpm: state.voice.speech_rate_wpm,
         speed: state.voice.clone_speed,
+        exaggeration: state.voice.clone_exaggeration,
+        cfg_weight: state.voice.clone_cfg_weight,
         reference_wav: ref_wav,
         reference_text: state.voice.reference_text.clone(),
         export_path: None,
@@ -1116,10 +1189,92 @@ fn submit_user_message(state: &mut UiState, bridge: &Bridge) {
     if raw.is_empty() || state.agent.is_generating {
         return;
     }
+    state.agent.record_composer_history(&raw);
+
     if raw.eq_ignore_ascii_case("/clear") {
         state.agent.composer_input.clear();
         if let Some(sess) = state.agent.active_session_mut() {
             sess.messages.clear();
+        }
+        state.agent.store.save_default();
+        return;
+    }
+    if matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "/help" | "/skills" | "/mcp"
+    ) {
+        state.agent.composer_input.clear();
+        let reply = match raw.to_ascii_lowercase().as_str() {
+            "/help" => "**Available Slash Commands:**\n\
+                - `/status` — Check active training status & loss\n\
+                - `/nodes` — Probe all Zigma cluster nodes\n\
+                - `/models` — List local models\n\
+                - `/checkpoints` — List saved checkpoints\n\
+                - `/skills` — List discovered `SKILL.md` skills\n\
+                - `/mcp` — List configured `.zigma/mcp.json` servers\n\
+                - `/skill <name> <task>` — Activate a skill and run a task\n\
+                - `/clear` — Clear current chat\n\
+                *(Tip: `Enter` sends, `Shift+Enter` inserts newline, `↑`/`↓` recalls input history.)*"
+                .to_string(),
+            "/skills" => {
+                let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                state.agent.skills = crate::agent_skills::discover_skills(&ws);
+                if state.agent.skills.is_empty() {
+                    "No skills found in `.zigma/skills/`.".to_string()
+                } else {
+                    let list = state
+                        .agent
+                        .skills
+                        .iter()
+                        .map(|s| format!("- `{}` — {}", s.name, s.description))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    format!("**Discovered Skills ({}):**\n{list}", state.agent.skills.len())
+                }
+            }
+            _ => match zigma_core::mcp::McpWorkspaceConfig::load_from_path(std::path::Path::new(
+                ".zigma/mcp.json",
+            )) {
+                Ok(cfg) if !cfg.servers.is_empty() => {
+                    let list = cfg
+                        .servers
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "- `{}` ({}, {})",
+                                s.name,
+                                if s.enabled { "enabled" } else { "disabled" },
+                                if s.trusted { "trusted" } else { "untrusted" }
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    format!("**Configured `.zigma/mcp.json` Servers:**\n{list}")
+                }
+                Ok(_) => "`.zigma/mcp.json` has 0 servers configured.".to_string(),
+                Err(e) => format!("No `.zigma/mcp.json` loaded: {e}"),
+            },
+        };
+        if let Some(sess) = state.agent.active_session_mut() {
+            sess.messages.push(AgentMessage {
+                role: AgentRole::User,
+                content: raw,
+                tool_name: None,
+                is_error: false,
+                timestamp_ms: now_ms(),
+                episode_id: None,
+                feedback: None,
+            });
+            sess.messages.push(AgentMessage {
+                role: AgentRole::Assistant,
+                content: reply,
+                tool_name: None,
+                is_error: false,
+                timestamp_ms: now_ms(),
+                episode_id: None,
+                feedback: None,
+            });
+            sess.updated_at_ms = now_ms();
         }
         state.agent.store.save_default();
         return;
@@ -1132,6 +1287,15 @@ fn submit_user_message(state: &mut UiState, bridge: &Bridge) {
         let mut parts = rest.trim().splitn(2, char::is_whitespace);
         let skill_name = parts.next().unwrap_or("").trim();
         let task = parts.next().unwrap_or("").trim();
+        if !state
+            .agent
+            .skills
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(skill_name))
+        {
+            let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            state.agent.skills = crate::agent_skills::discover_skills(&ws);
+        }
         if let Some(skill) = state
             .agent
             .skills
@@ -1144,6 +1308,10 @@ fn submit_user_message(state: &mut UiState, bridge: &Bridge) {
                     skill.name, full
                 );
             }
+        } else {
+            state.agent.composer_input.clear();
+            state.agent.status_line = format!("Skill '{skill_name}' not found (try /skills).");
+            return;
         }
         if task.is_empty() {
             format!("Apply the `{skill_name}` skill.")

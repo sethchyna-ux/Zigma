@@ -332,6 +332,14 @@ pub struct TunnelConnectionInfo {
     pub latency_ms: f32,
     #[serde(default)]
     pub throughput_mb_s: f32,
+    #[serde(default)]
+    pub bytes_sent: u64,
+    #[serde(default)]
+    pub bytes_received: u64,
+    #[serde(default)]
+    pub packets_sent: u64,
+    #[serde(default)]
+    pub packets_received: u64,
     #[serde(default = "default_key_epoch")]
     pub key_epoch: u64,
 }
@@ -691,6 +699,10 @@ impl TunnelHub {
             node_vram_total_gb: 0.0,
             latency_ms: 0.0,
             throughput_mb_s: 0.0,
+            bytes_sent: 0,
+            bytes_received: 0,
+            packets_sent: 0,
+            packets_received: 0,
             key_epoch: 1,
         };
         hub.upsert_connection(starter);
@@ -754,6 +766,10 @@ impl TunnelHub {
                 node_vram_total_gb: 16.0,
                 latency_ms: 1.8,
                 throughput_mb_s: 18.2,
+                bytes_sent: 0,
+                bytes_received: 0,
+                packets_sent: 0,
+                packets_received: 0,
                 key_epoch: 1,
             },
             TunnelConnectionInfo {
@@ -781,6 +797,10 @@ impl TunnelHub {
                 node_vram_total_gb: 16.0,
                 latency_ms: 2.1,
                 throughput_mb_s: 12.6,
+                bytes_sent: 0,
+                bytes_received: 0,
+                packets_sent: 0,
+                packets_received: 0,
                 key_epoch: 1,
             },
             TunnelConnectionInfo {
@@ -808,6 +828,10 @@ impl TunnelHub {
                 node_vram_total_gb: 8.0,
                 latency_ms: 0.9,
                 throughput_mb_s: 0.4,
+                bytes_sent: 0,
+                bytes_received: 0,
+                packets_sent: 0,
+                packets_received: 0,
                 key_epoch: 1,
             },
         ]
@@ -940,6 +964,10 @@ impl TunnelHub {
             node_vram_total_gb: 0.0,
             latency_ms: 0.0,
             throughput_mb_s: 0.0,
+            bytes_sent: 0,
+            bytes_received: 0,
+            packets_sent: 0,
+            packets_received: 0,
             key_epoch: 1,
         };
         self.register_connection(info);
@@ -1135,6 +1163,16 @@ impl TunnelHub {
 
         let (hms, unix_ms) = current_hms_and_ms();
         let wire_bytes = self.apply_side_effects(&conn, origin, &payload, &hms);
+        let _ = self.update_connection(tunnel_id, |c| match origin {
+            TunnelEndpoint::ProgramEnd => {
+                c.bytes_sent = c.bytes_sent.saturating_add(wire_bytes as u64);
+                c.packets_sent = c.packets_sent.saturating_add(1);
+            }
+            TunnelEndpoint::NodeEnd => {
+                c.bytes_received = c.bytes_received.saturating_add(wire_bytes as u64);
+                c.packets_received = c.packets_received.saturating_add(1);
+            }
+        });
 
         let packet = TunnelPacket {
             packet_id: self.next_packet_id.fetch_add(1, Ordering::SeqCst),
