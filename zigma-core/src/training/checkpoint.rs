@@ -74,6 +74,35 @@ pub struct ResumeState {
     #[serde(default)]
     pub execution_plan_hash: Option<String>,
     pub worker: Option<WorkerSnapshot>,
+    /// Explicit averaged-artifact lineage (`model-soup`); absent for single-step checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_lineage: Option<super::lineage::ArtifactLineage>,
+    /// Per-source exposure/index accounting for deterministic resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<super::midtraining::TrainingAccounting>,
+    /// Dataset mixture hash validated on exact resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixture_hash: Option<String>,
+    /// Schedule phase observed at save time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsd_phase: Option<super::schedule::SchedulePhase>,
+    /// Observed replay fraction at save time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_ratio: Option<f64>,
+    /// Bounded recent step diagnostics (flight recorder).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flight_recorder: Vec<super::health::FlightEvent>,
+}
+
+/// Borrowed subset of optional run-state extensions persisted in `ResumeState`.
+#[derive(Debug, Clone, Default)]
+pub struct ResumeExtensions {
+    pub artifact_lineage: Option<super::lineage::ArtifactLineage>,
+    pub accounting: Option<super::midtraining::TrainingAccounting>,
+    pub mixture_hash: Option<String>,
+    pub wsd_phase: Option<super::schedule::SchedulePhase>,
+    pub replay_ratio: Option<f64>,
+    pub flight_recorder: Vec<super::health::FlightEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +148,19 @@ pub struct CheckpointMetadata {
     pub tensors_file: Option<String>,
     #[serde(default)]
     pub tensors_sha256: Option<String>,
+    /// Averaged-artifact lineage (`kind=model-soup`), absent for single-step checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_lineage: Option<super::lineage::ArtifactLineage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<super::midtraining::TrainingAccounting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixture_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsd_phase: Option<super::schedule::SchedulePhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flight_recorder: Vec<super::health::FlightEvent>,
 }
 
 /// Result of verifying a checkpoint manifest and its binary tensor payload.
@@ -161,6 +203,7 @@ pub struct BorrowedCheckpoint<'a, W = Vec<f32>> {
     pub optimizer_m: &'a HashMap<String, Vec<f32>>,
     pub optimizer_v: &'a HashMap<String, Vec<f32>>,
     pub timestamp_utc: &'a str,
+    pub extensions: ResumeExtensions,
 }
 
 const ZCKP_MAGIC: &[u8; 8] = b"ZCKP0001";
@@ -517,6 +560,18 @@ struct CompactResumeState<'a> {
     worker_snapshot_hash: Option<&'a str>,
     execution_plan_hash: Option<&'a str>,
     worker: Option<()>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artifact_lineage: Option<&'a super::lineage::ArtifactLineage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accounting: Option<&'a super::midtraining::TrainingAccounting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mixture_hash: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wsd_phase: Option<super::schedule::SchedulePhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    flight_recorder: &'a [super::health::FlightEvent],
 }
 
 #[derive(Serialize)]
@@ -584,16 +639,35 @@ impl CheckpointMetadata {
                 || disk.resume.worker_snapshot_hash.is_some(),
             tensors_file: disk.tensors_file.clone(),
             tensors_sha256: disk.tensors_sha256.clone(),
+            artifact_lineage: disk.resume.artifact_lineage.clone(),
+            accounting: disk.resume.accounting.clone(),
+            mixture_hash: disk.resume.mixture_hash.clone(),
+            wsd_phase: disk.resume.wsd_phase,
+            replay_ratio: disk.resume.replay_ratio,
+            flight_recorder: disk.resume.flight_recorder.clone(),
         }
     }
 
-    /// Input codec, patcher and denoising settings recorded when this checkpoint was
-    /// saved. Checkpoints from before the byte-patch path report the legacy default.
+    /// Input codec, layout, patcher and denoising settings recorded when this checkpoint
+    /// was saved. Checkpoints from before the byte-patch path report the legacy default.
     pub fn byte_mode(&self) -> super::byte_patch::ByteModeConfig {
         self.trainer
             .as_ref()
             .map(|t| t.byte_patch.clone())
             .unwrap_or_default()
+    }
+
+    /// Explicit layout tag for byte-patch checkpoints (`None` for legacy BPE runs).
+    pub fn byte_layout(&self) -> Option<super::byte_patch::SequenceLayout> {
+        self.byte_mode().layout
+    }
+
+    /// Optional build/git provenance recorded with the trainer configuration.
+    pub fn build_lineage(&self) -> Option<&super::lineage::BuildLineage> {
+        self.trainer
+            .as_ref()
+            .and_then(|t| t.build_lineage.as_ref())
+            .filter(|lineage| !lineage.is_empty())
     }
 }
 
@@ -1457,6 +1531,12 @@ fn write_compact_json_temp<W: AsRef<[f32]>>(
             worker_snapshot_hash: ckpt.worker_snapshot_hash,
             execution_plan_hash: ckpt.execution_plan_hash,
             worker: None,
+            artifact_lineage: ckpt.extensions.artifact_lineage.as_ref(),
+            accounting: ckpt.extensions.accounting.as_ref(),
+            mixture_hash: ckpt.extensions.mixture_hash.as_deref(),
+            wsd_phase: ckpt.extensions.wsd_phase,
+            replay_ratio: ckpt.extensions.replay_ratio,
+            flight_recorder: ckpt.extensions.flight_recorder.as_slice(),
         },
         step: ckpt.step,
         epoch: ckpt.epoch,
@@ -1577,6 +1657,14 @@ impl CheckpointManager {
             optimizer_m: &ckpt.optimizer_m,
             optimizer_v: &ckpt.optimizer_v,
             timestamp_utc: &ckpt.timestamp_utc,
+            extensions: ResumeExtensions {
+                artifact_lineage: ckpt.resume.artifact_lineage.clone(),
+                accounting: ckpt.resume.accounting.clone(),
+                mixture_hash: ckpt.resume.mixture_hash.clone(),
+                wsd_phase: ckpt.resume.wsd_phase,
+                replay_ratio: ckpt.resume.replay_ratio,
+                flight_recorder: ckpt.resume.flight_recorder.clone(),
+            },
         })
     }
 
@@ -2320,7 +2408,7 @@ mod tests {
 
     #[test]
     fn byte_patch_settings_round_trip_and_legacy_checkpoints_default() {
-        use crate::training::byte_patch::{ByteModeConfig, InputCodec};
+        use crate::training::byte_patch::{ByteModeConfig, InputCodec, SequenceLayout};
         use crate::training::denoise::{DenoiseConfig, DenoiseMode};
 
         let guard = TempDirGuard::new("test_ckpt_byte_patch");
@@ -2328,6 +2416,7 @@ mod tests {
 
         let mode = ByteModeConfig {
             codec: InputCodec::BytePatch,
+            layout: Some(SequenceLayout::ByteGrid),
             denoise: DenoiseConfig {
                 mode: DenoiseMode::BlockByte,
                 mask_ratio: 0.25,
@@ -2336,11 +2425,18 @@ mod tests {
             },
             ..Default::default()
         };
+        let lineage = crate::training::lineage::BuildLineage {
+            git_sha: Some("abc1234".into()),
+            git_dirty: Some(false),
+            build_date: Some("2026-12-19".into()),
+            build_profile: Some("test".into()),
+        };
         let mut ckpt = sample_checkpoint(7);
         ckpt.resume = ResumeState {
-            version: 2,
+            version: 3,
             trainer: Some(super::super::trainer::TrainerConfig {
                 byte_patch: mode.clone(),
+                build_lineage: Some(lineage.clone()),
                 tokenizer_id: Some("byte-patch:v1:261".into()),
                 ..Default::default()
             }),
@@ -2349,12 +2445,13 @@ mod tests {
         let saved = manager.save(&ckpt).expect("save byte-patch checkpoint");
         let meta = CheckpointManager::load_metadata(&saved).expect("metadata");
         assert_eq!(meta.byte_mode(), mode);
+        assert_eq!(meta.byte_layout(), Some(SequenceLayout::ByteGrid));
+        assert_eq!(meta.build_lineage(), Some(&lineage));
         let loaded = CheckpointManager::load(&saved).expect("load");
-        assert_eq!(
-            loaded.resume.trainer.expect("trainer").byte_patch,
-            mode,
-            "codec/patcher/denoise must survive a full save/load round-trip"
-        );
+        assert_eq!(loaded.resume.version, 3);
+        let trainer = loaded.resume.trainer.expect("trainer");
+        assert_eq!(trainer.byte_patch, mode);
+        assert_eq!(trainer.build_lineage, Some(lineage));
 
         // Legacy path: default settings are omitted from JSON, and old JSON still parses.
         let legacy = super::super::trainer::TrainerConfig::default();
@@ -2751,7 +2848,8 @@ mod tests {
                 optimizer_m: &m_fresh,
                 optimizer_v: &v_fresh,
                 timestamp_utc: "2026-11-20T00:00:00Z",
-            };
+            extensions: Default::default(),
+        };
             let err = manager
                 .save_borrowed_with_hook(&borrowed, |p| {
                     if p == point {
@@ -2793,6 +2891,7 @@ mod tests {
             optimizer_m: &m1,
             optimizer_v: &v1,
             timestamp_utc: "2026-11-20T00:00:01Z",
+            extensions: Default::default(),
         };
         manager.save_borrowed(&ckpt_w1).expect("save baseline W1");
         let step10_dir = guard.path().join("step_00000010");
@@ -2803,13 +2902,25 @@ mod tests {
         //    W1 must remain intact, loadable, and hash/manifest-verified with zero leaked temps.
         let (w2, m2, v2) = make_borrowed(20.0);
         let ckpt_w2 = BorrowedCheckpoint {
+            version: 2,
+            trainer: None,
+            dataset_identity: None,
+            dataset_path: None,
+            worker_snapshot_hash: None,
+            execution_plan_hash: None,
+            worker: None,
+            step: 10,
+            epoch: 1,
             loss: 1.0,
+            validation_loss: None,
+            learning_rate: 1e-3,
             dataset_cursor: 64,
+            config: &cfg,
             weights: &w2,
             optimizer_m: &m2,
             optimizer_v: &v2,
             timestamp_utc: "2026-11-20T00:00:02Z",
-            ..ckpt_w1
+            extensions: Default::default(),
         };
         for point in pre_commit_points {
             manager
@@ -2865,13 +2976,25 @@ mod tests {
         // 5. Subsequent clean save of step 10 GCs superseded generations.
         let (w3, m3, v3) = make_borrowed(30.0);
         let ckpt_w3 = BorrowedCheckpoint {
+            version: 2,
+            trainer: None,
+            dataset_identity: None,
+            dataset_path: None,
+            worker_snapshot_hash: None,
+            execution_plan_hash: None,
+            worker: None,
+            step: 10,
+            epoch: 1,
             loss: 0.5,
+            validation_loss: None,
+            learning_rate: 1e-3,
             dataset_cursor: 96,
+            config: &cfg,
             weights: &w3,
             optimizer_m: &m3,
             optimizer_v: &v3,
             timestamp_utc: "2026-11-20T00:00:03Z",
-            ..ckpt_w1
+            extensions: Default::default(),
         };
         manager.save_borrowed(&ckpt_w3).expect("save clean W3");
         let zbin_files: Vec<String> = fs::read_dir(&step10_dir)
@@ -3065,6 +3188,7 @@ mod tests {
             optimizer_m: &empty_opt,
             optimizer_v: &empty_opt,
             timestamp_utc: "2026-12-11T00:00:00Z",
+            extensions: Default::default(),
         };
         let ckpt_file = BorrowedCheckpoint {
             version: 2,
@@ -3085,6 +3209,7 @@ mod tests {
             optimizer_m: &empty_opt,
             optimizer_v: &empty_opt,
             timestamp_utc: "2026-12-11T00:00:00Z",
+            extensions: Default::default(),
         };
 
         let p_mem = mem_mgr.save_borrowed(&ckpt_mem).expect("save in-memory");
@@ -3942,6 +4067,7 @@ mod tests {
             optimizer_m: &empty,
             optimizer_v: &empty,
             timestamp_utc: "2026-12-13T00:00:00Z",
+            extensions: Default::default(),
         };
         let missing_worker = guard.path().join("nonexistent.zgs2");
         let err = manager

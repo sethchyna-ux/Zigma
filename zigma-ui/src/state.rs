@@ -480,6 +480,10 @@ fn default_denoise_latent_dropout() -> String {
     "0.0".into()
 }
 
+fn default_patch_layout() -> String {
+    "byte-grid".into()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -549,6 +553,8 @@ pub struct TrainingForm {
     pub denoise_latent_dropout: String,
     #[serde(default = "default_patch_stride")]
     pub patch_stride: String,
+    #[serde(default = "default_patch_layout")]
+    pub patch_layout: String,
     #[serde(default = "default_true")]
     pub patch_utf8_safe: bool,
     pub distributed: bool,
@@ -628,6 +634,7 @@ impl Default for TrainingForm {
             denoise_latent_sigma: default_denoise_latent_sigma(),
             denoise_latent_dropout: default_denoise_latent_dropout(),
             patch_stride: default_patch_stride(),
+            patch_layout: default_patch_layout(),
             patch_utf8_safe: true,
             distributed: false,
             split_mode: "layer".into(),
@@ -1571,6 +1578,10 @@ impl UiState {
                 }
                 "--patch-stride" => {
                     self.training.patch_stride = take_val(&mut index)?;
+                    applied_flags += 1;
+                }
+                "--patch-layout" => {
+                    self.training.patch_layout = take_val(&mut index)?;
                     applied_flags += 1;
                 }
                 "--patch-utf8-safe" => {
@@ -2944,6 +2955,35 @@ mod tests {
         assert_eq!(state.planner_vocab_size, "8192");
         assert_eq!(state.planner_batch, "4");
         assert_eq!(state.planner_seq, "256");
+    }
+
+    #[test]
+    fn hydrates_byte_patch_training_flags_with_legacy_defaults() {
+        let mut state = UiState::default();
+        let cmd = r#"zigma-cli --train --tokenizer byte-patch --patch-layout byte-grid --patch-stride 6 --patch-utf8-safe false --denoise noisy-byte --denoise-mask-ratio 0.2"#;
+        let parsed = state.hydrate_from_command_str(cmd).expect("parse byte-patch");
+        assert!(parsed >= 5);
+        assert_eq!(state.training.tokenizer, "byte-patch");
+        assert_eq!(state.training.patch_layout, "byte-grid");
+        assert_eq!(state.training.patch_stride, "6");
+        assert!(!state.training.patch_utf8_safe);
+        assert_eq!(state.training.denoise_mode, "noisy-byte");
+        assert_eq!(state.training.denoise_mask_ratio, "0.2");
+
+        // Legacy persisted TrainingForm JSON without byte-patch fields still parses.
+        let legacy: super::TrainingForm =
+            serde_json::from_str("{\"tokenizer\":\"byte\"}").expect("legacy form");
+        assert_eq!(legacy.patch_layout, "byte-grid");
+        assert_eq!(legacy.patch_stride, "4");
+        assert!(legacy.patch_utf8_safe);
+        assert_eq!(legacy.denoise_mode, "off");
+        assert_eq!(legacy.denoise_mask_ratio, "0.15");
+
+        let mut pooled = UiState::default();
+        pooled
+            .hydrate_from_command_str("zigma-cli --train --tokenizer byte-patch --patch-layout patch-pooled")
+            .expect("parse pooled");
+        assert_eq!(pooled.training.patch_layout, "patch-pooled");
     }
 
     #[test]

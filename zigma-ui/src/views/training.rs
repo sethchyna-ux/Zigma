@@ -252,6 +252,18 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
             .on_hover_text("Tokenization mode: byte (256), char, or BPE (tokenizer.json / GPT-2)");
         if state.training.tokenizer == "byte-patch" {
             ui.horizontal(|ui| {
+                ui.label("Layout");
+                egui::ComboBox::from_id_salt("training-byte-layout")
+                    .selected_text(state.training.patch_layout.clone())
+                    .show_ui(ui, |ui| {
+                        for layout in ["byte-grid", "patch-pooled"] {
+                            ui.selectable_value(
+                                &mut state.training.patch_layout,
+                                layout.into(),
+                                layout,
+                            );
+                        }
+                    });
                 ui.label("Patch stride");
                 ui.add(egui::TextEdit::singleline(&mut state.training.patch_stride).desired_width(52.0));
                 ui.checkbox(&mut state.training.patch_utf8_safe, "UTF-8 safe boundaries");
@@ -1982,6 +1994,11 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
         tokenizer: state.training.tokenizer.clone(),
         denoise_mode: state.training.denoise_mode.clone(),
         denoise_mask_ratio: parse_f64(&state.training.denoise_mask_ratio, 0.15),
+        patch_layout: if state.training.patch_layout.trim().is_empty() {
+            "byte-grid".into()
+        } else {
+            state.training.patch_layout.trim().to_string()
+        },
         denoise_swap_prob: parse_f64(&state.training.denoise_swap_prob, 0.05),
         denoise_drop_prob: parse_f64(&state.training.denoise_drop_prob, 0.05),
         denoise_typo_prob: parse_f64(&state.training.denoise_typo_prob, 0.05),

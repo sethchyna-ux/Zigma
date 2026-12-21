@@ -1,12 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+
+use super::byte_patch::{ByteModeConfig, PatcherConfig, SequenceLayout};
+use super::lineage::BuildLineage;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Metadata manifest written to `.zigma/runs/<pid>_<run_id>.json` for active and recent CLI runs.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ActiveRunManifest {
     pub pid: u32,
     pub run_id: String,
@@ -23,10 +26,23 @@ pub struct ActiveRunManifest {
     pub failure_reason: Option<String>,
     #[serde(default)]
     pub recovery_checkpoint: Option<String>,
-    /// Input codec / patcher / denoising summary (e.g. `byte-patch patcher=fixed-x4+utf8
-    /// denoise=patch-span`). Absent for legacy BPE runs.
+    /// Input codec / layout / patcher / denoising summary (e.g. `byte-patch
+    /// layout=byte-grid patcher=fixed-x4+utf8(max=7) denoise=patch-span`).
+    /// Absent for legacy BPE runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_codec: Option<String>,
+    /// Explicit byte-patch layout tag (`byte-grid` | `patch-pooled`); absent for legacy BPE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_layout: Option<SequenceLayout>,
+    /// Patcher kind, UTF-8 safety, and patch-sizing parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patcher: Option<PatcherConfig>,
+    /// Longest patch the configured patcher can emit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_max_len: Option<usize>,
+    /// Optional compile-time/explicit build provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_lineage: Option<BuildLineage>,
 }
 
 /// Structured per-step telemetry appended as JSON lines to `<pid>_<run_id>.metrics.jsonl`.
@@ -160,6 +176,10 @@ impl RunRegistryWriter {
             failure_reason: None,
             recovery_checkpoint: None,
             input_codec: None,
+            input_layout: None,
+            patcher: None,
+            patch_max_len: None,
+            build_lineage: None,
         };
 
         write_manifest_atomic(&manifest_path, &manifest)?;
@@ -204,10 +224,32 @@ impl RunRegistryWriter {
         Ok(())
     }
 
-    /// Records the input codec / patcher / denoising summary in the manifest so a run's
-    /// representation is visible to tooling and cannot be confused with a BPE run.
+    /// Records the input codec / layout / patcher / denoising summary in the manifest so
+    /// a run's representation is visible to tooling and cannot be confused with a BPE run.
     pub fn set_input_codec(&mut self, summary: &str) -> io::Result<()> {
         self.manifest.input_codec = Some(summary.to_string());
+        write_manifest_atomic(&self.manifest_path, &self.manifest)
+    }
+
+    /// Records structured byte-patch layout and patch-sizing metadata. Legacy/default BPE
+    /// configurations leave the manifest fields absent so existing manifests stay unchanged.
+    pub fn set_input_config(&mut self, cfg: &ByteModeConfig) -> io::Result<()> {
+        if cfg.is_default() {
+            return Ok(());
+        }
+        self.manifest.input_codec = Some(cfg.summary());
+        self.manifest.input_layout = cfg.layout;
+        self.manifest.patcher = Some(cfg.patcher.clone());
+        self.manifest.patch_max_len = Some(cfg.patcher.max_patch_len());
+        write_manifest_atomic(&self.manifest_path, &self.manifest)
+    }
+
+    /// Records optional build/git provenance, preserving legacy manifest JSON when absent.
+    pub fn set_build_lineage(&mut self, lineage: Option<&BuildLineage>) -> io::Result<()> {
+        let Some(lineage) = lineage.filter(|lineage| !lineage.is_empty()) else {
+            return Ok(());
+        };
+        self.manifest.build_lineage = Some(lineage.clone());
         write_manifest_atomic(&self.manifest_path, &self.manifest)
     }
 
@@ -507,6 +549,47 @@ mod tests {
         let legacy: super::ActiveRunManifest = serde_json::from_str(&before).expect("legacy");
         assert_eq!(legacy.input_codec, None);
 
+        let config = crate::training::byte_patch::ByteModeConfig {
+            codec: crate::training::byte_patch::InputCodec::BytePatch,
+            layout: Some(crate::training::byte_patch::SequenceLayout::ByteGrid),
+            ..Default::default()
+        };
+        writer.set_input_config(&config).expect("record config");
+        let raw = std::fs::read_to_string(writer.manifest_path()).expect("read");
+        let raw_json: serde_json::Value =
+            serde_json::from_str(&raw).expect("parse manifest json");
+        assert_eq!(raw_json["input_layout"], "byte-grid");
+        assert_eq!(raw_json["patch_max_len"], 7);
+        assert_eq!(raw_json["patcher"]["stride"], 4);
+        let found = discover_runs(std::slice::from_ref(&dir));
+        assert_eq!(
+            found[0].1.input_layout,
+            Some(crate::training::byte_patch::SequenceLayout::ByteGrid)
+        );
+        assert_eq!(found[0].1.patch_max_len, Some(7));
+        assert_eq!(found[0].1.patcher.as_ref().map(|p| p.stride), Some(4));
+
+        let lineage = crate::training::lineage::BuildLineage {
+            git_sha: Some("abc1234".into()),
+            git_dirty: Some(false),
+            ..Default::default()
+        };
+        writer
+            .set_build_lineage(Some(&lineage))
+            .expect("record lineage");
+        let found = discover_runs(std::slice::from_ref(&dir));
+        assert_eq!(found[0].1.build_lineage, Some(lineage));
+
+        // Default BPE config remains a no-op so legacy manifests stay unchanged.
+        let before_bpe = std::fs::read_to_string(writer.manifest_path()).expect("read");
+        writer
+            .set_input_config(&crate::training::byte_patch::ByteModeConfig::default())
+            .expect("default no-op");
+        assert_eq!(
+            before_bpe,
+            std::fs::read_to_string(writer.manifest_path()).expect("read")
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -533,6 +616,10 @@ mod tests {
             failure_reason: None,
             recovery_checkpoint: None,
             input_codec: None,
+            input_layout: None,
+            patcher: None,
+            patch_max_len: None,
+            build_lineage: None,
         };
         super::write_manifest_atomic(&manifest_path, &manifest).expect("write manifest");
 

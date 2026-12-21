@@ -1,18 +1,21 @@
 //! Denoising objectives for the opt-in byte-patch text path.
 //!
 //! Everything here is off by default (`DenoiseMode::Off`) and only reachable with
-//! `InputCodec::BytePatch`. Corruption is *UTF-8 safe*: masks, drops, swaps and
-//! typos act on whole codepoint segments (see [`segment_tokens`]), so a continuation
-//! byte is never left orphaned by the corruption itself. A window that was cut
-//! mid-codepoint by the dataset stream keeps its orphan head untouched.
+//! `InputCodec::BytePatch`. Corruption is *UTF-8 safe*: masks, placeholder drops,
+//! swaps and substitutions act on whole codepoint segments (see [`segment_tokens`]),
+//! so a continuation byte is never left orphaned by the corruption itself. A window
+//! that was cut mid-codepoint by the dataset stream keeps its orphan head untouched.
 //!
+//! Denoising v1 is sequence-length preserving: substitutions, adjacent codepoint
+//! swaps, and `MASK_ID` placeholder drops. True length-changing drops are deferred.
 //! Objectives (all operate on a contiguous LM window `inputs`/`targets` with
 //! `targets[i] == inputs[i + 1]`):
 //!
 //! * `patch-span`  – mask whole patches; supervise reconstruction of masked bytes.
 //! * `block-byte`  – inside every patch, mask a random subset of codepoints.
-//! * `noisy-byte`  – swap / drop / typo codepoints in the input; targets stay the
-//!   clean next byte.
+//! * `noisy-byte`  – same-length substitutions / swaps, and whole-codepoint
+//!   `MASK_ID` placeholder drops; sequence length and positional clean next-byte
+//!   targets are preserved.
 //! * `latent-patch`– add noise / dropout to the embeddings of each patch (shared
 //!   across the patch), leaving tokens and clean next-byte targets unchanged.
 //!
@@ -26,7 +29,7 @@ use thiserror::Error;
 
 use super::autodiff::IGNORE_INDEX;
 use super::byte_patch::{
-    BYTE_PATCH_VOCAB_SIZE, ByteCodec, ByteModeConfig, MASK_ID, PAD_ID, PatchBoundaryPolicy,
+    BYTE_PATCH_VOCAB_SIZE, ByteCodec, ByteModeConfig, MASK_ID, PatchBoundaryPolicy,
     PatchStates, Segmentation, patch_spans, segment_tokens, snap_mask_to_segments,
 };
 
@@ -173,7 +176,9 @@ pub struct DenoiseConfig {
     /// patch-span: probability a patch is masked. block-byte: expected fraction of
     /// codepoints masked inside every patch.
     pub mask_ratio: f32,
-    /// noisy-byte: per-codepoint probabilities (applied typo → swap → drop).
+    /// noisy-byte: per-codepoint probabilities (applied typo → swap → MASK drop).
+    /// `drop_prob` replaces a whole codepoint with `MASK_ID` placeholders at the same
+    /// positions; it does not shorten or re-align the sequence.
     pub swap_prob: f32,
     pub drop_prob: f32,
     pub typo_prob: f32,
@@ -488,35 +493,38 @@ fn noisy_sequence(
         }
     }
 
-    // 3. drop whole codepoints; each surviving position keeps its clean target so the
-    //    model must predict the clean continuation from a gapped context.
+    // 3. MASK-placeholder drop: replace whole codepoints with MASK_ID at their
+    //    original positions. Length and positional clean next-byte targets stay intact;
+    //    true length-changing deletions are deliberately out of scope for v1.
     let cur = segment_tokens(&x);
-    let mut drop = vec![false; n];
+    let mut masked_any = false;
+    let mut placeholder_count = 0usize;
     for (i, seg) in cur.segments.iter().enumerate() {
         let protected = (i == 0 && cur.orphan_head) || ByteCodec::is_special(x[seg.start]);
         if !protected && segment_is_valid_utf8(&x[seg.clone()]) && rng.chance(cfg.drop_prob) {
-            drop[seg.clone()].fill(true);
+            x[seg.clone()].fill(MASK_ID);
+            masked_any = true;
+            placeholder_count += seg.len();
         }
     }
-    if drop.iter().all(|&d| d) {
-        drop.fill(false);
-    }
-    let mut out_x = Vec::with_capacity(n);
-    let mut out_t = Vec::with_capacity(n);
-    for p in 0..n {
-        if !drop[p] {
-            out_x.push(x[p]);
-            out_t.push(t0[p]);
+    if masked_any && placeholder_count == n {
+        // Keep at least one byte token as input; targets stay clean.
+        let first = cur
+            .segments
+            .iter()
+            .find(|seg| {
+                !ByteCodec::is_special(inputs[seg.start])
+                    && inputs[seg.start..seg.end].iter().all(|&t| t < 256)
+            })
+            .cloned();
+        if let Some(seg) = first {
+            x[seg.clone()].copy_from_slice(&inputs[seg]);
         }
     }
-    while out_x.len() < n {
-        out_x.push(PAD_ID);
-        out_t.push(IGNORE_INDEX);
-    }
-    let corrupted = out_x.iter().zip(inputs).map(|(a, b)| a != b).collect();
+    let corrupted = x.iter().zip(inputs).map(|(a, b)| a != b).collect();
     DenoisedSequence {
-        inputs: out_x,
-        targets: out_t,
+        inputs: x,
+        targets: t0,
         corrupted,
         patch_spans: Vec::new(),
     }
@@ -638,6 +646,7 @@ impl ByteBatchPlan {
     /// objective is active (the legacy training path then runs unchanged).
     pub fn new(cfg: &ByteModeConfig, model_vocab_size: usize) -> Result<Option<Self>, String> {
         cfg.validate(model_vocab_size)?;
+        cfg.validate_active_layout()?;
         if !cfg.denoise.is_active() {
             return Ok(None);
         }
@@ -695,6 +704,7 @@ impl ByteBatchPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::training::byte_patch::PAD_ID;
     use crate::training::byte_patch::{
         BytePatchPipeline, FixedStridePatcher, PatcherConfig, ReferencePackDecoder,
         ReferencePackEncoder,
@@ -849,44 +859,69 @@ mod tests {
     fn noisy_byte_keeps_inputs_valid_utf8_and_targets_clean() {
         for (si, text) in SAMPLES.iter().enumerate() {
             let (x, t) = window(text);
-            let mut clean = x.clone();
-            clean.push(*t.last().unwrap());
             let mut changed_any = false;
             for seed in 0..60u64 {
                 let mut rng = SplitMix64::from_parts(9, seed, si as u64, 2);
                 let out =
                     denoise_sequence(&cfg(DenoiseMode::NoisyByte), &patcher(4), &x, &t, &mut rng)
                         .unwrap();
-                assert_eq!(out.inputs.len(), x.len());
+                assert_eq!(out.inputs.len(), x.len(), "noisy-byte must preserve length");
                 assert_eq!(out.targets.len(), x.len());
                 changed_any |= out.inputs != x;
-                // Valid-UTF-8 prefix before PAD tail (text itself is valid but for the
-                // final target byte, which is never an input).
+                assert!(!out.inputs.contains(&PAD_ID), "no true length-changing drops");
+                // MASK placeholders are skipped by byte decoding; the surviving
+                // original codepoints plus substitutions/swaps remain valid UTF-8.
+                // The window cuts the last byte of the text, so a truncated trailing
+                // codepoint (and only that) is allowed.
                 let payload: Vec<u8> = out
                     .inputs
                     .iter()
-                    .take_while(|&&p| p != PAD_ID)
-                    .map(|&p| p as u8)
+                    .filter(|&&t| t < crate::training::byte_patch::BYTE_ALPHABET)
+                    .map(|&t| t as u8)
                     .collect();
-                let valid_prefix_ok = match std::str::from_utf8(&payload) {
-                    Ok(_) => true,
-                    // Only a truncated trailing codepoint (window edge) is allowed.
-                    Err(e) => e.error_len().is_none(),
-                };
-                assert!(valid_prefix_ok, "noisy input is not UTF-8-safe: {text:?}");
-                // Every supervised target is the clean next byte of some clean position.
-                for tgt in out.targets.iter().filter(|&&v| v != IGNORE_INDEX) {
-                    assert!(clean.contains(&(*tgt as u32)));
+                if let Err(err) = std::str::from_utf8(&payload) {
+                    assert!(
+                        err.error_len().is_none(),
+                        "noisy input is not UTF-8-safe: {text:?} seed={seed} payload={payload:?}"
+                    );
                 }
-                // Padding tail carries no supervision.
-                for (p, &tok) in out.inputs.iter().enumerate() {
-                    if tok == PAD_ID {
-                        assert_eq!(out.targets[p], IGNORE_INDEX);
-                    }
-                }
+                // Positional clean next-byte targets never move.
+                assert_eq!(
+                    out.targets,
+                    t.iter().map(|&v| i64::from(v)).collect::<Vec<_>>()
+                );
             }
             assert!(changed_any, "noisy-byte never changed {text:?}");
         }
+    }
+
+    #[test]
+    fn noisy_drop_uses_mask_placeholder_not_deletion() {
+        let (x, t) = window("café déjà vu 日本語 🦀 end");
+        let c = DenoiseConfig {
+            mode: DenoiseMode::NoisyByte,
+            typo_prob: 0.0,
+            swap_prob: 0.0,
+            drop_prob: 1.0,
+            ..Default::default()
+        };
+        let mut rng = SplitMix64::new(17);
+        let out = denoise_sequence(&c, &patcher(4), &x, &t, &mut rng).unwrap();
+        assert_eq!(out.inputs.len(), x.len());
+        assert!(!out.inputs.contains(&PAD_ID));
+        assert_eq!(
+            out.targets,
+            t.iter().map(|&v| i64::from(v)).collect::<Vec<_>>()
+        );
+        assert!(out.corrupted.iter().any(|&b| b));
+        // Dropped codepoints are fully MASK-placed (never a partial continuation).
+        assert_segment_uniform(&out.corrupted, &x);
+        for (i, &tok) in out.inputs.iter().enumerate() {
+            if out.corrupted[i] {
+                assert_eq!(tok, MASK_ID);
+            }
+        }
+        assert!(ByteCodec.decode_strict(&out.inputs).is_ok());
     }
 
     #[test]
@@ -1042,6 +1077,7 @@ mod tests {
 
         let mode = ByteModeConfig {
             codec: crate::training::byte_patch::InputCodec::BytePatch,
+            layout: Some(crate::training::byte_patch::SequenceLayout::ByteGrid),
             denoise: cfg(DenoiseMode::PatchSpan),
             ..Default::default()
         };

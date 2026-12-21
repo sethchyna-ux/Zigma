@@ -197,33 +197,65 @@ pub(crate) struct Args {
     )]
     pub(crate) tokenizer: String,
 
+    /// Byte-patch layout tag persisted in checkpoints/manifests (requires --tokenizer byte-patch).
+    #[arg(
+        long,
+        default_value = "byte-grid",
+        value_parser = ["byte-grid", "patch-pooled"]
+    )]
+    pub(crate) patch_layout: String,
+    /// Byte-patch boundary policy: fixed stride or entropy/boundary-probability threshold hook.
+    #[arg(
+        long,
+        default_value = "fixed-stride",
+        value_parser = ["fixed-stride", "entropy-threshold"]
+    )]
+    pub(crate) patcher: String,
     /// Byte-patch denoising objective (requires --tokenizer byte-patch).
     #[arg(long, default_value="off", value_parser=["off","patch-span","block-byte","noisy-byte","latent-patch"])]
     pub(crate) denoise: String,
     /// Fraction of patches/codepoints masked by masked byte objectives.
     #[arg(long, default_value_t = 0.15)]
     pub(crate) denoise_mask_ratio: f32,
+    /// noisy-byte: per-codepoint substitution (typo) probability.
+    #[arg(long, default_value_t = 0.05)]
+    pub(crate) denoise_typo_prob: f32,
+    /// noisy-byte: per-codepoint adjacent swap probability.
+    #[arg(long, default_value_t = 0.05)]
+    pub(crate) denoise_swap_prob: f32,
+    /// noisy-byte: per-codepoint MASK placeholder drop probability (no length change).
+    #[arg(long, default_value_t = 0.05)]
+    pub(crate) denoise_drop_prob: f32,
+    /// latent-patch: Gaussian noise sigma.
+    #[arg(long, default_value_t = 0.1)]
+    pub(crate) denoise_latent_sigma: f32,
+    /// latent-patch: whole-patch embedding dropout probability.
+    #[arg(long, default_value_t = 0.0)]
+    pub(crate) denoise_latent_dropout: f32,
+    /// Supervise only masked positions (`false` keeps clean next-byte supervision too).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub(crate) denoise_masked_loss_only: bool,
+    /// Deterministic seed for denoising corruption.
+    #[arg(long, default_value_t = 1337)]
+    pub(crate) denoise_seed: u64,
     /// Maximum byte stride for fixed byte-patch boundaries.
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(usize))]
     pub(crate) patch_stride: usize,
     /// Keep patch boundaries on UTF-8 codepoint boundaries.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub(crate) patch_utf8_safe: bool,
-    /// Noisy-byte corruption probabilities (applied typo -> swap -> drop).
-    #[arg(long, default_value_t = 0.05)]
-    pub(crate) denoise_swap_prob: f32,
-    /// Fraction of codepoints dropped by --denoise noisy-byte.
-    #[arg(long, default_value_t = 0.05)]
-    pub(crate) denoise_drop_prob: f32,
-    /// Fraction of codepoints replaced by a random typo by --denoise noisy-byte.
-    #[arg(long, default_value_t = 0.05)]
-    pub(crate) denoise_typo_prob: f32,
-    /// Gaussian noise sigma for --denoise latent-patch.
-    #[arg(long, default_value_t = 0.1)]
-    pub(crate) denoise_latent_sigma: f32,
-    /// Whole-patch dropout probability for --denoise latent-patch.
-    #[arg(long, default_value_t = 0.0)]
-    pub(crate) denoise_latent_dropout: f32,
+    /// entropy-threshold patcher score threshold.
+    #[arg(long, default_value_t = 0.5)]
+    pub(crate) patch_threshold: f32,
+    /// entropy-threshold patcher minimum patch length in bytes.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(usize))]
+    pub(crate) patch_min: usize,
+    /// entropy-threshold patcher maximum patch length in bytes.
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(usize))]
+    pub(crate) patch_max: usize,
+    /// Explicit git revision override for run/checkpoint lineage (no runtime git call).
+    #[arg(long, value_name = "SHA")]
+    pub(crate) git_sha: Option<String>,
 
     /// Path to a vocab.json file (for character tokenizer or custom vocabulary)
     #[arg(long, value_name = "FILE")]

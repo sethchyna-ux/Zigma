@@ -101,7 +101,9 @@ pub(crate) fn open_token_stream(
                 path.display()
             )
         })?;
-        if tok.kind() == "byte" {
+        if tok.kind() == "byte" || tok.kind() == "byte-patch" {
+            // `byte` and the tokenizer-free `byte-patch` codec both stream raw
+            // bytes; the byte-patch vocabulary is 0..=255 + specials (261).
             Ok((
                 "FileTokenStream",
                 format!("Byte-level streaming [{}]", tok.identity()),

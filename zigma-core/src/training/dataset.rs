@@ -1,3 +1,4 @@
+use crate::training::midtraining::{ReplayCoverage, SourceDescriptor, TrainingAccounting};
 use crate::training::tokenizer::Tokenizer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -83,6 +84,34 @@ pub trait TokenStream {
 
     /// Fetches the next training batch: (inputs [seq_len], targets [seq_len]).
     fn next_batch(&mut self, seq_len: usize) -> Result<(Vec<u32>, Vec<u32>), DatasetError>;
+
+    /// Source descriptors used for mixture hashing and exposure accounting.
+    fn source_descriptors(&self) -> Vec<SourceDescriptor> {
+        vec![SourceDescriptor {
+            source_id: crate::training::midtraining::PRIMARY_SOURCE_ID.into(),
+            identity: self.identity(),
+            source_path: self.source_path().map(|p| p.display().to_string()),
+            cursor: self.cursor(),
+        }]
+    }
+
+    /// Source id that served the most recent batch, if the stream tracks multiple sources.
+    fn last_batch_source(&self) -> Option<String> {
+        None
+    }
+
+    /// Replay guarantee/coverage reported by replay-guarded streams.
+    fn replay_coverage(&self) -> Option<ReplayCoverage> {
+        None
+    }
+
+    /// Restores per-source cursors from persisted checkpoint accounting.
+    fn restore_source_cursors(
+        &mut self,
+        _accounting: &TrainingAccounting,
+    ) -> Result<(), DatasetError> {
+        Ok(())
+    }
 }
 
 /// In-memory synthetic token stream with predictable arithmetic patterns.

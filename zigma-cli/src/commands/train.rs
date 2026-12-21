@@ -11,7 +11,10 @@ use zigma_core::training::{
     TrainExitStatus, Trainer, TrainerConfig, TransformerConfig, TransformerLm,
     resolve_training_tokenizer,
 };
-use zigma_core::training::{ByteModeConfig, DenoiseConfig, DenoiseMode, InputCodec, PatcherConfig};
+use zigma_core::training::{
+    BuildLineage, ByteModeConfig, DenoiseConfig, DenoiseMode, InputCodec, PatcherConfig,
+    PatcherKind, SequenceLayout,
+};
 
 pub(crate) async fn run(
     args: &mut Args,
@@ -293,11 +296,36 @@ pub(crate) async fn run(
     } else {
         InputCodec::Bpe
     };
+    let layout = if codec == InputCodec::BytePatch {
+        if loaded_resume.is_some() && !cli_provided(matches, "patch_layout") {
+            saved_byte_mode
+                .and_then(|mode| mode.layout)
+                .or(Some(SequenceLayout::ByteGrid))
+        } else {
+            Some(args.patch_layout.parse().map_err(anyhow::Error::msg)?)
+        }
+    } else {
+        None
+    };
+    let denoise_cli_touched = [
+        "denoise",
+        "denoise_mask_ratio",
+        "denoise_swap_prob",
+        "denoise_drop_prob",
+        "denoise_typo_prob",
+        "denoise_latent_sigma",
+        "denoise_latent_dropout",
+        "denoise_masked_loss_only",
+        "denoise_seed",
+    ]
+    .iter()
+    .any(|name| cli_provided(matches, name));
+    let saved_denoise = saved_byte_mode
+        .map(|mode| mode.denoise.clone())
+        .unwrap_or_default();
     let denoise_mode: DenoiseMode = if loaded_resume.is_some() && !cli_provided(matches, "denoise")
     {
-        saved_byte_mode
-            .map(|mode| mode.denoise.mode)
-            .unwrap_or(DenoiseMode::Off)
+        saved_denoise.mode
     } else {
         args.denoise.parse().map_err(anyhow::Error::msg)?
     };
@@ -305,55 +333,94 @@ pub(crate) async fn run(
         denoise_mode == DenoiseMode::Off || codec == InputCodec::BytePatch,
         "--denoise requires --tokenizer byte-patch"
     );
-    let mut patcher = if loaded_resume.is_some() {
+    let patcher_cli_touched = [
+        "patch_stride",
+        "patch_utf8_safe",
+        "patcher",
+        "patch_threshold",
+        "patch_min",
+        "patch_max",
+    ]
+    .iter()
+    .any(|name| cli_provided(matches, name));
+    let patcher = if loaded_resume.is_some() && !patcher_cli_touched {
         saved_byte_mode
             .map(|mode| mode.patcher.clone())
             .unwrap_or_default()
     } else {
-        PatcherConfig::default()
+        PatcherConfig {
+            kind: args.patcher.parse::<PatcherKind>().map_err(anyhow::Error::msg)?,
+            stride: args.patch_stride,
+            utf8_safe: args.patch_utf8_safe,
+            threshold: args.patch_threshold,
+            min_patch: args.patch_min,
+            max_patch: args.patch_max,
+        }
     };
-    if loaded_resume.is_none() || cli_provided(matches, "patch_stride") {
-        patcher.stride = args.patch_stride;
-    }
-    if loaded_resume.is_none() || cli_provided(matches, "patch_utf8_safe") {
-        patcher.utf8_safe = args.patch_utf8_safe;
-    }
-
-    let mut denoise = if loaded_resume.is_some() {
-        saved_byte_mode
-            .map(|mode| mode.denoise.clone())
-            .unwrap_or_default()
+    let denoise = if loaded_resume.is_some() && !denoise_cli_touched {
+        saved_denoise
     } else {
-        DenoiseConfig::default()
+        let base = if loaded_resume.is_some() {
+            saved_denoise
+        } else {
+            DenoiseConfig::default()
+        };
+        let pick = |touched: bool, value: f32, saved: f32| if touched { value } else { saved };
+        let pick_u64 = |touched: bool, value: u64, saved: u64| if touched { value } else { saved };
+        let pick_bool = |touched: bool, value: bool, saved: bool| if touched { value } else { saved };
+        DenoiseConfig {
+            mode: denoise_mode,
+            mask_ratio: pick(
+                cli_provided(matches, "denoise_mask_ratio"),
+                args.denoise_mask_ratio,
+                base.mask_ratio,
+            ),
+            swap_prob: pick(
+                cli_provided(matches, "denoise_swap_prob"),
+                args.denoise_swap_prob,
+                base.swap_prob,
+            ),
+            drop_prob: pick(
+                cli_provided(matches, "denoise_drop_prob"),
+                args.denoise_drop_prob,
+                base.drop_prob,
+            ),
+            typo_prob: pick(
+                cli_provided(matches, "denoise_typo_prob"),
+                args.denoise_typo_prob,
+                base.typo_prob,
+            ),
+            latent_sigma: pick(
+                cli_provided(matches, "denoise_latent_sigma"),
+                args.denoise_latent_sigma,
+                base.latent_sigma,
+            ),
+            latent_dropout: pick(
+                cli_provided(matches, "denoise_latent_dropout"),
+                args.denoise_latent_dropout,
+                base.latent_dropout,
+            ),
+            masked_loss_only: pick_bool(
+                cli_provided(matches, "denoise_masked_loss_only"),
+                args.denoise_masked_loss_only,
+                base.masked_loss_only,
+            ),
+            seed: pick_u64(
+                cli_provided(matches, "denoise_seed"),
+                args.denoise_seed,
+                base.seed,
+            ),
+        }
     };
-    if loaded_resume.is_none() || cli_provided(matches, "denoise") {
-        denoise.mode = denoise_mode;
-    }
-    if loaded_resume.is_none() || cli_provided(matches, "denoise_mask_ratio") {
-        denoise.mask_ratio = args.denoise_mask_ratio;
-    }
-    if loaded_resume.is_none() || cli_provided(matches, "denoise_swap_prob") {
-        denoise.swap_prob = args.denoise_swap_prob;
-    }
-    if loaded_resume.is_none() || cli_provided(matches, "denoise_drop_prob") {
-        denoise.drop_prob = args.denoise_drop_prob;
-    }
-    if loaded_resume.is_none() || cli_provided(matches, "denoise_typo_prob") {
-        denoise.typo_prob = args.denoise_typo_prob;
-    }
-    if loaded_resume.is_none() || cli_provided(matches, "denoise_latent_sigma") {
-        denoise.latent_sigma = args.denoise_latent_sigma;
-    }
-    if loaded_resume.is_none() || cli_provided(matches, "denoise_latent_dropout") {
-        denoise.latent_dropout = args.denoise_latent_dropout;
-    }
-
     let byte_patch = ByteModeConfig {
         codec,
+        layout,
         patcher,
         denoise,
     };
     byte_patch.denoise.validate().map_err(anyhow::Error::msg)?;
+    byte_patch.patcher.validate().map_err(|e| anyhow::Error::msg(e.to_string()))?;
+    let build_lineage = BuildLineage::resolve(args.git_sha.as_deref());
     let saved_trainer = loaded_resume
         .as_ref()
         .and_then(|s| s.resume.trainer.as_ref());
@@ -480,6 +547,7 @@ pub(crate) async fn run(
         loss_spike_multiplier: effective_loss_spike_multiplier,
         amp_fp16: args.amp == "fp16",
         byte_patch,
+        build_lineage,
     };
 
     // Determine vocabulary size
@@ -771,7 +839,10 @@ pub(crate) async fn run(
         trainer.config.max_steps,
         tokens_per_step,
     );
-    telemetry_sink.record_input_codec(&trainer.config.byte_patch.summary());
+    telemetry_sink.record_run_lineage(
+        &trainer.config.byte_patch,
+        trainer.config.build_lineage.as_ref(),
+    );
 
     if let Some(ref arch_addr) = args.arch_worker {
         crate::commands::train_distributed::run(

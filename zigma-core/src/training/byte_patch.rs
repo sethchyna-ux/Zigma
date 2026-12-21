@@ -67,6 +67,52 @@ pub enum InputCodec {
     BytePatch,
 }
 
+/// Explicit sequence layout for the opt-in byte-patch input path.
+///
+/// `seq_len` always counts backbone positions. `ByteGrid` uses one backbone
+/// position per UTF-8 byte (the first working end-to-end slice). `PatchPooled`
+/// uses one backbone position per pooled byte patch and requires the dedicated
+/// pooled CPU/WGPU encoder/decoder stack; native Metal/CUDA stages explicitly
+/// reject it until dedicated kernels exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SequenceLayout {
+    ByteGrid,
+    PatchPooled,
+}
+
+impl SequenceLayout {
+    pub const CLI_VALUES: &'static [&'static str] = &["byte-grid", "patch-pooled"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ByteGrid => "byte-grid",
+            Self::PatchPooled => "patch-pooled",
+        }
+    }
+}
+
+impl std::fmt::Display for SequenceLayout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SequenceLayout {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "byte-grid" | "bytegrid" | "byte_grid" => Ok(Self::ByteGrid),
+            "patch-pooled" | "patchpooled" | "patch_pooled" => Ok(Self::PatchPooled),
+            other => Err(format!(
+                "Unsupported byte-patch layout '{other}'; expected one of: {}",
+                Self::CLI_VALUES.join(", ")
+            )),
+        }
+    }
+}
+
 impl InputCodec {
     pub const CLI_VALUES: &'static [&'static str] = &["bpe", "byte-patch"];
 
@@ -231,10 +277,20 @@ pub fn snap_mask_to_segments(mask: &mut [bool], segments: &[Range<usize>]) {
 ///
 /// Implementations return strictly increasing start offsets beginning with `0`
 /// (empty for an empty window). `scores` carries optional per-token signals (for
-/// example next-byte entropy from a small byte LM) that dynamic policies may use.
+/// example next-byte entropy from a small byte LM, or externally supplied
+/// boundary probabilities) that dynamic policies may use.
 pub trait PatchBoundaryPolicy: Send + Sync {
     fn name(&self) -> &'static str;
     fn boundaries(&self, tokens: &[u32], scores: Option<&[f32]>) -> Vec<usize>;
+}
+
+/// Externally supplied boundary-probability hook. Training a learned boundary
+/// predictor is out of scope for v1; callers/models may provide probabilities and
+/// [`EntropyThresholdPatcher`] consumes them without changing the policy contract.
+pub trait BoundaryProbabilityHook: Send + Sync {
+    fn name(&self) -> &'static str;
+    /// Per-token probability in `[0, 1]` that a patch starts at this token.
+    fn boundary_probabilities(&self, tokens: &[u32]) -> Option<Vec<f32>>;
 }
 
 /// Converts boundary offsets into contiguous patch ranges covering `len` tokens.
@@ -312,6 +368,19 @@ pub struct EntropyThresholdPatcher {
     pub utf8_safe: bool,
 }
 
+impl EntropyThresholdPatcher {
+    /// Applies this threshold policy using scores supplied by an external hook
+    /// (entropy or boundary probabilities).
+    pub fn boundaries_with_hook(
+        &self,
+        tokens: &[u32],
+        hook: &dyn BoundaryProbabilityHook,
+    ) -> Vec<usize> {
+        let scores = hook.boundary_probabilities(tokens);
+        self.boundaries(tokens, scores.as_deref())
+    }
+}
+
 impl PatchBoundaryPolicy for EntropyThresholdPatcher {
     fn name(&self) -> &'static str {
         "entropy-threshold"
@@ -357,15 +426,52 @@ impl PatchBoundaryPolicy for EntropyThresholdPatcher {
 pub enum PatcherKind {
     #[default]
     FixedStride,
+    /// Threshold policy for externally supplied entropy/boundary-probability scores.
+    EntropyThreshold,
 }
 
-/// Serializable patcher selection recorded in checkpoints.
+impl PatcherKind {
+    pub const CLI_VALUES: &'static [&'static str] = &["fixed-stride", "entropy-threshold"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FixedStride => "fixed-stride",
+            Self::EntropyThreshold => "entropy-threshold",
+        }
+    }
+}
+
+impl FromStr for PatcherKind {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fixed-stride" | "fixed" | "fixed_stride" => Ok(Self::FixedStride),
+            "entropy-threshold" | "entropy" | "boundary-probability" => {
+                Ok(Self::EntropyThreshold)
+            }
+            other => Err(format!(
+                "Unsupported patcher '{other}'; expected one of: {}",
+                Self::CLI_VALUES.join(", ")
+            )),
+        }
+    }
+}
+
+/// Serializable patcher selection and sizing metadata recorded in checkpoints/manifests.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PatcherConfig {
     pub kind: PatcherKind,
+    /// Fixed-stride patch size (also the fallback stride when entropy scores are absent).
     pub stride: usize,
     pub utf8_safe: bool,
+    /// Entropy/boundary-probability threshold for [`PatcherKind::EntropyThreshold`].
+    pub threshold: f32,
+    /// Minimum patch size for [`PatcherKind::EntropyThreshold`].
+    pub min_patch: usize,
+    /// Maximum patch size for [`PatcherKind::EntropyThreshold`].
+    pub max_patch: usize,
 }
 
 impl Default for PatcherConfig {
@@ -374,30 +480,90 @@ impl Default for PatcherConfig {
             kind: PatcherKind::FixedStride,
             stride: 4,
             utf8_safe: true,
+            threshold: 0.5,
+            min_patch: 1,
+            max_patch: 4,
         }
     }
 }
 
 impl PatcherConfig {
     pub fn validate(&self) -> Result<(), ByteCodecError> {
-        FixedStridePatcher::new(self.stride, self.utf8_safe).map(|_| ())
+        match self.kind {
+            PatcherKind::FixedStride => {
+                FixedStridePatcher::new(self.stride, self.utf8_safe).map(|_| ())
+            }
+            PatcherKind::EntropyThreshold => {
+                if self.max_patch == 0 || self.max_patch > MAX_PATCH_STRIDE {
+                    return Err(ByteCodecError::InvalidConfig(format!(
+                        "patch max must be in 1..={MAX_PATCH_STRIDE}, got {}",
+                        self.max_patch
+                    )));
+                }
+                if self.min_patch == 0 || self.min_patch > self.max_patch {
+                    return Err(ByteCodecError::InvalidConfig(format!(
+                        "patch min must be in 1..={}, got {}",
+                        self.max_patch, self.min_patch
+                    )));
+                }
+                if !self.threshold.is_finite() || self.threshold < 0.0 {
+                    return Err(ByteCodecError::InvalidConfig(format!(
+                        "patch threshold must be finite and non-negative, got {}",
+                        self.threshold
+                    )));
+                }
+                Ok(())
+            }
+        }
     }
 
     pub fn build(&self) -> Result<Box<dyn PatchBoundaryPolicy>, ByteCodecError> {
+        self.validate()?;
         match self.kind {
             PatcherKind::FixedStride => Ok(Box::new(FixedStridePatcher::new(
                 self.stride,
                 self.utf8_safe,
             )?)),
+            PatcherKind::EntropyThreshold => Ok(Box::new(EntropyThresholdPatcher {
+                threshold: self.threshold,
+                min_patch: self.min_patch,
+                max_patch: self.max_patch,
+                utf8_safe: self.utf8_safe,
+            })),
         }
     }
 
-    /// Longest patch this configuration can produce (stride plus a UTF-8 tail).
+    fn base_max_patch(&self) -> usize {
+        match self.kind {
+            PatcherKind::FixedStride => self.stride,
+            PatcherKind::EntropyThreshold => self.max_patch,
+        }
+    }
+
+    /// Longest patch this configuration can produce (base patch plus a UTF-8 tail).
     pub fn max_patch_len(&self) -> usize {
+        let base = self.base_max_patch();
         if self.utf8_safe {
-            self.stride.saturating_add(3)
+            base.saturating_add(3)
         } else {
-            self.stride
+            base
+        }
+    }
+
+    /// Human-readable sizing metadata persisted in summaries/manifests.
+    pub fn summary(&self) -> String {
+        let utf8 = if self.utf8_safe { "+utf8" } else { "" };
+        match self.kind {
+            PatcherKind::FixedStride => {
+                format!("fixed-x{}{utf8}(max={})", self.stride, self.max_patch_len())
+            }
+            PatcherKind::EntropyThreshold => format!(
+                "entropy-p{}-min{}-max{}{utf8}(max={})",
+                self.threshold,
+                self.min_patch,
+                self.max_patch,
+                self.max_patch_len()
+            ),
         }
     }
 }
@@ -566,6 +732,10 @@ impl BytePatchPipeline<'_> {
 #[serde(default)]
 pub struct ByteModeConfig {
     pub codec: InputCodec,
+    /// Explicit layout tag for `BytePatch` checkpoints/manifests. `None` only for
+    /// legacy BPE runs so default JSON stays byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<SequenceLayout>,
     pub patcher: PatcherConfig,
     pub denoise: super::denoise::DenoiseConfig,
 }
@@ -579,22 +749,82 @@ impl ByteModeConfig {
         self.codec == InputCodec::BytePatch
     }
 
+    /// Returns the explicit layout for byte-patch runs.
+    pub fn layout(&self) -> Option<SequenceLayout> {
+        self.layout
+    }
+
     /// Validates internal consistency and compatibility with the model vocabulary.
     pub fn validate(&self, model_vocab_size: usize) -> Result<(), String> {
         self.patcher.validate().map_err(|e| e.to_string())?;
         self.denoise.validate()?;
-        if self.denoise.is_active() && !self.is_byte_patch() {
-            return Err(format!(
-                "--denoise {} requires --codec byte-patch (BPE/CLIP/GGUF tokenizers are unaffected)",
-                self.denoise.mode
-            ));
+        match self.codec {
+            InputCodec::Bpe => {
+                if self.layout.is_some() {
+                    return Err(
+                        "a byte-patch layout is only valid with --tokenizer byte-patch".into(),
+                    );
+                }
+                if self.denoise.is_active() {
+                    return Err(format!(
+                        "--denoise {} requires --tokenizer byte-patch (BPE/CLIP/GGUF tokenizers are unaffected)",
+                        self.denoise.mode
+                    ));
+                }
+                if self.patcher != PatcherConfig::default() {
+                    return Err(
+                        "byte-patch patcher settings require --tokenizer byte-patch".into(),
+                    );
+                }
+            }
+            InputCodec::BytePatch => {
+                if self.layout.is_none() {
+                    return Err(
+                        "byte-patch requires an explicit layout (--patch-layout byte-grid|patch-pooled)"
+                            .into(),
+                    );
+                }
+                if model_vocab_size < BYTE_PATCH_VOCAB_SIZE {
+                    return Err(format!(
+                        "codec byte-patch needs model vocab_size >= {BYTE_PATCH_VOCAB_SIZE} (256 bytes + PAD/BOS/EOS/MASK/CTRL), got {model_vocab_size}"
+                    ));
+                }
+            }
         }
-        if self.is_byte_patch() && model_vocab_size < BYTE_PATCH_VOCAB_SIZE {
+        Ok(())
+    }
+
+    /// Rejects pooled geometry on native stages explicitly until dedicated kernels exist.
+    pub fn validate_backend(&self, backend: &str) -> Result<(), String> {
+        if self.layout == Some(SequenceLayout::PatchPooled)
+            && matches!(backend, "metal" | "native-cuda")
+        {
             return Err(format!(
-                "codec byte-patch needs model vocab_size >= {BYTE_PATCH_VOCAB_SIZE} (256 bytes + PAD/BOS/EOS/MASK/CTRL), got {model_vocab_size}"
+                "byte-patch layout patch-pooled is not supported on '{}' until dedicated native Metal/CUDA kernels exist; use cpu or wgpu",
+                backend
             ));
         }
         Ok(())
+    }
+
+    /// Rejects layouts whose training stack is not implemented yet. Pooled byte
+    /// encoder/decoder targets CPU/WGPU first; native Metal/CUDA stages additionally
+    /// reject it in [`Self::validate_backend`] until dedicated kernels exist.
+    pub fn validate_active_layout(&self) -> Result<(), String> {
+        if self.layout == Some(SequenceLayout::PatchPooled) {
+            return Err(
+                "byte-patch layout patch-pooled needs the pooled local byte encoder/decoder stack (CPU/WGPU target) and is not implemented yet; use --patch-layout byte-grid"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Runtime gate for the currently implemented stack.
+    pub fn validate_runtime(&self, model_vocab_size: usize, backend: &str) -> Result<(), String> {
+        self.validate(model_vocab_size)?;
+        self.validate_backend(backend)?;
+        self.validate_active_layout()
     }
 
     /// One-line description for logs, run manifests and the UI.
@@ -603,10 +833,10 @@ impl ByteModeConfig {
             return "bpe".into();
         }
         format!(
-            "{} patcher=fixed-x{}{} denoise={}",
+            "{} layout={} patcher={} denoise={}",
             self.codec,
-            self.patcher.stride,
-            if self.patcher.utf8_safe { "+utf8" } else { "" },
+            self.layout.map(SequenceLayout::as_str).unwrap_or("none"),
+            self.patcher.summary(),
             self.denoise.mode
         )
     }
@@ -711,6 +941,58 @@ mod tests {
         assert_eq!(p.boundaries(&ids, Some(&[0.0])), vec![0, 6]);
     }
 
+    struct BoundaryScores(Vec<f32>);
+
+    impl BoundaryProbabilityHook for BoundaryScores {
+        fn name(&self) -> &'static str {
+            "test-boundary-probs"
+        }
+
+        fn boundary_probabilities(&self, tokens: &[u32]) -> Option<Vec<f32>> {
+            (tokens.len() == self.0.len()).then(|| self.0.clone())
+        }
+    }
+
+    #[test]
+    fn boundary_probability_hook_feeds_threshold_patcher() {
+        let ids = ByteCodec.encode("abcdefghij");
+        let p = EntropyThresholdPatcher {
+            threshold: 0.5,
+            min_patch: 2,
+            max_patch: 10,
+            utf8_safe: true,
+        };
+        let mut probs = vec![0.0f32; ids.len()];
+        probs[4] = 0.9;
+        let hook = BoundaryScores(probs);
+        assert_eq!(p.boundaries_with_hook(&ids, &hook), vec![0, 4]);
+        assert!(p
+            .boundaries_with_hook(&ids, &BoundaryScores(vec![0.0; 2]))
+            .starts_with(&[0]));
+    }
+
+    #[test]
+    fn patcher_config_supports_entropy_threshold_and_metadata() {
+        let cfg = PatcherConfig {
+            kind: PatcherKind::EntropyThreshold,
+            utf8_safe: true,
+            threshold: 0.75,
+            min_patch: 2,
+            max_patch: 8,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.max_patch_len(), 11);
+        assert!(cfg.summary().contains("entropy-p0.75-min2-max8+utf8"));
+        let p = cfg.build().unwrap();
+        assert_eq!(p.name(), "entropy-threshold");
+        let bad = PatcherConfig {
+            min_patch: 9,
+            ..cfg
+        };
+        assert!(bad.validate().is_err());
+    }
+
     #[test]
     fn three_stage_pipeline_round_trips_bytes() {
         let cfg = PatcherConfig::default();
@@ -759,6 +1041,7 @@ mod tests {
         assert_eq!(cfg.summary(), "bpe");
         let bp = ByteModeConfig {
             codec: InputCodec::BytePatch,
+            layout: Some(SequenceLayout::ByteGrid),
             ..Default::default()
         };
         assert!(!bp.is_default());
@@ -773,5 +1056,23 @@ mod tests {
         let mut bad = ByteModeConfig::default();
         bad.denoise.mode = super::super::denoise::DenoiseMode::PatchSpan;
         assert!(bad.validate(261).is_err());
+        // Byte-patch requires an explicit layout; patch-pooled is metadata-valid but gated at runtime.
+        let no_layout = ByteModeConfig {
+            codec: InputCodec::BytePatch,
+            ..Default::default()
+        };
+        assert!(no_layout.validate(261).is_err());
+        let pooled = ByteModeConfig {
+            layout: Some(SequenceLayout::PatchPooled),
+            ..bp.clone()
+        };
+        assert!(pooled.validate(261).is_ok());
+        assert!(pooled.validate_backend("metal").is_err());
+        assert!(pooled.validate_runtime(261, "cpu").is_err());
+        let mut grid = bp.clone();
+        grid.layout = Some(SequenceLayout::ByteGrid);
+        assert!(grid.validate(261).is_ok());
+        assert!(grid.validate_runtime(261, "cpu").is_ok());
+        assert!(grid.validate_runtime(261, "metal").is_ok());
     }
 }

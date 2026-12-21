@@ -8,14 +8,20 @@ pub mod denoise;
 pub mod distributed;
 pub mod generator;
 pub mod growth;
+pub mod health;
+pub mod hygiene;
 pub mod image_lora;
 pub mod kv_cache;
+pub mod lineage;
 pub mod lora_unet;
 pub mod metal_lock;
+pub mod midtraining;
 pub mod model;
 pub mod native_stage;
 pub mod run_registry;
+pub mod schedule;
 pub mod sft;
+pub mod soup;
 pub mod tokenizer;
 pub mod trainer;
 pub mod video_dataset;
@@ -35,11 +41,11 @@ pub use autodiff::{
     should_enable_gradient_checkpointing,
 };
 pub use byte_patch::{
-    BOS_ID, BYTE_PATCH_IDENTITY, BYTE_PATCH_VOCAB_SIZE, ByteCodec, ByteCodecError, ByteModeConfig,
-    BytePatchPipeline, CTRL_ID, EOS_ID, EntropyThresholdPatcher, FixedStridePatcher, InputCodec,
-    LocalByteDecoder, LocalByteEncoder, MASK_ID, PAD_ID, PatchBoundaryPolicy, PatchStates,
-    PatcherConfig, PatcherKind, ReferencePackDecoder, ReferencePackEncoder, patch_spans,
-    segment_tokens,
+    BOS_ID, BoundaryProbabilityHook, BYTE_PATCH_IDENTITY, BYTE_PATCH_VOCAB_SIZE, ByteCodec,
+    ByteCodecError, ByteModeConfig, BytePatchPipeline, CTRL_ID, EOS_ID, EntropyThresholdPatcher,
+    FixedStridePatcher, InputCodec, LocalByteDecoder, LocalByteEncoder, MASK_ID, PAD_ID,
+    PatchBoundaryPolicy, PatchStates, PatcherConfig, PatcherKind, ReferencePackDecoder,
+    ReferencePackEncoder, SequenceLayout, patch_spans, segment_tokens,
 };
 pub use checkpoint::{
     BorrowedCheckpoint, CheckpointIntegrityReport, CheckpointManager, CheckpointMetadata,
@@ -83,7 +89,18 @@ pub use image_lora::{
     train_sd15_image_lora as train_image_lora, unet_key_to_kohya_base,
 };
 pub use kv_cache::{LayerKvCache, ModelKvCache};
+pub use health::{
+    DEFAULT_FLIGHT_RECORDER_CAPACITY, FlightEvent, GradNormTracker, HealthConfig,
+    MAX_FLIGHT_RECORDER_CAPACITY,
+};
+pub use hygiene::{HygieneReport, audit_text_documents, audit_text_files, audit_token_documents};
+pub use lineage::{ArtifactKind, ArtifactLineage, BuildLineage, SoupSource};
 pub use lora_unet::{LoraHandle, LoraLinear, LoraUNet2DConditionModel};
+pub use midtraining::{
+    DEFAULT_REPLAY_SEED, MidTrainingConfig, MidTrainingError, PRIMARY_SOURCE_ID, ReplayCoverage,
+    ReplayGuardedStream, REPLAY_SOURCE_ID, SourceDescriptor, SourceExposure, SourceRole,
+    TrainingAccounting, mixture_hash as training_mixture_hash,
+};
 pub use model::{
     CausalAttention, PagedTransformerExecutor, RmsNorm, SwiGluMlp, TransformerConfig, TransformerLm,
 };
@@ -93,6 +110,10 @@ pub use native_stage::{
 pub use run_registry::{
     ActiveRunManifest, RunRegistryWriter, TelemetryRecord, discover_runs, is_pid_alive,
     unix_timestamp_ms,
+};
+pub use schedule::{DecayShape, LrSchedule, ScheduleConfig, SchedulePhase};
+pub use soup::{
+    SoupError, average_checkpoints, normalize_soup_weights, save_model_soup,
 };
 pub use tokenizer::{
     BpeTokenizer, ByteTokenizer, CharTokenizer, HfModelKind, HfTokenizer, InferenceTokenizerSpec,

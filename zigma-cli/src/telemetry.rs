@@ -313,11 +313,23 @@ impl CliTelemetrySink {
         }
     }
 
-    /// Records the codec/patcher/denoise summary in the run manifest (no-op for BPE runs).
-    pub(crate) fn record_input_codec(&mut self, summary: &str) {
+    /// Records structured byte-patch layout / patch-sizing metadata and build lineage in the
+    /// run manifest (no-op for legacy default BPE runs so their manifests stay unchanged).
+    pub(crate) fn record_run_lineage(
+        &mut self,
+        byte_patch: &zigma_core::training::ByteModeConfig,
+        build_lineage: Option<&zigma_core::training::BuildLineage>,
+    ) {
         if let Some(ref mut reg) = self.registry {
-            if let Err(error) = reg.set_input_codec(summary) {
-                eprintln!("[ZIGMA WARN] Unable to record input codec in run manifest: {error}");
+            if !byte_patch.is_default() {
+                if let Err(error) = reg.set_input_config(byte_patch) {
+                    eprintln!(
+                        "[ZIGMA WARN] Unable to record input codec in run manifest: {error}"
+                    );
+                }
+            }
+            if let Err(error) = reg.set_build_lineage(build_lineage) {
+                eprintln!("[ZIGMA WARN] Unable to record build lineage in run manifest: {error}");
             }
         }
     }

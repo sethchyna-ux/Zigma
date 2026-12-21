@@ -19,6 +19,8 @@ pub const TOKENIZER_DOMAINS: [&str; 5] = ["general", "vision", "video", "code", 
 /// Built-in tokenizer-free modes (no artifact on disk). These are surfaced in the
 /// Tokenizer Studio so users can see the opt-in `--tokenizer byte-patch` path.
 pub const BUILTIN_TOKENIZER_MODES: [&str; 2] = ["byte", "byte-patch"];
+/// Entry kind used for the tokenizer-free byte-patch codec (`--tokenizer byte-patch`).
+pub const BYTE_PATCH_ENTRY_KIND: &str = "byte-patch";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenizerEntry {
@@ -341,6 +343,12 @@ pub fn inspect_tokenizer_artifact(path: &Path) -> TokenizerEntry {
 
 /// Applies a labeled tokenizer to Training Studio and auto-syncs `vocab_size` + `tokenizer = "auto"`.
 pub fn apply_entry_to_training(state: &mut UiState, entry: &TokenizerEntry) {
+    if entry.kind == BYTE_PATCH_ENTRY_KIND {
+        // Tokenizer-free byte-patch codec: there is no artifact path to apply.
+        state.training.tokenizer = BYTE_PATCH_ENTRY_KIND.into();
+        state.last_error = None;
+        return;
+    }
     state.training.tokenizer_path = entry.path.clone();
     state.training.tokenizer = "auto".into();
     if let Some(vocab) = entry.vocab_size {
@@ -378,6 +386,24 @@ pub fn apply_entry_to_all(state: &mut UiState, entry: &TokenizerEntry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_patch_entry_kind_applies_tokenizer_byte_patch_without_path() {
+        let mut ui_state = UiState::default();
+        let entry = TokenizerEntry {
+            path: String::new(),
+            label: "Byte-Patch (raw UTF-8)".into(),
+            domain: "general".into(),
+            notes: String::new(),
+            vocab_size: Some(261),
+            kind: BYTE_PATCH_ENTRY_KIND.into(),
+            sha256_short: None,
+            pinned: false,
+        };
+        apply_entry_to_training(&mut ui_state, &entry);
+        assert_eq!(ui_state.training.tokenizer, "byte-patch");
+        assert!(ui_state.training.tokenizer_path.trim().is_empty());
+    }
 
     #[test]
     fn slugify_and_registry_roundtrip_preserves_custom_labels() {

@@ -9,7 +9,13 @@ use crate::training::byte_patch::ByteModeConfig;
 use crate::training::checkpoint::{CheckpointError, CheckpointManager, TrainingCheckpoint};
 use crate::training::dataset::TokenStream;
 use crate::training::denoise::ByteBatchPlan;
+use crate::training::lineage::BuildLineage;
 use crate::training::model::TransformerLm;
+
+/// Exact-resume snapshot format version for legacy/default (BPE/AdamW) state.
+pub const RESUME_FORMAT_VERSION_DEFAULT: u32 = 2;
+/// Exact-resume snapshot extension version for opt-in byte-patch state.
+pub const RESUME_FORMAT_VERSION_BYTE_PATCH: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrainerConfig {
@@ -41,10 +47,13 @@ pub struct TrainerConfig {
     pub loss_spike_multiplier: f64,
     #[serde(default)]
     pub amp_fp16: bool,
-    /// Opt-in tokenizer-free byte-patch codec, patcher and denoising settings. The
-    /// default (legacy BPE path) is omitted from serialized checkpoints.
+    /// Opt-in tokenizer-free byte-patch codec, layout, patcher and denoising settings.
+    /// The default (legacy BPE path) is omitted from serialized checkpoints.
     #[serde(default, skip_serializing_if = "ByteModeConfig::is_default")]
     pub byte_patch: ByteModeConfig,
+    /// Optional build/git provenance captured at compile time or explicitly overridden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_lineage: Option<BuildLineage>,
 }
 
 fn default_backend() -> String {
@@ -89,6 +98,7 @@ impl Default for TrainerConfig {
             loss_spike_multiplier: 0.0,
             amp_fp16: false,
             byte_patch: ByteModeConfig::default(),
+            build_lineage: None,
         }
     }
 }
@@ -283,6 +293,12 @@ impl Trainer {
             .config
             .validate()
             .map_err(CheckpointError::CorruptedCheckpoint)?;
+        config
+            .byte_patch
+            .validate_runtime(model.config.vocab_size, &config.backend)
+            .map_err(|e| {
+                CheckpointError::CorruptedCheckpoint(format!("Invalid byte-patch configuration: {e}"))
+            })?;
         let checkpoint_manager = CheckpointManager::new(checkpoint_dir)?;
         let pause_flag = Arc::new(AtomicBool::new(false));
 
@@ -356,7 +372,10 @@ impl Trainer {
         checkpoint_dir: P,
         policy: ResumeOverridePolicy,
     ) -> Result<(Self, ResumeReport), CheckpointError> {
-        if ckpt.resume.version != 2 {
+        if !matches!(
+            ckpt.resume.version,
+            RESUME_FORMAT_VERSION_DEFAULT | RESUME_FORMAT_VERSION_BYTE_PATCH
+        ) {
             return Err(CheckpointError::CorruptedCheckpoint(
                 "Legacy checkpoint supports inference or weights-only warm start, not exact resume"
                     .into(),
@@ -365,6 +384,19 @@ impl Trainer {
         let mut restored = ckpt.resume.trainer.clone().ok_or_else(|| {
             CheckpointError::CorruptedCheckpoint("Missing optimizer configuration".into())
         })?;
+        config
+            .byte_patch
+            .validate_runtime(ckpt.config.vocab_size, &config.backend)
+            .map_err(CheckpointError::ResumeConfigMismatch)?;
+        if config.build_lineage.is_some() {
+            restored.build_lineage = config.build_lineage.clone();
+        }
+        if ckpt.resume.version == RESUME_FORMAT_VERSION_DEFAULT && !restored.byte_patch.is_default() {
+            return Err(CheckpointError::CorruptedCheckpoint(
+                "Legacy resume format v2 cannot carry byte-patch settings; resave with this build or use --warm-start"
+                    .into(),
+            ));
+        }
 
         if config.max_steps < ckpt.step {
             return Err(CheckpointError::ResumeConfigMismatch(format!(
@@ -440,13 +472,19 @@ impl Trainer {
         // resume across them (use --warm-start to change representation).
         if restored.byte_patch.codec != config.byte_patch.codec {
             return Err(CheckpointError::ResumeConfigMismatch(format!(
-                "Checkpoint input codec is '{}' but resume requested '{}' (pass --codec {} or use --warm-start)",
+                "Checkpoint input codec is '{}' but resume requested '{}' (pass --tokenizer {} or use --warm-start)",
                 restored.byte_patch.codec, config.byte_patch.codec, restored.byte_patch.codec
+            )));
+        }
+        if restored.byte_patch.layout != config.byte_patch.layout {
+            return Err(CheckpointError::ResumeConfigMismatch(format!(
+                "Checkpoint layout {:?} differs from requested {:?}; use --warm-start to change byte-patch layout",
+                restored.byte_patch.layout, config.byte_patch.layout
             )));
         }
         if restored.byte_patch.patcher != config.byte_patch.patcher {
             return Err(CheckpointError::ResumeConfigMismatch(format!(
-                "Checkpoint patcher {:?} differs from requested {:?}; use --warm-start to change patching",
+                "Checkpoint patcher/patch sizing {:?} differs from requested {:?}; use --warm-start to change patching",
                 restored.byte_patch.patcher, config.byte_patch.patcher
             )));
         }
@@ -709,7 +747,10 @@ impl Trainer {
         } else {
             preserved_fields.push("denoise");
         }
-        if let Err(e) = restored.byte_patch.validate(ckpt.config.vocab_size) {
+        if let Err(e) = restored
+            .byte_patch
+            .validate_runtime(ckpt.config.vocab_size, &restored.backend)
+        {
             mismatches.push(format!("byte-patch: {e}"));
         }
 
@@ -896,6 +937,13 @@ impl Trainer {
         let mut last_saved: Option<(usize, PathBuf)> = None;
         let mut loss_history: VecDeque<f64> = VecDeque::with_capacity(20);
 
+        if let Err(e) = self
+            .config
+            .byte_patch
+            .validate_backend(&self.config.backend)
+        {
+            return TrainExitStatus::Aborted(e);
+        }
         let byte_plan =
             match ByteBatchPlan::new(&self.config.byte_patch, self.model.config.vocab_size) {
                 Ok(plan) => plan,
@@ -1264,6 +1312,13 @@ impl Trainer {
             ));
         }
 
+        if let Err(e) = self
+            .config
+            .byte_patch
+            .validate_backend(&self.config.backend)
+        {
+            return TrainExitStatus::Aborted(e);
+        }
         let byte_plan =
             match ByteBatchPlan::new(&self.config.byte_patch, self.model.config.vocab_size) {
                 Ok(plan) => plan,
@@ -1740,8 +1795,13 @@ impl Trainer {
         tests::record_test_save();
         let weights = self.model.borrowed_weights();
         let timestamp_utc = chrono::Utc::now().to_rfc3339();
+        let resume_version = if self.config.byte_patch.is_default() {
+            RESUME_FORMAT_VERSION_DEFAULT
+        } else {
+            RESUME_FORMAT_VERSION_BYTE_PATCH
+        };
         let borrowed = super::checkpoint::BorrowedCheckpoint {
-            version: 2,
+            version: resume_version,
             trainer: Some(&self.config),
             dataset_identity: self.dataset_identity.as_deref(),
             dataset_path: self.dataset_path.as_deref(),
@@ -1759,6 +1819,7 @@ impl Trainer {
             optimizer_m: &self.optimizer_m,
             optimizer_v: &self.optimizer_v,
             timestamp_utc: &timestamp_utc,
+            extensions: Default::default(),
         };
 
         self.checkpoint_manager
@@ -1779,8 +1840,13 @@ impl Trainer {
         tests::record_test_save();
         let weights = self.model.borrowed_weights();
         let timestamp_utc = chrono::Utc::now().to_rfc3339();
+        let resume_version = if self.config.byte_patch.is_default() {
+            RESUME_FORMAT_VERSION_DEFAULT
+        } else {
+            RESUME_FORMAT_VERSION_BYTE_PATCH
+        };
         let borrowed = super::checkpoint::BorrowedCheckpoint {
-            version: 2,
+            version: resume_version,
             trainer: Some(&self.config),
             dataset_identity: self.dataset_identity.as_deref(),
             dataset_path: self.dataset_path.as_deref(),
@@ -1798,6 +1864,7 @@ impl Trainer {
             optimizer_m: &self.optimizer_m,
             optimizer_v: &self.optimizer_v,
             timestamp_utc: &timestamp_utc,
+            extensions: Default::default(),
         };
 
         self.checkpoint_manager
@@ -2270,4 +2337,232 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn byte_grid_denoising_trains_and_exact_resume_enforces_layout_patcher_and_denoise() {
+        use crate::training::byte_patch::{
+            ByteModeConfig, InputCodec, PatcherConfig, PatcherKind, SequenceLayout,
+        };
+        use crate::training::denoise::{DenoiseConfig, DenoiseMode};
+
+        let dir = std::env::temp_dir().join(format!(
+            "test_byte_grid_resume_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cfg = TransformerConfig {
+            vocab_size: crate::training::BYTE_PATCH_VOCAB_SIZE,
+            d_model: 32,
+            num_layers: 1,
+            num_heads: 2,
+            num_kv_heads: 2,
+            d_ff: 64,
+            max_seq_len: 16,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+        };
+        let patcher = PatcherConfig {
+            kind: PatcherKind::FixedStride,
+            stride: 4,
+            utf8_safe: true,
+            ..Default::default()
+        };
+        let denoise = DenoiseConfig {
+            mode: DenoiseMode::BlockByte,
+            mask_ratio: 0.25,
+            seed: 77,
+            ..Default::default()
+        };
+        let byte_patch = ByteModeConfig {
+            codec: InputCodec::BytePatch,
+            layout: Some(SequenceLayout::ByteGrid),
+            patcher: patcher.clone(),
+            denoise: denoise.clone(),
+        };
+        let lineage = crate::training::lineage::BuildLineage {
+            git_sha: Some("abc1234".into()),
+            git_dirty: Some(false),
+            build_date: Some("2026-12-19".into()),
+            build_profile: Some("test".into()),
+        };
+        let base_cfg = TrainerConfig {
+            learning_rate: 1e-3,
+            max_steps: 2,
+            checkpoint_interval_steps: 2,
+            seq_len: 8,
+            batch_size: 1,
+            grad_clip_norm: 1.0,
+            tokenizer_id: Some(crate::training::BYTE_PATCH_IDENTITY.into()),
+            byte_patch: byte_patch.clone(),
+            build_lineage: Some(lineage.clone()),
+            ..Default::default()
+        };
+        let mut trainer =
+            Trainer::new(TransformerLm::new_seeded(cfg, 11), base_cfg.clone(), &dir)
+                .expect("create byte-grid trainer");
+        assert_eq!(trainer.config.byte_patch.layout, Some(SequenceLayout::ByteGrid));
+        assert_eq!(
+            trainer.checkpoint_manager.base_dir(),
+            dir.as_path()
+        );
+
+        let mut dataset = SyntheticTokenDataset::new(2048, 261);
+        let status = trainer.train(&mut dataset);
+        let completed_loss = match status {
+            TrainExitStatus::Completed {
+                final_step,
+                final_loss,
+            } => {
+                assert_eq!(final_step, 2);
+                assert!(final_loss.is_finite());
+                final_loss
+            }
+            other => panic!("expected completed byte-grid training, got {other:?}"),
+        };
+        assert!(trainer.is_state_finite());
+
+        let ckpt_path = dir.join("step_00000002/checkpoint.json");
+        let meta = CheckpointManager::load_metadata(&ckpt_path).expect("metadata");
+        assert_eq!(meta.byte_mode(), byte_patch);
+        assert_eq!(meta.byte_layout(), Some(SequenceLayout::ByteGrid));
+        assert_eq!(meta.trainer.as_ref().and_then(|t| t.byte_patch.layout), Some(SequenceLayout::ByteGrid));
+        assert_eq!(meta.build_lineage(), Some(&lineage));
+        let saved = CheckpointManager::load(&ckpt_path).expect("load checkpoint");
+        assert_eq!(saved.resume.version, RESUME_FORMAT_VERSION_BYTE_PATCH);
+
+        // Exact resume preserves byte-patch geometry/denoise and continues training.
+        let newer_lineage = crate::training::lineage::BuildLineage {
+            git_sha: Some("def5678".into()),
+            git_dirty: Some(true),
+            ..Default::default()
+        };
+        let resume_cfg = TrainerConfig {
+            max_steps: 4,
+            build_lineage: Some(newer_lineage.clone()),
+            ..base_cfg.clone()
+        };
+        let (mut resumed, report) = Trainer::resume_from_with_policy(
+            &ckpt_path,
+            resume_cfg.clone(),
+            &dir,
+            ResumeOverridePolicy::exact(),
+        )
+        .expect("exact byte-grid resume");
+        assert_eq!(report.checkpoint_step, 2);
+        assert_eq!(report.dataset_cursor, dataset.cursor());
+        assert_eq!(resumed.step, 2);
+        assert_eq!(resumed.config.byte_patch, byte_patch);
+        assert_eq!(resumed.config.build_lineage, Some(newer_lineage));
+        assert_eq!(resumed.last_loss, completed_loss);
+
+        let mut continue_ds = SyntheticTokenDataset::new(2048, 261);
+        match resumed.train(&mut continue_ds) {
+            TrainExitStatus::Completed { final_step, final_loss } => {
+                assert_eq!(final_step, 4);
+                assert!(final_loss.is_finite());
+            }
+            other => panic!("expected resumed byte-grid training to complete, got {other:?}"),
+        }
+
+        // Changing layout or patcher geometry is never silently accepted.
+        let mut bad_layout = resume_cfg.clone();
+        bad_layout.byte_patch.layout = Some(SequenceLayout::PatchPooled);
+        assert!(matches!(
+            Trainer::resume_from_with_policy(
+                &ckpt_path,
+                bad_layout,
+                &dir,
+                ResumeOverridePolicy::exact()
+            ),
+            Err(CheckpointError::ResumeConfigMismatch(_))
+        ));
+
+        let mut bad_patcher = resume_cfg.clone();
+        bad_patcher.byte_patch.patcher.stride = 8;
+        assert!(matches!(
+            Trainer::resume_from_with_policy(
+                &ckpt_path,
+                bad_patcher,
+                &dir,
+                ResumeOverridePolicy::exact()
+            ),
+            Err(CheckpointError::ResumeConfigMismatch(_))
+        ));
+
+        // Denoise changes are rejected under exact resume and applied under safe override.
+        let mut denoise_override = resume_cfg.clone();
+        denoise_override.byte_patch.denoise.mask_ratio = 0.5;
+        assert!(matches!(
+            Trainer::resume_from_with_policy(
+                &ckpt_path,
+                denoise_override.clone(),
+                &dir,
+                ResumeOverridePolicy::exact()
+            ),
+            Err(CheckpointError::ResumeConfigMismatch(_))
+        ));
+        let (overridden, report) = Trainer::resume_from_with_policy(
+            &ckpt_path,
+            denoise_override,
+            &dir,
+            ResumeOverridePolicy::allow_all_safe(),
+        )
+        .expect("allow-safe denoise override");
+        assert_eq!(overridden.config.byte_patch.denoise.mask_ratio, 0.5);
+        assert!(report
+            .applied_overrides
+            .iter()
+            .any(|rec| rec.field == "denoise"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn byte_grid_noisy_byte_denoising_runs_on_byte_stream() {
+        use crate::training::byte_patch::{ByteModeConfig, InputCodec, SequenceLayout};
+        use crate::training::denoise::{DenoiseConfig, DenoiseMode};
+
+        let dir = std::env::temp_dir().join(format!(
+            "test_byte_grid_noisy_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut cfg = TransformerConfig::micro_config();
+        cfg.vocab_size = crate::training::BYTE_PATCH_VOCAB_SIZE;
+        let train_cfg = TrainerConfig {
+            learning_rate: 1e-3,
+            max_steps: 1,
+            checkpoint_interval_steps: 1,
+            seq_len: 8,
+            batch_size: 1,
+            grad_clip_norm: 1.0,
+            tokenizer_id: Some(crate::training::BYTE_PATCH_IDENTITY.into()),
+            byte_patch: ByteModeConfig {
+                codec: InputCodec::BytePatch,
+                layout: Some(SequenceLayout::ByteGrid),
+                denoise: DenoiseConfig {
+                    mode: DenoiseMode::NoisyByte,
+                    typo_prob: 0.2,
+                    swap_prob: 0.2,
+                    drop_prob: 0.2,
+                    seed: 5,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut trainer = Trainer::new(TransformerLm::new_seeded(cfg, 13), train_cfg, &dir)
+            .expect("create noisy-byte trainer");
+        let mut dataset = SyntheticTokenDataset::new(2048, 261);
+        match trainer.train(&mut dataset) {
+            TrainExitStatus::Completed { final_step, final_loss } => {
+                assert_eq!(final_step, 1);
+                assert!(final_loss.is_finite());
+            }
+            other => panic!("expected noisy-byte training to complete, got {other:?}"),
+        }
+        assert!(trainer.is_state_finite());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
 }

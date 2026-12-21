@@ -782,6 +782,8 @@ pub(super) fn run_cli(
     }
     if launch.tokenizer == "byte-patch" {
         command
+            .arg("--patch-layout")
+            .arg(&launch.patch_layout)
             .arg("--patch-stride")
             .arg(launch.patch_stride.to_string())
             .arg("--patch-utf8-safe")

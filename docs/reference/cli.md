@@ -31,7 +31,9 @@ with an execution mode.
 - `--val-data FILE`, `--eval-interval N`, and `--eval-steps N` enable held-out
   evaluation for text training.
 - `--tokenizer STRATEGY` selects `byte`, `char`, `bpe`, `gpt2-bpe`, `hf`,
-  `hf-bpe`, `wordpiece`, `unigram`, `wordlevel`, or `corpus-bpe`.
+  `hf-bpe`, `wordpiece`, `unigram`, `wordlevel`, `corpus-bpe`, or
+  `byte-patch` (opt-in tokenizer-free byte patching; requires a raw byte
+  corpus or `--tokenizer byte-patch`).
 - `--tokenizer-path FILE` or `--vocab-file FILE` supplies the artifact used by
   the selected tokenizer.
 - `--train-tokenizer`, `--tokenizer-vocab N`, and `--tokenizer-out FILE` train
@@ -62,6 +64,35 @@ sidecar-mismatched binary.
   exact-resume checks would reject them.
 - `--from-plan`, `--dry-run-plan`, `--plan-input`, and `--plan-output` select
   planner artifacts and preflight memory/link assumptions.
+
+## Tokenizer-free byte-patch input and denoising
+
+`--tokenizer byte-patch` opts into a tokenizer-free path that trains on raw
+UTF-8 bytes (alphabet `0..=255` plus explicit `PAD`/`BOS`/`EOS`/`MASK`/`CTRL`
+ids, identity `byte-patch:v1:261`). The default BPE/byte/char tokenizer path
+is unchanged.
+
+- `--patch-layout byte-grid|patch-pooled` selects the sequence layout
+  (one backbone position per byte, or per pooled patch).
+- `--patcher fixed-stride|entropy-threshold` selects the boundary policy;
+  `--patch-stride N`, `--patch-utf8-safe`, `--patch-threshold`,
+  `--patch-min`, and `--patch-max` tune it.
+- `--denoise off|patch-span|block-byte|noisy-byte|latent-patch` enables an
+  opt-in denoising objective. `--denoise-mask-ratio`,
+  `--denoise-swap-prob`, `--denoise-drop-prob`, `--denoise-typo-prob`,
+  `--denoise-latent-sigma`, `--denoise-latent-dropout`, and
+  `--denoise-seed` tune it.
+- Denoising is UTF-8 safe: masks, placeholder drops, swaps, and substitutions
+  act on whole codepoint segments, and a window cut mid-codepoint keeps its
+  orphan head untouched. Sequence length is preserved.
+
+Example:
+
+```sh
+zigma-cli --train --tokenizer byte-patch \
+  --patch-layout byte-grid --patch-stride 4 --patch-utf8-safe \
+  --denoise patch-span --denoise-mask-ratio 0.15 --data corpus.txt
+```
 
 ## Distributed options
 

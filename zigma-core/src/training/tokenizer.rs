@@ -1040,6 +1040,36 @@ mod tests {
     }
 
     #[test]
+    fn byte_patch_tokenizer_resolves_without_artifact_and_roundtrips_utf8() {
+        let tok = resolve_training_tokenizer("byte-patch", None, true)
+            .expect("resolve byte-patch tokenizer");
+        assert_eq!(tok.kind(), "byte-patch");
+        assert_eq!(tok.identity(), crate::training::BYTE_PATCH_IDENTITY);
+        assert_eq!(tok.vocab_size(), crate::training::BYTE_PATCH_VOCAB_SIZE);
+        let text = "Zigma café 日本語 🦀";
+        let ids = tok.encode(text);
+        assert_eq!(tok.decode(&ids), text);
+        assert!(resolve_training_tokenizer(
+            "byte-patch",
+            Some(std::path::Path::new("tokenizer.json")),
+            true
+        )
+        .is_err());
+
+        let inferred = resolve_inference_tokenizer(&InferenceTokenizerSpec {
+            explicit_path: None,
+            explicit_strategy: None,
+            checkpoint_path: None,
+            model_vocab_size: crate::training::BYTE_PATCH_VOCAB_SIZE,
+            checkpoint_tokenizer_id: Some(crate::training::BYTE_PATCH_IDENTITY),
+            checkpoint_tokenizer_sha256: None,
+        })
+        .expect("infer byte-patch tokenizer");
+        assert_eq!(inferred.identity(), crate::training::BYTE_PATCH_IDENTITY);
+        assert_eq!(inferred.decode(&inferred.encode(text)), text);
+    }
+
+    #[test]
     fn char_tokenizer_encode_checked_rejects_unknown_char() {
         let tok = CharTokenizer::from_chars(&['a', 'b', 'c']);
         assert_eq!(tok.encode_checked("cab").unwrap(), vec![2, 0, 1]);

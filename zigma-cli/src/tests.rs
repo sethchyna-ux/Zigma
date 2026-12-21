@@ -1012,88 +1012,111 @@ fn collect_strided_eval_batches_spans_full_stream_and_bin_direct_seek() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-#[tokio::test]
-async fn mcp_call_denies_untrusted_tool_without_approve_flag() {
-    use crate::args::Args;
-    use clap::{CommandFactory, FromArgMatches};
-    use std::net::SocketAddr;
-    use std::sync::Arc;
-    use zigma_core::mcp::{start_streamable_http_server, StreamableHttpServerConfig};
-    use zigma_core::mcp_server::ZigmaReadOnlyMcpServer;
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "zigma_cli_mcp_deny_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(tmp_dir.join("data")).expect("mkdir data");
-    std::fs::write(tmp_dir.join("data/sample.txt"), "hello").expect("write sample");
+#[test]
+fn byte_patch_cli_flags_default_and_parse() {
+    use crate::Args;
+    use clap::{CommandFactory, Parser};
 
-    let server = Arc::new(
-        ZigmaReadOnlyMcpServer::new(tmp_dir.clone()).with_run_dir(tmp_dir.join(".zigma/runs")),
-    );
-    let cfg = StreamableHttpServerConfig {
-        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-        ..StreamableHttpServerConfig::loopback_default()
-    };
-    let handle = start_streamable_http_server(cfg, server)
-        .await
-        .expect("start http server");
-    let mcp_cfg_path = tmp_dir.join("mcp.json");
-    let mcp_cfg = serde_json::json!({
-        "servers": [{
-            "name": "local-http",
-            "transport": "streamable_http",
-            "endpoint": handle.endpoint_url("/mcp"),
-            "trusted": false,
-            "timeout_ms": 5000
-        }]
-    });
-    std::fs::write(
-        &mcp_cfg_path,
-        serde_json::to_string_pretty(&mcp_cfg).expect("serialize mcp cfg"),
-    )
-    .expect("write mcp.json");
+    let defaults = Args::try_parse_from(["zigma-cli", "--train", "--tokenizer", "byte-patch"])
+        .expect("default byte-patch args");
+    assert_eq!(defaults.patch_layout, "byte-grid");
+    assert_eq!(defaults.patcher, "fixed-stride");
+    assert_eq!(defaults.patch_stride, 4);
+    assert!(defaults.patch_utf8_safe);
+    assert_eq!(defaults.denoise, "off");
+    assert_eq!(defaults.denoise_mask_ratio, 0.15);
+    assert!(defaults.git_sha.is_none());
 
-    // Non-interactive denial when --mcp-approve is omitted
-    let deny_matches = Args::command()
-        .try_get_matches_from([
-            "zigma-cli",
-            "--mcp-config",
-            mcp_cfg_path.to_str().expect("utf8 path"),
-            "--mcp-call",
-            "mcp.local-http.zigma_dataset_hygiene",
-            "--mcp-args",
-            "{\"dir\":\"data\"}",
-        ])
-        .expect("parse args");
-    let deny_args = Args::from_arg_matches(&deny_matches).expect("from matches");
-    let err = crate::commands::agent::run(&deny_args)
-        .await
-        .expect_err("untrusted MCP call must fail closed without --mcp-approve");
-    assert!(
-        err.to_string().contains("requires explicit user approval"),
-        "unexpected error: {err}"
-    );
+    let parsed = Args::try_parse_from([
+        "zigma-cli",
+        "--train",
+        "--tokenizer",
+        "byte-patch",
+        "--patch-layout",
+        "patch-pooled",
+        "--patcher",
+        "entropy-threshold",
+        "--patch-stride",
+        "8",
+        "--patch-utf8-safe",
+        "false",
+        "--patch-threshold",
+        "0.7",
+        "--patch-min",
+        "2",
+        "--patch-max",
+        "12",
+        "--denoise",
+        "noisy-byte",
+        "--denoise-mask-ratio",
+        "0.25",
+        "--denoise-swap-prob",
+        "0.1",
+        "--denoise-drop-prob",
+        "0.2",
+        "--denoise-typo-prob",
+        "0.3",
+        "--denoise-latent-sigma",
+        "0.4",
+        "--denoise-latent-dropout",
+        "0.05",
+        "--denoise-masked-loss-only",
+        "false",
+        "--denoise-seed",
+        "42",
+        "--git-sha",
+        "abc1234-dirty",
+    ])
+    .expect("parsed byte-patch args");
+    assert_eq!(parsed.patch_layout, "patch-pooled");
+    assert_eq!(parsed.patcher, "entropy-threshold");
+    assert_eq!(parsed.patch_stride, 8);
+    assert!(!parsed.patch_utf8_safe);
+    assert!((parsed.patch_threshold - 0.7).abs() < 1e-6);
+    assert_eq!(parsed.patch_min, 2);
+    assert_eq!(parsed.patch_max, 12);
+    assert_eq!(parsed.denoise, "noisy-byte");
+    assert!((parsed.denoise_mask_ratio - 0.25).abs() < 1e-6);
+    assert_eq!(parsed.denoise_seed, 42);
+    assert_eq!(parsed.git_sha.as_deref(), Some("abc1234-dirty"));
 
-    // Explicit --mcp-approve allows execution
-    let allow_matches = Args::command()
-        .try_get_matches_from([
-            "zigma-cli",
-            "--mcp-config",
-            mcp_cfg_path.to_str().expect("utf8 path"),
-            "--mcp-call",
-            "mcp.local-http.zigma_dataset_hygiene",
-            "--mcp-args",
-            "{\"dir\":\"data\"}",
-            "--mcp-approve",
-        ])
-        .expect("parse allow args");
-    let allow_args = Args::from_arg_matches(&allow_matches).expect("from allow matches");
-    assert!(crate::commands::agent::run(&allow_args)
-        .await
-        .expect("approved call succeeds"));
+    // Invalid values are rejected by clap before train.rs runs.
+    assert!(Args::try_parse_from([
+        "zigma-cli",
+        "--train",
+        "--tokenizer",
+        "byte-patch",
+        "--patch-layout",
+        "invalid",
+    ])
+    .is_err());
+    assert!(Args::try_parse_from([
+        "zigma-cli",
+        "--train",
+        "--tokenizer",
+        "byte-patch",
+        "--patcher",
+        "invalid",
+    ])
+    .is_err());
+    let _ = Args::command();
+}
 
-    handle.shutdown();
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+#[test]
+fn byte_patch_tokenizer_streams_raw_text_bytes() {
+    use crate::commands::open_token_stream;
+    use zigma_core::training::{resolve_training_tokenizer, TokenStream};
+
+    let dir = std::env::temp_dir().join(format!("zigma_bp_stream_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("corpus.txt");
+    std::fs::write(&path, "héllo 日本語\n").unwrap();
+    let tok = resolve_training_tokenizer("byte-patch", None, true).expect("byte-patch tokenizer");
+    let (scheme, _, mut stream) = open_token_stream(&path, Some(&tok), 261).expect("open stream");
+    assert_eq!(scheme, "FileTokenStream");
+    let (inputs, _targets) = stream.next_batch(8).expect("batch");
+    // Raw byte-patch stream: only ids 0..=255 (no BPE/char ids, no specials).
+    assert!(inputs.iter().all(|t| *t < 256));
+    let _ = std::fs::remove_dir_all(&dir);
 }

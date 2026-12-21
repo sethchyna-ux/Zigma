@@ -48,6 +48,7 @@ pub struct TrainingLaunch {
     pub tokenizer_path: Option<PathBuf>,
     pub denoise_mode: String,
     pub denoise_mask_ratio: f64,
+    pub patch_layout: String,
     pub denoise_swap_prob: f64,
     pub denoise_drop_prob: f64,
     pub denoise_typo_prob: f64,
