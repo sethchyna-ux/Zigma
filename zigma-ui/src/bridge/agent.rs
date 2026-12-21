@@ -631,6 +631,26 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
             let tx_inner = tx_nav.clone();
             async move {
                 let view = args.get("view").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if !matches!(
+                    view.as_str(),
+                    "agent"
+                        | "voice"
+                        | "training"
+                        | "nodes"
+                        | "tunnel"
+                        | "checkpoints"
+                        | "model_export"
+                        | "datasets"
+                        | "tokenizers"
+                        | "inference"
+                        | "image_studio"
+                        | "planner"
+                        | "security"
+                ) {
+                    return Ok(McpToolResult::error(format!(
+                        "Unknown view '{view}'. Valid views: agent, voice, training, nodes, tunnel, checkpoints, model_export, datasets, tokenizers, inference, image_studio, planner, security"
+                    )));
+                }
                 let _ = tx_inner.send(UiEvent::AgentNavigate { view: view.clone() });
                 Ok(McpToolResult::success(vec![McpContent::text(format!("Navigated to {view}."))]))
             }
@@ -642,14 +662,73 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
     reg.register_tool(
         McpToolDefinition {
             name: "invoke_ui_action".into(),
-            description: Some("Invoke a Zigma Studio action. Actions: probe_hardware, scan_checkpoints{dir?}, scan_datasets{dir?}, load_image_history, load_security_audits, scan_secrets{path?}, verify_security_audit_ledger, run_kernel_probe, run_cubecl_probe, run_deterministic_suite, clear_diffusion_cache, probe_voice_env, run_watchdog, export_agent_sft, kill_all_cli_runs, flush_stale_runs, scan_external_runs, detach_external_run, stop_worker_host, start_worker_host{listen?}, probe_node{endpoint}, load_latest_db_run{preset?}, inspect_checkpoint_for_export{path}, planner_load{path}, tokenize_dataset{input,output,tokenizer_path?,vocab_size?,worker_endpoint?}, validate_dataset{path,vocab_size?}, save_persisted_state.".into()),
-            input_schema: serde_json::json!({"type":"object","properties":{"action":{"type":"string"},"params":{"type":"object"}},"required":["action"]}),
+            description: Some("Invoke a Zigma Studio action. Actions: probe_hardware, scan_checkpoints{dir?}, scan_datasets{dir?}, load_image_history, load_security_audits, scan_secrets{path?}, verify_security_audit_ledger, run_kernel_probe, run_cubecl_probe, run_deterministic_suite, clear_diffusion_cache, probe_voice_env, run_watchdog, export_agent_sft, kill_all_cli_runs, flush_stale_runs, scan_external_runs, detach_external_run, stop_worker_host, start_worker_host{listen?}, probe_node{endpoint}, load_latest_db_run{preset?}, inspect_checkpoint_for_export{path}, planner_load{path}, tokenize_dataset{input,output,tokenizer_path?,vocab_size?,worker_endpoint?}, validate_dataset{path,vocab_size?}, save_persisted_state. Privileged actions (kill_all_cli_runs, start_worker_host, stop_worker_host, detach_external_run, tokenize_dataset) require confirm=true.".into()),
+            input_schema: serde_json::json!({
+                "type":"object",
+                "properties":{
+                    "action":{"type":"string"},
+                    "params":{"type":"object"},
+                    "confirm":{"type":"boolean","description":"Required (true) for privileged/destructive actions"}
+                },
+                "required":["action"]
+            }),
         },
         move |args| {
             let tx_inner = tx_act.clone();
             async move {
                 let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let params = args.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
+                let known_action = matches!(
+                    action.as_str(),
+                    "probe_hardware"
+                        | "scan_checkpoints"
+                        | "scan_datasets"
+                        | "load_image_history"
+                        | "load_security_audits"
+                        | "scan_secrets"
+                        | "verify_security_audit_ledger"
+                        | "run_kernel_probe"
+                        | "run_cubecl_probe"
+                        | "run_deterministic_suite"
+                        | "clear_diffusion_cache"
+                        | "probe_voice_env"
+                        | "run_watchdog"
+                        | "export_agent_sft"
+                        | "kill_all_cli_runs"
+                        | "flush_stale_runs"
+                        | "scan_external_runs"
+                        | "detach_external_run"
+                        | "stop_worker_host"
+                        | "start_worker_host"
+                        | "probe_node"
+                        | "load_latest_db_run"
+                        | "inspect_checkpoint_for_export"
+                        | "planner_load"
+                        | "tokenize_dataset"
+                        | "validate_dataset"
+                        | "save_persisted_state"
+                );
+                if !known_action {
+                    return Ok(McpToolResult::error(format!("Unknown action '{action}'.")));
+                }
+                let requires_confirm = matches!(
+                    action.as_str(),
+                    "kill_all_cli_runs"
+                        | "start_worker_host"
+                        | "stop_worker_host"
+                        | "detach_external_run"
+                        | "tokenize_dataset"
+                );
+                let confirmed = args
+                    .get("confirm")
+                    .and_then(|v| v.as_bool())
+                    .or_else(|| params.get("confirm").and_then(|v| v.as_bool()))
+                    .unwrap_or(false);
+                if requires_confirm && !confirmed {
+                    return Ok(McpToolResult::success(vec![McpContent::text(format!(
+                        "DRY RUN: action '{action}' is privileged/destructive. Ask the user to confirm, then call invoke_ui_action with confirm=true."
+                    ))]));
+                }
                 let _ = tx_inner.send(UiEvent::AgentInvokeAction { action: action.clone(), params });
                 Ok(McpToolResult::success(vec![McpContent::text(format!("Invoked action '{action}'. Check Agent status/logs for result."))]))
             }
@@ -661,8 +740,17 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
     reg.register_tool(
         McpToolDefinition {
             name: "set_ui_field".into(),
-            description: Some("Set a Zigma Studio UI field. section: training|inference|image_studio|model_export|planner|agent|settings. field/value follow the section's state (e.g. training.data, inference.prompt, image_studio.model_path, settings.worker_endpoint).".into()),
-            input_schema: serde_json::json!({"type":"object","properties":{"section":{"type":"string"},"field":{"type":"string"},"value":{}},"required":["section","field","value"]}),
+            description: Some("Set a Zigma Studio UI field. section: training|inference|image_studio|model_export|planner|agent|settings. field/value follow the section's state (e.g. training.data, inference.prompt, image_studio.model_path, settings.worker_endpoint). Disabling security gates requires confirm=true.".into()),
+            input_schema: serde_json::json!({
+                "type":"object",
+                "properties":{
+                    "section":{"type":"string"},
+                    "field":{"type":"string"},
+                    "value":{},
+                    "confirm":{"type":"boolean"}
+                },
+                "required":["section","field","value"]
+            }),
         },
         move |args| {
             let tx_inner = tx_set.clone();
@@ -670,6 +758,39 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                 let section = args.get("section").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let field = args.get("field").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let value = args.get("value").cloned().unwrap_or(serde_json::Value::Null);
+                if !matches!(
+                    section.as_str(),
+                    "training"
+                        | "inference"
+                        | "image_studio"
+                        | "model_export"
+                        | "planner"
+                        | "agent"
+                        | "settings"
+                ) {
+                    return Ok(McpToolResult::error(format!(
+                        "Unknown section '{section}'. Valid sections: training, inference, image_studio, model_export, planner, agent, settings"
+                    )));
+                }
+                if section == "agent" && field == "api_key" {
+                    return Ok(McpToolResult::error(
+                        "Refusing to set agent.api_key via MCP tool; configure API keys in the UI or environment.",
+                    ));
+                }
+                if section == "settings"
+                    && matches!(
+                        field.as_str(),
+                        "preflight_security_gate" | "circuit_breaker_enabled"
+                    )
+                    && value.as_bool() == Some(false)
+                {
+                    let confirmed = args.get("confirm").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !confirmed {
+                        return Ok(McpToolResult::success(vec![McpContent::text(format!(
+                            "DRY RUN: disabling settings.{field} requires confirm=true after user confirmation."
+                        ))]));
+                    }
+                }
                 let _ = tx_inner.send(UiEvent::AgentSetUiField { section: section.clone(), field: field.clone(), value });
                 Ok(McpToolResult::success(vec![McpContent::text(format!("Requested set {section}.{field}."))]))
             }
@@ -700,7 +821,18 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                         root["persisted_ui_state"] = v;
                     }
                 }
-                let out = if section == "all" { root } else { root.get(section).cloned().unwrap_or(root) };
+                let out = if section == "all" {
+                    root
+                } else if let Some(found) = root
+                    .get(section)
+                    .or_else(|| root.get("persisted_ui_state").and_then(|p| p.get(section)))
+                {
+                    found.clone()
+                } else {
+                    return Ok(McpToolResult::error(format!(
+                        "Section '{section}' not found in UI state snapshot."
+                    )));
+                };
                 let text = serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into());
                 // keep bounded
                 let trimmed: String = text.chars().take(12000).collect();
