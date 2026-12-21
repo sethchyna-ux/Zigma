@@ -67,6 +67,19 @@ pub enum AgentAction {
     ModifyAuthOrTls {
         detail: String,
     },
+
+    // External MCP & Skill actions (conservative defaults; never auto-approve mutating/network/secret)
+    InvokeMcpTool {
+        server: String,
+        tool: String,
+        mutating: bool,
+        network_egress: bool,
+        touches_secrets: bool,
+    },
+    ActivateSkill {
+        skill_id: String,
+        risk_tier: crate::mcp::skills::SkillRiskTier,
+    },
 }
 
 impl AgentAction {
@@ -97,6 +110,26 @@ impl AgentAction {
             | Self::DeleteDataset { .. }
             | Self::OverwriteArtifact { .. }
             | Self::ModifyAuthOrTls { .. } => PermissionTier::Tier3Destructive,
+
+            Self::InvokeMcpTool {
+                mutating,
+                network_egress,
+                touches_secrets,
+                ..
+            } => {
+                if *mutating || *network_egress || *touches_secrets {
+                    PermissionTier::Tier3Destructive
+                } else {
+                    PermissionTier::Tier1ReadOnly
+                }
+            }
+            Self::ActivateSkill { risk_tier, .. } => match risk_tier {
+                crate::mcp::skills::SkillRiskTier::ReadOnly => PermissionTier::Tier1ReadOnly,
+                crate::mcp::skills::SkillRiskTier::Mutating => {
+                    PermissionTier::Tier2BoundedAutomation
+                }
+                crate::mcp::skills::SkillRiskTier::Privileged => PermissionTier::Tier3Destructive,
+            },
         }
     }
 
@@ -126,6 +159,36 @@ impl AgentAction {
                 format!("OVERWRITE existing artifact '{}'", path.display())
             }
             Self::ModifyAuthOrTls { detail } => format!("Modify auth/TLS settings ({detail})"),
+            Self::InvokeMcpTool {
+                server,
+                tool,
+                mutating,
+                network_egress,
+                touches_secrets,
+            } => {
+                let mut flags = Vec::new();
+                if *mutating {
+                    flags.push("mutating");
+                }
+                if *network_egress {
+                    flags.push("network_egress");
+                }
+                if *touches_secrets {
+                    flags.push("touches_secrets");
+                }
+                if flags.is_empty() {
+                    format!("Invoke read-only MCP tool 'mcp.{server}.{tool}'")
+                } else {
+                    format!(
+                        "Invoke MCP tool 'mcp.{server}.{tool}' [{}]",
+                        flags.join(", ")
+                    )
+                }
+            }
+            Self::ActivateSkill {
+                skill_id,
+                risk_tier,
+            } => format!("Activate skill '{skill_id}' (risk_tier={risk_tier})"),
         }
     }
 }

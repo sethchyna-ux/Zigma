@@ -23,6 +23,10 @@ pub struct ActiveRunManifest {
     pub failure_reason: Option<String>,
     #[serde(default)]
     pub recovery_checkpoint: Option<String>,
+    /// Input codec / patcher / denoising summary (e.g. `byte-patch patcher=fixed-x4+utf8
+    /// denoise=patch-span`). Absent for legacy BPE runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_codec: Option<String>,
 }
 
 /// Structured per-step telemetry appended as JSON lines to `<pid>_<run_id>.metrics.jsonl`.
@@ -155,6 +159,7 @@ impl RunRegistryWriter {
             current_step: 0,
             failure_reason: None,
             recovery_checkpoint: None,
+            input_codec: None,
         };
 
         write_manifest_atomic(&manifest_path, &manifest)?;
@@ -197,6 +202,13 @@ impl RunRegistryWriter {
             write_manifest_atomic(&self.manifest_path, &self.manifest)?;
         }
         Ok(())
+    }
+
+    /// Records the input codec / patcher / denoising summary in the manifest so a run's
+    /// representation is visible to tooling and cannot be confused with a BPE run.
+    pub fn set_input_codec(&mut self, summary: &str) -> io::Result<()> {
+        self.manifest.input_codec = Some(summary.to_string());
+        write_manifest_atomic(&self.manifest_path, &self.manifest)
     }
 
     /// Updates the run status and step count in the manifest JSON atomically.
@@ -392,7 +404,7 @@ fn write_manifest_atomic(path: &Path, manifest: &ActiveRunManifest) -> io::Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{discover_runs, is_pid_alive, RunRegistryWriter, TelemetryRecord};
+    use super::{RunRegistryWriter, TelemetryRecord, discover_runs, is_pid_alive};
     use std::path::PathBuf;
 
     fn temp_run_dir(name: &str) -> PathBuf {
@@ -468,6 +480,37 @@ mod tests {
     }
 
     #[test]
+    fn input_codec_is_recorded_and_legacy_manifests_parse() {
+        let dir = temp_run_dir("codec");
+        let mut writer = RunRegistryWriter::start_in(
+            &dir,
+            vec!["zigma-cli".into(), "--train".into()],
+            &dir.join("checkpoints"),
+            None,
+            3,
+        )
+        .expect("start writer");
+        let before = std::fs::read_to_string(writer.manifest_path()).expect("read");
+        assert!(
+            !before.contains("input_codec"),
+            "legacy manifests are unchanged"
+        );
+
+        writer
+            .set_input_codec("byte-patch patcher=fixed-x4+utf8 denoise=patch-span")
+            .expect("record codec");
+        let found = discover_runs(std::slice::from_ref(&dir));
+        assert_eq!(
+            found[0].1.input_codec.as_deref(),
+            Some("byte-patch patcher=fixed-x4+utf8 denoise=patch-span")
+        );
+        let legacy: super::ActiveRunManifest = serde_json::from_str(&before).expect("legacy");
+        assert_eq!(legacy.input_codec, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn marks_dead_pid_manifests_as_stale() {
         let dir = temp_run_dir("stale");
         std::fs::create_dir_all(&dir).expect("create dir");
@@ -489,6 +532,7 @@ mod tests {
             current_step: 42,
             failure_reason: None,
             recovery_checkpoint: None,
+            input_codec: None,
         };
         super::write_manifest_atomic(&manifest_path, &manifest).expect("write manifest");
 
@@ -588,7 +632,11 @@ mod tests {
 
         let manifest: super::ActiveRunManifest =
             serde_json::from_str(&manifest_json).expect("parse manifest");
-        assert!(manifest.argv.contains(&"--auth-token=[REDACTED]".to_string()));
+        assert!(
+            manifest
+                .argv
+                .contains(&"--auth-token=[REDACTED]".to_string())
+        );
         assert!(manifest.argv.contains(&"--token=[REDACTED]".to_string()));
         assert!(manifest.argv.contains(&"--password=[REDACTED]".to_string()));
         assert!(manifest.argv.contains(&"--max-tokens".to_string()));
@@ -598,7 +646,10 @@ mod tests {
             .iter()
             .position(|a| a == "--rpc-token")
             .expect("--rpc-token preserved");
-        assert_eq!(manifest.argv.get(rpc_pos + 1).map(String::as_str), Some("[REDACTED]"));
+        assert_eq!(
+            manifest.argv.get(rpc_pos + 1).map(String::as_str),
+            Some("[REDACTED]")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

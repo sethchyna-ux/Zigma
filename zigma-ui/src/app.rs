@@ -508,6 +508,42 @@ impl ZigmaApp {
                         self.state.agent.status_line = status;
                     }
                 }
+                UiEvent::McpApprovalRequested(mut card) => {
+                    let id = self.state.agent.next_mcp_approval_id;
+                    self.state.agent.next_mcp_approval_id = id.wrapping_add(1).max(1);
+                    card.id = id;
+                    self.state.agent.pending_mcp_approvals.push(*card);
+                }
+                UiEvent::McpCallFinished {
+                    approval_id,
+                    turn_id,
+                    tool_id,
+                    result,
+                    is_error,
+                } => {
+                    if is_error {
+                        self.state
+                            .agent
+                            .mark_mcp_approval_failed(approval_id, result.clone());
+                    } else {
+                        self.state.agent.complete_mcp_approval(approval_id);
+                    }
+                    if turn_id == self.state.agent.active_turn_id {
+                        if let Some(sess) = self.state.agent.active_session_mut() {
+                            sess.messages.push(crate::agent_state::AgentMessage {
+                                role: crate::agent_state::AgentRole::Tool,
+                                content: result,
+                                tool_name: Some(tool_id),
+                                is_error,
+                                timestamp_ms: crate::agent_state::now_ms(),
+                                episode_id: None,
+                                feedback: None,
+                            });
+                            sess.updated_at_ms = crate::agent_state::now_ms();
+                        }
+                        self.state.agent.store.save_default();
+                    }
+                }
                 UiEvent::AgentToolEvent {
                     turn_id,
                     tool_name,

@@ -780,6 +780,27 @@ pub(super) fn run_cli(
     if launch.resume.is_some() && launch.allow_resume_overrides {
         command.arg("--allow-resume-overrides");
     }
+    if launch.tokenizer == "byte-patch" {
+        command
+            .arg("--patch-stride")
+            .arg(launch.patch_stride.to_string())
+            .arg("--patch-utf8-safe")
+            .arg(launch.patch_utf8_safe.to_string())
+            .arg("--denoise")
+            .arg(&launch.denoise_mode)
+            .arg("--denoise-mask-ratio")
+            .arg(launch.denoise_mask_ratio.to_string())
+            .arg("--denoise-swap-prob")
+            .arg(launch.denoise_swap_prob.to_string())
+            .arg("--denoise-drop-prob")
+            .arg(launch.denoise_drop_prob.to_string())
+            .arg("--denoise-typo-prob")
+            .arg(launch.denoise_typo_prob.to_string())
+            .arg("--denoise-latent-sigma")
+            .arg(launch.denoise_latent_sigma.to_string())
+            .arg("--denoise-latent-dropout")
+            .arg(launch.denoise_latent_dropout.to_string());
+    }
     if launch.loss_spike_multiplier > 0.0 {
         command
             .arg("--loss-spike-multiplier")

@@ -147,6 +147,67 @@ pub struct PendingAgentApproval {
     pub target_run_id: Option<String>,
 }
 
+/// Lifecycle state for an interactive external MCP tool approval card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpApprovalStatus {
+    Pending,
+    Running,
+    Failed(String),
+}
+
+/// Pending external MCP tool call awaiting explicit user approval in the Agent view.
+/// Arguments shown in the UI are pre-redacted through `SecretGuardrail` + `PrivacyFilter`.
+#[derive(Debug, Clone)]
+pub struct PendingMcpApproval {
+    pub id: u64,
+    pub server_name: String,
+    pub tool_id: String,
+    pub risk_tier: zigma_core::mcp::skills::SkillRiskTier,
+    pub annotations: zigma_core::mcp::McpToolAnnotations,
+    pub redacted_args_summary: String,
+    pub arguments_json: String,
+    pub attempt_count: u32,
+    pub max_attempts: u32,
+    pub status: McpApprovalStatus,
+}
+
+impl PendingMcpApproval {
+    pub fn can_retry(&self) -> bool {
+        matches!(self.status, McpApprovalStatus::Failed(_)) && self.attempt_count < self.max_attempts
+    }
+
+    /// Builds an approval card snapshot with arguments pre-redacted via
+    /// `SecretGuardrail` + `PrivacyFilter`.
+    pub fn snapshot_redacted(
+        id: u64,
+        server_name: impl Into<String>,
+        tool_id: impl Into<String>,
+        risk_tier: zigma_core::mcp::skills::SkillRiskTier,
+        annotations: zigma_core::mcp::McpToolAnnotations,
+        arguments_json: String,
+    ) -> Self {
+        let guardrail = zigma_core::security::SecretGuardrail::new();
+        let privacy = zigma_core::security::PrivacyFilter::new(10.0, 1e-5);
+        let no_secrets = guardrail.redact_secrets(&arguments_json);
+        let redacted = privacy
+            .redact_text(&no_secrets, &zigma_core::security::MaskingStrategy::Redact)
+            .sanitized_text;
+        let summary: String = redacted.chars().take(240).collect();
+        Self {
+            id,
+            server_name: server_name.into(),
+            tool_id: tool_id.into(),
+            risk_tier,
+            annotations,
+            redacted_args_summary: summary,
+            arguments_json,
+            attempt_count: 0,
+            max_attempts: 2,
+            status: McpApprovalStatus::Pending,
+        }
+    }
+}
+
 /// UI state for the integrated Zigma Agent chat surface.
 #[derive(Debug, Clone)]
 pub struct AgentChatState {
@@ -182,6 +243,8 @@ pub struct AgentChatState {
     pub failure_detector: zigma_core::agent::RepeatedFailureDetector,
     pub permission_gate: zigma_core::agent::PermissionGate,
     pub pending_approval: Option<PendingAgentApproval>,
+    pub pending_mcp_approvals: Vec<PendingMcpApproval>,
+    pub next_mcp_approval_id: u64,
     pub auto_learn_enabled: bool,
     pub learning_stats: zigma_core::agent::ContinuousLearningStats,
     pub last_sft_export_note: String,
@@ -258,6 +321,8 @@ impl Default for AgentChatState {
             failure_detector: zigma_core::agent::RepeatedFailureDetector::new(2),
             permission_gate: zigma_core::agent::PermissionGate::default(),
             pending_approval: None,
+            pending_mcp_approvals: Vec::new(),
+            next_mcp_approval_id: 1,
             auto_learn_enabled: true,
             learning_stats: zigma_core::agent::ContinuousLearningEngine::open_default().stats(),
             last_sft_export_note: String::new(),
@@ -302,6 +367,71 @@ impl AgentChatState {
             self.pending_approval = None;
         }
     }
+    /// Enqueues an interactive approval card for an external MCP call with pre-redacted args.
+    #[cfg(test)]
+    pub fn queue_mcp_approval(
+        &mut self,
+        server_name: impl Into<String>,
+        tool_id: impl Into<String>,
+        risk_tier: zigma_core::mcp::skills::SkillRiskTier,
+        annotations: zigma_core::mcp::McpToolAnnotations,
+        arguments_json: String,
+    ) -> u64 {
+        let id = self.next_mcp_approval_id;
+        self.next_mcp_approval_id = self.next_mcp_approval_id.wrapping_add(1).max(1);
+        self.pending_mcp_approvals
+            .push(PendingMcpApproval::snapshot_redacted(
+                id,
+                server_name,
+                tool_id,
+                risk_tier,
+                annotations,
+                arguments_json,
+            ));
+        id
+    }
+
+    /// Atomically transitions a `Pending` approval card to `Running` (approve-once).
+    pub fn claim_mcp_approval(&mut self, id: u64) -> Option<PendingMcpApproval> {
+        let card = self.pending_mcp_approvals.iter_mut().find(|c| c.id == id)?;
+        if card.status != McpApprovalStatus::Pending || card.attempt_count >= card.max_attempts {
+            return None;
+        }
+        card.attempt_count = card.attempt_count.saturating_add(1);
+        card.status = McpApprovalStatus::Running;
+        Some(card.clone())
+    }
+
+    /// Removes a pending/failed MCP approval card when denied by the user.
+    pub fn deny_mcp_approval(&mut self, id: u64) -> bool {
+        let before = self.pending_mcp_approvals.len();
+        self.pending_mcp_approvals.retain(|c| c.id != id);
+        self.pending_mcp_approvals.len() != before
+    }
+
+    /// Records a failure on an in-flight MCP approval card so the user may perform a scoped retry.
+    pub fn mark_mcp_approval_failed(&mut self, id: u64, error: String) {
+        if let Some(card) = self.pending_mcp_approvals.iter_mut().find(|c| c.id == id) {
+            card.status = McpApprovalStatus::Failed(error);
+        }
+    }
+
+    /// Clears an MCP approval card once execution succeeds.
+    pub fn complete_mcp_approval(&mut self, id: u64) {
+        self.pending_mcp_approvals.retain(|c| c.id != id);
+    }
+
+    /// Re-arms a failed card back to `Pending` only if retries remain (requires fresh click to run).
+    pub fn retry_mcp_approval(&mut self, id: u64) -> bool {
+        let Some(card) = self.pending_mcp_approvals.iter_mut().find(|c| c.id == id) else {
+            return false;
+        };
+        if !card.can_retry() {
+            return false;
+        }
+        card.status = McpApprovalStatus::Pending;
+        true
+    }
 }
 
 pub fn now_ms() -> i64 {
@@ -344,5 +474,40 @@ mod tests {
         });
         assert!(st.take_pending_approval().is_some());
         assert!(st.take_pending_approval().is_none());
+    }
+
+    #[test]
+    fn mcp_approval_card_supports_approve_once_deny_and_scoped_retry_cap() {
+        let mut st = AgentChatState::default();
+        let fake_key = format!("sk-proj-{}", "aB1cD2eF3gH4iJ5kL6mN7oP8qR");
+        let id = st.queue_mcp_approval(
+            "ext",
+            "mcp.ext.write_note",
+            zigma_core::mcp::skills::SkillRiskTier::Mutating,
+            zigma_core::mcp::McpToolAnnotations {
+                untrusted: true,
+                destructive_hint: Some(true),
+                ..Default::default()
+            },
+            format!("{{\"email\":\"alice@example.com\",\"key\":\"{fake_key}\"}}"),
+        );
+        let card = &st.pending_mcp_approvals[0];
+        assert!(!card.redacted_args_summary.contains("alice@example.com"));
+        assert!(!card.redacted_args_summary.contains(&fake_key));
+
+        // Atomic approve-once claim
+        assert!(st.claim_mcp_approval(id).is_some());
+        assert!(st.claim_mcp_approval(id).is_none());
+
+        // Failure allows 1 scoped retry (max_attempts=2)
+        st.mark_mcp_approval_failed(id, "timeout".into());
+        assert!(st.retry_mcp_approval(id));
+        assert!(st.claim_mcp_approval(id).is_some());
+
+        // Second failure exhausts retry cap
+        st.mark_mcp_approval_failed(id, "still failing".into());
+        assert!(!st.retry_mcp_approval(id));
+        assert!(st.deny_mcp_approval(id));
+        assert!(st.pending_mcp_approvals.is_empty());
     }
 }

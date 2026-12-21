@@ -50,6 +50,7 @@ async fn test_mcp_decoupled_tool_registration_and_execution() {
     let call = McpToolCall {
         name: "calculate_vram".into(),
         arguments: serde_json::json!({ "layers": 32, "hidden_dim": 4096 }),
+        meta: None,
     };
 
     let result = runtime
@@ -64,6 +65,7 @@ async fn test_mcp_decoupled_tool_registration_and_execution() {
     let missing_call = McpToolCall {
         name: "non_existent_tool".into(),
         arguments: serde_json::json!({}),
+        meta: None,
     };
     let err = runtime.dispatch_call(&missing_call).await.unwrap_err();
     assert_eq!(err.code, McpErrorCode::MethodNotFound);
@@ -206,6 +208,7 @@ impl ReasoningEngine for RunawayLoopReasoningEngine {
             call: McpToolCall {
                 name: "echo_tool".into(),
                 arguments: serde_json::json!({ "query": "recurse" }),
+                meta: None,
             },
             prompt_tokens: 150,
             completion_tokens: 50,
@@ -275,6 +278,7 @@ impl ReasoningEngine for AlternatingToolReasoningEngine {
             call: McpToolCall {
                 name: next.into(),
                 arguments: serde_json::json!({}),
+                meta: None,
             },
             prompt_tokens: 10,
             completion_tokens: 5,

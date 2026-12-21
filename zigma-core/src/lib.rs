@@ -12,6 +12,7 @@ pub mod compute;
 pub mod host_stats;
 pub use zigma_db as db;
 pub use zigma_governance::{evaluation, governance, mcp, security};
+pub mod mcp_server;
 pub mod inference;
 pub mod training;
 pub mod tunnel;

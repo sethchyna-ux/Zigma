@@ -16,6 +16,10 @@ use zigma_core::training::{ModularTokenizer, Tokenizer, TokenizerConfig, Tokeniz
 pub const TOKENIZER_REGISTRY_PATH: &str = ".zigma/tokenizers.json";
 pub const TOKENIZER_DOMAINS: [&str; 5] = ["general", "vision", "video", "code", "custom"];
 
+/// Built-in tokenizer-free modes (no artifact on disk). These are surfaced in the
+/// Tokenizer Studio so users can see the opt-in `--tokenizer byte-patch` path.
+pub const BUILTIN_TOKENIZER_MODES: [&str; 2] = ["byte", "byte-patch"];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenizerEntry {
     pub path: String,
