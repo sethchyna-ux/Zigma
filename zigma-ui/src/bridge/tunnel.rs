@@ -589,7 +589,13 @@ impl TunnelUiBridge {
             if let Ok(frame) =
                 packet_to_proto_frame(&hs_pkt, token.as_deref().map(str::as_bytes), 1)
             {
-                let _ = out_tx_handshake.send(frame).await;
+                if out_tx_handshake.send(frame).await.is_ok() {
+                    let _ = ev_tx.send(RemoteTunnelEvent::Inbound {
+                        tunnel_id: hs_pkt.tunnel_id.clone(),
+                        origin: TunnelEndpoint::ProgramEnd,
+                        payload: hs_pkt.payload,
+                    });
+                }
             }
 
             let mut inbound = response.into_inner();
@@ -699,8 +705,13 @@ impl TunnelUiBridge {
                     origin,
                     payload,
                 } => {
-                    if self.hub.get_connection(&tunnel_id).is_some() {
-                        let _ = self.hub.dispatch(&tunnel_id, origin, payload);
+                    let target_tid = if self.hub.get_connection(&tunnel_id).is_some() {
+                        tunnel_id
+                    } else {
+                        self.selected_tunnel_id.clone()
+                    };
+                    if self.hub.get_connection(&target_tid).is_some() {
+                        let _ = self.hub.dispatch(&target_tid, origin, payload);
                     }
                     self.pulse_counter = self.pulse_counter.saturating_add(1);
                 }
@@ -860,6 +871,71 @@ impl TunnelUiBridge {
 
     pub fn record_node_info(&self, badge: &str, msg: &str) {
         self.hub.record_node_log(badge, msg);
+    }
+
+    /// Records real gRPC RPC traffic (e.g. `ProbeClusterNode`, `PollWorkerStats`) on the
+    /// matching tunnel connection so the UI displays live data transferred even before
+    /// manual duplex commands are sent.
+    pub fn record_rpc_traffic(&mut self, endpoint: &str, sent_bytes: u64, recv_bytes: u64) {
+        let clean_ep = strip_scheme(endpoint);
+        let conns = self.hub.list_connections();
+        let target_tid = conns
+            .iter()
+            .find(|c| !clean_ep.is_empty() && c.node_ip == clean_ep)
+            .map(|c| c.tunnel_id.clone())
+            .unwrap_or_else(|| self.selected_tunnel_id.clone());
+        if target_tid.is_empty() {
+            return;
+        }
+        let _ = self.hub.update_connection(&target_tid, |c| {
+            if sent_bytes > 0 {
+                c.bytes_sent = c.bytes_sent.saturating_add(sent_bytes);
+                c.packets_sent = c.packets_sent.saturating_add(1);
+            }
+            if recv_bytes > 0 {
+                c.bytes_received = c.bytes_received.saturating_add(recv_bytes);
+                c.packets_received = c.packets_received.saturating_add(1);
+            }
+        });
+    }
+
+    /// Records distributed pipeline boundary tensor traffic (`boundary_kib` / `rpc_ms`)
+    /// from an active or attached training run onto the matching worker tunnel.
+    pub fn record_pipeline_step_traffic(
+        &mut self,
+        endpoint: &str,
+        boundary_kib: f64,
+        rpc_ms: f64,
+    ) {
+        if !boundary_kib.is_finite() || boundary_kib <= 0.0 {
+            return;
+        }
+        let total_bytes = (boundary_kib * 1024.0).round() as u64;
+        let half = (total_bytes / 2).max(1);
+        let clean_ep = strip_scheme(endpoint);
+        let conns = self.hub.list_connections();
+        let target_tid = conns
+            .iter()
+            .find(|c| !clean_ep.is_empty() && c.node_ip == clean_ep)
+            .map(|c| c.tunnel_id.clone())
+            .unwrap_or_else(|| self.selected_tunnel_id.clone());
+        if target_tid.is_empty() {
+            return;
+        }
+        let mb_s = if rpc_ms.is_finite() && rpc_ms > 0.0 {
+            ((boundary_kib / 1024.0) / (rpc_ms / 1000.0)) as f32
+        } else {
+            0.0
+        };
+        let _ = self.hub.update_connection(&target_tid, |c| {
+            c.bytes_sent = c.bytes_sent.saturating_add(half);
+            c.bytes_received = c.bytes_received.saturating_add(total_bytes.saturating_sub(half));
+            c.packets_sent = c.packets_sent.saturating_add(1);
+            c.packets_received = c.packets_received.saturating_add(1);
+            if mb_s > 0.0 {
+                c.throughput_mb_s = mb_s;
+            }
+        });
     }
 
     pub fn is_selected_link_animating(&self) -> bool {

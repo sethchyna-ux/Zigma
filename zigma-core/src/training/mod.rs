@@ -11,6 +11,7 @@ pub mod growth;
 pub mod health;
 pub mod hygiene;
 pub mod image_lora;
+pub mod image_scratch;
 pub mod kv_cache;
 pub mod lineage;
 pub mod lora_unet;

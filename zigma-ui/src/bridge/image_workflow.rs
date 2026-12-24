@@ -609,6 +609,117 @@ fn run_remote_motion_video(
     })
 }
 
+fn run_scratch_dit_node_workflow(
+    launch: ImageWorkflowLaunch,
+    ckpt_dir: &Path,
+    compiled: crate::image_graph::CompiledImageGraph,
+    tx: mpsc::Sender<UiEvent>,
+    started: Instant,
+    batch_done: bool,
+) -> bool {
+    let total_steps = launch.steps.max(1);
+    let _ = tx.send(UiEvent::ImageNodeProgress {
+        node_id: Some(compiled.sampler_node_id),
+        step: 0,
+        total_steps,
+        ms_per_step: 0.0,
+        status: format!(
+            "Sampling Scratch DiT (No SDXL) from {}…",
+            ckpt_dir.display()
+        ),
+        expanded_prompt: None,
+        preview_png: None,
+    });
+
+    let tok_path = Path::new("data/master_v3/tokenizer-zigma-z2.json");
+    let encoder: Box<dyn Fn(&str) -> Vec<u32>> = if tok_path.is_file() {
+        match zigma_core::training::corpus_bpe::CorpusBpeTokenizer::from_file(tok_path) {
+            Ok(tok) => Box::new(move |text: &str| tok.encode_ids(text).unwrap_or_default()),
+            Err(_) => Box::new(|text: &str| text.bytes().map(|b| b as u32).collect()),
+        }
+    } else {
+        Box::new(|text: &str| text.bytes().map(|b| b as u32).collect())
+    };
+
+    let job_id = format!("scratch_dit_{}_{}", zigma_core::db::now_ms(), launch.seed);
+    let out_dir = PathBuf::from(".zigma/outputs");
+    let _ = std::fs::create_dir_all(&out_dir);
+    let out_path = out_dir.join(format!("{job_id}.png"));
+    let prefer_metal = !launch.backend.eq_ignore_ascii_case("cpu");
+
+    if let Err(e) = zigma_core::training::image_scratch::generate_scratch_dit(
+        ckpt_dir,
+        encoder,
+        &launch.prompt,
+        &launch.negative_prompt,
+        total_steps,
+        f64::from(launch.cfg_scale),
+        launch.seed,
+        &out_path,
+        prefer_metal,
+    ) {
+        let _ = tx.send(UiEvent::Error(format!("Scratch DiT generation failed: {e}")));
+        return false;
+    }
+
+    let png_bytes = match std::fs::read(&out_path) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = tx.send(UiEvent::Error(format!(
+                "Failed to read generated {}: {e}",
+                out_path.display()
+            )));
+            return false;
+        }
+    };
+    let (w, h) = image::load_from_memory(&png_bytes)
+        .map(|im| (im.width(), im.height()))
+        .unwrap_or((64, 64));
+    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let ms_per_step = total_ms / total_steps as f64;
+
+    let row = zigma_core::db::ImageGenerationRow {
+        job_id,
+        prompt: launch.prompt,
+        expanded_prompt: String::new(),
+        negative_prompt: launch.negative_prompt,
+        model_path: launch.model_path,
+        lora_path: None,
+        lora_scale: 0.0,
+        width: w,
+        height: h,
+        steps: total_steps as u32,
+        cfg_scale: f64::from(launch.cfg_scale),
+        seed: launch.seed,
+        sampler: "flow_match_euler".into(),
+        backend: if prefer_metal {
+            "ScratchDiT (Metal)".into()
+        } else {
+            "ScratchDiT (CPU)".into()
+        },
+        total_ms,
+        ms_per_step,
+        output_png_path: out_path.display().to_string(),
+        workflow_json: launch.workflow_json,
+        created_at_ms: zigma_core::db::now_ms(),
+    };
+
+    if compiled.save_to_disk {
+        if let Ok(db) = ZirconDb::open_default() {
+            let _ = db.insert_image_generation(&row);
+        }
+    }
+
+    let _ = tx.send(UiEvent::ImageWorkflowFinished {
+        row: Box::new(row),
+        png_bytes,
+        video_frames_png: Vec::new(),
+        node_timings: Vec::new(),
+        batch_done,
+    });
+    true
+}
+
 pub(super) fn handle_queue_image_workflow(
     launch: Box<ImageWorkflowLaunch>,
     tx: mpsc::Sender<UiEvent>,
@@ -667,6 +778,21 @@ pub(super) fn run_image_workflow(
 
     if cancel_flag.load(Ordering::SeqCst) {
         return false;
+    }
+
+    let ckpt_dir = PathBuf::from(launch.model_path.trim());
+    if ckpt_dir.is_dir()
+        && ckpt_dir.join("config.json").is_file()
+        && ckpt_dir.join("model.safetensors").is_file()
+    {
+        return run_scratch_dit_node_workflow(
+            launch,
+            &ckpt_dir,
+            compiled,
+            tx,
+            started,
+            batch_done,
+        );
     }
 
     let explicit_remote = is_explicit_remote_target(&launch.backend);
@@ -838,6 +964,21 @@ pub(super) fn run_image_workflow(
 
     if cancel_flag.load(Ordering::SeqCst) {
         return false;
+    }
+
+    let ckpt_dir = PathBuf::from(launch.model_path.trim());
+    if ckpt_dir.is_dir()
+        && ckpt_dir.join("config.json").is_file()
+        && ckpt_dir.join("model.safetensors").is_file()
+    {
+        return run_scratch_dit_node_workflow(
+            launch,
+            &ckpt_dir,
+            compiled,
+            tx,
+            started,
+            batch_done,
+        );
     }
 
     let total_steps = launch.steps.max(1);

@@ -138,10 +138,29 @@ pub fn status_pill(ui: &mut egui::Ui, label: &str, tone: CardTone) -> egui::Resp
 }
 
 /// Horizontal studio tab button with illuminated cyan bottom indicator bar.
+#[allow(dead_code)]
 pub fn nav_tab(ui: &mut egui::Ui, selected: bool, icon: &str, label: &str) -> egui::Response {
-    let text = format!("{icon}  {label}");
+    nav_tab_with_badge(ui, selected, icon, label, None, 0.0)
+}
+
+/// Horizontal studio tab button with an optional pulsing per-tab notification indicator.
+pub fn nav_tab_with_badge(
+    ui: &mut egui::Ui,
+    selected: bool,
+    icon: &str,
+    label: &str,
+    badge_rgb: Option<[u8; 3]>,
+    pulse: f32,
+) -> egui::Response {
+    let text = if badge_rgb.is_some() {
+        format!("{icon}  {label}  ●")
+    } else {
+        format!("{icon}  {label}")
+    };
     let fg = if selected {
         Color32::WHITE
+    } else if badge_rgb.is_some() {
+        palette::TEXT_PRIMARY
     } else {
         palette::TEXT_SECONDARY
     };
@@ -150,13 +169,29 @@ pub fn nav_tab(ui: &mut egui::Ui, selected: bool, icon: &str, label: &str) -> eg
     } else {
         Color32::TRANSPARENT
     };
+    let stroke = if let Some([r, g, b]) = badge_rgb {
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, 150))
+    } else {
+        Stroke::NONE
+    };
 
     let btn = egui::Button::new(RichText::new(text).size(12.5).strong().color(fg))
         .fill(fill)
-        .stroke(Stroke::NONE)
+        .stroke(stroke)
         .corner_radius(CornerRadius::same(6));
 
     let resp = ui.add(btn);
+    if let Some([r, g, b]) = badge_rgb {
+        let dot_center = Pos2::new(resp.rect.right() - 9.0, resp.rect.top() + 8.0);
+        let halo_alpha = (75.0 + pulse * 130.0).clamp(0.0, 255.0) as u8;
+        ui.painter().circle_filled(
+            dot_center,
+            6.5,
+            Color32::from_rgba_unmultiplied(r, g, b, halo_alpha),
+        );
+        ui.painter()
+            .circle_filled(dot_center, 3.8, Color32::from_rgb(r, g, b));
+    }
     if selected || resp.hovered() {
         let line_color = if selected {
             palette::CYAN

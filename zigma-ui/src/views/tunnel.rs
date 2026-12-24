@@ -595,20 +595,18 @@ fn render_left_directory_sidebar(
                                 );
                             }
                         });
-                        if conn.bytes_sent > 0 || conn.bytes_received > 0 {
-                            ui.label(
-                                RichText::new(format!(
-                                    "↑ {} ({}) · ↓ {} ({})",
-                                    format_bytes(conn.bytes_sent),
-                                    conn.packets_sent,
-                                    format_bytes(conn.bytes_received),
-                                    conn.packets_received
-                                ))
-                                .size(10.0)
-                                .monospace()
-                                .color(TEXT_MUTED),
-                            );
-                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "↑ {} ({}) · ↓ {} ({})",
+                                format_bytes(conn.bytes_sent),
+                                conn.packets_sent,
+                                format_bytes(conn.bytes_received),
+                                conn.packets_received
+                            ))
+                            .size(10.0)
+                            .monospace()
+                            .color(TEXT_MUTED),
+                        );
                     })
                     .response;
 

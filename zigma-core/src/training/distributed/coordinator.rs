@@ -1464,4 +1464,44 @@ impl DistributedCoordinatorClient {
         })?;
         Ok(self.client.cancel_video_lora(req).await?.into_inner())
     }
+
+    pub async fn init_scratch_dit(
+        &mut self,
+        request: crate::zgeneration::InitScratchDitRequest,
+    ) -> Result<crate::zgeneration::InitScratchDitResponse, DistributedError> {
+        let req = self.authorized_request(request)?;
+        Ok(self.client.init_scratch_dit(req).await?.into_inner())
+    }
+
+    pub async fn step_scratch_dit_pipeline(
+        &mut self,
+        request: crate::zgeneration::ScratchDitPipelineStepRequest,
+    ) -> Result<crate::zgeneration::ScratchDitPipelineStepResponse, DistributedError> {
+        let req = self.authorized_request(request)?;
+        Ok(self.client.step_scratch_dit_pipeline(req).await?.into_inner())
+    }
+
+    pub async fn step_scratch_dit_data_parallel(
+        &mut self,
+        request: crate::zgeneration::ScratchDitDataParallelStepRequest,
+    ) -> Result<crate::zgeneration::ScratchDitDataParallelStepResponse, DistributedError> {
+        let req = self.authorized_request(request)?;
+        Ok(self
+            .client
+            .step_scratch_dit_data_parallel(req)
+            .await?
+            .into_inner())
+    }
+
+    pub async fn export_scratch_dit_weights(
+        &mut self,
+        request: crate::zgeneration::ExportScratchDitWeightsRequest,
+    ) -> Result<crate::zgeneration::ExportScratchDitWeightsResponse, DistributedError> {
+        let req = self.authorized_request(request)?;
+        Ok(self
+            .client
+            .export_scratch_dit_weights(req)
+            .await?
+            .into_inner())
+    }
 }

@@ -200,11 +200,17 @@ fn find_qwen_tokenizer(model_path: &Path, explicit: Option<&Path>) -> Result<Pat
     }
     candidates.push(PathBuf::from("models/cora_qwen_tokenizer.json"));
     candidates.push(PathBuf::from("models/tokenizer.json"));
+    candidates.push(PathBuf::from("nizers/cora_qwen_tokenizer.json"));
+    candidates.push(PathBuf::from("nizers/tokenizer.json"));
     if let Some(ws) = std::env::var_os("ZIGMA_WORKSPACE_DIR") {
         if !ws.is_empty() {
-            let ws_models = PathBuf::from(ws).join("models");
+            let ws_root = PathBuf::from(ws);
+            let ws_models = ws_root.join("models");
             candidates.push(ws_models.join("cora_qwen_tokenizer.json"));
             candidates.push(ws_models.join("tokenizer.json"));
+            let ws_nizers = ws_root.join("nizers");
+            candidates.push(ws_nizers.join("cora_qwen_tokenizer.json"));
+            candidates.push(ws_nizers.join("tokenizer.json"));
         }
     }
     for env_var in ["HOME", "USERPROFILE"] {

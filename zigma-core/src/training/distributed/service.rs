@@ -77,6 +77,8 @@ pub struct DistributedTrainingWorkerService {
     active_ltx_video_jobs: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
     active_dit_image_jobs: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
     active_motion_video_jobs: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    scratch_dit_session:
+        Arc<tokio::sync::Mutex<Option<crate::training::image_scratch::WorkerScratchDitSession>>>,
     image_lora_runner: Option<ImageLoraRunner>,
     auth_token: Option<String>,
 }
@@ -95,6 +97,7 @@ impl DistributedTrainingWorkerService {
             active_ltx_video_jobs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             active_dit_image_jobs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             active_motion_video_jobs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            scratch_dit_session: Arc::new(tokio::sync::Mutex::new(None)),
             image_lora_runner: None,
             auth_token: None,
         }
@@ -2340,6 +2343,131 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
             .map_err(|e| Status::internal(format!("TranscribeAudio task failed: {e}")))??;
 
         Ok(Response::new(resp))
+    }
+
+    async fn init_scratch_dit(
+        &self,
+        request: Request<crate::zgeneration::InitScratchDitRequest>,
+    ) -> Result<Response<crate::zgeneration::InitScratchDitResponse>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        let cfg = crate::training::image_scratch::ScratchDitConfig {
+            image_size: req.image_size as usize,
+            patch_size: req.patch_size as usize,
+            dim: req.dim as usize,
+            layers: req.layers as usize,
+            heads: req.heads as usize,
+            vocab_size: req.vocab_size as usize,
+            max_text_len: req.max_text_len as usize,
+            text_layers: req.text_layers as usize,
+        };
+        let slot = Arc::clone(&self.scratch_dit_session);
+        let (sess, device_label, param_count) = tokio::task::spawn_blocking(move || {
+            crate::training::image_scratch::WorkerScratchDitSession::init(
+                cfg,
+                req.mode,
+                req.split_layer as usize,
+                &req.initial_weights_safetensors,
+            )
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(Status::invalid_argument)?;
+        *slot.lock().await = Some(sess);
+        Ok(Response::new(crate::zgeneration::InitScratchDitResponse {
+            ok: true,
+            message: "Scratch DiT worker session initialized".into(),
+            device_label,
+            param_count: param_count as u64,
+        }))
+    }
+
+    async fn step_scratch_dit_pipeline(
+        &self,
+        request: Request<crate::zgeneration::ScratchDitPipelineStepRequest>,
+    ) -> Result<Response<crate::zgeneration::ScratchDitPipelineStepResponse>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        let slot = Arc::clone(&self.scratch_dit_session);
+        let resp = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let mut guard = slot.blocking_lock();
+            let sess = guard
+                .as_mut()
+                .ok_or_else(|| "Scratch DiT worker session not initialized".to_string())?;
+            let (loss, grad_norm, grad_hidden_f32, grad_t_cond_f32, grad_text_ctx_f32) = sess
+                .step_pipeline(
+                    req.batch_size as usize,
+                    req.num_patches as usize,
+                    req.text_len as usize,
+                    req.hidden_f32,
+                    req.t_cond_f32,
+                    req.text_ctx_f32,
+                    req.v_target_f32,
+                    req.lr,
+                    req.grad_clip,
+                )?;
+            Ok(crate::zgeneration::ScratchDitPipelineStepResponse {
+                loss,
+                grad_norm,
+                grad_hidden_f32,
+                grad_t_cond_f32,
+                grad_text_ctx_f32,
+            })
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(Status::internal)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn step_scratch_dit_data_parallel(
+        &self,
+        request: Request<crate::zgeneration::ScratchDitDataParallelStepRequest>,
+    ) -> Result<Response<crate::zgeneration::ScratchDitDataParallelStepResponse>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        let slot = Arc::clone(&self.scratch_dit_session);
+        let resp = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let mut guard = slot.blocking_lock();
+            let sess = guard
+                .as_mut()
+                .ok_or_else(|| "Scratch DiT worker session not initialized".to_string())?;
+            let (loss, grad_norm, worker_grads_bin) = sess.step_data_parallel(
+                req.batch_size as usize,
+                req.x_t_f32,
+                req.t_vals_f32,
+                req.tokens_u32,
+                req.v_target_f32,
+                req.apply_averaged_grads,
+                &req.averaged_grads_bin,
+                req.lr,
+                req.grad_clip,
+            )?;
+            Ok(crate::zgeneration::ScratchDitDataParallelStepResponse {
+                loss,
+                grad_norm,
+                worker_grads_bin,
+            })
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(Status::internal)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn export_scratch_dit_weights(
+        &self,
+        request: Request<crate::zgeneration::ExportScratchDitWeightsRequest>,
+    ) -> Result<Response<crate::zgeneration::ExportScratchDitWeightsResponse>, Status> {
+        self.check_auth(&request)?;
+        let guard = self.scratch_dit_session.lock().await;
+        let sess = guard
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("Scratch DiT worker session not initialized"))?;
+        let safetensors_bytes = sess.export_safetensors_bytes().map_err(Status::internal)?;
+        Ok(Response::new(
+            crate::zgeneration::ExportScratchDitWeightsResponse { safetensors_bytes },
+        ))
     }
 
     async fn train_image_lora(

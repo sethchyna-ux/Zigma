@@ -212,14 +212,24 @@ impl ZigmaApp {
                     self.state.dataset_busy = false;
                     self.state.dataset_progress = (0, 0);
                     self.state.dataset_status_msg = Some(msg);
-                    self.trigger_completion_signal("Dataset Ready", [90, 200, 250], false);
+                    self.trigger_completion_signal(
+                        View::Datasets,
+                        "Dataset Ready",
+                        [90, 200, 250],
+                        false,
+                    );
                 }
                 UiEvent::DatasetOperationError(err) => {
                     self.state.dataset_busy = false;
                     self.state.dataset_progress = (0, 0);
                     self.state.dataset_status_msg = Some(format!("Error: {err}"));
                     self.state.last_error = Some(err);
-                    self.trigger_completion_signal("Dataset Error", [245, 95, 95], true);
+                    self.trigger_completion_signal(
+                        View::Datasets,
+                        "Dataset Error",
+                        [245, 95, 95],
+                        true,
+                    );
                 }
                 UiEvent::Fingerprint { path, hash } => {
                     self.state.dataset_fingerprint = hash.clone();
@@ -276,7 +286,12 @@ impl ZigmaApp {
                 UiEvent::TrainingFinished(value) => {
                     self.state.training_running = false;
                     self.push_training_log(format!("Training process finished: {value}"));
-                    self.trigger_completion_signal("Training Done", [70, 235, 130], false);
+                    self.trigger_completion_signal(
+                        View::Training,
+                        "Training Done",
+                        [70, 235, 130],
+                        false,
+                    );
                 }
                 UiEvent::TerminalOutput { text, is_stderr } => {
                     self.state
@@ -325,7 +340,13 @@ impl ZigmaApp {
                 UiEvent::GenerationFinished => self.state.inference_running = false,
                 UiEvent::ArenaReport(report) => self.state.arena_report = Some(*report),
                 UiEvent::KernelReport(value) => self.state.inference_kernel_report = value,
-                UiEvent::WorkerStats(snapshot) => self.worker_stats = snapshot,
+                UiEvent::WorkerStats(snapshot) => {
+                    if snapshot.is_some() {
+                        let ep = self.state.worker_endpoint.clone();
+                        self.state.tunnel_bridge.record_rpc_traffic(&ep, 64, 256);
+                    }
+                    self.worker_stats = snapshot;
+                }
                 UiEvent::ClusterNodeProbed {
                     index,
                     online,
@@ -337,6 +358,12 @@ impl ZigmaApp {
                     detail,
                 } => {
                     if let Some(node) = self.state.cluster_nodes.get_mut(index) {
+                        let ep = node.endpoint.clone();
+                        self.state.tunnel_bridge.record_rpc_traffic(
+                            &ep,
+                            128,
+                            if online { 256 } else { 0 },
+                        );
                         node.probing = false;
                         node.online = Some(online);
                         node.node_id = node_id;
@@ -434,7 +461,12 @@ impl ZigmaApp {
                     self.studio_preview_texture = None;
                     self.state.image_studio.history.insert(0, *row);
                     if batch_done {
-                        self.trigger_completion_signal("Image Ready", [70, 235, 130], false);
+                        self.trigger_completion_signal(
+                            View::ImageStudio,
+                            "Image Ready",
+                            [70, 235, 130],
+                            false,
+                        );
                     }
                 }
                 UiEvent::ImageHistoryLoaded(rows) => {
@@ -481,14 +513,24 @@ impl ZigmaApp {
                     lt.status_line = format!(
                         "Finished {steps_completed} steps on {device_label} ({lora_layers} LoRA layers, final loss {final_loss:.4}) -> {output_path}"
                     );
-                    self.trigger_completion_signal("LoRA Ready", [70, 235, 130], false);
+                    self.trigger_completion_signal(
+                        View::ImageStudio,
+                        "LoRA Ready",
+                        [70, 235, 130],
+                        false,
+                    );
                 }
                 UiEvent::ImageLoraError(err) => {
                     let lt = &mut self.state.image_studio.lora_trainer;
                     lt.is_training = false;
                     lt.status_line = format!("LoRA error: {err}");
                     self.state.last_error = Some(err);
-                    self.trigger_completion_signal("LoRA Error", [245, 95, 95], true);
+                    self.trigger_completion_signal(
+                        View::ImageStudio,
+                        "LoRA Error",
+                        [245, 95, 95],
+                        true,
+                    );
                 }
                 UiEvent::ImageLoraHistoryLoaded(curve) => {
                     let lt = &mut self.state.image_studio.lora_trainer;
@@ -496,6 +538,53 @@ impl ZigmaApp {
                     lt.status_line = format!(
                         "Loaded {} point(s) from ZirconDb image_lora run.",
                         lt.loss_points.len()
+                    );
+                }
+                UiEvent::ScratchDitFinished {
+                    final_loss,
+                    best_val_loss,
+                    checkpoint,
+                } => {
+                    let sd = &mut self.state.image_studio.scratch_dit;
+                    sd.is_training = false;
+                    sd.gen_checkpoint_dir = checkpoint.display().to_string();
+                    sd.status_line = format!(
+                        "Scratch DiT finished: final_loss={final_loss:.4}, best_val={best_val_loss:?} -> {}",
+                        checkpoint.display()
+                    );
+                    if let Ok(bytes) = std::fs::read(checkpoint.join("preview.png")) {
+                        sd.preview_png_bytes = Some(bytes);
+                    }
+                    self.trigger_completion_signal(
+                        View::ImageStudio,
+                        "Scratch DiT Done",
+                        [235, 130, 245],
+                        false,
+                    );
+                }
+                UiEvent::ScratchDitImageReady { path, png_bytes } => {
+                    let sd = &mut self.state.image_studio.scratch_dit;
+                    sd.is_generating = false;
+                    sd.preview_png_bytes = Some(png_bytes);
+                    sd.status_line = format!("Generated {}", path.display());
+                    self.trigger_completion_signal(
+                        View::ImageStudio,
+                        "Scratch Image Ready",
+                        [70, 235, 130],
+                        false,
+                    );
+                }
+                UiEvent::ScratchDitError(err) => {
+                    let sd = &mut self.state.image_studio.scratch_dit;
+                    sd.is_training = false;
+                    sd.is_generating = false;
+                    sd.status_line = format!("Error: {err}");
+                    self.state.last_error = Some(err);
+                    self.trigger_completion_signal(
+                        View::ImageStudio,
+                        "Scratch DiT Error",
+                        [245, 95, 95],
+                        true,
                     );
                 }
                 UiEvent::AgentToken { turn_id, piece } => {
@@ -770,7 +859,27 @@ impl ZigmaApp {
                         .record_success("agent_turn");
                     self.state.agent.escalation_report = None;
                     self.state.agent.store.save_default();
-                    self.trigger_completion_signal("Agent Replied", [90, 200, 250], false);
+                    self.trigger_completion_signal(
+                        View::Agent,
+                        "Agent Replied",
+                        [90, 200, 250],
+                        false,
+                    );
+                    if let Some((sched_name, sched_prompt)) =
+                        self.state.agent.pending_scheduled_prompts.pop_front()
+                    {
+                        let msg = format!("⏰ [Scheduled: {sched_name}] {sched_prompt}");
+                        crate::views::agent::dispatch_agent_prompt(
+                            &mut self.state,
+                            &self.bridge,
+                            msg,
+                            "",
+                        );
+                    }
+                }
+                UiEvent::AgentSchedulesUpdated => {
+                    self.state.agent.schedule_store =
+                        crate::agent_scheduler::AgentScheduleStore::load_default();
                 }
                 UiEvent::AgentLearningUpdated { stats, note } => {
                     self.state.agent.learning_stats = stats;
@@ -845,12 +954,24 @@ impl ZigmaApp {
                     self.state.model_export.history.push(*summary);
                     self.state.agent.discovered_models =
                         crate::agent_state::scan_local_agent_models();
+                    self.trigger_completion_signal(
+                        View::ModelExport,
+                        "Export Complete",
+                        [145, 210, 110],
+                        false,
+                    );
                 }
                 UiEvent::ModelExportError(err) => {
                     self.state.model_export.is_inspecting = false;
                     self.state.model_export.is_exporting = false;
                     self.state.model_export.status_line = format!("Export error: {err}");
                     self.state.last_error = Some(err);
+                    self.trigger_completion_signal(
+                        View::ModelExport,
+                        "Export Error",
+                        [245, 95, 95],
+                        true,
+                    );
                 }
                 UiEvent::VoiceEnvProbed {
                     ffmpeg_available,
@@ -1081,6 +1202,14 @@ impl ZigmaApp {
         self.state.boundary_kib = data.boundary_kib;
         self.state.rpc_ms = data.rpc_ms;
         self.state.live_vram_bytes = data.vram_bytes;
+        if data.boundary_kib > 0.0 {
+            let ep = self.state.worker_endpoint.clone();
+            self.state.tunnel_bridge.record_pipeline_step_traffic(
+                &ep,
+                data.boundary_kib,
+                data.rpc_ms,
+            );
+        }
 
         if let Some(loss) = data.train_loss {
             if let Some(msg) = self.state.check_circuit_breaker(data.step, loss) {
@@ -1329,21 +1458,67 @@ impl ZigmaApp {
         Ok(())
     }
 
-    fn trigger_completion_signal(&mut self, label: &str, rgb: [u8; 3], is_error: bool) {
-        self.state.completion_signal = Some((label.to_string(), rgb, zigma_core::db::now_ms()));
+    fn trigger_completion_signal(
+        &mut self,
+        view: View,
+        label: &str,
+        rgb: [u8; 3],
+        is_error: bool,
+    ) {
+        let pref = self.state.notification_config.pref_for(view);
+        if !pref.enabled {
+            return;
+        }
+        let final_label = if !is_error && !pref.custom_label.trim().is_empty() {
+            pref.custom_label.trim().to_string()
+        } else {
+            label.to_string()
+        };
+        let final_rgb = if is_error { rgb } else { pref.color };
+        let now = zigma_core::db::now_ms();
+        self.state.completion_signal = Some((final_label.clone(), final_rgb, now));
+        self.state.tab_notifications.insert(
+            view,
+            crate::state::TabNotification {
+                view,
+                label: final_label,
+                rgb: final_rgb,
+                is_error,
+                triggered_at_ms: now,
+            },
+        );
         if self.state.completion_sound_enabled {
             #[cfg(target_os = "macos")]
             {
-                let sound = if is_error {
-                    "/System/Library/Sounds/Basso.aiff"
-                } else {
-                    "/System/Library/Sounds/Glass.aiff"
-                };
-                let _ = std::process::Command::new("afplay").arg(sound).spawn();
+                let tab_sound = pref.sound_name.trim();
+                if !tab_sound.eq_ignore_ascii_case("Mute") {
+                    let sound_name = if is_error {
+                        "Basso"
+                    } else if !tab_sound.is_empty() && !tab_sound.eq_ignore_ascii_case("Default") {
+                        tab_sound
+                    } else if self.state.notification_config.sound_name.trim().is_empty() {
+                        "Glass"
+                    } else {
+                        self.state.notification_config.sound_name.trim()
+                    };
+                    let sound = format!("/System/Library/Sounds/{sound_name}.aiff");
+                    let _ = std::process::Command::new("afplay").arg(sound).spawn();
+                }
             }
             #[cfg(not(target_os = "macos"))]
             let _ = is_error;
         }
+    }
+
+    fn active_display_notification(&self) -> Option<crate::state::TabNotification> {
+        if let Some(cur) = self.state.tab_notifications.get(&self.state.view) {
+            return Some(cur.clone());
+        }
+        self.state
+            .tab_notifications
+            .values()
+            .max_by_key(|n| n.triggered_at_ms)
+            .cloned()
     }
 
     fn draw_completion_beacon(&mut self, ui: &mut egui::Ui) {
@@ -1354,50 +1529,136 @@ impl ZigmaApp {
             || self.state.agent.is_generating;
 
         let t = ui.input(|i| i.time);
-        let pulse = ((t * 4.0).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
-
-        if let Some((label, rgb, _ts)) = self.state.completion_signal.clone() {
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
-            let center = rect.center();
-            let halo_alpha = (60.0 + pulse * 120.0) as u8;
-            ui.painter().circle_filled(
-                center,
-                6.5,
-                egui::Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], halo_alpha),
-            );
-            ui.painter().circle_filled(
-                center,
-                4.0,
-                egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
-            );
-            let pill = ui
-                .small_button(
-                    egui::RichText::new(format!("{label} ×"))
-                        .strong()
-                        .color(egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])),
-                )
-                .on_hover_text("Click to acknowledge and clear the completion light");
-            if pill.clicked() || resp.clicked() {
-                self.state.completion_signal = None;
-            }
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(120));
-        } else if is_busy {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-            let center = rect.center();
-            let halo_alpha = (45.0 + pulse * 95.0) as u8;
-            ui.painter().circle_filled(
-                center,
-                6.0,
-                egui::Color32::from_rgba_unmultiplied(250, 185, 60, halo_alpha),
-            );
-            ui.painter()
-                .circle_filled(center, 3.8, egui::Color32::from_rgb(250, 185, 60));
-            ui.small(egui::RichText::new("Working…").color(egui::Color32::from_rgb(250, 195, 90)));
+        let pulse = if self.state.notification_config.pulse_animation {
+            ((t * 4.0).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0)
         } else {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-            ui.painter()
-                .circle_filled(rect.center(), 3.5, egui::Color32::from_rgb(80, 90, 105));
+            0.7
+        };
+        let is_compact = self.state.notification_config.size == crate::state::NotificationSize::Compact;
+        let orb_box = if is_compact { 18.0 } else { 26.0 };
+        let orb_r = if is_compact { 5.0 } else { 7.5 };
+        let halo_r = if is_compact { 8.5 } else { 12.5 };
+        let font_size = if is_compact { 12.0 } else { 14.5 };
+
+        if let Some(notif) = self.active_display_notification() {
+            let rgb = notif.rgb;
+            let accent = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+            let fill = egui::Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 32);
+            let total_alerts = self.state.tab_notifications.len();
+
+            egui::Frame::new()
+                .fill(fill)
+                .stroke(egui::Stroke::new(1.5, accent))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(if is_compact { 6 } else { 10 }, if is_compact { 2 } else { 4 }))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(orb_box, orb_box),
+                            egui::Sense::click(),
+                        );
+                        let center = rect.center();
+                        let halo_alpha = (70.0 + pulse * 140.0) as u8;
+                        ui.painter().circle_filled(
+                            center,
+                            halo_r,
+                            egui::Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], halo_alpha),
+                        );
+                        ui.painter().circle_filled(center, orb_r, accent);
+
+                        let err_prefix = if notif.is_error { "⚠ " } else { "" };
+                        let title_text = if total_alerts > 1 {
+                            format!(
+                                "{err_prefix}[{}] {}  (+{})",
+                                notif.view.label(),
+                                notif.label,
+                                total_alerts - 1
+                            )
+                        } else {
+                            format!("{err_prefix}[{}] {}", notif.view.label(), notif.label)
+                        };
+                        let jump_btn = ui
+                            .button(RichText::new(title_text).size(font_size).strong().color(accent))
+                            .on_hover_text("Click to jump to this tab");
+                        if jump_btn.clicked() {
+                            self.state.view = notif.view;
+                        }
+                        if ui
+                            .button(RichText::new("×").size(font_size).strong().color(accent))
+                            .on_hover_text("Clear this tab notification")
+                            .clicked()
+                            || resp.clicked()
+                        {
+                            self.state.tab_notifications.remove(&notif.view);
+                            if self.state.tab_notifications.is_empty() {
+                                self.state.completion_signal = None;
+                            }
+                        }
+                        if total_alerts > 1
+                            && ui
+                                .small_button("Clear All")
+                                .on_hover_text("Clear all tab notifications")
+                                .clicked()
+                        {
+                            self.state.tab_notifications.clear();
+                            self.state.completion_signal = None;
+                        }
+                    });
+                });
+            if self.state.notification_config.pulse_animation {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        } else if self.state.notification_config.always_visible {
+            let (bg, border, fg, status_text) = if is_busy {
+                (
+                    egui::Color32::from_rgba_unmultiplied(250, 185, 60, 24),
+                    egui::Color32::from_rgb(250, 185, 60),
+                    egui::Color32::from_rgb(250, 200, 95),
+                    "Working…",
+                )
+            } else {
+                (
+                    palette::BG_CARD_RAISED,
+                    palette::BORDER_STRONG,
+                    palette::TEXT_SECONDARY,
+                    "Notifications Ready",
+                )
+            };
+            egui::Frame::new()
+                .fill(bg)
+                .stroke(egui::Stroke::new(1.0, border))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(if is_compact { 6 } else { 10 }, if is_compact { 2 } else { 4 }))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(orb_box, orb_box),
+                            egui::Sense::hover(),
+                        );
+                        let center = rect.center();
+                        if is_busy {
+                            let halo_alpha = (55.0 + pulse * 105.0) as u8;
+                            ui.painter().circle_filled(
+                                center,
+                                halo_r * 0.85,
+                                egui::Color32::from_rgba_unmultiplied(250, 185, 60, halo_alpha),
+                            );
+                            ui.painter().circle_filled(center, orb_r * 0.85, border);
+                            if self.state.notification_config.pulse_animation {
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(120));
+                            }
+                        } else {
+                            ui.painter().circle_filled(
+                                center,
+                                orb_r * 0.75,
+                                egui::Color32::from_rgb(85, 100, 118),
+                            );
+                        }
+                        ui.label(RichText::new(status_text).size(font_size - 0.5).strong().color(fg));
+                    });
+                });
         }
 
         let sound_icon = if self.state.completion_sound_enabled {
@@ -1406,7 +1667,7 @@ impl ZigmaApp {
             "🔕"
         };
         if ui
-            .small_button(sound_icon)
+            .button(RichText::new(sound_icon).size(font_size))
             .on_hover_text(if self.state.completion_sound_enabled {
                 "Completion chime ON (click to mute)"
             } else {
@@ -1415,7 +1676,214 @@ impl ZigmaApp {
             .clicked()
         {
             self.state.completion_sound_enabled = !self.state.completion_sound_enabled;
+            self.state.to_persisted().save();
         }
+        if ui
+            .button(RichText::new("🎛").size(font_size))
+            .on_hover_text("Customize notifications, size & per-tab colors")
+            .clicked()
+        {
+            self.state.notification_settings_open = !self.state.notification_settings_open;
+        }
+    }
+
+    fn draw_notification_customizer_window(&mut self, ctx: &egui::Context) {
+        if !self.state.notification_settings_open {
+            return;
+        }
+        let mut open = self.state.notification_settings_open;
+        let mut changed = false;
+        let mut test_view: Option<View> = None;
+
+        egui::Window::new("🔔 Notification Customizer")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(640.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Size:").strong());
+                    for sz in [
+                        crate::state::NotificationSize::Compact,
+                        crate::state::NotificationSize::Large,
+                        crate::state::NotificationSize::Banner,
+                    ] {
+                        if ui
+                            .selectable_value(
+                                &mut self.state.notification_config.size,
+                                sz,
+                                sz.label(),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    changed |= ui
+                        .checkbox(
+                            &mut self.state.notification_config.always_visible,
+                            "Always visible",
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut self.state.notification_config.show_tab_badges,
+                            "Per-tab badges",
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut self.state.notification_config.pulse_animation,
+                            "Pulse animation",
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut self.state.notification_config.auto_clear_on_visit,
+                            "Auto-clear on tab visit",
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut self.state.completion_sound_enabled, "Sound")
+                        .changed();
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Default Sound:");
+                    egui::ComboBox::from_id_salt("notif_sound_select")
+                        .selected_text(&self.state.notification_config.sound_name)
+                        .show_ui(ui, |ui| {
+                            for name in [
+                                "Glass", "Ping", "Hero", "Submarine", "Funk", "Pop", "Purr",
+                                "Tink", "Blow", "Bottle", "Frog", "Morse", "Sosumi",
+                            ] {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.state.notification_config.sound_name,
+                                        name.to_string(),
+                                        name,
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                    if ui.button("Clear Active Alerts").clicked() {
+                        self.state.tab_notifications.clear();
+                        self.state.completion_signal = None;
+                    }
+                });
+
+                ui.separator();
+                ui.label(RichText::new("Per-Tab Notification Settings").strong());
+                egui::ScrollArea::vertical()
+                    .max_height(280.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("notif_per_tab_grid")
+                            .num_columns(5)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                for view in View::ALL {
+                                    let pref = self.state.notification_config.pref_mut(view);
+                                    changed |= ui.checkbox(&mut pref.enabled, view.label()).changed();
+                                    changed |= ui.color_edit_button_srgb(&mut pref.color).changed();
+                                    changed |= ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut pref.custom_label)
+                                                .desired_width(130.0)
+                                                .hint_text("Default label"),
+                                        )
+                                        .changed();
+                                    egui::ComboBox::from_id_salt(("notif_tab_sound", view.key()))
+                                        .width(96.0)
+                                        .selected_text(if pref.sound_name.trim().is_empty() {
+                                            "Default"
+                                        } else {
+                                            pref.sound_name.as_str()
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            for sname in [
+                                                "Default", "Mute", "Glass", "Ping", "Hero",
+                                                "Submarine", "Funk", "Pop", "Purr", "Tink",
+                                                "Blow", "Bottle", "Frog", "Morse", "Sosumi",
+                                            ] {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut pref.sound_name,
+                                                        sname.to_string(),
+                                                        sname,
+                                                    )
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                    if ui.small_button("🔔 Test").clicked() {
+                                        test_view = Some(view);
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+
+        self.state.notification_settings_open = open;
+        if changed {
+            self.state.to_persisted().save();
+        }
+        if let Some(v) = test_view {
+            let msg = format!("{} Ready", v.label());
+            let rgb = self.state.notification_config.pref_for(v).color;
+            self.trigger_completion_signal(v, &msg, rgb, false);
+        }
+    }
+
+    fn tick_agent_scheduler(&mut self, ctx: &egui::Context) {
+        if !self.state.agent.schedule_store.has_enabled_tasks() {
+            return;
+        }
+        let now = crate::agent_state::now_ms();
+        if now - self.state.agent.last_schedule_poll_ms >= 1_000 {
+            self.state.agent.last_schedule_poll_ms = now;
+            let due = self.state.agent.schedule_store.poll_due_tasks(now);
+            if !due.is_empty() {
+                self.state.agent.schedule_store.save_default();
+                for task in due {
+                    match task.action {
+                        crate::agent_scheduler::ScheduledAction::UiAction { action, params } => {
+                            if let Err(e) = self.handle_agent_invoke_action(&action, params) {
+                                self.state.agent.status_line =
+                                    format!("Scheduled action '{}' error: {e}", task.name);
+                            } else {
+                                self.state.agent.status_line =
+                                    format!("⏰ Ran scheduled action '{}'.", task.name);
+                            }
+                        }
+                        crate::agent_scheduler::ScheduledAction::AgentPrompt { prompt } => {
+                            if self.state.agent.is_generating {
+                                self.state
+                                    .agent
+                                    .pending_scheduled_prompts
+                                    .push_back((task.name, prompt));
+                            } else {
+                                let msg = format!("⏰ [Scheduled: {}] {prompt}", task.name);
+                                crate::views::agent::dispatch_agent_prompt(
+                                    &mut self.state,
+                                    &self.bridge,
+                                    msg,
+                                    "",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
 }
 
@@ -1452,6 +1920,7 @@ impl eframe::App for ZigmaApp {
             _ => {}
         }
         self.apply_events();
+        self.tick_agent_scheduler(&ctx);
 
         if self.logo_texture.is_none() {
             if let Ok(img) = image::load_from_memory(include_bytes!("../assets/zigma_logo.png")) {
@@ -1635,6 +2104,8 @@ impl eframe::App for ZigmaApp {
                         .strong()
                         .color(palette::TEXT_PRIMARY),
                     );
+                    ui.add_space(8.0);
+                    self.draw_completion_beacon(ui);
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let drawer_label = if runtime_controls_open {
@@ -1817,17 +2288,75 @@ impl eframe::App for ZigmaApp {
                                 ),
                             ];
 
+                            let t = ui.input(|i| i.time);
+                            let pulse = if self.state.notification_config.pulse_animation {
+                                ((t * 4.0).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0)
+                            } else {
+                                0.7
+                            };
                             for &(view, icon, label, tip) in tabs {
                                 let selected = self.state.view == view;
-                                if ui_kit::nav_tab(ui, selected, icon, label)
-                                    .on_hover_text(tip)
-                                    .clicked()
-                                {
+                                let badge_rgb = if self.state.notification_config.show_tab_badges {
+                                    self.state.tab_notifications.get(&view).map(|n| n.rgb)
+                                } else {
+                                    None
+                                };
+                                let resp = ui_kit::nav_tab_with_badge(
+                                    ui, selected, icon, label, badge_rgb, pulse,
+                                )
+                                .on_hover_text(tip);
+                                if resp.clicked() {
                                     self.state.view = view;
+                                    if self.state.notification_config.auto_clear_on_visit {
+                                        self.state.tab_notifications.remove(&view);
+                                    }
                                 }
                             }
                         });
                     });
+
+                if self.state.notification_config.size
+                    == crate::state::NotificationSize::Banner
+                {
+                    if let Some(notif) = self.active_display_notification() {
+                        let [r, g, b] = notif.rgb;
+                        let accent = egui::Color32::from_rgb(r, g, b);
+                        ui.add_space(4.0);
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgba_unmultiplied(r, g, b, 36))
+                            .stroke(egui::Stroke::new(2.0, accent))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(14, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "🔔 [{}]  {}",
+                                            notif.view.label().to_uppercase(),
+                                            notif.label
+                                        ))
+                                        .size(16.0)
+                                        .strong()
+                                        .color(accent),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.button(RichText::new("Dismiss ×").strong()).clicked() {
+                                                self.state.tab_notifications.remove(&notif.view);
+                                                if self.state.tab_notifications.is_empty() {
+                                                    self.state.completion_signal = None;
+                                                }
+                                            }
+                                            if ui.button("Open Tab").clicked() {
+                                                self.state.view = notif.view;
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                    }
+                }
 
                 // Collapsible Runtime, CLI Attach & Global Profile Drawer
                 if runtime_controls_open {
@@ -2083,7 +2612,6 @@ impl eframe::App for ZigmaApp {
                                 }
                                 ui.separator();
                                 ui.small(if is_active { "100ms" } else { "1s" });
-                                self.draw_completion_beacon(ui);
                             });
 
                             ui.separator();
@@ -2436,6 +2964,7 @@ impl eframe::App for ZigmaApp {
                     View::Security => views::security::draw(ui, &mut self.state, &self.bridge),
                 }
             });
+        self.draw_notification_customizer_window(&ctx);
     }
 }
 

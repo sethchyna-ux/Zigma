@@ -19,6 +19,7 @@ pub(crate) mod train;
 pub(crate) mod train_audio;
 pub(crate) mod train_distributed;
 pub(crate) mod train_image;
+pub(crate) mod train_image_scratch;
 pub(crate) mod train_video;
 pub(crate) mod train_vision;
 

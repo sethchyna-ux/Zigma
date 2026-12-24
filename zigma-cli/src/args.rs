@@ -656,6 +656,42 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) allow_cuda_sdxl: bool,
 
+    /// Train a native from-scratch Flow-Matching DiT text-to-image generator (no SDXL, no LoRA)
+    #[arg(long)]
+    pub(crate) train_image_scratch: bool,
+
+    /// Generate an image from a saved from-scratch Flow-Matching DiT checkpoint (--checkpoint + --prompt)
+    #[arg(long)]
+    pub(crate) generate_image_scratch: bool,
+
+    /// Square image size for --train-image-scratch (must be divisible by --scratch-patch-size)
+    #[arg(long, default_value_t = 64)]
+    pub(crate) scratch_image_size: usize,
+
+    /// Patch size for --train-image-scratch DiT
+    #[arg(long, default_value_t = 4)]
+    pub(crate) scratch_patch_size: usize,
+
+    /// Hidden dimension for --train-image-scratch DiT
+    #[arg(long, default_value_t = 384)]
+    pub(crate) scratch_dim: usize,
+
+    /// Transformer depth for --train-image-scratch DiT
+    #[arg(long, default_value_t = 8)]
+    pub(crate) scratch_layers: usize,
+
+    /// Attention head count for --train-image-scratch DiT
+    #[arg(long, default_value_t = 6)]
+    pub(crate) scratch_heads: usize,
+
+    /// Classifier-free guidance scale for --generate-image-scratch
+    #[arg(long, default_value_t = 3.5)]
+    pub(crate) scratch_cfg_scale: f64,
+
+    /// Output PNG path for --generate-image-scratch
+    #[arg(long, value_name = "PNG")]
+    pub(crate) scratch_out: Option<PathBuf>,
+
     /// Train a Video / Motion LoRA or Temporal Adapter on video clips (uses --base-model, --lora-output, --lora-rank, ...)
     #[arg(long)]
     pub(crate) train_video_lora: bool,
@@ -825,6 +861,8 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
         (args.train_vision, "--train-vision"),
         (args.train_audio, "--train-audio"),
         (args.train_image_lora, "--train-image-lora"),
+        (args.train_image_scratch, "--train-image-scratch"),
+        (args.generate_image_scratch, "--generate-image-scratch"),
         (args.train_video_lora, "--train-video-lora"),
         (args.generate_video, "--generate-video"),
         (args.generate_ltx, "--generate-ltx"),
@@ -972,6 +1010,21 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
         );
     }
 
+    if args.train_image_scratch {
+        anyhow::ensure!(
+            args.image_dir.is_some() || args.vision_data.is_some(),
+            "--train-image-scratch requires --image-dir DIR or --vision-data DIR"
+        );
+        anyhow::ensure!(args.steps > 0, "--steps must be positive");
+    }
+
+    if args.generate_image_scratch {
+        anyhow::ensure!(
+            args.checkpoint.is_some(),
+            "--generate-image-scratch requires --checkpoint DIR"
+        );
+    }
+
     if args.train_video_lora {
         anyhow::ensure!(
             args.video_dir.is_some(),
@@ -1005,6 +1058,21 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
         anyhow::ensure!(
             args.caption_dropout.is_finite() && (0.0..=1.0).contains(&args.caption_dropout),
             "--caption-dropout must be between 0.0 and 1.0"
+        );
+    }
+
+    if args.train_image_scratch {
+        anyhow::ensure!(
+            args.image_dir.is_some() || args.vision_data.is_some(),
+            "--train-image-scratch requires --image-dir DIR or --vision-data DIR"
+        );
+        anyhow::ensure!(args.steps > 0, "--steps must be positive");
+    }
+
+    if args.generate_image_scratch {
+        anyhow::ensure!(
+            args.checkpoint.is_some(),
+            "--generate-image-scratch requires --checkpoint DIR"
         );
     }
 

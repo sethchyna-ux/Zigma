@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use zigma_core::compute::MultiGpuExecutionPlan;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum View {
     Agent,
     Voice,
@@ -21,6 +21,58 @@ pub enum View {
 }
 
 impl View {
+    pub const ALL: [Self; 13] = [
+        Self::Nodes,
+        Self::Agent,
+        Self::TunnelLinker,
+        Self::Datasets,
+        Self::Training,
+        Self::Voice,
+        Self::ImageStudio,
+        Self::Inference,
+        Self::Checkpoints,
+        Self::Tokenizers,
+        Self::ModelExport,
+        Self::Planner,
+        Self::Security,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Voice => "voice",
+            Self::Training => "training",
+            Self::Nodes => "nodes",
+            Self::TunnelLinker => "tunnel_linker",
+            Self::Checkpoints => "checkpoints",
+            Self::ModelExport => "model_export",
+            Self::Datasets => "datasets",
+            Self::Tokenizers => "tokenizers",
+            Self::Inference => "inference",
+            Self::ImageStudio => "image_studio",
+            Self::Planner => "planner",
+            Self::Security => "security",
+        }
+    }
+
+    pub fn default_notification_color(self) -> [u8; 3] {
+        match self {
+            Self::Agent => [90, 200, 250],
+            Self::Voice => [180, 140, 255],
+            Self::Training => [70, 235, 130],
+            Self::Nodes => [80, 215, 225],
+            Self::TunnelLinker => [110, 185, 255],
+            Self::Checkpoints => [120, 230, 175],
+            Self::ModelExport => [145, 210, 110],
+            Self::Datasets => [95, 205, 245],
+            Self::Tokenizers => [245, 195, 85],
+            Self::Inference => [130, 235, 195],
+            Self::ImageStudio => [235, 130, 245],
+            Self::Planner => [175, 155, 255],
+            Self::Security => [250, 175, 75],
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Agent => "Agent Chat",
@@ -309,6 +361,115 @@ pub struct PersistedWorkspaceState {
     pub clip_vision_model: String,
     #[serde(default)]
     pub tunnel: crate::bridge::tunnel::PersistedTunnelState,
+    #[serde(default)]
+    pub notification_config: NotificationConfig,
+    #[serde(default = "default_true")]
+    pub completion_sound_enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationSize {
+    Compact,
+    #[default]
+    Large,
+    Banner,
+}
+
+impl NotificationSize {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Large => "Large",
+            Self::Banner => "Extra-Large Banner",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TabNotificationPref {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub color: [u8; 3],
+    #[serde(default)]
+    pub custom_label: String,
+    #[serde(default = "default_tab_sound")]
+    pub sound_name: String,
+}
+
+fn default_tab_sound() -> String {
+    "Default".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationConfig {
+    #[serde(default)]
+    pub size: NotificationSize,
+    #[serde(default = "default_true")]
+    pub always_visible: bool,
+    #[serde(default = "default_true")]
+    pub show_tab_badges: bool,
+    #[serde(default = "default_true")]
+    pub pulse_animation: bool,
+    #[serde(default = "default_sound_name")]
+    pub sound_name: String,
+    #[serde(default)]
+    pub auto_clear_on_visit: bool,
+    #[serde(default)]
+    pub per_tab: std::collections::BTreeMap<String, TabNotificationPref>,
+}
+
+fn default_sound_name() -> String {
+    "Glass".into()
+}
+
+impl Default for NotificationConfig {
+    fn default() -> Self {
+        Self {
+            size: NotificationSize::Large,
+            always_visible: true,
+            show_tab_badges: true,
+            pulse_animation: true,
+            sound_name: default_sound_name(),
+            auto_clear_on_visit: false,
+            per_tab: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl NotificationConfig {
+    pub fn pref_for(&self, view: View) -> TabNotificationPref {
+        self.per_tab
+            .get(view.key())
+            .cloned()
+            .unwrap_or_else(|| TabNotificationPref {
+                enabled: true,
+                color: view.default_notification_color(),
+                custom_label: String::new(),
+                sound_name: default_tab_sound(),
+            })
+    }
+
+    pub fn pref_mut(&mut self, view: View) -> &mut TabNotificationPref {
+        self.per_tab
+            .entry(view.key().to_string())
+            .or_insert_with(|| TabNotificationPref {
+                enabled: true,
+                color: view.default_notification_color(),
+                custom_label: String::new(),
+                sound_name: default_tab_sound(),
+            })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TabNotification {
+    pub view: View,
+    pub label: String,
+    pub rgb: [u8; 3],
+    pub is_error: bool,
+    pub triggered_at_ms: i64,
 }
 
 fn default_inference_worker_endpoint() -> String {
@@ -413,6 +574,8 @@ impl Default for PersistedWorkspaceState {
             inference_worker_endpoint: default_inference_worker_endpoint(),
             clip_vision_model: String::new(),
             tunnel: crate::bridge::tunnel::PersistedTunnelState::default(),
+            notification_config: NotificationConfig::default(),
+            completion_sound_enabled: true,
         }
     }
 }
@@ -879,6 +1042,12 @@ pub struct UiState {
     pub last_error: Option<String>,
     /// Active completion notification beacon `(label, [r, g, b], triggered_at_ms)`.
     pub completion_signal: Option<(String, [u8; 3], i64)>,
+    /// Per-tab completion/error notifications keyed by `View`.
+    pub tab_notifications: std::collections::HashMap<View, TabNotification>,
+    /// Customizable notification size, badges, sound, and per-tab preferences.
+    pub notification_config: NotificationConfig,
+    /// Whether the notification customizer window is open.
+    pub notification_settings_open: bool,
     /// Whether to play a non-blocking audible chime when image/training/LoRA tasks finish.
     pub completion_sound_enabled: bool,
 }
@@ -1065,6 +1234,9 @@ impl Default for UiState {
             image_studio: ImageStudioState::default(),
             last_error: None,
             completion_signal: None,
+            tab_notifications: std::collections::HashMap::new(),
+            notification_config: NotificationConfig::default(),
+            notification_settings_open: false,
             completion_sound_enabled: true,
         }
     }
@@ -1132,6 +1304,8 @@ impl UiState {
         self.tunnel_bridge.apply_persisted(persisted.tunnel);
         self.tunnel_bridge
             .sync_from_cluster_nodes(&self.cluster_nodes, &self.worker_endpoint);
+        self.notification_config = persisted.notification_config;
+        self.completion_sound_enabled = persisted.completion_sound_enabled;
     }
 
     pub fn to_persisted(&self) -> PersistedWorkspaceState {
@@ -1160,6 +1334,8 @@ impl UiState {
             inference_worker_endpoint: self.inference_worker_endpoint.clone(),
             clip_vision_model: self.training.clip_vision_model.clone(),
             tunnel: self.tunnel_bridge.to_persisted(),
+            notification_config: self.notification_config.clone(),
+            completion_sound_enabled: self.completion_sound_enabled,
         }
     }
 
@@ -2122,9 +2298,91 @@ impl Default for ImageLoraTrainerState {
 }
 
 #[derive(Debug, Clone)]
+pub struct ScratchDitUiState {
+    pub data_dir: String,
+    pub val_dir: String,
+    pub tokenizer_path: String,
+    pub checkpoint_dir: String,
+    pub warm_start: String,
+    pub image_size: String,
+    pub patch_size: String,
+    pub dim: String,
+    pub layers: String,
+    pub heads: String,
+    pub steps: String,
+    pub batch_size: String,
+    pub learning_rate: String,
+    pub grad_clip: String,
+    pub caption_dropout: String,
+    pub eval_interval: String,
+    pub checkpoint_interval: String,
+    pub prefer_metal: bool,
+    pub dist_mode: String,
+    pub worker_endpoint: String,
+    pub split_layer: String,
+    pub gen_checkpoint_dir: String,
+    pub gen_prompt: String,
+    pub gen_steps: String,
+    pub gen_cfg_scale: String,
+    pub gen_seed: String,
+    pub gen_out_path: String,
+    pub is_training: bool,
+    pub is_generating: bool,
+    pub status_line: String,
+    pub preview_png_bytes: Option<Vec<u8>>,
+    pub live_cli_summary: String,
+    pub live_last_poll_ms: i64,
+    pub live_preview_path: Option<PathBuf>,
+}
+
+impl Default for ScratchDitUiState {
+    fn default() -> Self {
+        Self {
+            data_dir: "data/vision_v1/train".into(),
+            val_dir: "data/vision_v1/val".into(),
+            tokenizer_path: "data/master_v3/tokenizer-zigma-z2.json".into(),
+            checkpoint_dir: "checkpoints/zigma_image_scratch".into(),
+            warm_start: String::new(),
+            image_size: "64".into(),
+            patch_size: "4".into(),
+            dim: "384".into(),
+            layers: "8".into(),
+            heads: "6".into(),
+            steps: "2000".into(),
+            batch_size: "4".into(),
+            learning_rate: "2e-4".into(),
+            grad_clip: "1.0".into(),
+            caption_dropout: "0.10".into(),
+            eval_interval: "100".into(),
+            checkpoint_interval: "250".into(),
+            prefer_metal: true,
+            dist_mode: "local".into(),
+            worker_endpoint: "http://10.77.0.2:50051".into(),
+            split_layer: "4".into(),
+            gen_checkpoint_dir: "checkpoints/zigma_image_scratch/step_00000250".into(),
+            gen_prompt:
+                "cora_persona, candid raw portrait photo, neon purple hair, natural skin texture"
+                    .into(),
+            gen_steps: "30".into(),
+            gen_cfg_scale: "3.5".into(),
+            gen_seed: "42".into(),
+            gen_out_path: "scratch_dit_output.png".into(),
+            is_training: false,
+            is_generating: false,
+            status_line: "Ready — train a native Flow-Matching DiT from scratch (no SDXL, no LoRA).".into(),
+            preview_png_bytes: None,
+            live_cli_summary: String::new(),
+            live_last_poll_ms: 0,
+            live_preview_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ImageStudioState {
     pub active_tab: String,
     pub lora_trainer: ImageLoraTrainerState,
+    pub scratch_dit: ScratchDitUiState,
     pub nodes: Vec<StudioNode>,
     pub edges: Vec<GraphEdge>,
     pub selected_node: Option<usize>,
@@ -2220,6 +2478,7 @@ impl Default for ImageStudioState {
                 model_path: default_model.clone(),
                 ..Default::default()
             },
+            scratch_dit: ScratchDitUiState::default(),
             nodes: default_comfy_graph_nodes(),
             edges: default_comfy_graph_edges(),
             selected_node: Some(6),

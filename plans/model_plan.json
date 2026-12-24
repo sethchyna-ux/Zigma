@@ -50,22 +50,22 @@
         "source_gpu_id": 0,
         "target_gpu_id": 1,
         "link_type": "HostBridge",
-        "bandwidth_gbps": 2.0,
-        "p2p_supported": true,
-        "latency_us": 43.0
+        "bandwidth_gbps": 1.0,
+        "p2p_supported": false,
+        "latency_us": 1000.0
       },
       "1->0": {
         "source_gpu_id": 1,
         "target_gpu_id": 0,
         "link_type": "HostBridge",
-        "bandwidth_gbps": 2.0,
-        "p2p_supported": true,
-        "latency_us": 43.0
+        "bandwidth_gbps": 1.0,
+        "p2p_supported": false,
+        "latency_us": 1000.0
       }
     },
-    "min_bandwidth_gbps": 2.0,
-    "min_latency_us": 43.0,
-    "all_pairs_p2p": true
+    "min_bandwidth_gbps": 1.0,
+    "min_latency_us": 1000.0,
+    "all_pairs_p2p": false
   },
   "topology_warnings": [],
   "lora_plan": {

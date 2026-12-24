@@ -579,6 +579,186 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 .weak(),
                         );
                     });
+
+                    ui.add_space(6.0);
+                    let active_scheds = state
+                        .agent
+                        .schedule_store
+                        .tasks
+                        .iter()
+                        .filter(|t| t.enabled)
+                        .count();
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!(
+                            "⏰ Scheduler ({active_scheds}/{})",
+                            state.agent.schedule_store.tasks.len()
+                        ))
+                        .strong()
+                        .small(),
+                    )
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let now = now_ms();
+                        let mut toggle_id: Option<(String, bool)> = None;
+                        let mut delete_id: Option<String> = None;
+
+                        if state.agent.schedule_store.tasks.is_empty() {
+                            ui.small(
+                                RichText::new("No scheduled tasks. Ask the agent to schedule one or add below.")
+                                    .weak(),
+                            );
+                        } else {
+                            for task in &state.agent.schedule_store.tasks {
+                                let status_str = if !task.enabled {
+                                    "paused/done".to_string()
+                                } else {
+                                    let rem = (task.next_fire_ms - now).max(0) / 1_000;
+                                    format!("in {rem}s")
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.small(format!(
+                                        "{} {} ({}, {status_str}, #{} )",
+                                        if task.enabled { "🟢" } else { "⏸" },
+                                        task.name,
+                                        task.kind_summary(),
+                                        task.run_count
+                                    ))
+                                    .on_hover_text(format!(
+                                        "id: {}\n{}",
+                                        task.id,
+                                        task.action_summary()
+                                    ));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("🗑").clicked() {
+                                                delete_id = Some(task.id.clone());
+                                            }
+                                            let lbl = if task.enabled { "⏸" } else { "▶" };
+                                            if ui.small_button(lbl).clicked() {
+                                                toggle_id = Some((task.id.clone(), !task.enabled));
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                        }
+
+                        if let Some((id, en)) = toggle_id {
+                            match state.agent.schedule_store.set_enabled(&id, en, now) {
+                                Ok(_) => {
+                                    state.agent.schedule_store.save_default();
+                                    state.agent.sched_status = None;
+                                }
+                                Err(e) => state.agent.sched_status = Some(format!("⚠️ {e}")),
+                            }
+                        }
+                        if let Some(id) = delete_id {
+                            state.agent.schedule_store.remove_task(&id);
+                            state.agent.schedule_store.save_default();
+                        }
+
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new(RichText::new("➕ Add Schedule").small())
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    TextEdit::singleline(&mut state.agent.new_sched_name)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("Name (e.g. Check loss)"),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.selectable_value(
+                                        &mut state.agent.new_sched_mode,
+                                        "once".into(),
+                                        "In (s)",
+                                    );
+                                    ui.selectable_value(
+                                        &mut state.agent.new_sched_mode,
+                                        "every".into(),
+                                        "Every (s)",
+                                    );
+                                    ui.selectable_value(
+                                        &mut state.agent.new_sched_mode,
+                                        "cron".into(),
+                                        "Cron",
+                                    );
+                                });
+                                ui.add(
+                                    TextEdit::singleline(&mut state.agent.new_sched_value)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text(if state.agent.new_sched_mode == "cron" {
+                                            "*/5 * * * *"
+                                        } else {
+                                            "60"
+                                        }),
+                                );
+                                ui.add(
+                                    TextEdit::singleline(&mut state.agent.new_sched_prompt)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("Agent prompt when triggered"),
+                                );
+                                if ui.small_button("Create Schedule").clicked() {
+                                    use crate::agent_scheduler::{ScheduleKind, ScheduledAction};
+                                    let val = state.agent.new_sched_value.trim();
+                                    let kind_res = match state.agent.new_sched_mode.as_str() {
+                                        "once" => val
+                                            .parse::<u64>()
+                                            .map_err(|_| "Enter delay seconds (>= 1)".to_string())
+                                            .and_then(|s| {
+                                                if s == 0 {
+                                                    Err("Delay must be >= 1s".to_string())
+                                                } else {
+                                                    let delta = i64::try_from(s)
+                                                        .unwrap_or(86_400)
+                                                        .saturating_mul(1_000);
+                                                    Ok(ScheduleKind::OneShot {
+                                                        fire_at_ms: now.saturating_add(delta),
+                                                    })
+                                                }
+                                            }),
+                                        "cron" => Ok(ScheduleKind::Cron {
+                                            expr: val.to_string(),
+                                        }),
+                                        _ => val
+                                            .parse::<u64>()
+                                            .map_err(|_| "Enter interval seconds (>= 1)".to_string())
+                                            .map(|every_seconds| ScheduleKind::Interval {
+                                                every_seconds,
+                                            }),
+                                    };
+                                    let prompt = state.agent.new_sched_prompt.trim().to_string();
+                                    if prompt.is_empty() {
+                                        state.agent.sched_status =
+                                            Some("⚠️ Prompt cannot be empty.".into());
+                                    } else if let Ok(kind) = kind_res {
+                                        match state.agent.schedule_store.add_task(
+                                            state.agent.new_sched_name.clone(),
+                                            kind,
+                                            ScheduledAction::AgentPrompt { prompt },
+                                            None,
+                                            now,
+                                        ) {
+                                            Ok(_) => {
+                                                state.agent.schedule_store.save_default();
+                                                state.agent.new_sched_name.clear();
+                                                state.agent.new_sched_prompt.clear();
+                                                state.agent.sched_status =
+                                                    Some("Schedule saved.".into());
+                                            }
+                                            Err(e) => {
+                                                state.agent.sched_status = Some(format!("⚠️ {e}"))
+                                            }
+                                        }
+                                    } else if let Err(e) = kind_res {
+                                        state.agent.sched_status = Some(format!("⚠️ {e}"));
+                                    }
+                                }
+                            });
+                        if let Some(ref st) = state.agent.sched_status {
+                            ui.small(RichText::new(st).color(Color32::from_rgb(130, 210, 170)));
+                        }
+                    });
                 });
         });
 
@@ -624,6 +804,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         ("/models", "List local workspace models"),
                         ("/checkpoints", "List saved training checkpoints"),
                         ("/skills", "List discovered SKILL.md skills"),
+                        ("/schedule", "List agent scheduled tasks"),
                         ("/mcp", "Show configured .zigma/mcp.json servers"),
                         ("/clear", "Clear current chat messages"),
                     ] {
@@ -1201,7 +1382,7 @@ fn submit_user_message(state: &mut UiState, bridge: &Bridge) {
     }
     if matches!(
         raw.to_ascii_lowercase().as_str(),
-        "/help" | "/skills" | "/mcp"
+        "/help" | "/skills" | "/schedule" | "/mcp"
     ) {
         state.agent.composer_input.clear();
         let reply = match raw.to_ascii_lowercase().as_str() {
@@ -1211,11 +1392,48 @@ fn submit_user_message(state: &mut UiState, bridge: &Bridge) {
                 - `/models` — List local models\n\
                 - `/checkpoints` — List saved checkpoints\n\
                 - `/skills` — List discovered `SKILL.md` skills\n\
+                - `/schedule` — List scheduled agent tasks\n\
                 - `/mcp` — List configured `.zigma/mcp.json` servers\n\
                 - `/skill <name> <task>` — Activate a skill and run a task\n\
                 - `/clear` — Clear current chat\n\
                 *(Tip: `Enter` sends, `Shift+Enter` inserts newline, `↑`/`↓` recalls input history.)*"
                 .to_string(),
+            "/schedule" => {
+                state.agent.schedule_store =
+                    crate::agent_scheduler::AgentScheduleStore::load_default();
+                if state.agent.schedule_store.tasks.is_empty() {
+                    "No scheduled tasks. Ask the agent to schedule one (e.g. *\"Check training loss every 60 seconds\"*) or add one in the left sidebar **⏰ Scheduler**.".to_string()
+                } else {
+                    let now = now_ms();
+                    let list = state
+                        .agent
+                        .schedule_store
+                        .tasks
+                        .iter()
+                        .map(|t| {
+                            let st = if !t.enabled {
+                                "paused/done".to_string()
+                            } else {
+                                format!("next in {}s", (t.next_fire_ms - now).max(0) / 1_000)
+                            };
+                            format!(
+                                "- `{}` **{}** ({}, {}, runs={}) — {}",
+                                t.id,
+                                t.name,
+                                t.kind_summary(),
+                                st,
+                                t.run_count,
+                                t.action_summary()
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    format!(
+                        "**Scheduled Tasks ({}):**\n{list}",
+                        state.agent.schedule_store.tasks.len()
+                    )
+                }
+            }
             "/skills" => {
                 let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 state.agent.skills = crate::agent_skills::discover_skills(&ws);
@@ -1328,6 +1546,18 @@ fn submit_user_message(state: &mut UiState, bridge: &Bridge) {
         }
     };
     state.agent.composer_input.clear();
+    dispatch_agent_prompt(state, bridge, text, &explicit_skill_body);
+}
+
+pub fn dispatch_agent_prompt(
+    state: &mut UiState,
+    bridge: &Bridge,
+    text: String,
+    explicit_skill_body: &str,
+) {
+    if state.agent.is_generating {
+        return;
+    }
 
     if state.agent.store.sessions.is_empty() {
         state.agent.store.sessions.push(AgentChatSession::new(

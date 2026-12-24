@@ -2,6 +2,7 @@ mod canvas;
 mod inspector;
 mod lora_trainer;
 mod profiles;
+mod scratch_dit;
 mod viewport;
 
 #[allow(unused_imports)]
@@ -73,11 +74,20 @@ pub fn draw(
             "lora_trainer".to_string(),
             "🎓 LoRA Trainer",
         );
+        ui.selectable_value(
+            &mut state.image_studio.active_tab,
+            "scratch_dit".to_string(),
+            "✨ Scratch DiT (No SDXL)",
+        );
     });
     ui.separator();
 
     if state.image_studio.active_tab == "lora_trainer" {
         lora_trainer::draw(ui, state, bridge, lora_preview_texture);
+        return;
+    }
+    if state.image_studio.active_tab == "scratch_dit" {
+        scratch_dit::draw(ui, state, bridge);
         return;
     }
     let auto_restore_profile = profiles::with_profile_store(|store| {
@@ -390,12 +400,33 @@ pub fn draw(
         }
 
         ui.separator();
-        state.image_studio.diffusion_engine_mode = "safetensors-candle".into();
-        ui.label(
-            RichText::new("Engine: Safetensors (Candle)")
-                .small()
-                .color(Color32::from_rgb(130, 200, 255)),
-        );
+        ui.label("Engine:");
+        let prev_engine = state.image_studio.diffusion_engine_mode.clone();
+        egui::ComboBox::from_id_salt("img-studio-engine-mode")
+            .selected_text(match state.image_studio.diffusion_engine_mode.as_str() {
+                "scratch-dit" => "Scratch DiT (No SDXL)",
+                _ => "Safetensors (Candle)",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut state.image_studio.diffusion_engine_mode,
+                    "safetensors-candle".into(),
+                    "Safetensors (Candle)",
+                );
+                ui.selectable_value(
+                    &mut state.image_studio.diffusion_engine_mode,
+                    "scratch-dit".into(),
+                    "Scratch DiT (No SDXL)",
+                );
+            });
+        if prev_engine != state.image_studio.diffusion_engine_mode
+            && state.image_studio.diffusion_engine_mode == "scratch-dit"
+            && (state.image_studio.model_path.ends_with(".safetensors")
+                || state.image_studio.model_path.ends_with(".gguf"))
+        {
+            state.image_studio.model_path =
+                state.image_studio.scratch_dit.gen_checkpoint_dir.clone();
+        }
 
         ui.separator();
         ui.label("Target:");

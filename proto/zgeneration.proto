@@ -42,6 +42,10 @@ service DistributedTrainingService {
   rpc TokenizeBatch (TokenizeBatchRequest) returns (TokenizeBatchResponse);
   rpc SynthesizeSpeech (SynthesizeSpeechRequest) returns (SynthesizeSpeechResponse);
   rpc TranscribeAudio (TranscribeAudioRequest) returns (TranscribeAudioResponse);
+  rpc InitScratchDit (InitScratchDitRequest) returns (InitScratchDitResponse);
+  rpc StepScratchDitPipeline (ScratchDitPipelineStepRequest) returns (ScratchDitPipelineStepResponse);
+  rpc StepScratchDitDataParallel (ScratchDitDataParallelStepRequest) returns (ScratchDitDataParallelStepResponse);
+  rpc ExportScratchDitWeights (ExportScratchDitWeightsRequest) returns (ExportScratchDitWeightsResponse);
 }
 
 message ProbeWorkerRequest {
@@ -755,5 +759,71 @@ message TunnelFrame {
   map<string, string> metadata = 7;
   bytes payload = 8;
   bytes hmac_signature = 9;
+}
+
+message InitScratchDitRequest {
+  string mode = 1; // "pipeline" or "data_parallel"
+  uint32 image_size = 2;
+  uint32 patch_size = 3;
+  uint32 dim = 4;
+  uint32 layers = 5;
+  uint32 heads = 6;
+  uint32 vocab_size = 7;
+  uint32 max_text_len = 8;
+  uint32 text_layers = 9;
+  uint32 split_layer = 10;
+  uint64 seed = 11;
+  bytes initial_weights_safetensors = 12;
+}
+
+message InitScratchDitResponse {
+  bool ok = 1;
+  string message = 2;
+  string device_label = 3;
+  uint64 param_count = 4;
+}
+
+message ScratchDitPipelineStepRequest {
+  uint32 batch_size = 1;
+  uint32 num_patches = 2;
+  uint32 text_len = 3;
+  repeated float hidden_f32 = 4;
+  repeated float t_cond_f32 = 5;
+  repeated float text_ctx_f32 = 6;
+  repeated float v_target_f32 = 7;
+  double lr = 8;
+  double grad_clip = 9;
+}
+
+message ScratchDitPipelineStepResponse {
+  float loss = 1;
+  float grad_norm = 2;
+  repeated float grad_hidden_f32 = 3;
+  repeated float grad_t_cond_f32 = 4;
+  repeated float grad_text_ctx_f32 = 5;
+}
+
+message ScratchDitDataParallelStepRequest {
+  uint32 batch_size = 1;
+  repeated float x_t_f32 = 2;
+  repeated float t_vals_f32 = 3;
+  repeated uint32 tokens_u32 = 4;
+  repeated float v_target_f32 = 5;
+  bool apply_averaged_grads = 6;
+  bytes averaged_grads_bin = 7;
+  double lr = 8;
+  double grad_clip = 9;
+}
+
+message ScratchDitDataParallelStepResponse {
+  float loss = 1;
+  float grad_norm = 2;
+  bytes worker_grads_bin = 3;
+}
+
+message ExportScratchDitWeightsRequest {}
+
+message ExportScratchDitWeightsResponse {
+  bytes safetensors_bytes = 1;
 }
 

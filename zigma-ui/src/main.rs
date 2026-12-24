@@ -1,3 +1,4 @@
+mod agent_scheduler;
 mod agent_skills;
 mod agent_state;
 mod app;

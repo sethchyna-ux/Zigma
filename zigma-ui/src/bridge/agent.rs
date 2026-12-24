@@ -1623,6 +1623,236 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
     )
     .await;
 
+    let tx_sched_add = tx.clone();
+    reg.register_tool(
+        McpToolDefinition {
+            name: "schedule_task".into(),
+            description: Some("Schedule a one-shot timer (delay_seconds), recurring interval (every_seconds), or 5-field UTC cron job (cron) that runs an agent prompt or a Zigma Studio UI action.".into()),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Short task name" },
+                    "delay_seconds": { "type": "integer", "description": "One-shot delay in seconds from now" },
+                    "every_seconds": { "type": "integer", "description": "Recurring interval in seconds" },
+                    "cron": { "type": "string", "description": "5-field UTC cron expression (e.g. '*/5 * * * *')" },
+                    "prompt": { "type": "string", "description": "Prompt to send to Zigma Agent when triggered" },
+                    "ui_action": { "type": "string", "description": "Optional Zigma Studio UI action instead of prompt (e.g. probe_hardware, run_watchdog, scan_checkpoints)" },
+                    "ui_params": { "type": "object", "description": "Optional params for ui_action" },
+                    "max_runs": { "type": "integer", "description": "Optional max executions for recurring schedules" }
+                },
+                "required": ["name"]
+            }),
+            annotations: None,
+        },
+        move |args| {
+            let tx_inner = tx_sched_add.clone();
+            async move {
+                use crate::agent_scheduler::{AgentScheduleStore, ScheduleKind, ScheduledAction};
+
+                let name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let now = crate::agent_state::now_ms();
+                let kind = if let Some(delay) = args.get("delay_seconds").and_then(|v| v.as_u64()) {
+                    if delay == 0 {
+                        return Ok(McpToolResult::error("delay_seconds must be >= 1."));
+                    }
+                    let delta_ms = i64::try_from(delay).unwrap_or(86_400).saturating_mul(1_000);
+                    ScheduleKind::OneShot {
+                        fire_at_ms: now.saturating_add(delta_ms),
+                    }
+                } else if let Some(every) = args.get("every_seconds").and_then(|v| v.as_u64()) {
+                    ScheduleKind::Interval { every_seconds: every }
+                } else if let Some(expr) = args.get("cron").and_then(|v| v.as_str()) {
+                    ScheduleKind::Cron {
+                        expr: expr.trim().to_string(),
+                    }
+                } else {
+                    return Ok(McpToolResult::error(
+                        "Specify exactly one of delay_seconds, every_seconds, or cron.",
+                    ));
+                };
+
+                let action = if let Some(act) = args
+                    .get("ui_action")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let params = args
+                        .get("ui_params")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    ScheduledAction::UiAction {
+                        action: act.to_string(),
+                        params,
+                    }
+                } else if let Some(prompt) = args
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ScheduledAction::AgentPrompt {
+                        prompt: prompt.to_string(),
+                    }
+                } else {
+                    return Ok(McpToolResult::error(
+                        "Specify either `prompt` or `ui_action`.",
+                    ));
+                };
+
+                let max_runs = args
+                    .get("max_runs")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok());
+
+                let mut store = AgentScheduleStore::load_default();
+                match store.add_task(name, kind, action, max_runs, now) {
+                    Ok(task) => {
+                        if let Err(e) = store.save_to_path(&AgentScheduleStore::default_path()) {
+                            return Ok(McpToolResult::error(e));
+                        }
+                        let _ = tx_inner.send(UiEvent::AgentSchedulesUpdated);
+                        let in_sec = (task.next_fire_ms - now).max(0) / 1_000;
+                        Ok(McpToolResult::success(vec![McpContent::text(format!(
+                            "Scheduled '{}' (id={}, {}, next fire in {}s, {}).",
+                            task.name,
+                            task.id,
+                            task.kind_summary(),
+                            in_sec,
+                            task.action_summary()
+                        ))]))
+                    }
+                    Err(e) => Ok(McpToolResult::error(e)),
+                }
+            }
+        },
+    )
+    .await;
+
+    reg.register_tool(
+        McpToolDefinition {
+            name: "list_scheduled_tasks".into(),
+            description: Some("List all persisted agent scheduled tasks, their status, run counts, and next fire times.".into()),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            annotations: None,
+        },
+        |_| async move {
+            let store = crate::agent_scheduler::AgentScheduleStore::load_default();
+            if store.tasks.is_empty() {
+                return Ok(McpToolResult::success(vec![McpContent::text(
+                    "No scheduled tasks.",
+                )]));
+            }
+            let now = crate::agent_state::now_ms();
+            let mut lines = Vec::with_capacity(store.tasks.len());
+            for t in &store.tasks {
+                let state_str = if !t.enabled {
+                    "paused/done".to_string()
+                } else {
+                    let rem = (t.next_fire_ms - now).max(0) / 1_000;
+                    format!("active (next in {rem}s)")
+                };
+                lines.push(format!(
+                    "- [{}] '{}' | {} | {} | runs={} | {}",
+                    t.id,
+                    t.name,
+                    t.kind_summary(),
+                    state_str,
+                    t.run_count,
+                    t.action_summary()
+                ));
+            }
+            Ok(McpToolResult::success(vec![McpContent::text(
+                lines.join("\n"),
+            )]))
+        },
+    )
+    .await;
+
+    let tx_sched_cancel = tx.clone();
+    reg.register_tool(
+        McpToolDefinition {
+            name: "cancel_scheduled_task".into(),
+            description: Some("Cancel and remove a scheduled task by `id` (or 'all' to clear all).".into()),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Task id from list_scheduled_tasks, or 'all'" }
+                },
+                "required": ["id"]
+            }),
+            annotations: None,
+        },
+        move |args| {
+            let tx_inner = tx_sched_cancel.clone();
+            async move {
+                let id = args.get("id").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+                if id.is_empty() {
+                    return Ok(McpToolResult::error("Missing required argument `id`."));
+                }
+                let mut store = crate::agent_scheduler::AgentScheduleStore::load_default();
+                let removed = store.remove_task(id);
+                if removed == 0 {
+                    return Ok(McpToolResult::error(format!("No scheduled task matching '{id}'.")));
+                }
+                if let Err(e) = store.save_to_path(&crate::agent_scheduler::AgentScheduleStore::default_path()) {
+                    return Ok(McpToolResult::error(e));
+                }
+                let _ = tx_inner.send(UiEvent::AgentSchedulesUpdated);
+                Ok(McpToolResult::success(vec![McpContent::text(format!(
+                    "Removed {removed} scheduled task(s)."
+                ))]))
+            }
+        },
+    )
+    .await;
+
+    let tx_sched_toggle = tx.clone();
+    reg.register_tool(
+        McpToolDefinition {
+            name: "toggle_scheduled_task".into(),
+            description: Some("Pause or resume a scheduled task by `id`.".into()),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "enabled": { "type": "boolean" }
+                },
+                "required": ["id", "enabled"]
+            }),
+            annotations: None,
+        },
+        move |args| {
+            let tx_inner = tx_sched_toggle.clone();
+            async move {
+                let id = args.get("id").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+                let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let now = crate::agent_state::now_ms();
+                let mut store = crate::agent_scheduler::AgentScheduleStore::load_default();
+                match store.set_enabled(id, enabled, now) {
+                    Ok(true) => {
+                        if let Err(e) = store.save_to_path(&crate::agent_scheduler::AgentScheduleStore::default_path()) {
+                            return Ok(McpToolResult::error(e));
+                        }
+                        let _ = tx_inner.send(UiEvent::AgentSchedulesUpdated);
+                        Ok(McpToolResult::success(vec![McpContent::text(format!(
+                            "Task '{id}' is now {}.",
+                            if enabled { "enabled" } else { "paused" }
+                        ))]))
+                    }
+                    Ok(false) => Ok(McpToolResult::error(format!("No scheduled task matching '{id}'."))),
+                    Err(e) => Ok(McpToolResult::error(e)),
+                }
+            }
+        },
+    )
+    .await;
+
     reg
 }
 
@@ -2219,6 +2449,17 @@ fn call_local_llm(
         } else {
             streamed
         });
+    }
+
+    if model_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+    {
+        return Err(format!(
+            "{} is not a supported LLM .safetensors checkpoint (e.g. it is an image diffusion/LoRA model or partial shard). Pick a text LLM (.gguf, Qwen/Llama .safetensors, or .zigma checkpoint).",
+            model_path.display()
+        ));
     }
 
     // Native .zigma checkpoint fallback

@@ -94,12 +94,20 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                     .hint_text("models/checkpoint.safetensors"),
             );
             if ui.button("Browse…").clicked() {
-                crate::file_dialog::pick_file(
-                    ui.ctx(),
-                    "image_studio.model_path",
-                    Some("Choose Diffusion / LTX Model (.safetensors, .gguf)"),
-                    &[("Models", &["safetensors", "gguf"])],
-                );
+                if state.image_studio.diffusion_engine_mode == "scratch-dit" {
+                    crate::file_dialog::pick_folder(
+                        ui.ctx(),
+                        "image_studio.model_path",
+                        Some("Choose Scratch DiT Checkpoint Directory (step_XXXXXXXX)"),
+                    );
+                } else {
+                    crate::file_dialog::pick_file(
+                        ui.ctx(),
+                        "image_studio.model_path",
+                        Some("Choose Diffusion / LTX Model (.safetensors, .gguf)"),
+                        &[("Models", &["safetensors", "gguf"])],
+                    );
+                }
             }
             if let Some(p) = crate::file_dialog::take("image_studio.model_path") {
                 state.image_studio.model_path = p.display().to_string();

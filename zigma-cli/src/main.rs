@@ -81,6 +81,9 @@ async fn async_main(mut args: Args, matches: clap::ArgMatches) -> anyhow::Result
     if commands::agent::run(&args).await? {
         return Ok(());
     }
+    if commands::train_image_scratch::run(&args).await? {
+        return Ok(());
+    }
     let plan_ctx = commands::plan::load_plan_context(&mut args)?;
     if commands::generate::run(&args, &matches, &plan_ctx).await? {
         return Ok(());

@@ -2,6 +2,7 @@ mod agent;
 mod checkpoints;
 mod datasets;
 mod image_lora;
+pub mod image_scratch;
 mod image_workflow;
 mod inference;
 mod paths;
@@ -324,6 +325,9 @@ pub enum BridgeCommand {
     LoadImageHistory,
     StartImageLoraTraining(Box<ImageLoraLaunch>),
     CancelImageLoraTraining,
+    StartScratchDitTrain(Box<image_scratch::ScratchDitTrainLaunch>),
+    StopScratchDitTrain,
+    GenerateScratchDitImage(Box<image_scratch::ScratchDitGenLaunch>),
     SendAgentMessage(Box<AgentTurnLaunch>),
     CancelAgentTurn,
     RunAgentWatchdog {
@@ -537,6 +541,16 @@ pub enum UiEvent {
     },
     ImageLoraError(String),
     ImageLoraHistoryLoaded(Vec<[f64; 2]>),
+    ScratchDitFinished {
+        final_loss: f32,
+        best_val_loss: Option<f32>,
+        checkpoint: PathBuf,
+    },
+    ScratchDitImageReady {
+        path: PathBuf,
+        png_bytes: Vec<u8>,
+    },
+    ScratchDitError(String),
     AgentToken {
         turn_id: u64,
         piece: String,
@@ -583,6 +597,7 @@ pub enum UiEvent {
         field: String,
         value: serde_json::Value,
     },
+    AgentSchedulesUpdated,
     AgentTurnFinished {
         turn_id: u64,
         final_text: String,
@@ -1074,6 +1089,15 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         }
         BridgeCommand::CancelImageLoraTraining => {
             ctx.lora_cancel.store(true, Ordering::SeqCst);
+        }
+        BridgeCommand::StartScratchDitTrain(launch) => {
+            image_scratch::handle_start_scratch_dit(launch, tx, ctx.lora_cancel);
+        }
+        BridgeCommand::StopScratchDitTrain => {
+            ctx.lora_cancel.store(true, Ordering::SeqCst);
+        }
+        BridgeCommand::GenerateScratchDitImage(launch) => {
+            image_scratch::handle_generate_scratch_dit(launch, tx);
         }
         BridgeCommand::SendAgentMessage(launch) => {
             agent::handle_send_agent_message(launch, tx, ctx.agent_cancel);
