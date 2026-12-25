@@ -435,7 +435,7 @@ pub(super) fn poll_attached_run_db(
 }
 
 pub(super) fn scan_external_runs() -> Vec<DiscoveredRun> {
-    discover_runs(&external_run_dirs())
+    let mut runs: Vec<DiscoveredRun> = discover_runs(&external_run_dirs())
         .into_iter()
         .map(|(manifest_path, manifest, is_alive)| DiscoveredRun {
             manifest_path,
@@ -455,7 +455,77 @@ pub(super) fn scan_external_runs() -> Vec<DiscoveredRun> {
             failure_reason: manifest.failure_reason,
             recovery_checkpoint: manifest.recovery_checkpoint,
         })
-        .collect()
+        .collect();
+
+    // Also discover Scratch DiT runs that emit `.zigma/runs/scratch_dit_<pid>.metrics.jsonl`.
+    for dir in external_run_dirs() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(rest) = name
+                .strip_prefix("scratch_dit_")
+                .and_then(|s| s.strip_suffix(".metrics.jsonl"))
+            else {
+                continue;
+            };
+            let Ok(pid) = rest.parse::<u32>() else {
+                continue;
+            };
+            if runs.iter().any(|r| r.pid == pid) {
+                continue;
+            }
+            let is_alive = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            let mut current_step = 0usize;
+            let mut max_steps = 0usize;
+            let mut started_at_unix_ms = 0u64;
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Some(last) = raw.lines().rev().find(|l| !l.trim().is_empty()) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(last) {
+                        current_step = v.get("step").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                        max_steps =
+                            v.get("max_steps").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                        started_at_unix_ms =
+                            v.get("timestamp_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+                    }
+                }
+            }
+            let status = if is_alive {
+                "running".to_string()
+            } else if max_steps > 0 && current_step >= max_steps {
+                "completed".to_string()
+            } else {
+                "exited".to_string()
+            };
+            runs.push(DiscoveredRun {
+                manifest_path: path.clone(),
+                pid,
+                run_id: format!("scratch_dit_{pid}"),
+                started_at_unix_ms,
+                argv: vec!["zigma-cli --train-image-scratch".into()],
+                checkpoint_dir: "checkpoints/zigma_image_scratch_v1_resumed3".into(),
+                plan_path: None,
+                telemetry_jsonl: path,
+                control_sock: String::new(),
+                status,
+                max_steps,
+                current_step,
+                is_alive,
+                db_path: None,
+                failure_reason: None,
+                recovery_checkpoint: None,
+            });
+        }
+    }
+
+    runs
 }
 
 pub(super) fn tail_attached_run(proc_state: &mut AttachedProcess, tx: &mpsc::Sender<UiEvent>) {

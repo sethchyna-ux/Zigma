@@ -2,8 +2,8 @@ use crate::training::image_lora::LoraAdamW;
 use crate::training::write_file_atomic;
 use candle::{DType, Device, Module, Tensor, Var, D};
 use candle_nn::{
-    embedding, layer_norm, linear, Embedding, LayerNorm, LayerNormConfig, Linear, VarBuilder,
-    VarMap,
+    conv2d, embedding, layer_norm, linear, Conv2d, Conv2dConfig, Embedding, LayerNorm,
+    LayerNormConfig, Linear, VarBuilder, VarMap,
 };
 use image::{imageops::FilterType, RgbImage};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
@@ -311,6 +311,8 @@ pub struct ZigmaFlowDiT {
     final_ln: LayerNorm,
     final_ada: Linear,
     patch_out: Linear,
+    refine_conv1: Conv2d,
+    refine_conv2: Conv2d,
 }
 
 impl ZigmaFlowDiT {
@@ -375,6 +377,14 @@ impl ZigmaFlowDiT {
         let final_ada = linear(dim, dim * 2, vb.pp("final_ada")).map_err(|e| e.to_string())?;
         let patch_out =
             linear(dim, patch_dim, vb.pp("patch_out")).map_err(|e| e.to_string())?;
+        let refine_cfg = Conv2dConfig {
+            padding: 1,
+            ..Default::default()
+        };
+        let refine_conv1 =
+            conv2d(3, 32, 3, refine_cfg, vb.pp("refine_conv1")).map_err(|e| e.to_string())?;
+        let refine_conv2 =
+            conv2d(32, 3, 3, refine_cfg, vb.pp("refine_conv2")).map_err(|e| e.to_string())?;
 
         Ok(Self {
             cfg,
@@ -389,7 +399,22 @@ impl ZigmaFlowDiT {
             final_ln,
             final_ada,
             patch_out,
+            refine_conv1,
+            refine_conv2,
         })
+    }
+
+    fn unpatchify_and_refine(&self, out_patches: &Tensor, b: usize) -> candle::Result<Tensor> {
+        let img = patches_to_image(
+            out_patches,
+            b,
+            self.cfg.grid_size(),
+            self.cfg.patch_size,
+        )?;
+        let res = self
+            .refine_conv2
+            .forward(&self.refine_conv1.forward(&img)?.silu()?)?;
+        &img + &res
     }
 
     pub fn encode_text(&self, token_ids: &Tensor) -> candle::Result<Tensor> {
@@ -431,12 +456,7 @@ impl ZigmaFlowDiT {
             .broadcast_mul(&scale)?
             .broadcast_add(&shift)?;
         let out_patches = self.patch_out.forward(&h)?;
-        patches_to_image(
-            &out_patches,
-            b,
-            self.cfg.grid_size(),
-            self.cfg.patch_size,
-        )
+        self.unpatchify_and_refine(&out_patches, b)
     }
 
     pub fn forward_stage1(
@@ -485,7 +505,7 @@ impl ZigmaFlowDiT {
             .broadcast_mul(&scale)?
             .broadcast_add(&shift)?;
         let out_patches = self.patch_out.forward(&h)?;
-        patches_to_image(&out_patches, b, self.cfg.grid_size(), self.cfg.patch_size)
+        self.unpatchify_and_refine(&out_patches, b)
     }
 }
 
@@ -557,6 +577,87 @@ where
     ids.truncate(max_len);
     ids.resize(max_len, 0);
     ids
+}
+
+struct CachedScratchDataset {
+    pairs: Vec<ScratchImageSample>,
+    cached_images: Vec<Option<Vec<f32>>>,
+    cached_tokens: Vec<Vec<u32>>,
+    uncond_tokens: Vec<u32>,
+    image_size: usize,
+}
+
+impl CachedScratchDataset {
+    fn new<F>(
+        pairs: Vec<ScratchImageSample>,
+        image_size: usize,
+        max_len: usize,
+        encode_fn: &F,
+    ) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Vec<u32>,
+    {
+        const MAX_CACHE_BYTES: usize = 512 * 1024 * 1024;
+        let bytes_per_img = 3 * image_size * image_size * std::mem::size_of::<f32>();
+        let mut used_bytes = 0usize;
+        let mut cached_images = Vec::with_capacity(pairs.len());
+        let mut cached_tokens = Vec::with_capacity(pairs.len());
+
+        for sample in &pairs {
+            cached_tokens.push(encode_caption_padded(&sample.caption, max_len, encode_fn));
+            if used_bytes + bytes_per_img <= MAX_CACHE_BYTES {
+                let chw = load_and_resize_image(&sample.image_path, image_size)?;
+                used_bytes += chw.len() * std::mem::size_of::<f32>();
+                cached_images.push(Some(chw));
+            } else {
+                cached_images.push(None);
+            }
+        }
+        let uncond_tokens = encode_caption_padded("", max_len, encode_fn);
+        Ok(Self {
+            pairs,
+            cached_images,
+            cached_tokens,
+            uncond_tokens,
+            image_size,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.pairs.len()
+    }
+
+    fn get_sample(&self, idx: usize, drop_caption: bool) -> Result<(Vec<f32>, &[u32]), String> {
+        let img = match &self.cached_images[idx] {
+            Some(chw) => chw.clone(),
+            None => load_and_resize_image(&self.pairs[idx].image_path, self.image_size)?,
+        };
+        let toks = if drop_caption {
+            self.uncond_tokens.as_slice()
+        } else {
+            self.cached_tokens[idx].as_slice()
+        };
+        Ok((img, toks))
+    }
+}
+
+pub fn encode_f16_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        out.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+    }
+    out
+}
+
+pub fn decode_f16_bytes(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if bytes.len() % 2 != 0 {
+        return Err(format!("Invalid f16 byte buffer length: {}", bytes.len()));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        out.push(half::f16::from_le_bytes([chunk[0], chunk[1]]).to_f32());
+    }
+    Ok(out)
 }
 
 fn save_chw_png(chw: &[f32], size: usize, path: &Path) -> Result<(), String> {
@@ -654,21 +755,29 @@ where
     F: Fn(&str) -> Vec<u32>,
 {
     params.config.validate()?;
+    let sz = params.config.image_size;
+    let max_len = params.config.max_text_len;
     let train_pairs = load_image_caption_pairs(&params.data_dir)?;
-    let val_pairs = match params.val_dir.as_deref() {
-        Some(vd) => Some(load_image_caption_pairs(vd)?),
+    let train_ds = CachedScratchDataset::new(train_pairs, sz, max_len, &encode_fn)?;
+    let val_ds = match params.val_dir.as_deref() {
+        Some(vd) => Some(CachedScratchDataset::new(
+            load_image_caption_pairs(vd)?,
+            sz,
+            max_len,
+            &encode_fn,
+        )?),
         None => None,
     };
 
     let dev = select_compute_device(params.prefer_metal);
-    let mut varmap = VarMap::new();
+    let varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, &dev);
     let model = ZigmaFlowDiT::new(params.config.clone(), vb)?;
     if let Some(ref ws_dir) = params.warm_start {
         let weights = ws_dir.join("model.safetensors");
-        varmap
-            .load(&weights)
-            .map_err(|e| format!("Failed to warm-start from {}: {e}", weights.display()))?;
+        let bytes = std::fs::read(&weights)
+            .map_err(|e| format!("Failed to read {}: {e}", weights.display()))?;
+        load_safetensors_bytes_into_varmap(&varmap, &bytes, None, &dev)?;
     }
 
     let vars = varmap_vars(&varmap)?;
@@ -692,8 +801,8 @@ where
     );
     println!(
         "Dataset:        {} train pairs{}",
-        train_pairs.len(),
-        val_pairs
+        train_ds.len(),
+        val_ds
             .as_ref()
             .map(|v| format!(", {} val pairs", v.len()))
             .unwrap_or_default()
@@ -703,8 +812,6 @@ where
     let mut best_val_loss: Option<f32> = None;
     let warmup = (params.steps / 10).clamp(5, 200);
     let bs = params.batch_size.max(1);
-    let sz = params.config.image_size;
-    let max_len = params.config.max_text_len;
 
     for step in 1..=params.steps {
         if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -715,13 +822,11 @@ where
         let mut img_buf = Vec::with_capacity(bs * 3 * sz * sz);
         let mut tok_buf = Vec::with_capacity(bs * max_len);
         for _ in 0..bs {
-            let idx = rng.random_range(0..train_pairs.len());
-            let sample = &train_pairs[idx];
-            let chw = load_and_resize_image(&sample.image_path, sz)?;
-            img_buf.extend_from_slice(&chw);
+            let idx = rng.random_range(0..train_ds.len());
             let drop_cap = rng.random::<f64>() < params.caption_dropout;
-            let cap = if drop_cap { "" } else { &sample.caption };
-            tok_buf.extend(encode_caption_padded(cap, max_len, &encode_fn));
+            let (chw, toks) = train_ds.get_sample(idx, drop_cap)?;
+            img_buf.extend_from_slice(&chw);
+            tok_buf.extend_from_slice(toks);
         }
 
         let x0 = Tensor::from_vec(img_buf, (bs, 3, sz, sz), &dev).map_err(|e| e.to_string())?;
@@ -768,11 +873,10 @@ where
         }
 
         if params.eval_interval > 0 && step % params.eval_interval == 0 {
-            if let Some(ref vp) = val_pairs {
+            if let Some(ref vp) = val_ds {
                 let vloss = eval_scratch_dit(
                     &model,
                     vp,
-                    &encode_fn,
                     sz,
                     max_len,
                     bs,
@@ -788,7 +892,7 @@ where
         if params.checkpoint_interval > 0 && (step % params.checkpoint_interval == 0 || step == params.steps) {
             let ckpt_sub = params.checkpoint_dir.join(format!("step_{step:08}"));
             save_scratch_checkpoint(&ckpt_sub, &params.config, &varmap)?;
-            let preview_prompt = train_pairs[0].caption.as_str();
+            let preview_prompt = train_ds.pairs[0].caption.as_str();
             let preview_path = ckpt_sub.join("preview.png");
             sample_with_model(
                 &model,
@@ -820,29 +924,25 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_scratch_dit<F>(
+fn eval_scratch_dit(
     model: &ZigmaFlowDiT,
-    val_pairs: &[ScratchImageSample],
-    encode_fn: &F,
+    val_ds: &CachedScratchDataset,
     sz: usize,
     max_len: usize,
     bs: usize,
     eval_steps: usize,
     dev: &Device,
     rng: &mut StdRng,
-) -> Result<f32, String>
-where
-    F: Fn(&str) -> Vec<u32>,
-{
+) -> Result<f32, String> {
     let mut total = 0.0f32;
     for s in 0..eval_steps {
         let mut img_buf = Vec::with_capacity(bs * 3 * sz * sz);
         let mut tok_buf = Vec::with_capacity(bs * max_len);
         for b in 0..bs {
-            let idx = (s * bs + b) % val_pairs.len();
-            let sample = &val_pairs[idx];
-            img_buf.extend_from_slice(&load_and_resize_image(&sample.image_path, sz)?);
-            tok_buf.extend(encode_caption_padded(&sample.caption, max_len, encode_fn));
+            let idx = (s * bs + b) % val_ds.len();
+            let (chw, toks) = val_ds.get_sample(idx, false)?;
+            img_buf.extend_from_slice(&chw);
+            tok_buf.extend_from_slice(toks);
         }
         let x0 = Tensor::from_vec(img_buf, (bs, 3, sz, sz), dev).map_err(|e| e.to_string())?;
         let tokens = Tensor::from_vec(tok_buf, (bs, max_len), dev).map_err(|e| e.to_string())?;
@@ -1047,7 +1147,10 @@ pub fn select_worker_compute_device() -> Device {
 }
 
 fn is_stage2_var(name: &str, split_layer: usize) -> bool {
-    if name.starts_with("final_") || name.starts_with("patch_out.") {
+    if name.starts_with("final_")
+        || name.starts_with("patch_out.")
+        || name.starts_with("refine_")
+    {
         return true;
     }
     if let Some(rest) = name.strip_prefix("dit_blk_") {
@@ -1199,6 +1302,8 @@ pub struct WorkerScratchDitSession {
     vars: Vec<(String, Var)>,
     optimizer: LoraAdamW,
     device: Device,
+    pending_grads: HashMap<String, Tensor>,
+    accum_count: usize,
 }
 
 impl WorkerScratchDitSession {
@@ -1238,6 +1343,8 @@ impl WorkerScratchDitSession {
                 vars,
                 optimizer,
                 device: dev,
+                pending_grads: HashMap::new(),
+                accum_count: 0,
             },
             dev_label,
             param_count,
@@ -1256,6 +1363,7 @@ impl WorkerScratchDitSession {
         v_target_f32: Vec<f32>,
         lr: f64,
         grad_clip: f64,
+        accumulate_only: bool,
     ) -> Result<(f32, f32, Vec<f32>, Vec<f32>, Vec<f32>), String> {
         let dim = self.cfg.dim;
         let sz = self.cfg.image_size;
@@ -1303,10 +1411,28 @@ impl WorkerScratchDitSession {
             .and_then(|t| t.to_vec1::<f32>())
             .map_err(|e| e.to_string())?;
 
-        let mut gmap = HashMap::with_capacity(self.vars.len());
         for (name, var) in &self.vars {
             if let Some(g) = grads.get(var) {
-                gmap.insert(name.clone(), g.clone());
+                if let Some(prev) = self.pending_grads.get_mut(name) {
+                    *prev = (&*prev + g).map_err(|e| e.to_string())?;
+                } else {
+                    self.pending_grads.insert(name.clone(), g.clone());
+                }
+            }
+        }
+        self.accum_count += 1;
+
+        if accumulate_only {
+            return Ok((loss_val, 0.0, g_h, g_t, g_txt));
+        }
+
+        let count = self.accum_count.max(1) as f64;
+        let mut gmap = std::mem::take(&mut self.pending_grads);
+        self.accum_count = 0;
+        if count > 1.0 {
+            let scale = 1.0 / count;
+            for g in gmap.values_mut() {
+                *g = (&*g * scale).map_err(|e| e.to_string())?;
             }
         }
         let gnorm = self
@@ -1390,21 +1516,29 @@ where
     };
 
     params.config.validate()?;
+    let sz = params.config.image_size;
+    let max_len = params.config.max_text_len;
     let train_pairs = load_image_caption_pairs(&params.data_dir)?;
-    let val_pairs = match params.val_dir.as_deref() {
-        Some(vd) => Some(load_image_caption_pairs(vd)?),
+    let train_ds = CachedScratchDataset::new(train_pairs, sz, max_len, &encode_fn)?;
+    let val_ds = match params.val_dir.as_deref() {
+        Some(vd) => Some(CachedScratchDataset::new(
+            load_image_caption_pairs(vd)?,
+            sz,
+            max_len,
+            &encode_fn,
+        )?),
         None => None,
     };
 
     let dev = select_compute_device(params.prefer_metal);
-    let mut varmap = VarMap::new();
+    let varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, &dev);
     let model = ZigmaFlowDiT::new(params.config.clone(), vb)?;
     if let Some(ref ws_dir) = params.warm_start {
         let weights = ws_dir.join("model.safetensors");
-        varmap
-            .load(&weights)
-            .map_err(|e| format!("Failed to warm-start from {}: {e}", weights.display()))?;
+        let bytes = std::fs::read(&weights)
+            .map_err(|e| format!("Failed to read {}: {e}", weights.display()))?;
+        load_safetensors_bytes_into_varmap(&varmap, &bytes, None, &dev)?;
     }
 
     let initial_bytes = export_varmap_safetensors_bytes(&varmap)?;
@@ -1458,8 +1592,6 @@ where
     let mut best_val_loss: Option<f32> = None;
     let warmup = (params.steps / 10).clamp(5, 200);
     let bs = params.batch_size.max(1);
-    let sz = params.config.image_size;
-    let max_len = params.config.max_text_len;
     let num_patches = params.config.num_patches();
     let dim = params.config.dim;
 
@@ -1470,23 +1602,25 @@ where
         let t0 = Instant::now();
         let lr = cosine_lr(step, params.steps, warmup, params.learning_rate);
 
-        let sample_batch = |rng: &mut StdRng| -> Result<(Vec<f32>, Vec<u32>, Vec<f32>, Vec<f32>), String> {
-            let mut img_buf = Vec::with_capacity(bs * 3 * sz * sz);
-            let mut tok_buf = Vec::with_capacity(bs * max_len);
-            for _ in 0..bs {
-                let idx = rng.random_range(0..train_pairs.len());
-                let sample = &train_pairs[idx];
-                img_buf.extend_from_slice(&load_and_resize_image(&sample.image_path, sz)?);
+        let sample_batch = |rng: &mut StdRng, sub_bs: usize| -> Result<(Vec<f32>, Vec<u32>, Vec<f32>, Vec<f32>), String> {
+            let mut img_buf = Vec::with_capacity(sub_bs * 3 * sz * sz);
+            let mut tok_buf = Vec::with_capacity(sub_bs * max_len);
+            for _ in 0..sub_bs {
+                let idx = rng.random_range(0..train_ds.len());
                 let drop_cap = rng.random::<f64>() < params.caption_dropout;
-                let cap = if drop_cap { "" } else { &sample.caption };
-                tok_buf.extend(encode_caption_padded(cap, max_len, &encode_fn));
+                let (chw, toks) = train_ds.get_sample(idx, drop_cap)?;
+                img_buf.extend_from_slice(&chw);
+                tok_buf.extend_from_slice(toks);
             }
-            let x0 = Tensor::from_vec(img_buf, (bs, 3, sz, sz), &dev).map_err(|e| e.to_string())?;
+            let x0 =
+                Tensor::from_vec(img_buf, (sub_bs, 3, sz, sz), &dev).map_err(|e| e.to_string())?;
             let noise =
                 Tensor::randn(0.0f32, 1.0f32, x0.shape(), &dev).map_err(|e| e.to_string())?;
-            let t_vals: Vec<f32> = (0..bs).map(|_| rng.random_range(0.001f32..0.999f32)).collect();
-            let t_1d = Tensor::from_vec(t_vals.clone(), bs, &dev).map_err(|e| e.to_string())?;
-            let t_4d = t_1d.reshape((bs, 1, 1, 1)).map_err(|e| e.to_string())?;
+            let t_vals: Vec<f32> = (0..sub_bs)
+                .map(|_| rng.random_range(0.001f32..0.999f32))
+                .collect();
+            let t_1d = Tensor::from_vec(t_vals.clone(), sub_bs, &dev).map_err(|e| e.to_string())?;
+            let t_4d = t_1d.reshape((sub_bs, 1, 1, 1)).map_err(|e| e.to_string())?;
             let one_minus_t = (1.0 - &t_4d).map_err(|e| e.to_string())?;
             let x_t = (x0.broadcast_mul(&one_minus_t).map_err(|e| e.to_string())?
                 + noise.broadcast_mul(&t_4d).map_err(|e| e.to_string())?)
@@ -1503,72 +1637,201 @@ where
             Ok((x_t_v, tok_buf, t_vals, v_tgt_v))
         };
 
+        let run_stage1 = |sub_bs: usize,
+                          x_t_v: Vec<f32>,
+                          tok_buf: Vec<u32>,
+                          t_vals: Vec<f32>|
+         -> Result<(Tensor, Tensor, Tensor), String> {
+            let x_t = Tensor::from_vec(x_t_v, (sub_bs, 3, sz, sz), &dev)
+                .map_err(|e| e.to_string())?;
+            let tokens = Tensor::from_vec(tok_buf, (sub_bs, max_len), &dev)
+                .map_err(|e| e.to_string())?;
+            let t_1d = Tensor::from_vec(t_vals, sub_bs, &dev).map_err(|e| e.to_string())?;
+            let text_ctx = model.encode_text(&tokens).map_err(|e| e.to_string())?;
+            let (h_split, t_cond) = model
+                .forward_stage1(&x_t, &t_1d, &text_ctx, split_layer)
+                .map_err(|e| e.to_string())?;
+            Ok((text_ctx, h_split, t_cond))
+        };
+
+        let build_pipe_req = |sub_bs: usize,
+                              text_ctx: &Tensor,
+                              h_split: &Tensor,
+                              t_cond: &Tensor,
+                              v_tgt_v: &[f32],
+                              accumulate_only: bool|
+         -> Result<ScratchDitPipelineStepRequest, String> {
+            let h_vec = h_split
+                .flatten_all()
+                .and_then(|t| t.to_vec1::<f32>())
+                .map_err(|e| e.to_string())?;
+            let t_vec = t_cond
+                .flatten_all()
+                .and_then(|t| t.to_vec1::<f32>())
+                .map_err(|e| e.to_string())?;
+            let txt_vec = text_ctx
+                .flatten_all()
+                .and_then(|t| t.to_vec1::<f32>())
+                .map_err(|e| e.to_string())?;
+            Ok(ScratchDitPipelineStepRequest {
+                batch_size: sub_bs as u32,
+                num_patches: num_patches as u32,
+                text_len: max_len as u32,
+                hidden_f32: Vec::new(),
+                t_cond_f32: Vec::new(),
+                text_ctx_f32: Vec::new(),
+                v_target_f32: Vec::new(),
+                lr,
+                grad_clip: params.grad_clip,
+                accumulate_only,
+                hidden_f16: encode_f16_bytes(&h_vec),
+                t_cond_f16: encode_f16_bytes(&t_vec),
+                text_ctx_f16: encode_f16_bytes(&txt_vec),
+                v_target_f16: encode_f16_bytes(v_tgt_v),
+            })
+        };
+
+        let decode_pipe_grads = |sub_bs: usize,
+                                 resp: &crate::zgeneration::ScratchDitPipelineStepResponse|
+         -> Result<(Tensor, Tensor, Tensor), String> {
+            let gh_vec = if !resp.grad_hidden_f16.is_empty() {
+                decode_f16_bytes(&resp.grad_hidden_f16)?
+            } else {
+                resp.grad_hidden_f32.clone()
+            };
+            let gt_vec = if !resp.grad_t_cond_f16.is_empty() {
+                decode_f16_bytes(&resp.grad_t_cond_f16)?
+            } else {
+                resp.grad_t_cond_f32.clone()
+            };
+            let gtxt_vec = if !resp.grad_text_ctx_f16.is_empty() {
+                decode_f16_bytes(&resp.grad_text_ctx_f16)?
+            } else {
+                resp.grad_text_ctx_f32.clone()
+            };
+            let gh = Tensor::from_vec(gh_vec, (sub_bs, num_patches, dim), &dev)
+                .map_err(|e| e.to_string())?;
+            let gt =
+                Tensor::from_vec(gt_vec, (sub_bs, dim), &dev).map_err(|e| e.to_string())?;
+            let gtxt = Tensor::from_vec(gtxt_vec, (sub_bs, max_len, dim), &dev)
+                .map_err(|e| e.to_string())?;
+            Ok((gh, gt, gtxt))
+        };
+
         let grad_norm = match dist_mode {
-            DistributedScratchDitMode::Pipeline { split_layer } => {
-                let (x_t_v, tok_buf, t_vals, v_tgt_v) = sample_batch(&mut rng)?;
-                let x_t =
-                    Tensor::from_vec(x_t_v, (bs, 3, sz, sz), &dev).map_err(|e| e.to_string())?;
-                let tokens =
-                    Tensor::from_vec(tok_buf, (bs, max_len), &dev).map_err(|e| e.to_string())?;
-                let t_1d = Tensor::from_vec(t_vals, bs, &dev).map_err(|e| e.to_string())?;
+            DistributedScratchDitMode::Pipeline { .. } => {
+                if bs >= 2 {
+                    let bs0 = bs / 2;
+                    let bs1 = bs - bs0;
+                    let (x0_v, tok0, t0_v, v_tgt0) = sample_batch(&mut rng, bs0)?;
+                    let (x1_v, tok1, t1_v, v_tgt1) = sample_batch(&mut rng, bs1)?;
 
-                let text_ctx = model.encode_text(&tokens).map_err(|e| e.to_string())?;
-                let (h_split, t_cond) = model
-                    .forward_stage1(&x_t, &t_1d, &text_ctx, split_layer)
-                    .map_err(|e| e.to_string())?;
+                    // Micro-batch 0 forward on Mac, then dispatch to Arch while Mac computes mb1 forward.
+                    let (txt0, h0, tc0) = run_stage1(bs0, x0_v, tok0, t0_v)?;
+                    let req0 = build_pipe_req(bs0, &txt0, &h0, &tc0, &v_tgt0, true)?;
+                    let mut c0 = client.clone();
+                    let rpc0 = tokio::spawn(async move { c0.step_scratch_dit_pipeline(req0).await });
 
-                let resp = client
-                    .step_scratch_dit_pipeline(ScratchDitPipelineStepRequest {
-                        batch_size: bs as u32,
-                        num_patches: num_patches as u32,
-                        text_len: max_len as u32,
-                        hidden_f32: h_split
-                            .flatten_all()
-                            .and_then(|t| t.to_vec1::<f32>())
-                            .map_err(|e| e.to_string())?,
-                        t_cond_f32: t_cond
-                            .flatten_all()
-                            .and_then(|t| t.to_vec1::<f32>())
-                            .map_err(|e| e.to_string())?,
-                        text_ctx_f32: text_ctx
-                            .flatten_all()
-                            .and_then(|t| t.to_vec1::<f32>())
-                            .map_err(|e| e.to_string())?,
-                        v_target_f32: v_tgt_v,
-                        lr,
-                        grad_clip: params.grad_clip,
-                    })
-                    .await
-                    .map_err(|e| format!("StepScratchDitPipeline failed: {e}"))?;
-                final_loss = resp.loss;
+                    let (txt1, h1, tc1) = run_stage1(bs1, x1_v, tok1, t1_v)?;
+                    let resp0 = rpc0
+                        .await
+                        .map_err(|e| format!("StepScratchDitPipeline mb0 join failed: {e}"))?
+                        .map_err(|e| format!("StepScratchDitPipeline mb0 failed: {e}"))?;
 
-                let gh = Tensor::from_vec(resp.grad_hidden_f32, (bs, num_patches, dim), &dev)
+                    // Dispatch mb1 to Arch while Mac computes mb0 backward.
+                    let req1 = build_pipe_req(bs1, &txt1, &h1, &tc1, &v_tgt1, false)?;
+                    let mut c1 = client.clone();
+                    let rpc1 = tokio::spawn(async move { c1.step_scratch_dit_pipeline(req1).await });
+
+                    let (gh0, gt0, gtxt0) = decode_pipe_grads(bs0, &resp0)?;
+                    let surr0 = ((h0 * gh0).and_then(|t| t.sum_all()).map_err(|e| e.to_string())?
+                        + (tc0 * gt0).and_then(|t| t.sum_all()).map_err(|e| e.to_string())?
+                        + (txt0 * gtxt0)
+                            .and_then(|t| t.sum_all())
+                            .map_err(|e| e.to_string())?)
                     .map_err(|e| e.to_string())?;
-                let gt = Tensor::from_vec(resp.grad_t_cond_f32, (bs, dim), &dev)
+                    let grads0 = surr0.backward().map_err(|e| e.to_string())?;
+
+                    let resp1 = rpc1
+                        .await
+                        .map_err(|e| format!("StepScratchDitPipeline mb1 join failed: {e}"))?
+                        .map_err(|e| format!("StepScratchDitPipeline mb1 failed: {e}"))?;
+                    final_loss = 0.5 * (resp0.loss + resp1.loss);
+
+                    let (gh1, gt1, gtxt1) = decode_pipe_grads(bs1, &resp1)?;
+                    let surr1 = ((h1 * gh1).and_then(|t| t.sum_all()).map_err(|e| e.to_string())?
+                        + (tc1 * gt1).and_then(|t| t.sum_all()).map_err(|e| e.to_string())?
+                        + (txt1 * gtxt1)
+                            .and_then(|t| t.sum_all())
+                            .map_err(|e| e.to_string())?)
                     .map_err(|e| e.to_string())?;
-                let gtxt = Tensor::from_vec(resp.grad_text_ctx_f32, (bs, max_len, dim), &dev)
-                    .map_err(|e| e.to_string())?;
-                let surrogate = ((h_split * gh).and_then(|t| t.sum_all())
-                    .map_err(|e| e.to_string())?
-                    + (t_cond * gt)
+                    let grads1 = surr1.backward().map_err(|e| e.to_string())?;
+
+                    let mut gmap = HashMap::with_capacity(local_vars.len());
+                    for (name, var) in &local_vars {
+                        match (grads0.get(var), grads1.get(var)) {
+                            (Some(g0), Some(g1)) => {
+                                let avg = ((g0 + g1).map_err(|e| e.to_string())? * 0.5)
+                                    .map_err(|e| e.to_string())?;
+                                gmap.insert(name.clone(), avg);
+                            }
+                            (Some(g), None) | (None, Some(g)) => {
+                                gmap.insert(name.clone(), g.clone());
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                    optimizer.step_with_accumulated_grads(&gmap, lr, params.grad_clip)?
+                } else {
+                    let (x_t_v, tok_buf, t_vals, v_tgt_v) = sample_batch(&mut rng, bs)?;
+                    let (text_ctx, h_split, t_cond) = run_stage1(bs, x_t_v, tok_buf, t_vals)?;
+                    let req = build_pipe_req(bs, &text_ctx, &h_split, &t_cond, &v_tgt_v, false)?;
+                    let resp = client
+                        .step_scratch_dit_pipeline(req)
+                        .await
+                        .map_err(|e| format!("StepScratchDitPipeline failed: {e}"))?;
+                    final_loss = resp.loss;
+
+                    let (gh, gt, gtxt) = decode_pipe_grads(bs, &resp)?;
+                    let surrogate = ((h_split * gh)
                         .and_then(|t| t.sum_all())
                         .map_err(|e| e.to_string())?
-                    + (text_ctx * gtxt)
-                        .and_then(|t| t.sum_all())
-                        .map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-                let grads = surrogate.backward().map_err(|e| e.to_string())?;
-                let mut gmap = HashMap::with_capacity(local_vars.len());
-                for (name, var) in &local_vars {
-                    if let Some(g) = grads.get(var) {
-                        gmap.insert(name.clone(), g.clone());
+                        + (t_cond * gt)
+                            .and_then(|t| t.sum_all())
+                            .map_err(|e| e.to_string())?
+                        + (text_ctx * gtxt)
+                            .and_then(|t| t.sum_all())
+                            .map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+                    let grads = surrogate.backward().map_err(|e| e.to_string())?;
+                    let mut gmap = HashMap::with_capacity(local_vars.len());
+                    for (name, var) in &local_vars {
+                        if let Some(g) = grads.get(var) {
+                            gmap.insert(name.clone(), g.clone());
+                        }
                     }
+                    optimizer.step_with_accumulated_grads(&gmap, lr, params.grad_clip)?
                 }
-                optimizer.step_with_accumulated_grads(&gmap, lr, params.grad_clip)?
             }
             DistributedScratchDitMode::DataParallel => {
-                let (x_t_a, tok_a, t_a, v_tgt_a) = sample_batch(&mut rng)?;
-                let (x_t_b, tok_b, t_b, v_tgt_b) = sample_batch(&mut rng)?;
+                let (x_t_a, tok_a, t_a, v_tgt_a) = sample_batch(&mut rng, bs)?;
+                let (x_t_b, tok_b, t_b, v_tgt_b) = sample_batch(&mut rng, bs)?;
+
+                // Dispatch Arch DataParallel step concurrently with Mac forward+backward.
+                let dp_req = ScratchDitDataParallelStepRequest {
+                    batch_size: bs as u32,
+                    x_t_f32: x_t_b,
+                    t_vals_f32: t_b,
+                    tokens_u32: tok_b,
+                    v_target_f32: v_tgt_b,
+                    apply_averaged_grads: false,
+                    averaged_grads_bin: Vec::new(),
+                    lr,
+                    grad_clip: params.grad_clip,
+                };
+                let mut c_dp = client.clone();
+                let rpc_dp =
+                    tokio::spawn(async move { c_dp.step_scratch_dit_data_parallel(dp_req).await });
 
                 let x_t =
                     Tensor::from_vec(x_t_a, (bs, 3, sz, sz), &dev).map_err(|e| e.to_string())?;
@@ -1588,19 +1851,9 @@ where
                 let loss_mac_val = loss_mac.to_scalar::<f32>().map_err(|e| e.to_string())?;
                 let grads_mac = loss_mac.backward().map_err(|e| e.to_string())?;
 
-                let worker_resp = client
-                    .step_scratch_dit_data_parallel(ScratchDitDataParallelStepRequest {
-                        batch_size: bs as u32,
-                        x_t_f32: x_t_b,
-                        t_vals_f32: t_b,
-                        tokens_u32: tok_b,
-                        v_target_f32: v_tgt_b,
-                        apply_averaged_grads: false,
-                        averaged_grads_bin: Vec::new(),
-                        lr,
-                        grad_clip: params.grad_clip,
-                    })
+                let worker_resp = rpc_dp
                     .await
+                    .map_err(|e| format!("DataParallel worker join failed: {e}"))?
                     .map_err(|e| format!("DataParallel worker step failed: {e}"))?;
 
                 final_loss = 0.5 * (loss_mac_val + worker_resp.loss);
@@ -1624,21 +1877,28 @@ where
                     }
                 }
                 let avg_bytes = encode_grad_map(&avg_grads)?;
-                let _ = client
-                    .step_scratch_dit_data_parallel(ScratchDitDataParallelStepRequest {
-                        batch_size: bs as u32,
-                        x_t_f32: Vec::new(),
-                        t_vals_f32: Vec::new(),
-                        tokens_u32: Vec::new(),
-                        v_target_f32: Vec::new(),
-                        apply_averaged_grads: true,
-                        averaged_grads_bin: avg_bytes,
-                        lr,
-                        grad_clip: params.grad_clip,
-                    })
+                let apply_req = ScratchDitDataParallelStepRequest {
+                    batch_size: bs as u32,
+                    x_t_f32: Vec::new(),
+                    t_vals_f32: Vec::new(),
+                    tokens_u32: Vec::new(),
+                    v_target_f32: Vec::new(),
+                    apply_averaged_grads: true,
+                    averaged_grads_bin: avg_bytes,
+                    lr,
+                    grad_clip: params.grad_clip,
+                };
+                let mut c_apply = client.clone();
+                let rpc_apply = tokio::spawn(async move {
+                    c_apply.step_scratch_dit_data_parallel(apply_req).await
+                });
+                let gnorm =
+                    optimizer.step_with_accumulated_grads(&avg_grads, lr, params.grad_clip)?;
+                let _ = rpc_apply
                     .await
+                    .map_err(|e| format!("DataParallel apply join failed: {e}"))?
                     .map_err(|e| format!("DataParallel apply_averaged_grads failed: {e}"))?;
-                optimizer.step_with_accumulated_grads(&avg_grads, lr, params.grad_clip)?
+                gnorm
             }
         };
 
@@ -1660,7 +1920,7 @@ where
         }
 
         if params.eval_interval > 0 && step % params.eval_interval == 0 {
-            if let Some(ref vp) = val_pairs {
+            if let Some(ref vp) = val_ds {
                 if let DistributedScratchDitMode::Pipeline { split_layer } = dist_mode {
                     let exported = client
                         .export_scratch_dit_weights(ExportScratchDitWeightsRequest {})
@@ -1676,7 +1936,6 @@ where
                 let vloss = eval_scratch_dit(
                     &model,
                     vp,
-                    &encode_fn,
                     sz,
                     max_len,
                     bs,
@@ -1711,7 +1970,7 @@ where
                 &model,
                 &params.config,
                 &encode_fn,
-                train_pairs[0].caption.as_str(),
+                train_ds.pairs[0].caption.as_str(),
                 "",
                 24,
                 3.0,

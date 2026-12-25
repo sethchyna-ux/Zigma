@@ -793,6 +793,11 @@ message ScratchDitPipelineStepRequest {
   repeated float v_target_f32 = 7;
   double lr = 8;
   double grad_clip = 9;
+  bool accumulate_only = 10;
+  bytes hidden_f16 = 11;
+  bytes t_cond_f16 = 12;
+  bytes text_ctx_f16 = 13;
+  bytes v_target_f16 = 14;
 }
 
 message ScratchDitPipelineStepResponse {
@@ -801,6 +806,9 @@ message ScratchDitPipelineStepResponse {
   repeated float grad_hidden_f32 = 3;
   repeated float grad_t_cond_f32 = 4;
   repeated float grad_text_ctx_f32 = 5;
+  bytes grad_hidden_f16 = 6;
+  bytes grad_t_cond_f16 = 7;
+  bytes grad_text_ctx_f16 = 8;
 }
 
 message ScratchDitDataParallelStepRequest {

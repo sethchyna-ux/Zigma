@@ -2390,6 +2390,28 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         let req = request.into_inner();
         let slot = Arc::clone(&self.scratch_dit_session);
         let resp = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let use_f16 = !req.hidden_f16.is_empty();
+            let hidden_f32 = if use_f16 {
+                crate::training::image_scratch::decode_f16_bytes(&req.hidden_f16)?
+            } else {
+                req.hidden_f32
+            };
+            let t_cond_f32 = if !req.t_cond_f16.is_empty() {
+                crate::training::image_scratch::decode_f16_bytes(&req.t_cond_f16)?
+            } else {
+                req.t_cond_f32
+            };
+            let text_ctx_f32 = if !req.text_ctx_f16.is_empty() {
+                crate::training::image_scratch::decode_f16_bytes(&req.text_ctx_f16)?
+            } else {
+                req.text_ctx_f32
+            };
+            let v_target_f32 = if !req.v_target_f16.is_empty() {
+                crate::training::image_scratch::decode_f16_bytes(&req.v_target_f16)?
+            } else {
+                req.v_target_f32
+            };
+
             let mut guard = slot.blocking_lock();
             let sess = guard
                 .as_mut()
@@ -2399,20 +2421,37 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     req.batch_size as usize,
                     req.num_patches as usize,
                     req.text_len as usize,
-                    req.hidden_f32,
-                    req.t_cond_f32,
-                    req.text_ctx_f32,
-                    req.v_target_f32,
+                    hidden_f32,
+                    t_cond_f32,
+                    text_ctx_f32,
+                    v_target_f32,
                     req.lr,
                     req.grad_clip,
+                    req.accumulate_only,
                 )?;
-            Ok(crate::zgeneration::ScratchDitPipelineStepResponse {
-                loss,
-                grad_norm,
-                grad_hidden_f32,
-                grad_t_cond_f32,
-                grad_text_ctx_f32,
-            })
+            if use_f16 {
+                Ok(crate::zgeneration::ScratchDitPipelineStepResponse {
+                    loss,
+                    grad_norm,
+                    grad_hidden_f32: Vec::new(),
+                    grad_t_cond_f32: Vec::new(),
+                    grad_text_ctx_f32: Vec::new(),
+                    grad_hidden_f16: crate::training::image_scratch::encode_f16_bytes(&grad_hidden_f32),
+                    grad_t_cond_f16: crate::training::image_scratch::encode_f16_bytes(&grad_t_cond_f32),
+                    grad_text_ctx_f16: crate::training::image_scratch::encode_f16_bytes(&grad_text_ctx_f32),
+                })
+            } else {
+                Ok(crate::zgeneration::ScratchDitPipelineStepResponse {
+                    loss,
+                    grad_norm,
+                    grad_hidden_f32,
+                    grad_t_cond_f32,
+                    grad_text_ctx_f32,
+                    grad_hidden_f16: Vec::new(),
+                    grad_t_cond_f16: Vec::new(),
+                    grad_text_ctx_f16: Vec::new(),
+                })
+            }
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))?

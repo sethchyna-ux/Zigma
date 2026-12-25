@@ -106,8 +106,24 @@ fn poll_live_cli_scratch(state: &mut UiState, ctx: &egui::Context) {
         }
     }
 
-    let ckpt_root = sd.checkpoint_dir.clone();
-    if let Some(prev) = find_latest_preview_png(&[ckpt_root.as_str(), "checkpoints/zigma_image_scratch_v1"]) {
+    let mut ckpt_roots = vec![
+        sd.checkpoint_dir.clone(),
+        "checkpoints/zigma_image_scratch_v1".to_string(),
+    ];
+    if let Ok(rd) = std::fs::read_dir("checkpoints") {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if name.contains("scratch") {
+                        ckpt_roots.push(p.display().to_string());
+                    }
+                }
+            }
+        }
+    }
+    let ckpt_refs: Vec<&str> = ckpt_roots.iter().map(|s| s.as_str()).collect();
+    if let Some(prev) = find_latest_preview_png(&ckpt_refs) {
         if sd.live_preview_path.as_ref() != Some(&prev) {
             if let Ok(bytes) = std::fs::read(&prev) {
                 sd.preview_png_bytes = Some(bytes);
