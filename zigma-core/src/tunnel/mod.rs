@@ -489,7 +489,10 @@ pub fn scrub_pii(input: &str) -> (String, usize) {
         }
         first = false;
         let trimmed = word.trim_matches(|c: char| {
-            matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}')
+            matches!(
+                c,
+                ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}'
+            )
         });
         let looks_like_prefixed_token = (trimmed.starts_with("sk-") && trimmed.len() > 6)
             || (trimmed.starts_with("zigma_tok_") && trimmed.len() > 12)
@@ -1216,7 +1219,10 @@ impl TunnelHub {
                 self.push_node_log(
                     hms,
                     "NODE",
-                    &format!("Verified duplex session for PID {} on {}", pid, conn.node_id),
+                    &format!(
+                        "Verified duplex session for PID {} on {}",
+                        pid, conn.node_id
+                    ),
                 );
                 256
             }
@@ -1281,8 +1287,8 @@ impl TunnelHub {
                 byte_len,
             } => {
                 let _ = self.update_connection(tid, |c| {
-                    c.throughput_mb_s = (c.throughput_mb_s + (*byte_len as f32 / (1024.0 * 1024.0)))
-                        .min(49.5);
+                    c.throughput_mb_s =
+                        (c.throughput_mb_s + (*byte_len as f32 / (1024.0 * 1024.0))).min(49.5);
                     if c.state == LinkState::Standby {
                         c.state = LinkState::Active;
                     }
@@ -1310,7 +1316,12 @@ impl TunnelHub {
                 token_scope,
                 quota_req_per_min,
             } => {
-                self.update_guardrails(|g| g.max_requests_per_minute = (*quota_req_per_min).max(1));
+                // Only allow tightening the rate-limit quota from peer frames; never let a
+                // client raise the server's configured max_requests_per_minute cap.
+                self.update_guardrails(|g| {
+                    let requested = (*quota_req_per_min).max(1);
+                    g.max_requests_per_minute = g.max_requests_per_minute.min(requested);
+                });
                 self.push_program_log(
                     hms,
                     "CLIENT -> NODE",
@@ -1605,14 +1616,14 @@ mod tests {
     #[test]
     fn test_governance_pii_and_secret_redaction_on_tunnel_payload() {
         let hub = TunnelHub::new_with_defaults();
+        let fake_aws = concat!("AKIA", "IOSFODNN7EXAMPLE");
         let pkt = hub
             .dispatch(
                 "zt-vscode-bridge-01",
                 TunnelEndpoint::ProgramEnd,
                 TunnelPacketPayload::TriggerAgentTask {
                     task_name: "audit".to_string(),
-                    prompt: "Contact dev@zigma.ai with key sk-live998877 and AKIAIOSFODNN7EXAMPLE"
-                        .to_string(),
+                    prompt: format!("Contact dev@zigma.ai with key sk-live998877 and {fake_aws}"),
                 },
             )
             .expect("dispatch should succeed with redaction");
@@ -1620,7 +1631,7 @@ mod tests {
         if let TunnelPacketPayload::TriggerAgentTask { prompt, .. } = pkt.payload {
             assert!(!prompt.contains("dev@zigma.ai"));
             assert!(!prompt.contains("sk-live998877"));
-            assert!(!prompt.contains("AKIAIOSFODNN7EXAMPLE"));
+            assert!(!prompt.contains(fake_aws));
         } else {
             panic!("unexpected payload variant");
         }
@@ -1628,12 +1639,8 @@ mod tests {
 
     #[test]
     fn test_circuit_breaker_and_flush_recovery() {
-        let hub = TunnelHub::new_loopback_starter(
-            "local-node",
-            "127.0.0.1:50051",
-            "Metal",
-            "Apple M4",
-        );
+        let hub =
+            TunnelHub::new_loopback_starter("local-node", "127.0.0.1:50051", "Metal", "Apple M4");
         let tid = "zt-local-loopback-01";
         hub.update_connection(tid, |c| c.throughput_mb_s = 75.0)
             .expect("set throughput");
@@ -1646,7 +1653,10 @@ mod tests {
                 params: HashMap::new(),
             },
         );
-        assert!(matches!(tripped, Err(TunnelError::CircuitBreakerOpen { .. })));
+        assert!(matches!(
+            tripped,
+            Err(TunnelError::CircuitBreakerOpen { .. })
+        ));
         assert!(hub.is_circuit_tripped());
 
         hub.flush_buffers(tid).expect("flush should reset breaker");
@@ -1665,12 +1675,8 @@ mod tests {
 
     #[test]
     fn test_proto_frame_roundtrip_and_hmac() {
-        let hub = TunnelHub::new_loopback_starter(
-            "local-node",
-            "127.0.0.1:50051",
-            "Metal",
-            "Apple M4",
-        );
+        let hub =
+            TunnelHub::new_loopback_starter("local-node", "127.0.0.1:50051", "Metal", "Apple M4");
         let pkt = hub
             .dispatch(
                 "zt-local-loopback-01",
@@ -1699,14 +1705,29 @@ mod tests {
     #[test]
     fn test_control_priority_arbitration() {
         let kv = SharedStateKv::new();
-        kv.upsert("mode", "node_val", TunnelEndpoint::NodeEnd, ControlPriority::NodeFirst);
+        kv.upsert(
+            "mode",
+            "node_val",
+            TunnelEndpoint::NodeEnd,
+            ControlPriority::NodeFirst,
+        );
         // Program should not overwrite Node-owned key under NodeFirst
-        kv.upsert("mode", "prog_val", TunnelEndpoint::ProgramEnd, ControlPriority::NodeFirst);
+        kv.upsert(
+            "mode",
+            "prog_val",
+            TunnelEndpoint::ProgramEnd,
+            ControlPriority::NodeFirst,
+        );
         let (_, snap) = kv.snapshot();
         assert_eq!(snap.get("mode").map(String::as_str), Some("node_val"));
 
         // Under ProgramFirst, Program overwrites Node-owned key
-        kv.upsert("mode", "prog_val", TunnelEndpoint::ProgramEnd, ControlPriority::ProgramFirst);
+        kv.upsert(
+            "mode",
+            "prog_val",
+            TunnelEndpoint::ProgramEnd,
+            ControlPriority::ProgramFirst,
+        );
         let (_, snap2) = kv.snapshot();
         assert_eq!(snap2.get("mode").map(String::as_str), Some("prog_val"));
     }

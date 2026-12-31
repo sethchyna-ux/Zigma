@@ -307,13 +307,7 @@ pub fn console_well<R>(
 }
 
 /// Compact KPI metric tile (`Address`, `Core Runtime`, `VRAM`, `Forward Latency`).
-pub fn metric_tile(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &str,
-    accent: Color32,
-    min_width: f32,
-) {
+pub fn metric_tile(ui: &mut egui::Ui, label: &str, value: &str, accent: Color32, min_width: f32) {
     egui::Frame::new()
         .fill(palette::BG_WELL)
         .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
@@ -343,9 +337,8 @@ pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
         *on = !*on;
         response.mark_changed();
     }
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, "")
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, ""));
 
     if ui.is_rect_visible(rect) {
         let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
@@ -381,12 +374,7 @@ pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 }
 
 /// Full-width row with a label on the left and a `toggle_switch` on the right.
-pub fn labeled_toggle_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    on: &mut bool,
-    hover_hint: &str,
-) -> bool {
+pub fn labeled_toggle_row(ui: &mut egui::Ui, label: &str, on: &mut bool, hover_hint: &str) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         let lbl = ui.label(RichText::new(label).size(12.5).color(palette::TEXT_PRIMARY));

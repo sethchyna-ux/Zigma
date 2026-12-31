@@ -1250,17 +1250,25 @@ mod tests {
 
         // 3. accumulate_weighted_v_f32 mul and add overflow
         let mut acc_out = vec![3.0f32; 4];
-        assert!(
-            try_accumulate_weighted_v_f32(&[1.0, 1.0], &[0.0; 4], usize::MAX, 0, 4, &mut acc_out)
-                .is_err()
-        );
-        assert!(
-            try_accumulate_weighted_v_f32(&[1.0, 1.0], &[0.0; 4], 4, usize::MAX, 4, &mut acc_out)
-                .is_err()
-        );
-        assert!(
-            try_accumulate_weighted_v_f32(&[1.0], &[0.0; 2], 4, 0, 8, &mut acc_out).is_err()
-        );
+        assert!(try_accumulate_weighted_v_f32(
+            &[1.0, 1.0],
+            &[0.0; 4],
+            usize::MAX,
+            0,
+            4,
+            &mut acc_out
+        )
+        .is_err());
+        assert!(try_accumulate_weighted_v_f32(
+            &[1.0, 1.0],
+            &[0.0; 4],
+            4,
+            usize::MAX,
+            4,
+            &mut acc_out
+        )
+        .is_err());
+        assert!(try_accumulate_weighted_v_f32(&[1.0], &[0.0; 2], 4, 0, 8, &mut acc_out).is_err());
         accumulate_weighted_v_f32(&[1.0, 1.0], &[0.0; 4], usize::MAX, 0, 4, &mut acc_out);
         assert_eq!(acc_out, vec![3.0f32; 4]);
 
@@ -1268,9 +1276,7 @@ mod tests {
         let mut rms_out = vec![5.0f32; 4];
         assert!(try_rmsnorm_f32(&[1.0; 4], &[1.0; 4], 0, 4, 1e-5, &mut rms_out).is_err());
         assert!(try_rmsnorm_f32(&[1.0; 4], &[1.0; 4], 4, 0, 1e-5, &mut rms_out).is_err());
-        assert!(
-            try_rmsnorm_f32(&[1.0; 4], &[1.0; 4], usize::MAX, 2, 1e-5, &mut rms_out).is_err()
-        );
+        assert!(try_rmsnorm_f32(&[1.0; 4], &[1.0; 4], usize::MAX, 2, 1e-5, &mut rms_out).is_err());
         rmsnorm_f32(&[1.0; 4], &[1.0; 4], usize::MAX, 2, 1e-5, &mut rms_out);
         assert_eq!(rms_out, vec![5.0f32; 4]);
 

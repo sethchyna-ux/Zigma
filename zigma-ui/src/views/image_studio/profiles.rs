@@ -56,7 +56,8 @@ fn default_profile_schema_version() -> u32 {
     2
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ImageStudioProfile {
     #[serde(default = "default_profile_schema_version")]
     pub schema_version: u32,
@@ -133,6 +134,7 @@ pub struct ImageStudioProfile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProfileStore {
     pub active_profile_name: String,
     pub new_profile_name_draft: String,
@@ -457,6 +459,7 @@ pub fn apply_profile_to_state(state: &mut UiState, p: &ImageStudioProfile) {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct LearnedGenerationFeedback {
     pub liked_count: usize,
     pub rejected_count: usize,
@@ -469,17 +472,35 @@ fn feedback_store_path() -> PathBuf {
     PathBuf::from(".zigma/image_studio_learned_feedback.json")
 }
 
+fn feedback_cache() -> &'static std::sync::Mutex<Option<LearnedGenerationFeedback>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<LearnedGenerationFeedback>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 pub fn load_learned_feedback() -> LearnedGenerationFeedback {
-    std::fs::read_to_string(feedback_store_path())
+    if let Ok(guard) = feedback_cache().lock() {
+        if let Some(cached) = guard.as_ref() {
+            return cached.clone();
+        }
+    }
+    let loaded: LearnedGenerationFeedback = std::fs::read_to_string(feedback_store_path())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Ok(mut guard) = feedback_cache().lock() {
+        *guard = Some(loaded.clone());
+    }
+    loaded
 }
 
 pub(super) fn save_learned_feedback(fb: &LearnedGenerationFeedback) {
     let _ = std::fs::create_dir_all(".zigma");
     if let Ok(json) = serde_json::to_string_pretty(fb) {
         let _ = std::fs::write(feedback_store_path(), json);
+    }
+    if let Ok(mut guard) = feedback_cache().lock() {
+        *guard = Some(fb.clone());
     }
 }
 

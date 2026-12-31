@@ -3,14 +3,16 @@ use anyhow::Result;
 use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, Arc};
 use zigma_core::training::corpus_bpe::CorpusBpeTokenizer;
-use zigma_core::training::Tokenizer;
 use zigma_core::training::image_scratch::{
     generate_scratch_dit, train_scratch_dit, train_scratch_dit_distributed,
     DistributedScratchDitMode, ScratchDitConfig, ScratchDitTrainParams,
 };
+use zigma_core::training::Tokenizer;
 
-fn build_encoder(args: &Args) -> Result<(usize, Box<dyn Fn(&str) -> Vec<u32>>)> {
-    if let Some(ref tok_path) = args.tokenizer_path {
+type TextEncoderFn = Box<dyn Fn(&str) -> Vec<u32>>;
+
+fn build_encoder(args: &Args) -> Result<(usize, TextEncoderFn)> {
+    if let Some(tok_path) = args.effective_tokenizer_path() {
         let tok = CorpusBpeTokenizer::from_file(tok_path).map_err(anyhow::Error::msg)?;
         let vocab = tok.vocab_size();
         let encoder = move |text: &str| tok.encode_ids(text).unwrap_or_default();
@@ -57,7 +59,7 @@ pub(crate) async fn run(args: &Args) -> Result<bool> {
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("checkpoints/zigma_image_scratch")),
             warm_start: args.warm_start.clone(),
-            seed: 42,
+            seed: args.seed,
             prefer_metal,
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -101,7 +103,7 @@ pub(crate) async fn run(args: &Args) -> Result<bool> {
             "",
             args.steps.max(1),
             args.scratch_cfg_scale,
-            42,
+            args.seed,
             &out_png,
             prefer_metal,
         )

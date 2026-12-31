@@ -88,8 +88,8 @@ fn preflight_remote_worker(endpoint: &str) -> Result<String, String> {
             endpoint.clone(),
             crate::rpc_token::get(),
         )
-            .await
-            .map_err(|error| error.to_string())?;
+        .await
+        .map_err(|error| error.to_string())?;
         let info = client
             .probe_worker()
             .await
@@ -160,8 +160,8 @@ fn run_remote_ltx_video(
             endpoint.clone(),
             crate::rpc_token::get(),
         )
-            .await
-            .map_err(|error| format!("Failed connecting to LTX worker {endpoint}: {error}"))?;
+        .await
+        .map_err(|error| format!("Failed connecting to LTX worker {endpoint}: {error}"))?;
         let mut cancel_client = client.clone();
         let cancel_job_id = job_id.clone();
         let cancel_watch = Arc::clone(&cancel_flag);
@@ -315,8 +315,8 @@ fn run_remote_dit_image(
             endpoint.clone(),
             crate::rpc_token::get(),
         )
-            .await
-            .map_err(|error| format!("Failed connecting to DiT worker {endpoint}: {error}"))?;
+        .await
+        .map_err(|error| format!("Failed connecting to DiT worker {endpoint}: {error}"))?;
         let mut cancel_client = client.clone();
         let cancel_job_id = job_id.clone();
         let cancel_watch = Arc::clone(&cancel_flag);
@@ -421,6 +421,7 @@ fn run_remote_dit_image(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_remote_motion_video(
     launch: &ImageWorkflowLaunch,
     model_path: &Path,
@@ -473,10 +474,8 @@ fn run_remote_motion_video(
             endpoint.clone(),
             crate::rpc_token::get(),
         )
-            .await
-            .map_err(|error| {
-                format!("Failed connecting to motion-video worker {endpoint}: {error}")
-            })?;
+        .await
+        .map_err(|error| format!("Failed connecting to motion-video worker {endpoint}: {error}"))?;
         let mut cancel_client = client.clone();
         let cancel_job_id = job_id.clone();
         let cancel_watch = Arc::clone(&cancel_flag);
@@ -631,8 +630,9 @@ fn run_scratch_dit_node_workflow(
         preview_png: None,
     });
 
+    type ScratchPromptEncoder = Box<dyn Fn(&str) -> Vec<u32>>;
     let tok_path = Path::new("data/master_v3/tokenizer-zigma-z2.json");
-    let encoder: Box<dyn Fn(&str) -> Vec<u32>> = if tok_path.is_file() {
+    let encoder: ScratchPromptEncoder = if tok_path.is_file() {
         match zigma_core::training::corpus_bpe::CorpusBpeTokenizer::from_file(tok_path) {
             Ok(tok) => Box::new(move |text: &str| tok.encode_ids(text).unwrap_or_default()),
             Err(_) => Box::new(|text: &str| text.bytes().map(|b| b as u32).collect()),
@@ -658,7 +658,9 @@ fn run_scratch_dit_node_workflow(
         &out_path,
         prefer_metal,
     ) {
-        let _ = tx.send(UiEvent::Error(format!("Scratch DiT generation failed: {e}")));
+        let _ = tx.send(UiEvent::Error(format!(
+            "Scratch DiT generation failed: {e}"
+        )));
         return false;
     }
 
@@ -785,14 +787,7 @@ pub(super) fn run_image_workflow(
         && ckpt_dir.join("config.json").is_file()
         && ckpt_dir.join("model.safetensors").is_file()
     {
-        return run_scratch_dit_node_workflow(
-            launch,
-            &ckpt_dir,
-            compiled,
-            tx,
-            started,
-            batch_done,
-        );
+        return run_scratch_dit_node_workflow(launch, &ckpt_dir, compiled, tx, started, batch_done);
     }
 
     let explicit_remote = is_explicit_remote_target(&launch.backend);
@@ -883,11 +878,11 @@ pub(super) fn run_image_workflow(
             });
             if let Some(ref ckpt_path) = effective_llm_ckpt {
                 if zigma_core::inference::model_loader::is_llm_safetensors(ckpt_path) {
-                    let director_sys = "You are Cora's Visual Photography Director. Convert the user's idea into a single comma-separated 35mm photography prompt featuring Cora (18yo female, neon purple hair, hazel eyes, East Tennessee cyberpunk systems engineer, playful knowing smirk), describing her pose, outfit, setting, and lighting. Output ONLY comma-separated visual tags.";
+                    let director_sys = "You are a visual prompt director. Convert the user's idea into a concise comma-separated visual prompt describing subject, composition, setting, and lighting. Output ONLY comma-separated visual tags.";
                     let llm_params = zigma_core::inference::model_loader::SafetensorsLlmParams {
                         model_path: ckpt_path.clone(),
                         tokenizer_path: None,
-                        prompt: format!("Scene idea: {}\nVisual photography tags:", launch.prompt),
+                        prompt: format!("Scene idea: {}\nVisual tags:", launch.prompt),
                         system_prompt: Some(director_sys.to_string()),
                         max_new_tokens: 48,
                         temperature: launch.temperature,
@@ -905,9 +900,7 @@ pub(super) fn run_image_workflow(
                     {
                         let cleaned = out.text.trim();
                         if !cleaned.is_empty() {
-                            final_prompt = format!(
-                                "cora persona, {cleaned}, candid raw 35mm photography, volumetric lighting, sharp focus"
-                            );
+                            final_prompt = cleaned.to_string();
                         }
                     }
                 } else if let Ok(ckpt) = CheckpointManager::load(ckpt_path) {
@@ -943,21 +936,15 @@ pub(super) fn run_image_workflow(
                             None,
                             |_| {},
                         ) {
-                            final_prompt = format!(
-                                "{}, volumetric lighting, ultra-detailed, sharp focus",
-                                out.text.trim()
-                            );
+                            let expanded = out.text.trim();
+                            if !expanded.is_empty() {
+                                final_prompt = expanded.to_string();
+                            }
                         }
                     }
                 }
             }
-            if final_prompt == launch.prompt {
-                final_prompt = format!(
-                    "{}, volumetric lighting, subsurface scattering, 8k masterwork",
-                    launch.prompt.trim()
-                );
-            }
-            prompt_was_expanded = true;
+            prompt_was_expanded = final_prompt != launch.prompt;
             record_node_timing(llm_node_id, t_llm.elapsed().as_secs_f64() * 1000.0);
         }
     }
@@ -971,14 +958,7 @@ pub(super) fn run_image_workflow(
         && ckpt_dir.join("config.json").is_file()
         && ckpt_dir.join("model.safetensors").is_file()
     {
-        return run_scratch_dit_node_workflow(
-            launch,
-            &ckpt_dir,
-            compiled,
-            tx,
-            started,
-            batch_done,
-        );
+        return run_scratch_dit_node_workflow(launch, &ckpt_dir, compiled, tx, started, batch_done);
     }
 
     let total_steps = launch.steps.max(1);
@@ -1889,10 +1869,8 @@ mod tests {
 
     #[test]
     fn existing_motion_module_file_is_preserved() {
-        let path = std::env::temp_dir().join(format!(
-            "zigma_mm_test_{}.safetensors",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("zigma_mm_test_{}.safetensors", std::process::id()));
         std::fs::write(&path, b"stub").expect("write temp motion module test file");
         let res = validate_motion_module_path(Some(&path));
         let _ = std::fs::remove_file(&path);

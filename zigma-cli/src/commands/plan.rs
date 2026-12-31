@@ -208,7 +208,12 @@ pub(crate) async fn run_plan_command(args: &Args) -> anyhow::Result<bool> {
                     }
                 }
             }
-            println!("PROPOSED PLAN: adapter identities discovered through WGPU; memory budgets, topology and model metadata supplied by {}. No allocation, LoRA application or execution.",args.plan_input.as_ref().unwrap().display());
+            let plan_input_display = args
+                .plan_input
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<unknown>".to_string());
+            println!("PROPOSED PLAN: adapter identities discovered through WGPU; memory budgets, topology and model metadata supplied by {plan_input_display}. No allocation, LoRA application or execution.");
             (devices, topology, input.model.clone())
         } else {
             println!("EXAMPLE ONLY: synthetic hardware, memory budgets and model metadata. No allocation or execution.");

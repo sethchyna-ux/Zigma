@@ -268,9 +268,7 @@ pub fn merged_checkpoint_weights(
     let mut weights = checkpoint.weights.clone();
     if let Some(worker) = &checkpoint.resume.worker {
         for (name, values) in &worker.weights {
-            weights
-                .entry(name.clone())
-                .or_insert_with(|| values.clone());
+            weights.insert(name.clone(), values.clone());
         }
     }
     validate_weight_map(&weights, &checkpoint.config)?;

@@ -855,14 +855,22 @@ pub fn draw(
 }
 
 fn parse_generation_metrics(output: &str) -> (f64, f64, f64) {
-    let Some(line) = output.lines().rev().find(|l| l.contains("[TTFT ")) else {
+    let Some(line) = output
+        .lines()
+        .rev()
+        .find(|l| l.contains("[TTFT ") || l.contains("| TTFT "))
+    else {
         return (0.0, 0.0, 0.0);
     };
     let extract = |marker: &str| -> f64 {
         line.split(marker)
             .nth(1)
             .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|num| num.parse::<f64>().ok())
+            .and_then(|num| {
+                num.trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.')
+                    .parse::<f64>()
+                    .ok()
+            })
             .unwrap_or(0.0)
     };
     (extract("[TTFT "), extract("| TPOT "), extract("ms/tok | "))

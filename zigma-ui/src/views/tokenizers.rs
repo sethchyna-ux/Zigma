@@ -5,14 +5,14 @@ use crate::bridge::{Bridge, BridgeCommand};
 use crate::file_dialog;
 use crate::state::UiState;
 use crate::tokenizer_registry::{
-    BUILTIN_TOKENIZER_MODES, TOKENIZER_DOMAINS, TokenizerEntry, apply_entry_to_all,
-    apply_entry_to_inference, apply_entry_to_training, inspect_tokenizer_artifact,
-    normalize_display_path, slugify_label,
+    apply_entry_to_all, apply_entry_to_inference, apply_entry_to_training,
+    inspect_tokenizer_artifact, normalize_display_path, slugify_label, TokenizerEntry,
+    BUILTIN_TOKENIZER_MODES, TOKENIZER_DOMAINS,
 };
 use eframe::egui::{self, Color32, RichText, TextEdit};
 use std::path::{Path, PathBuf};
 use zigma_core::training::{
-    MAX_BINARY_VOCAB, ModularTokenizer, Tokenizer, TokenizerConfig, TokenizerKind,
+    ModularTokenizer, Tokenizer, TokenizerConfig, TokenizerKind, MAX_BINARY_VOCAB,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,11 +172,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     );
 
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(&format!(
-            "Tokenizer-free built-in modes: {}",
-            BUILTIN_TOKENIZER_MODES.join(", ")
-        ))
-        .strong());
+        ui.label(
+            RichText::new(format!(
+                "Tokenizer-free built-in modes: {}",
+                BUILTIN_TOKENIZER_MODES.join(", ")
+            ))
+            .strong(),
+        );
         ui.label("byte-patch trains directly on raw UTF-8 bytes via CLI: --tokenizer byte-patch");
         ui.label(
             "Optional objectives: --denoise patch-span | block-byte | noisy-byte | latent-patch.",
@@ -746,8 +748,7 @@ fn draw_live_tester(ui: &mut egui::Ui, state: &mut UiState) {
                     .desired_width(ui.available_width() - 8.0)
                     .hint_text("Type sample text to tokenize…"),
             );
-            let cfg = TokenizerConfig::new(TokenizerKind::Auto, Some(PathBuf::from(&tok_path)));
-            match ModularTokenizer::load(cfg) {
+            match load_cached_modular_tokenizer(&tok_path) {
                 Ok(tok) => {
                     let ids = tok.encode(&state.tokenizer_studio.test_prompt);
                     let decoded = tok.decode(&ids);
@@ -778,4 +779,38 @@ fn draw_live_tester(ui: &mut egui::Ui, state: &mut UiState) {
                 }
             }
         });
+}
+
+type CachedTokKey = (String, u64, u64);
+
+type CachedTokEntry = (CachedTokKey, std::sync::Arc<ModularTokenizer>);
+
+fn load_cached_modular_tokenizer(
+    tok_path: &str,
+) -> Result<std::sync::Arc<ModularTokenizer>, String> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<CachedTokEntry>>> = OnceLock::new();
+    let meta = std::fs::metadata(tok_path).ok();
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = (tok_path.to_string(), len, mtime);
+    let cell = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some((cached_key, cached_tok)) = guard.as_ref() {
+            if *cached_key == key {
+                return Ok(Arc::clone(cached_tok));
+            }
+        }
+    }
+    let cfg = TokenizerConfig::new(TokenizerKind::Auto, Some(PathBuf::from(tok_path)));
+    let loaded = Arc::new(ModularTokenizer::load(cfg).map_err(|e| e.to_string())?);
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((key, Arc::clone(&loaded)));
+    }
+    Ok(loaded)
 }

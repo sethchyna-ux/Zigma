@@ -409,8 +409,7 @@ impl<'a> TextGenerator<'a> {
             let last_token_offset = (seq_len - 1) * vocab_size;
             let last_token_logits = &logits[last_token_offset..last_token_offset + vocab_size];
 
-            let next_tok =
-                Self::sample_next_token_with_history(last_token_logits, &tokens, config);
+            let next_tok = Self::sample_next_token_with_history(last_token_logits, &tokens, config);
             tokens.push(next_tok);
         }
 
@@ -788,11 +787,20 @@ mod tests {
             ..Default::default()
         };
         // Without history, token 0 wins (2.0 > 1.8).
-        assert_eq!(TextGenerator::sample_next_token_with_history(&logits, &[], &cfg), 0);
+        assert_eq!(
+            TextGenerator::sample_next_token_with_history(&logits, &[], &cfg),
+            0
+        );
         // With token 0 in the last 2 tokens, its logit drops to 2.0 / 1.5 = 1.333 < 1.8, so token 1 wins.
-        assert_eq!(TextGenerator::sample_next_token_with_history(&logits, &[3, 0], &cfg), 1);
+        assert_eq!(
+            TextGenerator::sample_next_token_with_history(&logits, &[3, 0], &cfg),
+            1
+        );
         // If token 0 fell outside the repeat_last_n=2 window, it is no longer penalized.
-        assert_eq!(TextGenerator::sample_next_token_with_history(&logits, &[0, 2, 3], &cfg), 0);
+        assert_eq!(
+            TextGenerator::sample_next_token_with_history(&logits, &[0, 2, 3], &cfg),
+            0
+        );
 
         let mut neg_test = vec![-2.0, 1.0];
         TextGenerator::apply_repetition_penalty(&mut neg_test, &[0, 0], 1.5, 4);

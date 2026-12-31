@@ -60,10 +60,7 @@ impl VtScreen {
             if self.in_esc {
                 self.esc_buf
                     .extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes());
-                if self.try_finish_escape() {
-                    self.in_esc = false;
-                    self.esc_buf.clear();
-                } else if self.esc_buf.len() > 256 {
+                if self.try_finish_escape() || self.esc_buf.len() > 256 {
                     self.in_esc = false;
                     self.esc_buf.clear();
                 }
@@ -156,25 +153,20 @@ impl VtScreen {
     fn handle_csi(&mut self, params: &str, cmd: char) {
         if let Some(priv_params) = params.strip_prefix('?') {
             match (priv_params, cmd) {
-                ("1049", 'h') | ("47", 'h') | ("1047", 'h') => {
-                    if !self.alt_screen {
-                        self.saved_main =
-                            Some((self.grid.clone(), self.cursor_row, self.cursor_col));
-                        self.grid = vec![vec![VtCell::default(); self.cols]; self.rows];
-                        self.cursor_row = 0;
-                        self.cursor_col = 0;
-                        self.alt_screen = true;
-                    }
+                ("1049", 'h') | ("47", 'h') | ("1047", 'h') if !self.alt_screen => {
+                    self.saved_main = Some((self.grid.clone(), self.cursor_row, self.cursor_col));
+                    self.grid = vec![vec![VtCell::default(); self.cols]; self.rows];
+                    self.cursor_row = 0;
+                    self.cursor_col = 0;
+                    self.alt_screen = true;
                 }
-                ("1049", 'l') | ("47", 'l') | ("1047", 'l') => {
-                    if self.alt_screen {
-                        if let Some((main_grid, r, c)) = self.saved_main.take() {
-                            self.grid = main_grid;
-                            self.cursor_row = r.min(self.rows - 1);
-                            self.cursor_col = c.min(self.cols - 1);
-                        }
-                        self.alt_screen = false;
+                ("1049", 'l') | ("47", 'l') | ("1047", 'l') if self.alt_screen => {
+                    if let Some((main_grid, r, c)) = self.saved_main.take() {
+                        self.grid = main_grid;
+                        self.cursor_row = r.min(self.rows - 1);
+                        self.cursor_col = c.min(self.cols - 1);
                     }
+                    self.alt_screen = false;
                 }
                 _ => {}
             }

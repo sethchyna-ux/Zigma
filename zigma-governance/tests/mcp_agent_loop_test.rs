@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use zigma_governance::governance::{
-    AgentReasoningOutput, AgentStepRecord, CircuitBreakerConfig, FlightRecorder,
-    GovernedAgentLoop, ReasoningEngine,
+    AgentReasoningOutput, AgentStepRecord, CircuitBreakerConfig, FlightRecorder, GovernedAgentLoop,
+    ReasoningEngine,
 };
 use zigma_governance::mcp::{
     start_streamable_http_server, InMemoryMcpRegistry, McpClientManager, McpError,
@@ -153,7 +153,10 @@ async fn governed_agent_loop_enforces_skill_tenant_approval_redaction_and_lineag
     .with_active_skill(skill.clone());
     let out = loop_skill.run().await;
     let msg = out.output.unwrap();
-    assert!(msg.contains("denied by active skill 'docs-reader'"), "got {msg}");
+    assert!(
+        msg.contains("denied by active skill 'docs-reader'"),
+        "got {msg}"
+    );
 
     // 2. Inactive tenant blocks execution
     let mut tenant = TenantContext::new(
@@ -161,7 +164,9 @@ async fn governed_agent_loop_enforces_skill_tenant_approval_redaction_and_lineag
         SessionId::random(),
         IsolationBoundary::SharedProcessIsolatedMemory,
     );
-    tenant.transition_to(TenantLifecycleState::Suspended).unwrap();
+    tenant
+        .transition_to(TenantLifecycleState::Suspended)
+        .unwrap();
     let mut loop_tenant = GovernedAgentLoop::new(
         CircuitBreakerConfig {
             task_id: "t-tenant".into(),
@@ -199,7 +204,10 @@ async fn governed_agent_loop_enforces_skill_tenant_approval_redaction_and_lineag
     )
     .with_approval_policy(true, HashSet::new());
     let out = loop_hitl.run().await;
-    assert!(out.output.unwrap().contains("requires explicit human approval"));
+    assert!(out
+        .output
+        .unwrap()
+        .contains("requires explicit human approval"));
 
     // 4. Allowed call redacts secrets + PII and records skill/server/tenant lineage
     let active_tenant = TenantContext::new(

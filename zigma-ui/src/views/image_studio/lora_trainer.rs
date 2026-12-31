@@ -26,7 +26,25 @@ pub fn draw(
         state.image_studio.lora_trainer.motion_module_path = path.display().to_string();
     }
 
-    let discovered = super::inspector::scan_local_safetensors();
+    fn cached_safetensors(force_rescan: bool) -> Vec<String> {
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<Option<Vec<String>>>> = OnceLock::new();
+        let cell = CACHE.get_or_init(|| Mutex::new(None));
+        if !force_rescan {
+            if let Ok(guard) = cell.lock() {
+                if let Some(list) = guard.as_ref() {
+                    return list.clone();
+                }
+            }
+        }
+        let scanned = super::inspector::scan_local_safetensors();
+        if let Ok(mut guard) = cell.lock() {
+            *guard = Some(scanned.clone());
+        }
+        scanned
+    }
+
+    let mut discovered = cached_safetensors(false);
     let is_training = state.image_studio.lora_trainer.is_training;
     let is_video_mode = state.image_studio.lora_trainer.mode == "video";
 
@@ -36,6 +54,9 @@ pub fn draw(
         } else {
             "Diffusion LoRA Trainer"
         });
+        if ui.small_button("🔄 Rescan Models").clicked() {
+            discovered = cached_safetensors(true);
+        }
         ui.separator();
 
         if ui

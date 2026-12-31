@@ -191,8 +191,11 @@ pub(super) fn handle_run_approved_action(
                 let _ = tx.send(UiEvent::AgentToolEvent {
                     turn_id,
                     tool_name: "approved_action".into(),
-                    result: format!("Executed approved action: {}", other.summary()),
-                    is_error: false,
+                    result: format!(
+                        "Approved action '{}' has no executor implemented yet; no changes were made.",
+                        other.summary()
+                    ),
+                    is_error: true,
                 });
             }
         });
@@ -327,13 +330,18 @@ pub(super) fn handle_execute_approved_mcp_call(
                         return;
                     }
                 };
-                let Some(entry) = cfg.servers.iter().find(|s| s.name == server_name && s.enabled)
+                let Some(entry) = cfg
+                    .servers
+                    .iter()
+                    .find(|s| s.name == server_name && s.enabled)
                 else {
                     let _ = tx.send(UiEvent::McpCallFinished {
                         approval_id,
                         turn_id,
                         tool_id,
-                        result: format!("Enabled MCP server '{server_name}' not found in .zigma/mcp.json"),
+                        result: format!(
+                            "Enabled MCP server '{server_name}' not found in .zigma/mcp.json"
+                        ),
                         is_error: true,
                     });
                     return;
@@ -463,7 +471,7 @@ pub(super) fn handle_export_agent_sft(tx: mpsc::Sender<UiEvent>) {
 }
 
 /// Total number of Zigma MCP tools registered by `build_zigma_mcp_registry`.
-pub const ZIGMA_MCP_TOOL_COUNT: usize = 28;
+pub const ZIGMA_MCP_TOOL_COUNT: usize = 32;
 
 async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegistry {
     let reg = InMemoryMcpRegistry::new();
@@ -595,7 +603,26 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
         |_| async move {
             let db = ZirconDb::open_default()
                 .map_err(|e| McpError::new(McpErrorCode::InternalError, e.to_string()))?;
-            let mut out = String::from("Recent Image Generations:\n");
+            let mut out = String::from("Recent Training Runs:\n");
+            if let Ok(runs) = db.list_recent_runs(5) {
+                if runs.is_empty() {
+                    out.push_str("  (none)\n");
+                } else {
+                    for (run, step_count) in runs {
+                        out.push_str(&format!(
+                            "  - {} [{}] preset={} backend={} steps={}/{} ckpt={}\n",
+                            run.run_id,
+                            run.status,
+                            run.preset,
+                            run.backend,
+                            step_count,
+                            run.max_steps,
+                            run.checkpoint_dir
+                        ));
+                    }
+                }
+            }
+            out.push_str("Recent Image Generations:\n");
             if let Ok(imgs) = db.recent_image_generations(5) {
                 if imgs.is_empty() {
                     out.push_str("  (none)\n");
@@ -1064,6 +1091,62 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                     .or_else(|| root.get("persisted_ui_state").and_then(|p| p.get(section)))
                 {
                     found.clone()
+                } else if let Some(persisted) = root.get("persisted_ui_state").and_then(|v| v.as_object()) {
+                    // PersistedWorkspaceState stores flat top-level fields; project the requested
+                    // logical section cleanly instead of returning a missing-section error.
+                    let pick = |prefixes: &[&str], exact: &[&str]| -> serde_json::Value {
+                        let mut m = serde_json::Map::new();
+                        for (k, v) in persisted {
+                            if exact.contains(&k.as_str())
+                                || prefixes.iter().any(|p| k.starts_with(p))
+                            {
+                                m.insert(k.clone(), v.clone());
+                            }
+                        }
+                        serde_json::Value::Object(m)
+                    };
+                    match section {
+                        "training" => {
+                            let mut obj = pick(
+                                &["training_", "stage_", "lora_", "vlm_", "audio_", "byte_patch_"],
+                                &[
+                                    "worker_endpoint",
+                                    "checkpoints_dir",
+                                    "datasets_dir",
+                                    "model_size",
+                                    "backend",
+                                    "split_mode",
+                                    "ema_alpha",
+                                    "plot_log_y",
+                                ],
+                            );
+                            if let Some(m) = obj.as_object_mut() {
+                                m.insert("runtime_training_config".into(), root["training_config"].clone());
+                            }
+                            obj
+                        }
+                        "inference" => pick(&["inference_"], &[]),
+                        "image_studio" => pick(&["image_", "studio_", "ltx_", "scratch_"], &[]),
+                        "model_export" => pick(&["model_export_", "export_"], &[]),
+                        "planner" => pick(&["planner_"], &["cluster_nodes"]),
+                        "agent" => pick(&["agent_"], &[]),
+                        "settings" => pick(
+                            &[],
+                            &[
+                                "worker_endpoint",
+                                "checkpoints_dir",
+                                "datasets_dir",
+                                "circuit_breaker_enabled",
+                                "preflight_security_gate",
+                                "cluster_nodes",
+                            ],
+                        ),
+                        _ => {
+                            return Ok(McpToolResult::error(format!(
+                                "Section '{section}' not found in UI state snapshot."
+                            )));
+                        }
+                    }
                 } else {
                     return Ok(McpToolResult::error(format!(
                         "Section '{section}' not found in UI state snapshot."
@@ -1249,6 +1332,10 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                     skill.skill_dir.join("scripts").display()
                 )));
             }
+            let confirmed = args
+                .get("confirm")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let extra_args: Vec<String> = args
                 .get("args")
                 .and_then(|v| v.as_array())
@@ -1258,6 +1345,13 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                         .collect()
                 })
                 .unwrap_or_default();
+            if !confirmed {
+                return Ok(McpToolResult::success(vec![McpContent::text(format!(
+                    "DRY RUN: executing skill script '{}' (args: {:?}) requires confirm=true after explicit user confirmation.",
+                    script_path.display(),
+                    extra_args
+                ))]));
+            }
             let mut cmd = if script_name.ends_with(".py") {
                 let mut c = tokio::process::Command::new("python3");
                 c.arg(&script_path);
@@ -1830,13 +1924,22 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
         move |args| {
             let tx_inner = tx_sched_toggle.clone();
             async move {
-                let id = args.get("id").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
-                let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let id = args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let enabled = args
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 let now = crate::agent_state::now_ms();
                 let mut store = crate::agent_scheduler::AgentScheduleStore::load_default();
                 match store.set_enabled(id, enabled, now) {
                     Ok(true) => {
-                        if let Err(e) = store.save_to_path(&crate::agent_scheduler::AgentScheduleStore::default_path()) {
+                        if let Err(e) = store.save_to_path(
+                            &crate::agent_scheduler::AgentScheduleStore::default_path(),
+                        ) {
                             return Ok(McpToolResult::error(e));
                         }
                         let _ = tx_inner.send(UiEvent::AgentSchedulesUpdated);
@@ -1845,7 +1948,9 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                             if enabled { "enabled" } else { "paused" }
                         ))]))
                     }
-                    Ok(false) => Ok(McpToolResult::error(format!("No scheduled task matching '{id}'."))),
+                    Ok(false) => Ok(McpToolResult::error(format!(
+                        "No scheduled task matching '{id}'."
+                    ))),
                     Err(e) => Ok(McpToolResult::error(e)),
                 }
             }
@@ -1863,14 +1968,19 @@ fn read_training_snapshot() -> (serde_json::Value, bool, Option<String>) {
     // Best-effort: read persisted UI training form
     if let Ok(raw) = std::fs::read_to_string(".zigma/zigma_ui_state.json") {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(t) = v.get("training") { cfg = t.clone(); }
+            if let Some(t) = v.get("training") {
+                cfg = t.clone();
+            }
         }
     }
     // Metal training lock indicates active metal training
     if let Ok(raw) = std::fs::read_to_string(".zigma/metal_training.lock") {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
             running = true;
-            attached = v.get("run_label").and_then(|x| x.as_str()).map(|s| s.to_string());
+            attached = v
+                .get("run_label")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string());
         }
     }
     // Also check recent running runs in zircon db
@@ -1879,7 +1989,9 @@ fn read_training_snapshot() -> (serde_json::Value, bool, Option<String>) {
             for (r, _) in runs {
                 if r.status == "running" {
                     running = true;
-                    if attached.is_none() { attached = Some(r.run_id.clone()); }
+                    if attached.is_none() {
+                        attached = Some(r.run_id.clone());
+                    }
                     break;
                 }
             }
@@ -2049,8 +2161,17 @@ async fn run_agent_turn(
                         .iter()
                         .any(|kw| lower.contains(kw));
                     let mutating = [
-                        "write", "delete", "remove", "drop", "exec", "shell", "kill", "modify",
-                        "overwrite", "update", "create",
+                        "write",
+                        "delete",
+                        "remove",
+                        "drop",
+                        "exec",
+                        "shell",
+                        "kill",
+                        "modify",
+                        "overwrite",
+                        "update",
+                        "create",
                     ]
                     .iter()
                     .any(|kw| lower.contains(kw));
@@ -2318,12 +2439,13 @@ async fn call_remote_node_llm(
         status: format!("Streaming '{model_name}' from {endpoint}…"),
     });
     let prompt = format_chat_prompt(system, history);
-    let mut client = zigma_core::training::distributed::DistributedCoordinatorClient::connect_with_token(
-        endpoint.to_string(),
-        crate::rpc_token::get(),
-    )
-    .await
-    .map_err(|e| format!("Failed connecting to remote node {endpoint}: {e}"))?;
+    let mut client =
+        zigma_core::training::distributed::DistributedCoordinatorClient::connect_with_token(
+            endpoint.to_string(),
+            crate::rpc_token::get(),
+        )
+        .await
+        .map_err(|e| format!("Failed connecting to remote node {endpoint}: {e}"))?;
     let payload = zigma_core::zgeneration::GenerateTextRequest {
         model_path: model_name.to_string(),
         tokenizer_path: launch
@@ -2644,9 +2766,7 @@ fn build_curl_stdin_config(api_key: Option<&str>, body: &str) -> Result<String, 
                 .chars()
                 .any(|c| matches!(c, '\r' | '\n' | '\0') || c.is_control())
             {
-                return Err(
-                    "API key contains invalid control characters (CR/LF/NUL)".into(),
-                );
+                return Err("API key contains invalid control characters (CR/LF/NUL)".into());
             }
             let escaped_key = escape_curl_config_quoted(trimmed)?;
             cfg.push_str("header = \"Authorization: Bearer ");

@@ -331,12 +331,11 @@ where
             let py0 = y0 * 8;
             let px0 = x0 * 8;
 
-            for ty in 0..th {
-                let wy_v = wy[ty];
+            for (ty, &wy_v) in wy.iter().enumerate().take(th) {
                 let dst_row = (py0 + ty) * out_w + px0;
                 let src_row = ty * tw;
-                for tx in 0..tw {
-                    let w = wy_v * wx[tx];
+                for (tx, &wx_v) in wx.iter().enumerate().take(tw) {
+                    let w = wy_v * wx_v;
                     let dst_idx = dst_row + tx;
                     let src_idx = src_row + tx;
                     w_acc[dst_idx] += w;
@@ -541,12 +540,11 @@ pub(crate) fn vae_encode_fp32_auto(
             let _ = device.synchronize();
 
             let tile_plane = lth * ltw;
-            for ty in 0..lth {
-                let wy_v = wy[ty];
+            for (ty, &wy_v) in wy.iter().enumerate().take(lth) {
                 let dst_row = (ly0 + ty) * lw + lx0;
                 let src_row = ty * ltw;
-                for tx in 0..ltw {
-                    let w = wy_v * wx[tx];
+                for (tx, &wx_v) in wx.iter().enumerate().take(ltw) {
+                    let w = wy_v * wx_v;
                     let dst_idx = dst_row + tx;
                     let src_idx = src_row + tx;
                     w_acc[dst_idx] += w;
@@ -3364,14 +3362,19 @@ where
         stage: SdPipelineStage::Denoise,
         elapsed_ms: stage_timings.denoise_ms,
     });
+    let remote_offload_active = remote_session.is_some();
     drop(remote_session);
 
-    // 5. Decode via the remote worker when configured, otherwise use the local FP32 VAE.
+    // 5. Decode via the remote worker only when remote offload stayed active, otherwise use local FP32 VAE.
     check_cancelled(&params.cancel_flag)?;
     on_event(SdPipelineEvent::StageStarted {
         stage: SdPipelineStage::VaeDecode,
-        status: if let Some(endpoint) = params.worker_endpoint.as_deref() {
-            format!("Offloading FP32 VAE decode to {endpoint}...")
+        status: if remote_offload_active {
+            if let Some(endpoint) = params.worker_endpoint.as_deref() {
+                format!("Offloading FP32 VAE decode to {endpoint}...")
+            } else {
+                format!("Decoding latent via FP32 VAE on {final_device_label}...")
+            }
         } else {
             format!("Decoding latent via FP32 VAE on {final_device_label}...")
         },
@@ -3379,22 +3382,48 @@ where
     let t_vae = std::time::Instant::now();
     let scaled_latents = scale_tensor_f32(&latents, vae_scale.recip())
         .and_then(|t| t.to_dtype(DType::F32).map_err(|e| e.to_string()))?;
-    let image = if let Some(endpoint) = params.worker_endpoint.as_deref() {
-        let session_id = format!("diff_{}", params.seed);
-        let (image, worker_label) = decode_vae_on_worker(
-            endpoint,
-            &params.model_path,
-            &session_id,
-            &scaled_latents,
-            &params.cancel_flag,
-        )?;
-        final_device_label = format!("{final_device_label} + {worker_label}");
-        image
+    let remote_image = if remote_offload_active {
+        if let Some(endpoint) = params.worker_endpoint.as_deref() {
+            let session_id = format!("diff_{}", params.seed);
+            match decode_vae_on_worker(
+                endpoint,
+                &params.model_path,
+                &session_id,
+                &scaled_latents,
+                &params.cancel_flag,
+            ) {
+                Ok((img, worker_label)) => {
+                    final_device_label = format!("{final_device_label} + {worker_label}");
+                    Some(img)
+                }
+                Err(err) => {
+                    let reason =
+                        format!("Remote VAE decode failed ({err}); falling back to local FP32 VAE");
+                    tracing::warn!("{reason}");
+                    fallback_events.push(reason.clone());
+                    on_event(SdPipelineEvent::RemoteFallback {
+                        reason,
+                        device_label: final_device_label.clone(),
+                    });
+                    None
+                }
+            }
+        } else {
+            None
+        }
     } else {
-        let vae = cached
-            .vae
-            .as_ref()
-            .ok_or_else(|| "Local VAE is not loaded for local decode".to_string())?;
+        None
+    };
+    let image = if let Some(img) = remote_image {
+        img
+    } else {
+        let owned_vae;
+        let vae = if let Some(v) = cached.vae.as_ref() {
+            v
+        } else {
+            owned_vae = load_fp32_vae(&params.model_path, &device, &params.cancel_flag)?;
+            &owned_vae
+        };
         let decoded = vae_decode_fp32_auto(
             vae,
             &scaled_latents,
@@ -3751,7 +3780,7 @@ where
     // STAGE 2: SDXL UNet (~5.1 GB) -> denoise -> DROP immediately
     // =========================================================================
     check_cancelled(&params.cancel_flag)?;
-    {
+    let sdxl_remote_offload_active = {
         on_event(SdPipelineEvent::StageStarted {
             stage: SdPipelineStage::UnetLoad,
             status: "Stage 2/3: Loading SDXL UNet (CLIP offloaded)...".into(),
@@ -4077,9 +4106,11 @@ where
             stage: SdPipelineStage::Denoise,
             elapsed_ms: stage_timings.denoise_ms,
         });
+        let remote_offload_active = remote_session.is_some();
         drop(remote_session);
         // unet drops here (~5.1 GB freed before FP32 VAE decode!)
-    }
+        remote_offload_active
+    };
     // Synchronize Metal so dropped UNet buffers are reclaimed before allocating FP32 VAE.
     let _ = device.synchronize();
 
@@ -4089,8 +4120,12 @@ where
     check_cancelled(&params.cancel_flag)?;
     on_event(SdPipelineEvent::StageStarted {
         stage: SdPipelineStage::VaeDecode,
-        status: if let Some(endpoint) = params.worker_endpoint.as_deref() {
-            format!("Stage 3/3: Offloading FP32 VAE decode to {endpoint}...")
+        status: if sdxl_remote_offload_active {
+            if let Some(endpoint) = params.worker_endpoint.as_deref() {
+                format!("Stage 3/3: Offloading FP32 VAE decode to {endpoint}...")
+            } else {
+                format!("Stage 3/3: Loading FP32 VAE on {final_device_label}...")
+            }
         } else {
             format!("Stage 3/3: Loading FP32 VAE on {final_device_label}...")
         },
@@ -4099,16 +4134,40 @@ where
     let image = {
         let scaled_latents = scale_tensor_f32(&latents, vae_scale.recip())
             .and_then(|t| t.to_dtype(DType::F32).map_err(|e| e.to_string()))?;
-        if let Some(endpoint) = params.worker_endpoint.as_deref() {
-            let session_id = format!("sdxl_diff_{}", params.seed);
-            let (image, worker_label) = decode_vae_on_worker(
-                endpoint,
-                &params.model_path,
-                &session_id,
-                &scaled_latents,
-                &params.cancel_flag,
-            )?;
-            final_device_label = format!("{final_device_label} + {worker_label}");
+        let remote_img = if sdxl_remote_offload_active {
+            if let Some(endpoint) = params.worker_endpoint.as_deref() {
+                let session_id = format!("sdxl_diff_{}", params.seed);
+                match decode_vae_on_worker(
+                    endpoint,
+                    &params.model_path,
+                    &session_id,
+                    &scaled_latents,
+                    &params.cancel_flag,
+                ) {
+                    Ok((image, worker_label)) => {
+                        final_device_label = format!("{final_device_label} + {worker_label}");
+                        Some(image)
+                    }
+                    Err(err) => {
+                        let reason = format!(
+                            "Remote SDXL VAE decode failed ({err}); falling back to local FP32 VAE"
+                        );
+                        tracing::warn!("{reason}");
+                        fallback_events.push(reason.clone());
+                        on_event(SdPipelineEvent::RemoteFallback {
+                            reason,
+                            device_label: final_device_label.clone(),
+                        });
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(image) = remote_img {
             image
         } else {
             let vae = load_fp32_vae(&params.model_path, &device, &params.cancel_flag)?;

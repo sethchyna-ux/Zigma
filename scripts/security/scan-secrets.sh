@@ -25,19 +25,21 @@ echo -e "${BLUE}${BOLD}[Zigma Security]${NC} Initializing automated secret scann
 PATTERNS=(
     # AWS Access Keys
     '(AKIA|ASIA)[0-9A-Z]{16}'
-    # GitHub Tokens
-    'ghp_[A-Za-z0-9]{36}'
+    # GitHub Tokens (classic, OAuth, user-to-server, server-to-server, refresh, fine-grained)
+    'gh[pousr]_[A-Za-z0-9]{36}'
     'github_pat_[A-Za-z0-9_]{82}'
-    'gho_[A-Za-z0-9]{36}'
-    'ghs_[A-Za-z0-9]{36}'
-    # OpenAI API Keys
-    'sk-[A-Za-z0-9_-]{20,64}'
-    # Anthropic API Keys
-    'sk-ant-[A-Za-z0-9_-]{20,80}'
+    # OpenAI API Keys (including long sk-proj- keys)
+    'sk-(proj-)?[A-Za-z0-9_-]{20,200}'
+    # Anthropic API Keys (including long sk-ant-api03- keys)
+    'sk-ant-[A-Za-z0-9_-]{20,200}'
     # HuggingFace Tokens
     'hf_[A-Za-z0-9]{34,64}'
-    # Slack Tokens
-    'xox[baprs]-[0-9A-Za-z]{10,48}'
+    # Slack Tokens (multi-segment with hyphens)
+    'xox[baprs]-[0-9A-Za-z-]{10,80}'
+    # Google Cloud / Firebase API Keys
+    'AIza[0-9A-Za-z_-]{35}'
+    # JSON Web Tokens (3-segment eyJ...)
+    'eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'
     # Cryptographic Private Keys
     '-----BEGIN ((RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED) )?PRIVATE KEY-----'
     # Database Connection URIs with Passwords (POSIX ERE compliant)
@@ -46,7 +48,7 @@ PATTERNS=(
 
 # Case-insensitive portable POSIX ERE patterns
 CI_PATTERNS=(
-    '(api_key|client_secret|auth_token|access_token|private_token)[[:space:]]*[:=][[:space:]]*["'\''][A-Za-z0-9+/=_-]{24,}["'\'']'
+    '(api_key|client_secret|auth_token|access_token|private_token|zigma_rpc_token)[[:space:]]*[:=][[:space:]]*["'\''][A-Za-z0-9+/=_-]{24,}["'\'']'
 )
 
 FORBIDDEN_FILES=(
@@ -126,20 +128,24 @@ run_pattern_grep() {
     local insensitive="$2"
     shift 2
     local -a grep_flags=(-n -E)
+    local rule_prefix="CS"
     if [ "$insensitive" = "1" ]; then
         grep_flags+=(-i)
+        rule_prefix="CI"
     fi
 
+    local rule_idx=0
     for pattern in "$@"; do
+        rule_idx=$((rule_idx + 1))
         local matches
         if matches=$(grep "${grep_flags[@]}" -e "$pattern" "$file" 2>/dev/null || true); then
             if [ -n "$matches" ]; then
-                echo -e "${RED}${BOLD}[SECRET DETECTED]${NC} File: ${file}"
+                echo -e "${RED}${BOLD}[SECRET DETECTED]${NC} File: ${file} (rule ${rule_prefix}-${rule_idx})"
                 while IFS= read -r match_line; do
-                    local line_no content
+                    local line_no
                     line_no=$(printf '%s\n' "$match_line" | cut -d':' -f1)
-                    content=$(printf '%s\n' "$match_line" | cut -d':' -f2- | head -c 120)
-                    echo -e "  Line ${line_no}: ${YELLOW}${content}...${NC}"
+                    # Never echo matched secret values to stdout or CI logs.
+                    echo -e "  Line ${line_no}: ${YELLOW}[REDACTED]${NC}"
                 done <<< "$matches"
                 VIOLATIONS_FOUND=$((VIOLATIONS_FOUND + 1))
             fi
@@ -163,16 +169,22 @@ run_diff_grep() {
     local insensitive="$2"
     shift 2
     local -a grep_flags=(-n -E)
+    local rule_prefix="CS"
     if [ "$insensitive" = "1" ]; then
         grep_flags+=(-i)
+        rule_prefix="CI"
     fi
 
+    local rule_idx=0
     for pattern in "$@"; do
+        rule_idx=$((rule_idx + 1))
         local diff_matches
         diff_matches=$(git diff --cached -U0 "$file" | grep '^[+]' | grep -v '^[+][+][+]' | grep "${grep_flags[@]}" -e "$pattern" || true)
         if [ -n "$diff_matches" ]; then
-            echo -e "${RED}${BOLD}[SECRET DETECTED IN STAGED DIFF]${NC} File: ${file}"
-            echo -e "  ${YELLOW}${diff_matches}${NC}"
+            local match_count
+            match_count=$(printf '%s\n' "$diff_matches" | wc -l | tr -d ' ')
+            # Never echo raw secret values from staged diffs to terminal or CI logs.
+            echo -e "${RED}${BOLD}[SECRET DETECTED IN STAGED DIFF]${NC} File: ${file} (rule ${rule_prefix}-${rule_idx}, ${match_count} added line(s) [REDACTED])"
             VIOLATIONS_FOUND=$((VIOLATIONS_FOUND + 1))
         fi
     done
@@ -190,10 +202,11 @@ scan_staged() {
 
     while IFS= read -r file; do
         if [ -n "$file" ] && [ -f "$file" ]; then
+            # Always enforce forbidden credential filenames even under ignored paths.
+            check_forbidden_files "$file"
             if is_ignored_path "$file"; then
                 continue
             fi
-            check_forbidden_files "$file"
             run_diff_grep "$file" 0 "${PATTERNS[@]}"
             run_diff_grep "$file" 1 "${CI_PATTERNS[@]}"
             check_portability_paths "$file" 1
@@ -212,10 +225,11 @@ scan_all() {
 
     while IFS= read -r file; do
         if [ -n "$file" ] && [ -f "$file" ]; then
+            # Always enforce forbidden credential filenames even under ignored paths.
+            check_forbidden_files "$file"
             if is_ignored_path "$file"; then
                 continue
             fi
-            check_forbidden_files "$file"
             scan_file_content "$file"
         fi
     done <<< "$files_list"

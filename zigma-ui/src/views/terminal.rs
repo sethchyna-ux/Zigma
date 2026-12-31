@@ -8,12 +8,7 @@ pub fn draw_compact_drawer(ui: &mut egui::Ui, state: &mut UiState, bridge: &Brid
     draw_terminal_surface(ui, state, bridge, true);
 }
 
-fn draw_terminal_surface(
-    ui: &mut egui::Ui,
-    state: &mut UiState,
-    bridge: &Bridge,
-    compact: bool,
-) {
+fn draw_terminal_surface(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge, compact: bool) {
     ui.horizontal_wrapped(|ui| {
         if state.terminal_is_running {
             ui_kit::status_pill(ui, "● PTY RUNNING", CardTone::AmberWarn);
@@ -42,8 +37,7 @@ fn draw_terminal_surface(
         let cwd_chars = cwd_str.chars().count();
         ui.label(
             RichText::new(if cwd_chars > 38 && compact {
-                let suffix: String =
-                    cwd_str.chars().skip(cwd_chars.saturating_sub(36)).collect();
+                let suffix: String = cwd_str.chars().skip(cwd_chars.saturating_sub(36)).collect();
                 format!("…{suffix}")
             } else {
                 cwd_str.clone()
@@ -95,8 +89,14 @@ fn draw_terminal_surface(
                 "⚡ WGSL Probe",
                 "./target/release/zigma-cli --cubecl-probe --dump-wgsl",
             ),
-            ("🗄 Scan Datasets", "./target/release/zigma-cli --scan-datasets data/"),
-            ("🔬 Core Tests", "CARGO_BUILD_JOBS=6 cargo test -p zigma-core"),
+            (
+                "🗄 Scan Datasets",
+                "./target/release/zigma-cli --scan-datasets data/",
+            ),
+            (
+                "🔬 Core Tests",
+                "CARGO_BUILD_JOBS=6 cargo test -p zigma-core",
+            ),
             ("🌿 Git Status", "git status -s"),
         ] {
             if ui.small_button(lbl).clicked() {
@@ -104,8 +104,7 @@ fn draw_terminal_surface(
             }
         }
         if ui.small_button("🖥 Remote GPU").clicked() {
-            let target =
-                std::env::var("ZIGMA_WORKER_SSH").unwrap_or_else(|_| "worker".into());
+            let target = std::env::var("ZIGMA_WORKER_SSH").unwrap_or_else(|_| "worker".into());
             execute_command(
                 format!("ssh -o BatchMode=yes {target} 'nvidia-smi'"),
                 state,
@@ -154,16 +153,13 @@ fn draw_terminal_surface(
             } else {
                 "zigma-cli> "
             };
-            ui.label(
-                RichText::new(prompt)
-                    .monospace()
-                    .strong()
-                    .color(if state.terminal_is_running {
-                        palette::AMBER
-                    } else {
-                        palette::CYAN
-                    }),
-            );
+            ui.label(RichText::new(prompt).monospace().strong().color(
+                if state.terminal_is_running {
+                    palette::AMBER
+                } else {
+                    palette::CYAN
+                },
+            ));
 
             let input_response = ui.add(
                 TextEdit::singleline(&mut state.terminal_input)
@@ -192,9 +188,7 @@ fn draw_terminal_surface(
             }
 
             if input_response.has_focus() {
-                if ui.input(|i| i.key_pressed(Key::ArrowUp))
-                    && !state.terminal_history.is_empty()
-                {
+                if ui.input(|i| i.key_pressed(Key::ArrowUp)) && !state.terminal_history.is_empty() {
                     let next_idx = match state.terminal_history_index {
                         Some(idx) => idx.saturating_sub(1),
                         None => state.terminal_history.len().saturating_sub(1),

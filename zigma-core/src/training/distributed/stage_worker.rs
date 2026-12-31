@@ -481,6 +481,8 @@ impl DistributedStageWorker {
             commit_update,
             freeze_weights,
             activations_prevalidated,
+            0,
+            None,
         )
         .await
     }
@@ -495,6 +497,8 @@ impl DistributedStageWorker {
         commit_update: bool,
         freeze_weights: bool,
         activations_prevalidated: bool,
+        prefix_len: usize,
+        vlm_grid: Option<usize>,
     ) -> Result<(f32, Vec<f32>), DistributedError> {
         if self.pending_averaged {
             return Err(DistributedError::Session(
@@ -536,8 +540,8 @@ impl DistributedStageWorker {
                         masked_targets,
                         batch_size,
                         seq_len,
-                        0,
-                        None,
+                        prefix_len,
+                        vlm_grid,
                         !effective_freeze,
                     )
                     .map_err(DistributedError::Worker)?
@@ -575,13 +579,23 @@ impl DistributedStageWorker {
                 let input = graph
                     .tensor(activations, total_tokens, self.config.d_model)
                     .require_grad();
-                let hidden = graph.layers_batched(
-                    input.clone(),
-                    batch_size,
-                    seq_len,
-                    self.stage_start_layer,
-                    self.stage_end_layer,
-                );
+                let hidden = if batch_size == 1 && (prefix_len > 0 || vlm_grid.is_some()) {
+                    graph.layers_prefix_vlm(
+                        input.clone(),
+                        self.stage_start_layer,
+                        self.stage_end_layer,
+                        prefix_len,
+                        vlm_grid,
+                    )
+                } else {
+                    graph.layers_batched(
+                        input.clone(),
+                        batch_size,
+                        seq_len,
+                        self.stage_start_layer,
+                        self.stage_end_layer,
+                    )
+                };
                 let (loss_detached, grad_input_tensor, step_grads) = graph
                     .head_loss_masked_backward_chunked(
                         hidden,
@@ -688,13 +702,23 @@ impl DistributedStageWorker {
             let input = graph
                 .tensor(activations, total_tokens, self.config.d_model)
                 .require_grad();
-            let hidden = graph.layers_batched(
-                input.clone(),
-                batch_size,
-                seq_len,
-                self.stage_start_layer,
-                self.stage_end_layer,
-            );
+            let hidden = if batch_size == 1 && (prefix_len > 0 || vlm_grid.is_some()) {
+                graph.layers_prefix_vlm(
+                    input.clone(),
+                    self.stage_start_layer,
+                    self.stage_end_layer,
+                    prefix_len,
+                    vlm_grid,
+                )
+            } else {
+                graph.layers_batched(
+                    input.clone(),
+                    batch_size,
+                    seq_len,
+                    self.stage_start_layer,
+                    self.stage_end_layer,
+                )
+            };
             let logits = graph.head(hidden);
             let loss = graph
                 .loss_masked(logits, masked_targets)
@@ -820,9 +844,12 @@ impl DistributedStageWorker {
             1,
             seq_len,
             activations_prevalidated,
+            0,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn evaluate_batch_batched_masked_inner(
         &self,
         activations: &[f32],
@@ -830,6 +857,8 @@ impl DistributedStageWorker {
         batch_size: usize,
         seq_len: usize,
         activations_prevalidated: bool,
+        prefix_len: usize,
+        vlm_grid: Option<usize>,
     ) -> Result<f32, DistributedError> {
         let total_tokens = batch_size
             .checked_mul(seq_len)
@@ -860,22 +889,36 @@ impl DistributedStageWorker {
                     masked_targets,
                     batch_size,
                     seq_len,
-                    0,
-                    None,
+                    prefix_len,
+                    vlm_grid,
                 )
                 .map_err(DistributedError::Worker);
         }
         if let Some(ref resident) = self.resident {
-            let res = resident
-                .evaluate_stage_loss_masked_batched(
-                    activations,
-                    masked_targets,
-                    batch_size,
-                    seq_len,
-                    self.stage_start_layer,
-                    self.stage_end_layer,
-                )
-                .map_err(DistributedError::Worker);
+            let res = if batch_size == 1 && (prefix_len > 0 || vlm_grid.is_some()) {
+                resident
+                    .evaluate_stage_loss_masked_prefix_vlm(
+                        activations,
+                        masked_targets,
+                        seq_len,
+                        self.stage_start_layer,
+                        self.stage_end_layer,
+                        prefix_len,
+                        vlm_grid,
+                    )
+                    .map_err(DistributedError::Worker)
+            } else {
+                resident
+                    .evaluate_stage_loss_masked_batched(
+                        activations,
+                        masked_targets,
+                        batch_size,
+                        seq_len,
+                        self.stage_start_layer,
+                        self.stage_end_layer,
+                    )
+                    .map_err(DistributedError::Worker)
+            };
             resident.flush_memory();
             return res;
         }

@@ -42,8 +42,7 @@ impl MetalTrainingGuard {
             run_label: run_label.into(),
             started_unix_secs,
         };
-        let body = serde_json::to_string_pretty(&info)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        let body = serde_json::to_string_pretty(&info).map_err(std::io::Error::other)?;
         std::fs::write(path, body)?;
         Ok(Self {
             path: path.to_path_buf(),
@@ -110,10 +109,8 @@ mod tests {
 
     #[test]
     fn guard_creates_and_cleans_up_lock() {
-        let path = std::env::temp_dir().join(format!(
-            "zigma_metal_lock_test_{}.lock",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("zigma_metal_lock_test_{}.lock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         {
             let _guard = MetalTrainingGuard::acquire_at(&path, "unit-test").expect("acquire");

@@ -29,8 +29,8 @@ use thiserror::Error;
 
 use super::autodiff::IGNORE_INDEX;
 use super::byte_patch::{
-    BYTE_PATCH_VOCAB_SIZE, ByteCodec, ByteModeConfig, MASK_ID, PatchBoundaryPolicy,
-    PatchStates, Segmentation, patch_spans, segment_tokens, snap_mask_to_segments,
+    patch_spans, segment_tokens, snap_mask_to_segments, ByteCodec, ByteModeConfig,
+    PatchBoundaryPolicy, PatchStates, Segmentation, BYTE_PATCH_VOCAB_SIZE, MASK_ID,
 };
 
 #[derive(Debug, Error, PartialEq)]
@@ -868,7 +868,10 @@ mod tests {
                 assert_eq!(out.inputs.len(), x.len(), "noisy-byte must preserve length");
                 assert_eq!(out.targets.len(), x.len());
                 changed_any |= out.inputs != x;
-                assert!(!out.inputs.contains(&PAD_ID), "no true length-changing drops");
+                assert!(
+                    !out.inputs.contains(&PAD_ID),
+                    "no true length-changing drops"
+                );
                 // MASK placeholders are skipped by byte decoding; the surviving
                 // original codepoints plus substitutions/swaps remain valid UTF-8.
                 // The window cuts the last byte of the text, so a truncated trailing
@@ -1084,11 +1087,9 @@ mod tests {
         assert!(ByteBatchPlan::new(&mode, 128).is_err());
         let plan = ByteBatchPlan::new(&mode, 261).unwrap().unwrap();
         assert!(plan.supports_native_backend());
-        assert!(
-            ByteBatchPlan::new(&ByteModeConfig::default(), 50257)
-                .unwrap()
-                .is_none()
-        );
+        assert!(ByteBatchPlan::new(&ByteModeConfig::default(), 50257)
+            .unwrap()
+            .is_none());
         let (x, t) = window(SAMPLES[0]);
         let a = plan.prepare_sequence(10, 2, 0, &x, &t, 8).unwrap();
         let b = plan.prepare_sequence(10, 2, 0, &x, &t, 8).unwrap();

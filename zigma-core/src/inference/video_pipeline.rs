@@ -1009,16 +1009,72 @@ where
     drop(clip_model);
     stage_timings.clip_neg_ms = t_neg.elapsed().as_secs_f64() * 1000.0;
 
+    let mut sdxl_cond_cfg: Option<(Tensor, Tensor)> = None;
     if is_sdxl {
         if let Some(ref clip2_cfg) = sd_cfg.clip2 {
+            let clip2_text_projection = clip2_map.remove("text_projection");
             let vs_clip2 = VarBuilder::from_tensors(clip2_map, dtype, &device);
             let clip2 = ClipTextTransformer::new(vs_clip2, clip2_cfg)
                 .map_err(|e| format!("SDXL CLIP2 error: {e}"))?;
             let pos2 = encode_clip_prompt(&tokenizer, &clip2, &params.prompt, &device)?;
+            let pos2_eos = pos2
+                .narrow(
+                    1,
+                    pos2.dim(1).map_err(|e| e.to_string())?.saturating_sub(1),
+                    1,
+                )
+                .and_then(|t| t.squeeze(1))
+                .map_err(|e| format!("SDXL CLIP2 pos pooled error: {e}"))?;
+            let pos_pooled = if let Some(ref proj) = clip2_text_projection {
+                pos2_eos
+                    .matmul(proj)
+                    .map_err(|e| format!("SDXL CLIP2 pos text_projection error: {e}"))?
+            } else {
+                pos2_eos
+            };
             pos_emb = Tensor::cat(&[&pos_emb, &pos2], D::Minus1).map_err(|e| e.to_string())?;
             let neg2 = encode_clip_prompt(&tokenizer, &clip2, &params.negative_prompt, &device)?;
+            let neg2_eos = neg2
+                .narrow(
+                    1,
+                    neg2.dim(1).map_err(|e| e.to_string())?.saturating_sub(1),
+                    1,
+                )
+                .and_then(|t| t.squeeze(1))
+                .map_err(|e| format!("SDXL CLIP2 neg pooled error: {e}"))?;
+            let neg_pooled = if let Some(ref proj) = clip2_text_projection {
+                neg2_eos
+                    .matmul(proj)
+                    .map_err(|e| format!("SDXL CLIP2 neg text_projection error: {e}"))?
+            } else {
+                neg2_eos
+            };
             drop(clip2);
             neg_emb = Tensor::cat(&[&neg_emb, &neg2], D::Minus1).map_err(|e| e.to_string())?;
+
+            let neg_pooled_frames = neg_pooled
+                .repeat((num_frames, 1))
+                .map_err(|e| e.to_string())?;
+            let pos_pooled_frames = pos_pooled
+                .repeat((num_frames, 1))
+                .map_err(|e| e.to_string())?;
+            let pooled_cfg = Tensor::cat(&[&neg_pooled_frames, &pos_pooled_frames], 0)
+                .map_err(|e| e.to_string())?;
+            let time_ids = Tensor::new(
+                &[
+                    height as f32,
+                    width as f32,
+                    0.0f32,
+                    0.0f32,
+                    height as f32,
+                    width as f32,
+                ],
+                &device,
+            )
+            .and_then(|t| t.unsqueeze(0))
+            .and_then(|t| t.repeat((num_frames * 2, 1)))
+            .map_err(|e| format!("SDXL video time_ids error: {e}"))?;
+            sdxl_cond_cfg = Some((pooled_cfg, time_ids));
         }
     }
     on_event(SdPipelineEvent::StageCompleted {
@@ -1211,7 +1267,7 @@ where
             &mut empty_clip,
             &mut empty_clip2,
             &mut unet_map,
-            false,
+            is_sdxl,
             &device,
             dtype,
         )?;
@@ -1301,7 +1357,13 @@ where
             .scale_model_input(cfg_input, t)
             .map_err(|e| e.to_string())?;
         let noise_pred = unet
-            .forward(&scaled, t as f64, &text_embeddings_cfg, num_frames, None)
+            .forward(
+                &scaled,
+                t as f64,
+                &text_embeddings_cfg,
+                num_frames,
+                sdxl_cond_cfg.as_ref().map(|(p, tid)| (p, tid)),
+            )
             .map_err(|e| format!("Spatiotemporal UNet error at step {idx}: {e}"))?;
         let chunks = noise_pred.chunk(2, 0).map_err(|e| e.to_string())?;
         let diff = (&chunks[1] - &chunks[0]).map_err(|e| e.to_string())?;
@@ -1367,7 +1429,7 @@ where
         if name.starts_with("first_stage_model.") {
             let t = mmap
                 .load(name, &device)
-                .and_then(|x| x.to_dtype(dtype))
+                .and_then(|x| x.to_dtype(DType::F32))
                 .map_err(|e| e.to_string())?;
             vae_map.insert(remap_vae_key(name), t);
         }
@@ -1381,7 +1443,7 @@ where
         use_post_quant_conv: true,
     };
     let vae = AutoEncoderKL::new(
-        VarBuilder::from_tensors(vae_map, dtype, &device),
+        VarBuilder::from_tensors(vae_map, DType::F32, &device),
         3,
         3,
         vae_cfg,
@@ -1392,7 +1454,8 @@ where
     let mut frames_png = Vec::with_capacity(num_frames);
     for f_idx in 0..num_frames {
         let single_lat = latents.narrow(0, f_idx, 1).map_err(|e| e.to_string())?;
-        let single_lat = scale_tensor_f32(&single_lat, vae_scale.recip())?;
+        let single_lat = scale_tensor_f32(&single_lat, vae_scale.recip())
+            .and_then(|t| t.to_dtype(DType::F32).map_err(|e| e.to_string()))?;
         let decoded = vae
             .decode(&single_lat)
             .map_err(|e| format!("VAE decode error on frame {f_idx}: {e}"))?;

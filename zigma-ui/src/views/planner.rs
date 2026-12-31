@@ -865,9 +865,11 @@ fn estimate_placement(state: &UiState) -> HeuristicEstimate {
         .parse::<f64>()
         .unwrap_or(1000.0);
 
-    // Rough FP32 weight + optimizer state + activation footprint per layer in MiB.
+    // FP32 training footprint per layer: weights + gradients + AdamW m + AdamW v (16 bytes/param)
+    // plus an approximate activation checkpointing / attention scratch allowance per layer.
     let params_per_layer = 4.0 * hidden * hidden + 3.0 * hidden * ff;
-    let bytes_per_layer = params_per_layer * 4.0;
+    let activation_bytes_per_layer = batch * seq * hidden * 16.0;
+    let bytes_per_layer = params_per_layer * 16.0 + activation_bytes_per_layer;
 
     let (coord_layers, worker_layers, coord_mib, worker_mib) = if state.planner_split_mode == "row"
     {

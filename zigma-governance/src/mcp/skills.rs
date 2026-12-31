@@ -174,7 +174,11 @@ impl SkillSchema {
         if self.allowed_tools.is_empty() && self.allowed_mcp_servers.is_empty() {
             return true;
         }
-        if self.allowed_tools.iter().any(|t| t == "*" || t == tool_name) {
+        if self
+            .allowed_tools
+            .iter()
+            .any(|t| t == "*" || t == tool_name)
+        {
             return true;
         }
         if let Some((server, _)) = crate::mcp::protocol::parse_namespaced_tool_id(tool_name) {
@@ -192,9 +196,19 @@ impl SkillSchema {
 
 fn looks_mutating_tool_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    ["write", "delete", "remove", "drop", "exec", "shell", "kill", "modify", "overwrite"]
-        .iter()
-        .any(|kw| lower.contains(kw))
+    [
+        "write",
+        "delete",
+        "remove",
+        "drop",
+        "exec",
+        "shell",
+        "kill",
+        "modify",
+        "overwrite",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,7 +230,11 @@ pub struct SkillDiagnostic {
 }
 
 impl SkillDiagnostic {
-    pub fn error(skill_id: impl Into<String>, field: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn error(
+        skill_id: impl Into<String>,
+        field: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             severity: DiagnosticSeverity::Error,
             skill_id: skill_id.into(),
@@ -556,10 +574,7 @@ impl SkillRegistry {
                 let raw = match std::fs::read_to_string(&skill_md) {
                     Ok(content) => content,
                     Err(err) => {
-                        let fallback = dir
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("skill");
+                        let fallback = dir.file_name().and_then(|n| n.to_str()).unwrap_or("skill");
                         diagnostics.push(
                             SkillDiagnostic::error(
                                 fallback,
@@ -571,10 +586,7 @@ impl SkillRegistry {
                         continue;
                     }
                 };
-                let fallback = dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("skill");
+                let fallback = dir.file_name().and_then(|n| n.to_str()).unwrap_or("skill");
                 let parsed = parse_skill_document(&raw, fallback);
                 let key = parsed.schema.id.to_ascii_lowercase();
                 if !seen.insert(key.clone()) {

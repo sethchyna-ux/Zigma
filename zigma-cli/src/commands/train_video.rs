@@ -55,8 +55,13 @@ pub(crate) fn build_video_lora_config(args: &Args) -> anyhow::Result<VideoLoraCo
         caption_dropout: args.caption_dropout,
         random_flip: args.random_flip,
         aspect_bucketing: !args.no_aspect_bucketing,
-        // Frozen spatial UNet defaults to FP16 storage for video (5D activations are memory heavy).
-        base_storage_f16: true,
+        // Frozen spatial UNet defaults to FP16 storage for video (5D activations are memory heavy),
+        // unless the user explicitly opted into FP32 via --no-base-storage-f16.
+        base_storage_f16: if args.no_base_storage_f16 {
+            false
+        } else {
+            defaults.base_storage_f16 || args.base_storage_f16
+        },
         resume_lora: args.resume.clone(),
         preview_interval: args.preview_interval,
         preview_prompt: args.preview_prompt.clone(),
@@ -108,7 +113,7 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
             .clone()
             .unwrap_or_else(|| PathBuf::from(".zigma/outputs/neural_video_demo.gif"));
         let mp4_out = gif_out.with_extension("mp4");
-        let prompt = if args.prompt.trim().is_empty() || args.prompt == "Hello" {
+        let prompt = if args.prompt.trim().is_empty() || args.prompt == "In the beginning" {
             "cinematic slow camera pan over glowing cyberpunk city street at night, neon reflections, smooth motion"
                 .to_string()
         } else {
@@ -206,7 +211,7 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
             .clone()
             .unwrap_or_else(|| PathBuf::from(".zigma/outputs/ltx_video_demo.gif"));
         let mp4_out = gif_out.with_extension("mp4");
-        let prompt = if args.prompt.trim().is_empty() || args.prompt == "Hello" {
+        let prompt = if args.prompt.trim().is_empty() || args.prompt == "In the beginning" {
             "cinematic tracking shot of a sunlit alpine river winding through pine forests, crisp 35mm film grain, natural motion"
                 .to_string()
         } else {
@@ -660,7 +665,8 @@ async fn run_remote_video_lora(
                         });
                         std::fs::create_dir_all(&pdir)?;
                         let ppath = pdir.join(format!("video_preview_step_{p_step:05}.gif"));
-                        std::fs::write(&ppath, bytes)?;
+                        zigma_core::training::write_file_atomic(&ppath, &bytes)
+                            .map_err(anyhow::Error::msg)?;
                         println!(
                             "[REMOTE VIDEO LORA] Preview GIF step {p_step}: {}",
                             ppath.display()
@@ -686,7 +692,8 @@ async fn run_remote_video_lora(
                                 std::fs::create_dir_all(parent)?;
                             }
                         }
-                        std::fs::write(&cfg.output_path, bytes)?;
+                        zigma_core::training::write_file_atomic(&cfg.output_path, &bytes)
+                            .map_err(anyhow::Error::msg)?;
                         println!(
                             "[REMOTE VIDEO LORA] Saved streamed artifact to {}",
                             cfg.output_path.display()

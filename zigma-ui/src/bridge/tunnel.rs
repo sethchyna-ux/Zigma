@@ -62,9 +62,18 @@ pub struct PersistedTunnelState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteTransportState {
     LocalFallback,
-    Connecting { endpoint: String },
-    Connected { endpoint: String, tls: bool, auth: bool },
-    Error { endpoint: String, message: String },
+    Connecting {
+        endpoint: String,
+    },
+    Connected {
+        endpoint: String,
+        tls: bool,
+        auth: bool,
+    },
+    Error {
+        endpoint: String,
+        message: String,
+    },
 }
 
 impl RemoteTransportState {
@@ -190,8 +199,8 @@ impl TunnelUiBridge {
             available_nodes: Vec::new(),
             selected_tunnel_id: String::new(),
             program_repl_input: "zigma.node.execute_workflow(\"vision_lora\")".to_string(),
-            node_cli_input:
-                "tunnel --trigger-client-callback --event=\"checkpoint_saved\"".to_string(),
+            node_cli_input: "tunnel --trigger-client-callback --event=\"checkpoint_saved\""
+                .to_string(),
             last_error_banner: None,
             show_new_link_modal: false,
             new_link_id_draft: "zt-client-link-01".to_string(),
@@ -369,7 +378,10 @@ impl TunnelUiBridge {
                         }
                     }),
                 node_active_gpus: node.role.clone(),
-                node_vram_used_gb: existing.as_ref().map(|c| c.node_vram_used_gb).unwrap_or(0.0),
+                node_vram_used_gb: existing
+                    .as_ref()
+                    .map(|c| c.node_vram_used_gb)
+                    .unwrap_or(0.0),
                 node_vram_total_gb: existing
                     .as_ref()
                     .map(|c| c.node_vram_total_gb)
@@ -515,9 +527,7 @@ impl TunnelUiBridge {
         let task = rt.spawn(async move {
             let started = Instant::now();
             let parsed_ep = match Endpoint::from_shared(ep_task.clone()) {
-                Ok(ep) => ep
-                    .connect_timeout(Duration::from_secs(5))
-                    .tcp_nodelay(true),
+                Ok(ep) => ep.connect_timeout(Duration::from_secs(5)).tcp_nodelay(true),
                 Err(err) => {
                     let _ = ev_tx.send(RemoteTunnelEvent::Disconnected {
                         endpoint: ep_task,
@@ -554,7 +564,11 @@ impl TunnelUiBridge {
                 Err(status) => {
                     let _ = ev_tx.send(RemoteTunnelEvent::Disconnected {
                         endpoint: ep_task,
-                        reason: format!("OpenDuplexTunnel rejected ({}): {}", status.code(), status.message()),
+                        reason: format!(
+                            "OpenDuplexTunnel rejected ({}): {}",
+                            status.code(),
+                            status.message()
+                        ),
                     });
                     return;
                 }
@@ -901,12 +915,7 @@ impl TunnelUiBridge {
 
     /// Records distributed pipeline boundary tensor traffic (`boundary_kib` / `rpc_ms`)
     /// from an active or attached training run onto the matching worker tunnel.
-    pub fn record_pipeline_step_traffic(
-        &mut self,
-        endpoint: &str,
-        boundary_kib: f64,
-        rpc_ms: f64,
-    ) {
+    pub fn record_pipeline_step_traffic(&mut self, endpoint: &str, boundary_kib: f64, rpc_ms: f64) {
         if !boundary_kib.is_finite() || boundary_kib <= 0.0 {
             return;
         }
@@ -929,7 +938,9 @@ impl TunnelUiBridge {
         };
         let _ = self.hub.update_connection(&target_tid, |c| {
             c.bytes_sent = c.bytes_sent.saturating_add(half);
-            c.bytes_received = c.bytes_received.saturating_add(total_bytes.saturating_sub(half));
+            c.bytes_received = c
+                .bytes_received
+                .saturating_add(total_bytes.saturating_sub(half));
             c.packets_sent = c.packets_sent.saturating_add(1);
             c.packets_received = c.packets_received.saturating_add(1);
             if mb_s > 0.0 {
@@ -1231,9 +1242,7 @@ impl TunnelUiBridge {
             .get_connection(&pkt.tunnel_id)
             .map(|c| c.key_epoch)
             .unwrap_or(1);
-        if let Ok(frame) =
-            packet_to_proto_frame(pkt, token.as_deref().map(str::as_bytes), epoch)
-        {
+        if let Ok(frame) = packet_to_proto_frame(pkt, token.as_deref().map(str::as_bytes), epoch) {
             if let Err(err) = outbound_tx.try_send(frame) {
                 self.last_error_banner = Some(format!(
                     "Live gRPC outbound buffer saturated (applied locally): {err}"

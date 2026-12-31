@@ -959,15 +959,16 @@ kernel void fa2_fwd_simd64(
             }
             float row_max = simd_max(s);
             if (row_max > -INFINITY) {
+                bool was_finite = (m_i[r] > -INFINITY);
                 float m_new = max(m_i[r], row_max);
-                float alpha = (m_i[r] == -INFINITY) ? 0.0f : fast::exp(m_i[r] - m_new);
+                float alpha = was_finite ? fast::exp(m_i[r] - m_new) : 0.0f;
                 float prob = (s > -INFINITY) ? fast::exp(s - m_new) : 0.0f;
                 float l_tile = simd_sum(prob);
                 S_smem[sg][r * BC + lane] = prob;
                 l_i[r] = l_i[r] * alpha + l_tile;
                 m_i[r] = m_new;
                 alphas[r] = alpha;
-                if (alpha != 1.0f && alpha != 0.0f) {
+                if (was_finite && alpha != 1.0f) {
                     any_rescale = true;
                 }
             } else {

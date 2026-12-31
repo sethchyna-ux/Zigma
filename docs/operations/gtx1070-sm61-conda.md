@@ -103,7 +103,7 @@ resolved correctly:
 cargo build --release -p zigma-node --features native-cuda
 ZIGMA_RPC_TOKEN="<matching-bearer-token>" \
 target/release/zigma-node --worker --listen 0.0.0.0:50051 \
-  --node-id worker-gtx1070 --allowed-model-dir /home/chyna
+  --node-id worker-gtx1070 --allowed-model-dir "$PWD/models"
 ```
 
 ### Candle CUDA image-LoRA path (`--features cuda`)
@@ -123,12 +123,11 @@ export CUDARC_CUDA_VERSION=12060
 cargo build --release -p zigma-node --features cuda
 ```
 
-The GTX 1070 worker is expected at `10.77.0.2:50051`. Use that address from
-the coordinator:
+Connect from the coordinator to the worker's gRPC endpoint (`<worker-host>:50051`):
 
 ```sh
 ZIGMA_RPC_TOKEN="$ZIGMA_RPC_TOKEN" cargo run -p zigma-cli -- \
-  --arch-worker http://10.77.0.2:50051
+  --arch-worker http://<worker-host>:50051
 ```
 
 Set the same `ZIGMA_RPC_TOKEN` value on both worker and coordinator (for macOS, store it in `.zigma/rpc_token` or `~/.config/zigma/rpc_token`; see [RPC Token & App Bundle Guide](rpc-token-and-app-bundle.md)). Set TLS options before

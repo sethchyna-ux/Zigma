@@ -2,14 +2,14 @@ use crate::args::Args;
 use crate::commands::{
     cli_provided, open_token_stream, plan::LoadedPlanContext, validate_and_resolve_plan_lora,
 };
-use crate::telemetry::{CliTelemetrySink, StepTelemetryInput, verify_dataset_sha256};
+use crate::telemetry::{verify_dataset_sha256, CliTelemetrySink, StepTelemetryInput};
 use clap::ArgMatches;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use zigma_core::training::{
-    BinaryDatasetMeta, CheckpointManager, ResumeOverridePolicy, SyntheticTokenDataset, TokenStream,
-    TrainExitStatus, Trainer, TrainerConfig, TransformerConfig, TransformerLm,
-    resolve_training_tokenizer,
+    resolve_training_tokenizer, BinaryDatasetMeta, CheckpointManager, ResumeOverridePolicy,
+    SyntheticTokenDataset, TokenStream, TrainExitStatus, Trainer, TrainerConfig, TransformerConfig,
+    TransformerLm,
 };
 use zigma_core::training::{
     BuildLineage, ByteModeConfig, DenoiseConfig, DenoiseMode, InputCodec, PatcherConfig,
@@ -349,7 +349,10 @@ pub(crate) async fn run(
             .unwrap_or_default()
     } else {
         PatcherConfig {
-            kind: args.patcher.parse::<PatcherKind>().map_err(anyhow::Error::msg)?,
+            kind: args
+                .patcher
+                .parse::<PatcherKind>()
+                .map_err(anyhow::Error::msg)?,
             stride: args.patch_stride,
             utf8_safe: args.patch_utf8_safe,
             threshold: args.patch_threshold,
@@ -367,7 +370,8 @@ pub(crate) async fn run(
         };
         let pick = |touched: bool, value: f32, saved: f32| if touched { value } else { saved };
         let pick_u64 = |touched: bool, value: u64, saved: u64| if touched { value } else { saved };
-        let pick_bool = |touched: bool, value: bool, saved: bool| if touched { value } else { saved };
+        let pick_bool =
+            |touched: bool, value: bool, saved: bool| if touched { value } else { saved };
         DenoiseConfig {
             mode: denoise_mode,
             mask_ratio: pick(
@@ -419,7 +423,10 @@ pub(crate) async fn run(
         denoise,
     };
     byte_patch.denoise.validate().map_err(anyhow::Error::msg)?;
-    byte_patch.patcher.validate().map_err(|e| anyhow::Error::msg(e.to_string()))?;
+    byte_patch
+        .patcher
+        .validate()
+        .map_err(|e| anyhow::Error::msg(e.to_string()))?;
     let build_lineage = BuildLineage::resolve(args.git_sha.as_deref());
     let saved_trainer = loaded_resume
         .as_ref()

@@ -79,8 +79,8 @@ pub(super) fn handle_probe_node(endpoint: String, tx: mpsc::Sender<UiEvent>) {
                         normalized_url.clone(),
                         crate::rpc_token::get(),
                     )
-                        .await
-                        .map_err(|error| error.to_string())?;
+                    .await
+                    .map_err(|error| error.to_string())?;
                     client
                         .probe_worker()
                         .await
@@ -158,8 +158,8 @@ pub(super) fn handle_probe_cluster_node(index: usize, endpoint: String, tx: mpsc
                         normalized_url.clone(),
                         crate::rpc_token::get(),
                     )
-                        .await
-                        .map_err(|error| error.to_string())?;
+                    .await
+                    .map_err(|error| error.to_string())?;
                     client
                         .probe_worker()
                         .await
@@ -400,8 +400,8 @@ pub(super) fn handle_poll_worker_stats(endpoint: String, tx: mpsc::Sender<UiEven
                         normalized_url,
                         crate::rpc_token::get(),
                     )
-                        .await
-                        .ok()?;
+                    .await
+                    .ok()?;
                     client.probe_worker().await.ok()
                 })
             })
@@ -411,9 +411,11 @@ pub(super) fn handle_poll_worker_stats(endpoint: String, tx: mpsc::Sender<UiEven
                 cpu_percent: info.cpu_percent,
                 ram_used_bytes: info.ram_used_bytes,
                 ram_total_bytes: info.ram_total_bytes,
-                gpu: info
-                    .has_gpu_stats
-                    .then_some((info.gpu_util_percent, info.vram_used_bytes, info.vram_bytes)),
+                gpu: info.has_gpu_stats.then_some((
+                    info.gpu_util_percent,
+                    info.vram_used_bytes,
+                    info.vram_bytes,
+                )),
             })
     } else {
         None

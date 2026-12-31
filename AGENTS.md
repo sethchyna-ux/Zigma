@@ -1,6 +1,6 @@
 # Zigma Agent Guide (`AGENTS.md`)
 
-Instructions and engineering conventions for AI coding agents working in the **Zigma** repository (`/Volumes/remove/Zigma`).
+Instructions and engineering conventions for AI coding agents working in the **Zigma** repository.
 
 ---
 
@@ -31,7 +31,7 @@ Rust workspace (`Cargo.toml` members):
   ```
   *(Note: `zigma-ui/build.rs` embeds `ZIGMA_GIT_SHA` and appends `-dirty` if the git working tree is unclean at compile time. Touch `zigma-ui/build.rs` after cleaning the working tree if you need to refresh the embedded SHA.)*
 
-### Arch Linux Worker (`chyna@10.77.0.2:/home/chyna/Zigma`, GTX 1070 `sm_61`)
+### Linux CUDA Worker (Arch Linux, GTX 1070 `sm_61`)
 - Build the worker with:
   ```bash
   cargo build --release -p zigma-node --features native-cuda

@@ -226,24 +226,20 @@ pub(crate) fn select_training_device(
         // CUDA opt-in only matters on non-macOS targets.
         let _ = prefer_cuda_sdxl;
         match Device::new_metal(0) {
-            Ok(dev) => {
-                return (
-                    dev,
-                    if is_sdxl {
-                        "Apple M4 Metal (SDXL Candle F32 LoRA)"
-                    } else {
-                        "Apple M4 Metal (Candle F32 LoRA)"
-                    },
-                    None,
-                );
-            }
-            Err(err) => {
-                return (
-                    Device::Cpu,
-                    "CPU (Candle F32 LoRA)",
-                    Some(format!("Apple Metal device initialization failed: {err}")),
-                );
-            }
+            Ok(dev) => (
+                dev,
+                if is_sdxl {
+                    "Apple M4 Metal (SDXL Candle F32 LoRA)"
+                } else {
+                    "Apple M4 Metal (Candle F32 LoRA)"
+                },
+                None,
+            ),
+            Err(err) => (
+                Device::Cpu,
+                "CPU (Candle F32 LoRA)",
+                Some(format!("Apple Metal device initialization failed: {err}")),
+            ),
         }
     }
     #[cfg(feature = "cuda")]
@@ -1590,12 +1586,13 @@ where
                 None
             };
 
-            let (text_emb, pooled_emb) = text_cache.get(&sample.caption).cloned().ok_or_else(|| {
-                format!(
-                    "Missing cached CLIP embedding for {}",
-                    sample.path.display()
-                )
-            })?;
+            let (text_emb, pooled_emb) =
+                text_cache.get(&sample.caption).cloned().ok_or_else(|| {
+                    format!(
+                        "Missing cached CLIP embedding for {}",
+                        sample.path.display()
+                    )
+                })?;
             let time_ids = if is_sdxl {
                 Some(
                     Tensor::from_vec(time_ids_arr.to_vec(), (1, 6), &device)
@@ -1705,11 +1702,8 @@ where
                 .map_err(|e| e.to_string())?
                 .detach();
             if let Some(ref f) = entry.flipped_latent {
-                entry.flipped_latent = Some(
-                    f.to_dtype(model_dtype)
-                        .map_err(|e| e.to_string())?
-                        .detach(),
-                );
+                entry.flipped_latent =
+                    Some(f.to_dtype(model_dtype).map_err(|e| e.to_string())?.detach());
             }
             entry.text_emb = entry
                 .text_emb
@@ -1717,18 +1711,11 @@ where
                 .map_err(|e| e.to_string())?
                 .detach();
             if let Some(ref p) = entry.pooled_emb {
-                entry.pooled_emb = Some(
-                    p.to_dtype(model_dtype)
-                        .map_err(|e| e.to_string())?
-                        .detach(),
-                );
+                entry.pooled_emb =
+                    Some(p.to_dtype(model_dtype).map_err(|e| e.to_string())?.detach());
             }
             if let Some(ref t) = entry.time_ids {
-                entry.time_ids = Some(
-                    t.to_dtype(model_dtype)
-                        .map_err(|e| e.to_string())?
-                        .detach(),
-                );
+                entry.time_ids = Some(t.to_dtype(model_dtype).map_err(|e| e.to_string())?.detach());
             }
         }
     }

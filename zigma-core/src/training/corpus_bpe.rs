@@ -198,11 +198,10 @@ impl CorpusBpeTokenizer {
                     .filter_map(|(idx, ch)| {
                         if idx > 0
                             && ch.is_whitespace()
-                            && !valid_text[..idx]
+                            && valid_text[..idx]
                                 .chars()
                                 .next_back()
-                                .unwrap()
-                                .is_whitespace()
+                                .is_some_and(|prev| !prev.is_whitespace())
                         {
                             Some(idx)
                         } else {

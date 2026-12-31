@@ -1298,16 +1298,12 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
         .max(state.training.steps.parse::<usize>().unwrap_or(0))
         .max(1);
     let seq_len = state.training.seq_len.parse::<usize>().unwrap_or(64);
-    let effective_batch = if state.training.distributed {
-        1
-    } else {
-        state
-            .training
-            .batch_size
-            .parse::<usize>()
-            .unwrap_or(1)
-            .max(1)
-    };
+    let effective_batch = state
+        .training
+        .batch_size
+        .parse::<usize>()
+        .unwrap_or(1)
+        .max(1);
     let micro = state
         .training
         .micro_batches
@@ -1355,14 +1351,9 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
         ui.label(format!("Grad norm: {:.4}", state.gradient_norm));
         let vram_label = if let Some(bytes) = state.live_vram_bytes.filter(|&b| b > 0) {
             format!("VRAM: {:.2} GiB", bytes as f64 / 1024.0 / 1024.0 / 1024.0)
-        } else if let Some((used, total)) = ui
-            .ctx()
-            .data(|d| {
-                d.get_temp::<(Option<u64>, Option<u64>)>(egui::Id::unique(
-                    "zigma_sysmon_vram_bytes",
-                ))
-            })
-        {
+        } else if let Some((used, total)) = ui.ctx().data(|d| {
+            d.get_temp::<(Option<u64>, Option<u64>)>(egui::Id::unique("zigma_sysmon_vram_bytes"))
+        }) {
             match (used, total) {
                 (Some(u), Some(t)) => format!(
                     "VRAM: {}/{} GiB",
@@ -1851,7 +1842,12 @@ fn config_from_form(form: &crate::state::TrainingForm) -> Result<TransformerConf
         .map(|_| config)
 }
 
-pub fn start_training_public(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm_start: bool) {
+pub fn start_training_public(
+    state: &mut UiState,
+    bridge: &Bridge,
+    exact_resume: bool,
+    warm_start: bool,
+) {
     start_training(state, bridge, exact_resume, warm_start);
 }
 
@@ -2004,7 +2000,13 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
         denoise_typo_prob: parse_f64(&state.training.denoise_typo_prob, 0.05),
         denoise_latent_sigma: parse_f64(&state.training.denoise_latent_sigma, 0.1),
         denoise_latent_dropout: parse_f64(&state.training.denoise_latent_dropout, 0.0),
-        patch_stride: state.training.patch_stride.trim().parse::<usize>().unwrap_or(4).clamp(1, 4096),
+        patch_stride: state
+            .training
+            .patch_stride
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(4)
+            .clamp(1, 4096),
         patch_utf8_safe: state.training.patch_utf8_safe,
         tokenizer_path: (!state.training.tokenizer_path.trim().is_empty())
             .then(|| PathBuf::from(state.training.tokenizer_path.trim())),
@@ -2201,11 +2203,13 @@ mod tests {
 
     #[test]
     fn target_metrics_scale_down_with_more_params_and_up_with_larger_vocab() {
-        let mut small = crate::state::TrainingForm::default();
-        small.d_model = "512".into();
-        small.layers = "12".into();
-        small.d_ff = "1536".into();
-        small.vocab_size = "8192".into();
+        let small = crate::state::TrainingForm {
+            d_model: "512".into(),
+            layers: "12".into(),
+            d_ff: "1536".into(),
+            vocab_size: "8192".into(),
+            ..crate::state::TrainingForm::default()
+        };
         let m_small = compute_model_target_metrics(&small);
 
         let mut big = small.clone();

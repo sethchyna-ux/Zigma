@@ -165,7 +165,7 @@ pub async fn distributed_vision_train_step_accumulated(
 
         let rpc_started = std::time::Instant::now();
         let rpc_res = client
-            .step_pipeline_masked(
+            .step_pipeline_vlm_masked(
                 cfg.session_id,
                 rpc_step,
                 total_seq,
@@ -175,6 +175,8 @@ pub async fn distributed_vision_train_step_accumulated(
                 false,
                 cfg.freeze_llm,
                 cfg.wire_dtype,
+                n_patches,
+                Some(grid_size),
             )
             .await;
         rpc_ms += rpc_started.elapsed().as_secs_f64() * 1000.0;
@@ -480,7 +482,7 @@ pub async fn distributed_vision_train_step_resident(
 
         let rpc_started = std::time::Instant::now();
         let rpc_res = client
-            .step_pipeline_masked(
+            .step_pipeline_vlm_masked(
                 cfg.session_id,
                 rpc_step,
                 total_seq,
@@ -490,6 +492,8 @@ pub async fn distributed_vision_train_step_resident(
                 false,
                 cfg.freeze_llm,
                 cfg.wire_dtype,
+                n_patches,
+                Some(grid_size),
             )
             .await;
         rpc_ms += rpc_started.elapsed().as_secs_f64() * 1000.0;
@@ -726,7 +730,7 @@ pub async fn distributed_vision_eval_loss(
     let masked_targets = build_vlm_masked_targets(n_patches, target_tokens, prompt_mask_len);
 
     client
-        .evaluate_pipeline_masked(
+        .evaluate_pipeline_vlm_masked(
             session_id,
             step,
             total_seq,
@@ -734,6 +738,8 @@ pub async fn distributed_vision_eval_loss(
             boundary,
             masked_targets,
             wire_dtype,
+            n_patches,
+            Some(grid_size),
         )
         .await
         .map_err(|e| e.to_string())

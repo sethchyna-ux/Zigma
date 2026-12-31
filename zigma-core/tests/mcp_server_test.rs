@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use zigma_core::agent::{AgentAction, AutomationBudget, PermissionGate, PermissionTier};
-use zigma_core::mcp::{serve_stdio_loop, McpErrorCode, McpServerHandler, McpToolCall, SkillRiskTier};
+use zigma_core::mcp::{
+    serve_stdio_loop, McpErrorCode, McpServerHandler, McpToolCall, SkillRiskTier,
+};
 use zigma_core::mcp_server::ZigmaReadOnlyMcpServer;
 use zigma_core::training::byte_patch::{ByteModeConfig, InputCodec};
 use zigma_core::training::checkpoint::{CheckpointManager, ResumeState, TrainingCheckpoint};
@@ -64,7 +66,8 @@ async fn read_only_mcp_server_serves_tools_resources_and_blocks_escape() {
     let saved = mgr.save(&ckpt).unwrap();
     let rel_ckpt = saved.strip_prefix(&ws).unwrap().display().to_string();
 
-    let server = Arc::new(ZigmaReadOnlyMcpServer::new(ws.clone()).with_run_dir(ws.join(".zigma/runs")));
+    let server =
+        Arc::new(ZigmaReadOnlyMcpServer::new(ws.clone()).with_run_dir(ws.join(".zigma/runs")));
 
     let tools = server.list_tools().await.unwrap();
     assert_eq!(tools.len(), 6);
@@ -212,9 +215,8 @@ async fn read_only_mcp_server_serves_over_streamable_http() {
     std::fs::create_dir_all(ws.join("data")).unwrap();
     std::fs::write(ws.join("data/sample.txt"), "hello").unwrap();
 
-    let server = Arc::new(
-        ZigmaReadOnlyMcpServer::new(ws.clone()).with_run_dir(ws.join(".zigma/runs")),
-    );
+    let server =
+        Arc::new(ZigmaReadOnlyMcpServer::new(ws.clone()).with_run_dir(ws.join(".zigma/runs")));
     let cfg = StreamableHttpServerConfig {
         bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         ..StreamableHttpServerConfig::loopback_default()

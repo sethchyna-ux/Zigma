@@ -10,7 +10,7 @@
 ## Compute workers
 
 - [GTX 1070 SM 6.1 Conda environment](gtx1070-sm61-conda.md) — Python 3.11,
-  custom PyTorch wheel, CUDA 12.6, and the verified endpoint `10.77.0.2:50051`.
+  custom PyTorch wheel, CUDA 12.6, and worker setup on `:50051`.
 
 The worker defaults to loopback and unauthenticated RPC for local development.
 For any non-loopback listener, use a trusted network at minimum and prefer both

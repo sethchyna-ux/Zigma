@@ -102,7 +102,7 @@
 			"ZIGMA_RPC_TOKEN=\"\\$(tr -d '\\r\\n' < \"\\$HOME/.zigma/rpc_token\")\" ./target/release/zigma-cli \\",
 			"\t--train \\",
 			"\t--training-backend metal \\",
-			"\t--worker http://${1:10.77.0.2}:50051 \\",
+			"\t--worker http://${1:worker-host}:50051 \\",
 			"\t--boundary-dtype int8 \\",
 			"\t--stage-split-layer ${2:5} \\",
 			"\t--data ${3:data/zigma-foundation-v2-train/train.bin} \\",
@@ -141,7 +141,7 @@
 		"scope": "shellscript",
 		"prefix": "zarch-node",
 		"body": [
-			"CARGO_TARGET_DIR=/home/chyna/Zigma/target CARGO_BUILD_JOBS=4 cargo build --release -p zigma-node --features native-cuda$0"
+			"CARGO_TARGET_DIR=${1:\\$PWD/target} CARGO_BUILD_JOBS=4 cargo build --release -p zigma-node --features native-cuda$0"
 		],
 		"description": "Build zigma-node on Arch Linux with auto-detected CUDA 12.6 + rpath"
 	},
@@ -149,7 +149,7 @@
 		"scope": "shellscript",
 		"prefix": "zarch-run",
 		"body": [
-			"cargo run --release -p zigma-node --features native-cuda -- --auth-token \"\\$ZIGMA_RPC_TOKEN\" --listen ${1:0.0.0.0:50051} --allowed-model-dir ${2:/home/chyna/ComfyUI/models}$0"
+			"cargo run --release -p zigma-node --features native-cuda -- --auth-token \"\\$ZIGMA_RPC_TOKEN\" --listen ${1:0.0.0.0:50051} --allowed-model-dir ${2:\\$PWD/models}$0"
 		],
 		"description": "Run zigma-node on Arch Linux with native-cuda, auth token, and allowed model dir"
 	},

@@ -155,11 +155,7 @@ pub fn audit_token_documents(
 }
 
 /// Audits raw text documents before tokenization/packing.
-pub fn audit_text_documents(
-    train: &[String],
-    eval: &[String],
-    ngram_size: usize,
-) -> HygieneReport {
+pub fn audit_text_documents(train: &[String], eval: &[String], ngram_size: usize) -> HygieneReport {
     let ngram_size = ngram_size.max(1);
     let guardrail = SecretGuardrail::new();
     let privacy = PrivacyFilter::default();

@@ -681,6 +681,7 @@ struct BridgeContext {
     checkpoint_watch: Arc<Mutex<(PathBuf, bool, u64)>>,
     image_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     lora_cancel: Arc<AtomicBool>,
+    scratch_dit_cancel: Arc<AtomicBool>,
     agent_cancel: Arc<AtomicBool>,
     voice_record_slot: Arc<Mutex<Option<Child>>>,
     voice_play_slot: Arc<Mutex<Option<Child>>>,
@@ -691,6 +692,7 @@ pub struct Bridge {
     events: mpsc::Receiver<UiEvent>,
     image_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     lora_cancel: Arc<AtomicBool>,
+    scratch_dit_cancel: Arc<AtomicBool>,
     agent_cancel: Arc<AtomicBool>,
 }
 
@@ -704,6 +706,7 @@ impl Bridge {
         let checkpoint_watch = Arc::new(Mutex::new((PathBuf::from("./checkpoints"), true, 0u64)));
         let image_cancel = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         let lora_cancel = Arc::new(AtomicBool::new(false));
+        let scratch_dit_cancel = Arc::new(AtomicBool::new(false));
         let agent_cancel = Arc::new(AtomicBool::new(false));
         let voice_record_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let voice_play_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
@@ -725,6 +728,7 @@ impl Bridge {
         let watch_clone = Arc::clone(&checkpoint_watch);
         let cancel_clone = Arc::clone(&image_cancel);
         let lora_cancel_clone = Arc::clone(&lora_cancel);
+        let scratch_dit_cancel_clone = Arc::clone(&scratch_dit_cancel);
         let agent_cancel_clone = Arc::clone(&agent_cancel);
         let voice_rec_clone = Arc::clone(&voice_record_slot);
         let voice_play_clone = Arc::clone(&voice_play_slot);
@@ -740,6 +744,7 @@ impl Bridge {
                         checkpoint_watch: Arc::clone(&watch_clone),
                         image_cancel: Arc::clone(&cancel_clone),
                         lora_cancel: Arc::clone(&lora_cancel_clone),
+                        scratch_dit_cancel: Arc::clone(&scratch_dit_cancel_clone),
                         agent_cancel: Arc::clone(&agent_cancel_clone),
                         voice_record_slot: Arc::clone(&voice_rec_clone),
                         voice_play_slot: Arc::clone(&voice_play_clone),
@@ -756,6 +761,7 @@ impl Bridge {
             events,
             image_cancel,
             lora_cancel,
+            scratch_dit_cancel,
             agent_cancel,
         }
     }
@@ -769,6 +775,10 @@ impl Bridge {
         }
         if matches!(command, BridgeCommand::CancelImageLoraTraining) {
             self.lora_cancel.store(true, Ordering::SeqCst);
+            return;
+        }
+        if matches!(command, BridgeCommand::StopScratchDitTrain) {
+            self.scratch_dit_cancel.store(true, Ordering::SeqCst);
             return;
         }
         if matches!(command, BridgeCommand::CancelAgentTurn) {
@@ -1091,10 +1101,10 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
             ctx.lora_cancel.store(true, Ordering::SeqCst);
         }
         BridgeCommand::StartScratchDitTrain(launch) => {
-            image_scratch::handle_start_scratch_dit(launch, tx, ctx.lora_cancel);
+            image_scratch::handle_start_scratch_dit(launch, tx, ctx.scratch_dit_cancel);
         }
         BridgeCommand::StopScratchDitTrain => {
-            ctx.lora_cancel.store(true, Ordering::SeqCst);
+            ctx.scratch_dit_cancel.store(true, Ordering::SeqCst);
         }
         BridgeCommand::GenerateScratchDitImage(launch) => {
             image_scratch::handle_generate_scratch_dit(launch, tx);

@@ -1606,9 +1606,25 @@ fn gc_superseded_artifacts(
         }
     }
     if removed_any {
-        if let Ok(dir_handle) = File::open(ckpt_dir) {
-            let _ = dir_handle.sync_all();
+        let _ = sync_dir_best_effort(ckpt_dir);
+    }
+}
+
+fn sync_dir_best_effort(dir: &Path) -> std::io::Result<()> {
+    let handle = File::open(dir)?;
+    match handle.sync_all() {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput
+                    | std::io::ErrorKind::Unsupported
+                    | std::io::ErrorKind::PermissionDenied
+            ) || err.raw_os_error() == Some(22) =>
+        {
+            Ok(())
         }
+        Err(err) => Err(err),
     }
 }
 
@@ -1754,10 +1770,11 @@ impl CheckpointManager {
             hook(SaveFailurePoint::AfterRenameGenBin)?;
 
             // Ensure the new immutable tensor generation is durable in directory entries
-            // before any metadata or manifest references it.
-            File::open(&ckpt_dir)?.sync_all()?;
+            // before any metadata or manifest references it. Best-effort on filesystems
+            // (such as macOS exFAT) that return EINVAL/ENOTSUP for directory fsync.
+            sync_dir_best_effort(&ckpt_dir)?;
             if !dir_existed {
-                File::open(&self.base_dir)?.sync_all()?;
+                sync_dir_best_effort(&self.base_dir)?;
             }
             hook(SaveFailurePoint::AfterSyncGenBinDir)?;
 
@@ -1787,8 +1804,8 @@ impl CheckpointManager {
 
             fs::rename(&temp_manifest, ckpt_dir.join(MANIFEST_FILENAME))?;
 
-            File::open(&ckpt_dir)?.sync_all()?;
-            File::open(&self.base_dir)?.sync_all()?;
+            let _ = sync_dir_best_effort(&ckpt_dir);
+            let _ = sync_dir_best_effort(&self.base_dir);
             hook(SaveFailurePoint::AfterRenameManifest)?;
 
             Ok((ckpt_file.clone(), gen_tensors_name))
@@ -2653,11 +2670,10 @@ mod tests {
         assert_eq!(meta.config.vocab_size, cfg.vocab_size);
         assert_eq!(meta.config.d_model, cfg.d_model);
         assert!(!meta.has_worker);
-        assert!(
-            meta.tensors_sha256
-                .as_deref()
-                .is_some_and(|s| s.starts_with("sha256:"))
-        );
+        assert!(meta
+            .tensors_sha256
+            .as_deref()
+            .is_some_and(|s| s.starts_with("sha256:")));
     }
 
     #[test]
@@ -2848,8 +2864,8 @@ mod tests {
                 optimizer_m: &m_fresh,
                 optimizer_v: &v_fresh,
                 timestamp_utc: "2026-11-20T00:00:00Z",
-            extensions: Default::default(),
-        };
+                extensions: Default::default(),
+            };
             let err = manager
                 .save_borrowed_with_hook(&borrowed, |p| {
                     if p == point {
@@ -3301,11 +3317,9 @@ mod tests {
         let report =
             CheckpointManager::verify_integrity(step_dir).expect("verify tampered manifest");
         assert!(!report.verified_ok);
-        assert!(
-            report
-                .verification_detail
-                .contains("Manifest verification failed")
-        );
+        assert!(report
+            .verification_detail
+            .contains("Manifest verification failed"));
     }
 
     #[test]
@@ -3639,15 +3653,17 @@ mod tests {
             let dir = guard.path().join(format!("case_{name}"));
             write_signed_binary_fixture(&dir, "tensors-test.zbin", bytes, *has_worker);
 
-            let err = CheckpointManager::load(&dir)
-                .expect_err(&format!("load must reject zbin case '{name}'"));
+            let err = match CheckpointManager::load(&dir) {
+                Err(e) => e,
+                Ok(_) => panic!("load must reject zbin case '{name}'"),
+            };
             assert!(
                 matches!(err, CheckpointError::CorruptedCheckpoint(_)),
                 "case '{name}': expected CorruptedCheckpoint, got {err:?}"
             );
 
             let report = CheckpointManager::verify_integrity(&dir)
-                .expect(&format!("verify_integrity should report case '{name}'"));
+                .unwrap_or_else(|e| panic!("verify_integrity should report case '{name}': {e:?}"));
             assert!(
                 !report.verified_ok,
                 "case '{name}': verify_integrity must set verified_ok=false (detail: {})",

@@ -49,9 +49,7 @@ impl BuildLineage {
         }
         if let (Some(saved), Some(req)) = (&self.build_profile, &requested.build_profile) {
             if saved != req {
-                return Some(format!(
-                    "build_profile saved='{saved}', requested='{req}'"
-                ));
+                return Some(format!("build_profile saved='{saved}', requested='{req}'"));
             }
         }
         None

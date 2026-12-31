@@ -105,18 +105,16 @@ fn build_zig_kernels(
     if host_matches_target && !portable {
         cmd.arg("-mcpu=native");
     } else {
-        let zig_os = match target_os {
-            "macos" | "darwin" => "macos",
-            "linux" => "linux",
-            "windows" => "windows",
-            other => other,
-        };
-        let zig_abi = match (zig_os, target_env) {
-            ("linux", "gnu") => "-gnu",
-            ("linux", "musl") => "-musl",
-            ("windows", "gnu") => "-gnu",
-            ("windows", "msvc") => "-msvc",
-            _ => "",
+        let (zig_os, zig_abi) = match (target_os, target_env) {
+            ("macos" | "darwin", _) => ("macos", ""),
+            ("android", _) => ("linux", "-android"),
+            ("linux", "gnu") => ("linux", "-gnu"),
+            ("linux", "musl") => ("linux", "-musl"),
+            ("linux", _) => ("linux", ""),
+            ("windows", "gnu") => ("windows", "-gnu"),
+            ("windows", "msvc") => ("windows", "-msvc"),
+            ("windows", _) => ("windows", ""),
+            (other, _) => (other, ""),
         };
         cmd.arg("-target");
         cmd.arg(format!("{target_arch}-{zig_os}{zig_abi}"));

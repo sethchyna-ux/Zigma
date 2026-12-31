@@ -80,7 +80,7 @@ pub fn logical_worker_asset_reference(path: &Path) -> String {
                     logical.push(value);
                 }
             }
-            if logical != PathBuf::from(marker) {
+            if logical != Path::new(marker) {
                 return logical.display().to_string();
             }
         }

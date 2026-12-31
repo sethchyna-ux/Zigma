@@ -386,7 +386,9 @@ impl ZigmaNodeGuiApp {
     fn start_local_worker(&mut self) {
         self.stop_local_worker();
         let Some(bin) = locate_zigma_node_binary() else {
-            self.managed_status = "zigma-node binary not found (build with cargo build --release -p zigma-node)".into();
+            self.managed_status =
+                "zigma-node binary not found (build with cargo build --release -p zigma-node)"
+                    .into();
             self.push_log(format!("[DAEMON] {}", self.managed_status));
             return;
         };
@@ -402,7 +404,8 @@ impl ZigmaNodeGuiApp {
             Ok(child) => {
                 let pid = child.id();
                 self.managed_child = Some(child);
-                self.managed_status = format!("Running managed PID {} on {}", pid, self.listen_addr);
+                self.managed_status =
+                    format!("Running managed PID {} on {}", pid, self.listen_addr);
                 self.push_log(format!(
                     "[DAEMON] Started {} (PID {}) on {}",
                     bin.display(),
@@ -678,89 +681,101 @@ impl eframe::App for ZigmaNodeGuiApp {
 
 impl ZigmaNodeGuiApp {
     fn render_left_column(&mut self, ui: &mut egui::Ui) {
-        ui_kit::section_card(ui, "GPU & Host Hardware Telemetry", CardTone::CyanNode, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui_kit::metric_tile(ui, "Accelerator", &self.gpu.name, palette::TEXT_PRIMARY, 165.0);
-                ui_kit::metric_tile(
-                    ui,
-                    "Core Runtime",
-                    &self.gpu.backend_type,
-                    palette::CYAN,
-                    165.0,
-                );
-                ui_kit::metric_tile(
-                    ui,
-                    "Native BF16",
-                    if self.gpu.supports_native_bf16 {
-                        "Supported"
-                    } else {
-                        "FP32/FP16"
-                    },
-                    palette::VIOLET,
-                    95.0,
-                );
-            });
-            ui.add_space(6.0);
+        ui_kit::section_card(
+            ui,
+            "GPU & Host Hardware Telemetry",
+            CardTone::CyanNode,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui_kit::metric_tile(
+                        ui,
+                        "Accelerator",
+                        &self.gpu.name,
+                        palette::TEXT_PRIMARY,
+                        165.0,
+                    );
+                    ui_kit::metric_tile(
+                        ui,
+                        "Core Runtime",
+                        &self.gpu.backend_type,
+                        palette::CYAN,
+                        165.0,
+                    );
+                    ui_kit::metric_tile(
+                        ui,
+                        "Native BF16",
+                        if self.gpu.supports_native_bf16 {
+                            "Supported"
+                        } else {
+                            "FP32/FP16"
+                        },
+                        palette::VIOLET,
+                        95.0,
+                    );
+                });
+                ui.add_space(6.0);
 
-            let vram_pct = if self.gpu.memory_total_mb > 0 {
-                (self.gpu.memory_used_mb as f32 / self.gpu.memory_total_mb as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            ui.horizontal(|ui| {
-                ui.label("VRAM Allocation:");
-                ui.label(
-                    RichText::new(format!(
-                        "{} MiB / {} MiB ({:.1}%)",
-                        self.gpu.memory_used_mb,
-                        self.gpu.memory_total_mb,
-                        vram_pct * 100.0
-                    ))
-                    .monospace()
-                    .color(palette::CYAN),
+                let vram_pct = if self.gpu.memory_total_mb > 0 {
+                    (self.gpu.memory_used_mb as f32 / self.gpu.memory_total_mb as f32)
+                        .clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ui.horizontal(|ui| {
+                    ui.label("VRAM Allocation:");
+                    ui.label(
+                        RichText::new(format!(
+                            "{} MiB / {} MiB ({:.1}%)",
+                            self.gpu.memory_used_mb,
+                            self.gpu.memory_total_mb,
+                            vram_pct * 100.0
+                        ))
+                        .monospace()
+                        .color(palette::CYAN),
+                    );
+                });
+                ui.add(
+                    egui::ProgressBar::new(vram_pct)
+                        .fill(palette::CYAN_DIM)
+                        .show_percentage(),
                 );
-            });
-            ui.add(
-                egui::ProgressBar::new(vram_pct)
-                    .fill(palette::CYAN_DIM)
-                    .show_percentage(),
-            );
-            ui.add_space(6.0);
+                ui.add_space(6.0);
 
-            let temp_val = self
-                .gpu
-                .temperature_c
-                .map(|t| format!("{t} °C"))
-                .unwrap_or_else(|| "--".into());
-            let temp_color = match self.gpu.temperature_c {
-                Some(t) if t < 65 => palette::EMERALD,
-                Some(t) if t < 80 => palette::AMBER,
-                Some(_) => palette::CORAL,
-                None => palette::TEXT_MUTED,
-            };
-            let util_val = self
-                .gpu
-                .utilization_pct
-                .map(|u| format!("{u:.0}%"))
-                .unwrap_or_else(|| "--".into());
-            let power_val = self
-                .gpu
-                .power_w
-                .map(|w| format!("{w:.1} W"))
-                .unwrap_or_else(|| "--".into());
-            ui.horizontal_wrapped(|ui| {
-                ui_kit::metric_tile(ui, "GPU Util", &util_val, palette::CYAN, 95.0);
-                ui_kit::metric_tile(ui, "Temperature", &temp_val, temp_color, 95.0);
-                ui_kit::metric_tile(ui, "Power Draw", &power_val, palette::VIOLET, 95.0);
-                ui_kit::metric_tile(
-                    ui,
-                    "Host CPU",
-                    &format!("{:.0}%", self.cpu_percent),
-                    palette::EMERALD,
-                    85.0,
-                );
-            });
-        });
+                let temp_val = self
+                    .gpu
+                    .temperature_c
+                    .map(|t| format!("{t} °C"))
+                    .unwrap_or_else(|| "--".into());
+                let temp_color = match self.gpu.temperature_c {
+                    Some(t) if t < 65 => palette::EMERALD,
+                    Some(t) if t < 80 => palette::AMBER,
+                    Some(_) => palette::CORAL,
+                    None => palette::TEXT_MUTED,
+                };
+                let util_val = self
+                    .gpu
+                    .utilization_pct
+                    .map(|u| format!("{u:.0}%"))
+                    .unwrap_or_else(|| "--".into());
+                let power_val = self
+                    .gpu
+                    .power_w
+                    .map(|w| format!("{w:.1} W"))
+                    .unwrap_or_else(|| "--".into());
+                ui.horizontal_wrapped(|ui| {
+                    ui_kit::metric_tile(ui, "GPU Util", &util_val, palette::CYAN, 95.0);
+                    ui_kit::metric_tile(ui, "Temperature", &temp_val, temp_color, 95.0);
+                    ui_kit::metric_tile(ui, "Power Draw", &power_val, palette::VIOLET, 95.0);
+                    ui_kit::metric_tile(
+                        ui,
+                        "Host CPU",
+                        &format!("{:.0}%", self.cpu_percent),
+                        palette::EMERALD,
+                        85.0,
+                    );
+                });
+            },
+        );
 
         ui.add_space(10.0);
 
@@ -807,7 +822,11 @@ impl ZigmaNodeGuiApp {
 
                 if let Some(ref err) = self.last_probe_error {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(format!("⚠ {err}")).small().color(palette::AMBER));
+                    ui.label(
+                        RichText::new(format!("⚠ {err}"))
+                            .small()
+                            .color(palette::AMBER),
+                    );
                 }
 
                 ui.add_space(6.0);
@@ -907,7 +926,9 @@ impl ZigmaNodeGuiApp {
                             self.tunnel.disconnect_live_grpc();
                         }
                     } else if ui
-                        .small_button(RichText::new("🔗 Connect Duplex Tunnel").color(palette::CYAN))
+                        .small_button(
+                            RichText::new("🔗 Connect Duplex Tunnel").color(palette::CYAN),
+                        )
                         .clicked()
                     {
                         let ep = normalize_endpoint_url(&self.endpoint);

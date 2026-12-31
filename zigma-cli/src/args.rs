@@ -640,6 +640,10 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) base_storage_f16: bool,
 
+    /// Keep frozen LoRA base weights in FP32 (overrides the default FP16 storage for video LoRA)
+    #[arg(long, conflicts_with = "base_storage_f16")]
+    pub(crate) no_base_storage_f16: bool,
+
     /// Generate periodic PNG preview samples every N steps during --train-image-lora (0 disables)
     #[arg(long, default_value_t = 0)]
     pub(crate) preview_interval: usize,
@@ -919,7 +923,10 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
     }
 
     if args.image.is_some() {
-        anyhow::ensure!(args.generate, "--image is only supported with --generate");
+        anyhow::ensure!(
+            args.generate || args.generate_video || args.generate_ltx,
+            "--image is only supported with --generate, --generate-video, or --generate-ltx"
+        );
     }
     if args.audio.is_some() {
         anyhow::ensure!(args.generate, "--audio is only supported with --generate");

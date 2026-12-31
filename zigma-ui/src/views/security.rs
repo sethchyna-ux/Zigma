@@ -16,7 +16,11 @@ fn normalize_display_tenant(tenant: &str) -> &str {
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     fill_available_width(ui);
-    if state.security_tenant.trim().eq_ignore_ascii_case("zircon-ui") {
+    if state
+        .security_tenant
+        .trim()
+        .eq_ignore_ascii_case("zircon-ui")
+    {
         state.security_tenant = "zigma-ui".into();
     }
 

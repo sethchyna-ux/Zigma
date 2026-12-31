@@ -16,12 +16,8 @@ __pycache__/
 *.mp4
 
 # macOS app bundle build outputs and duplicated assets
-Zigma.app/Contents/MacOS/*
-Zigma.app/Contents/Resources/assets/
-Zigma.app/Contents/Resources/icon.icns
-Zircon.app/Contents/MacOS/*
-Zircon.app/Contents/Resources/assets/
-Zircon.app/Contents/Resources/icon.icns
+/Zigma.app/
+/Zircon.app/
 
 # OS & editor metadata
 .DS_Store
@@ -66,5 +62,7 @@ android/**/jniLibs/
 *.aab
 *.dex
 
-# Large generated training corpora (never commit)
+# Large generated training corpora and local tokenizer dumps (never commit)
 /multitrain-new/
+/manifest/
+/nizers/

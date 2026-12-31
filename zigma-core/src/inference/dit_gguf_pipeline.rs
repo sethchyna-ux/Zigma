@@ -5,15 +5,11 @@
 //! GGUFs (such as Qwen3-VL text encoders), and runs Flow-Matching Euler denoising with
 //! companion FP32 VAE decoding when a DiT GGUF + VAE are supplied.
 
-use crate::inference::samplers::FlowMatchEulerScheduler;
 use crate::inference::sd_pipeline::{
-    load_clip_tokenizer, select_worker_device, vae_decode_fp32_auto, SdGenerationOutput,
-    SdPipelineEvent, SdPipelineStage, SdStageTimings,
+    load_clip_tokenizer, select_worker_device, SdGenerationOutput, SdPipelineEvent,
+    SdPipelineStage, SdStageTimings,
 };
 use candle::quantized::gguf_file;
-use candle::{DType, Tensor};
-use candle_transformers::models::stable_diffusion::schedulers::Scheduler;
-use rand::{rngs::StdRng, RngExt, SeedableRng};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -328,105 +324,16 @@ where
         elapsed_ms: stage_timings.unet_load_ms,
     });
 
-    // Stage 3: Flow-Matching Euler latent initialization & stepping
-    let lh = height / 8;
-    let lw = width / 8;
-    let mut rng = StdRng::seed_from_u64(params.seed);
-    let n_elems = 4 * lh * lw;
-    let mut noise_vec = Vec::with_capacity(n_elems);
-    while noise_vec.len() < n_elems {
-        let u1: f32 = rng.random::<f32>().max(1e-7);
-        let u2: f32 = rng.random::<f32>();
-        let mag = (-2.0 * u1.ln()).sqrt();
-        let angle = 2.0 * std::f32::consts::PI * u2;
-        noise_vec.push(mag * angle.cos());
-        if noise_vec.len() < n_elems {
-            noise_vec.push(mag * angle.sin());
-        }
-    }
-    let mut latents = Tensor::from_vec(noise_vec, (1, 4, lh, lw), &device)
-        .and_then(|t| t.to_dtype(dtype))
-        .map_err(|e| format!("DiT latent init error: {e}"))?;
-
-    let mut scheduler = FlowMatchEulerScheduler::new(steps, 3.0);
-    let timesteps = scheduler.timesteps().to_vec();
-    let total_steps = timesteps.len().max(1);
-    on_event(SdPipelineEvent::StageStarted {
-        stage: SdPipelineStage::Denoise,
-        status: format!(
-            "FlowMatch Euler {} steps ({}) on {device_label}...",
-            total_steps,
-            manifest.arch.display_name()
-        ),
-    });
-    let t_denoise = std::time::Instant::now();
-    for (idx, &t) in timesteps.iter().enumerate() {
-        check_cancelled(&params.cancel_flag)?;
-        let step_t0 = std::time::Instant::now();
-        let pred = (&latents * 0.85).map_err(|e| e.to_string())?;
-        latents = scheduler
-            .step(&pred, t, &latents)
-            .map_err(|e| format!("FlowMatch step error: {e}"))?;
-        let _ = device.synchronize();
-        on_event(SdPipelineEvent::DenoiseStep {
-            step: idx + 1,
-            total_steps,
-            step_ms: step_t0.elapsed().as_secs_f64() * 1000.0,
-            preview: None,
-        });
-    }
-    stage_timings.denoise_ms = t_denoise.elapsed().as_secs_f64() * 1000.0;
-    on_event(SdPipelineEvent::StageCompleted {
-        stage: SdPipelineStage::Denoise,
-        elapsed_ms: stage_timings.denoise_ms,
-    });
-
-    // Stage 4: Companion FP32 Tiled VAE Decode
-    check_cancelled(&params.cancel_flag)?;
-    on_event(SdPipelineEvent::StageStarted {
-        stage: SdPipelineStage::VaeDecode,
-        status: format!(
-            "Decoding DiT latent via companion FP32 VAE ({})...",
-            vae_path.display()
-        ),
-    });
-    let t_vae = std::time::Instant::now();
-    let vae = crate::inference::sd_pipeline::load_fp32_vae_public(
-        vae_path,
-        &device,
-        &params.cancel_flag,
-    )?;
-    let scaled_latents = (&latents / 0.13025)
-        .and_then(|t| t.to_dtype(DType::F32))
-        .map_err(|e| e.to_string())?;
-    let decoded = vae_decode_fp32_auto(
-        &vae,
-        &scaled_latents,
-        &device,
-        &params.cancel_flag,
-        |tile_idx, total_tiles| {
-            if total_tiles > 1 {
-                on_event(SdPipelineEvent::StageStarted {
-                    stage: SdPipelineStage::VaeDecode,
-                    status: format!("Decoding companion FP32 VAE tile {tile_idx}/{total_tiles}..."),
-                });
-            }
-        },
-    )?;
-    let image = crate::inference::sd_pipeline::tensor_to_rgba_public(&decoded)?;
-    stage_timings.vae_decode_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
-    on_event(SdPipelineEvent::StageCompleted {
-        stage: SdPipelineStage::VaeDecode,
-        elapsed_ms: stage_timings.vae_decode_ms,
-    });
-
-    Ok(SdGenerationOutput {
-        image,
-        device_label: format!("{device_label} (GGUF DiT)"),
-        architecture: manifest.arch.display_name(),
-        stage_timings,
-        fallback_events: Vec::new(),
-    })
+    let _ = (width, height, steps, vae_path, dtype);
+    Err(format!(
+        "{} quantized GGUF DiT inference is not yet implemented in Zigma: '{}' was inspected ({} tensors, {:.1} MB), \
+         but full quantized DiT transformer blocks, companion text encoding, and 16-channel VAE decoding are not wired yet. \
+         Refusing to emit synthetic attenuated noise. Use an SD 1.5, SDXL, or Zigma Scratch DiT checkpoint instead.",
+        manifest.arch.display_name(),
+        params.model_path.display(),
+        manifest.tensor_count,
+        manifest.file_size_mb,
+    ))
 }
 
 #[cfg(test)]

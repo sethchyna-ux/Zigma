@@ -351,7 +351,7 @@ impl LoraCrossAttention {
             let xs = nn::ops::softmax(&xs, D::Minus1)?.matmul(&value.i(start_idx..end_idx)?)?;
             hidden_states.push(xs);
         }
-        let stacked = Tensor::stack(&hidden_states, 0)?.to_dtype(in_dtype)?;
+        let stacked = Tensor::cat(&hidden_states, 0)?.to_dtype(in_dtype)?;
         self.reshape_batch_dim_to_heads(&stacked)
     }
 

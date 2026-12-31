@@ -22,13 +22,13 @@ target/release/zigma-node \
   --worker \
   --listen 0.0.0.0:50051 \
   --node-id arch-worker-nvidia \
-  --auth-token "your-secure-shared-token" \
+  --auth-token "<your-rpc-token>" \
   --allowed-model-dir /home/models
 ```
 
 ### Option B: Via Environment Variable
 ```sh
-export ZIGMA_RPC_TOKEN="your-secure-shared-token"
+export ZIGMA_RPC_TOKEN="<your-rpc-token>"
 target/release/zigma-node \
   --worker \
   --listen 0.0.0.0:50051 \
@@ -55,12 +55,12 @@ Coordinators connecting to the worker must supply the matching token.
 
 ### Option A: Via Environment Variable (Recommended for scripts)
 ```sh
-export ZIGMA_RPC_TOKEN="your-secure-shared-token"
+export ZIGMA_RPC_TOKEN="<your-rpc-token>"
 cargo run -p zigma-cli -- \
   --train \
   --model-size default \
   --split-mode layer \
-  --arch-worker http://10.77.0.2:50051
+  --arch-worker http://<worker-host>:50051
 ```
 
 ### Option B: Via `--rpc-token` Command-Line Flag
@@ -69,8 +69,8 @@ cargo run -p zigma-cli -- \
   --train \
   --model-size default \
   --split-mode layer \
-  --arch-worker http://10.77.0.2:50051 \
-  --rpc-token "your-secure-shared-token"
+  --arch-worker http://<worker-host>:50051 \
+  --rpc-token "<your-rpc-token>"
 ```
 
 ---
@@ -84,7 +84,7 @@ macOS GUI applications launched via Finder, Dock, or Spotlight do **not** inheri
 For a terminal launch, set the variable on the executable process:
 
 ```sh
-ZIGMA_RPC_TOKEN="your-secure-shared-token" \
+ZIGMA_RPC_TOKEN="<your-rpc-token>" \
   Zigma.app/Contents/MacOS/Zigma
 ```
 
@@ -101,13 +101,13 @@ If you don't want to re-bundle the app when tokens rotate, place the token in ei
 1. **Workspace metadata file (current repository/directory):**
    ```sh
    mkdir -p .zigma
-   echo "your-secure-shared-token" > .zigma/rpc_token
+   echo "<your-rpc-token>" > .zigma/rpc_token
    chmod 600 .zigma/rpc_token
    ```
 2. **Global user config file (cross-workspace):**
    ```sh
    mkdir -p ~/.config/zigma
-   echo "your-secure-shared-token" > ~/.config/zigma/rpc_token
+   echo "<your-rpc-token>" > ~/.config/zigma/rpc_token
    chmod 600 ~/.config/zigma/rpc_token
    ```
 

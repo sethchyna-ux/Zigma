@@ -6,12 +6,11 @@ use zigma_governance::governance::{CircuitBreakerConfig, FlightRecorder};
 use zigma_governance::mcp::{
     namespace_tool_id, parse_namespaced_tool_id, parse_skill_document, redact_http_headers,
     serve_stdio_loop, validate_http_request_consistency, validate_json_against_schema,
-    validate_origin, validate_streamable_http_endpoint, wrap_untrusted_payload,
-    DiagnosticSeverity, GovernedCallContext, GovernedMcpGateway, HttpGuardError,
-    InMemoryMcpRegistry, McpError, McpErrorCode, McpImplementationInfo, McpServerHandler,
-    McpToolAnnotations, McpToolCall, McpToolDefinition, McpToolExecutor, McpToolResult,
-    SkillRegistry, StdioMcpClient, StdioServerLaunch, MCP_PROTOCOL_VERSION_LEGACY,
-    MCP_PROTOCOL_VERSION_STATELESS,
+    validate_origin, validate_streamable_http_endpoint, wrap_untrusted_payload, DiagnosticSeverity,
+    GovernedCallContext, GovernedMcpGateway, HttpGuardError, InMemoryMcpRegistry, McpError,
+    McpErrorCode, McpImplementationInfo, McpServerHandler, McpToolAnnotations, McpToolCall,
+    McpToolDefinition, McpToolExecutor, McpToolResult, SkillRegistry, StdioMcpClient,
+    StdioServerLaunch, MCP_PROTOCOL_VERSION_LEGACY, MCP_PROTOCOL_VERSION_STATELESS,
 };
 use zigma_governance::security::{
     IsolationBoundary, SessionId, TenantContext, TenantId, TenantLifecycleState,
@@ -174,10 +173,11 @@ fn streamable_http_guards_check_locality_origin_and_header_body_consistency() {
         validate_origin(Some("https://evil.example"), &[]),
         Err(HttpGuardError::OriginRejected(_))
     ));
-    assert!(
-        validate_origin(Some("https://trusted.example"), &["https://trusted.example".into()])
-            .is_ok()
-    );
+    assert!(validate_origin(
+        Some("https://trusted.example"),
+        &["https://trusted.example".into()]
+    )
+    .is_ok());
 
     let body = serde_json::json!({
         "jsonrpc": "2.0",
@@ -262,7 +262,11 @@ impl McpServerHandler for MockHandler {
 async fn serve_stdio_loop_round_trips_both_protocol_eras() {
     let (client_io, server_io) = tokio::io::duplex(8192);
     let (sr, sw) = tokio::io::split(server_io);
-    let server_task = tokio::spawn(serve_stdio_loop(BufReader::new(sr), sw, Arc::new(MockHandler)));
+    let server_task = tokio::spawn(serve_stdio_loop(
+        BufReader::new(sr),
+        sw,
+        Arc::new(MockHandler),
+    ));
 
     let (cr, mut cw) = tokio::io::split(client_io);
     let mut lines = BufReader::new(cr).lines();
@@ -271,8 +275,12 @@ async fn serve_stdio_loop_round_trips_both_protocol_eras() {
     cw.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\"}\n")
         .await
         .unwrap();
-    let r1: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-    assert_eq!(r1["result"]["protocolVersion"], MCP_PROTOCOL_VERSION_STATELESS);
+    let r1: serde_json::Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(
+        r1["result"]["protocolVersion"],
+        MCP_PROTOCOL_VERSION_STATELESS
+    );
 
     // Notification produces no reply
     cw.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
@@ -281,7 +289,8 @@ async fn serve_stdio_loop_round_trips_both_protocol_eras() {
 
     // tools/call + malformed line recovery
     cw.write_all(b"not-json\n").await.unwrap();
-    let bad: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let bad: serde_json::Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(bad["error"]["code"], -32700);
 
     cw.write_all(
@@ -289,7 +298,8 @@ async fn serve_stdio_loop_round_trips_both_protocol_eras() {
     )
     .await
     .unwrap();
-    let r2: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let r2: serde_json::Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(r2["result"]["content"][0]["text"], "echo:hi");
 
     drop(cw);
@@ -350,7 +360,10 @@ done
         .expect("call tool");
     let txt = res.content[0].as_text().unwrap();
     assert!(txt.contains("<untrusted_mcp_data source=\"mcp_shmock_env_probe\""));
-    assert!(txt.contains("host= scoped=yes"), "host secret leaked: {txt}");
+    assert!(
+        txt.contains("host= scoped=yes"),
+        "host secret leaked: {txt}"
+    );
     assert!(!txt.contains("must-not-leak"));
 
     // Allow background stderr task a moment to drain
@@ -451,7 +464,9 @@ async fn governed_gateway_enforces_tenant_permissions_redaction_audit_and_breake
         SessionId::random(),
         IsolationBoundary::SharedProcessIsolatedMemory,
     );
-    tenant.transition_to(TenantLifecycleState::Suspended).unwrap();
+    tenant
+        .transition_to(TenantLifecycleState::Suspended)
+        .unwrap();
     let inactive_ctx = GovernedCallContext {
         tenant: &tenant,
         task_id: "gw-test",

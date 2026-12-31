@@ -56,7 +56,7 @@ The `zigma_50m_foundation_v1` run is stopped at step **26,850 / 60,000**; its
 last telemetry entry is 2026-12-12 13:53 local. It resumed from step 13,500 with:
 
 - `--training-backend metal`, `--worker-backend native-cuda` at
-  `http://10.77.0.2:50051`, `--boundary-dtype int8`, `--amp fp16`
+  `http://<worker-host>:50051`, `--boundary-dtype int8`, `--amp fp16`
 - `--seq-len 800 --batch-size 2 --micro-batches 16`, `corpus-bpe` vocab 8192
 - model: 8 layers, d_model 512, 8 heads, d_ff 1536 (the directory name says
   50M, but the stored config is the ~35M-class shape also used by
@@ -85,7 +85,7 @@ Checkpoints are written every 500 steps; the latest is `step_00026500`.
 | `zigma_200m_choochoo_warmstart_trial` | 500 | 24 / 768 / 12 / 2304 / 8192 / 1024 | 1.26 | 5.4 GB |
 | `vlm_5000` | 15,000 | 20 / 1024 / 8 / 1024 / 8192 / 1024 | 3.10 | 4.5 GB |
 
-Total checkpoint footprint on `/Volumes/remove` is roughly 70 GB.
+Total checkpoint footprint on the local training volume is roughly 70 GB.
 
 ## Platform notes and known gaps
 
@@ -94,9 +94,8 @@ Total checkpoint footprint on `/Volumes/remove` is roughly 70 GB.
   only exists in executables. Use
   `cargo test --workspace --exclude zigma-node-android` on the host; build the
   Android artifact with `scripts/build-android-node.sh` (cargo-ndk).
-- `/Volumes/remove` was at 94% capacity (32 GiB free) on 2026-12-12. Prune old
-  checkpoint steps before the next long run; every 500-step checkpoint of a
-  200M model costs several GB.
+- Prune old checkpoint steps before long runs on constrained storage volumes;
+  every 500-step checkpoint of a 200M model costs several GB.
 - The foundation run's validation loss is flat across 13k steps. Confirm the
   evaluation split, then review learning rate, effective batch size, or the
   INT8/FP16 numerics path before spending another 33k steps.
@@ -141,11 +140,9 @@ real changes.
 
 ## Operational notes
 
-The validated Pascal worker endpoint is `10.77.0.2:50051`. The recommended
-static direct-link layout is Mac `10.77.0.1/30` to worker `10.77.0.2/30`; verify
-the port before starting a run. On 2026-12-12 the Mac's `en4` reported
-`10.77.0.3/16`; the worker at `10.77.0.2:50051` accepted TCP connections while
-port 50052 was closed, so check the port a run is actually configured for.
+The validated Pascal worker listens on `<worker-host>:50051` (for example,
+over a dedicated point-to-point `/30` direct link between coordinator and
+worker); verify the configured port before starting a run.
 Worker bearer authentication is optional for local development but should be
 combined with TLS for non-loopback deployment. Never put a real token, private key, dataset, checkpoint, or model
 weight in the repository.

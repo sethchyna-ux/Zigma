@@ -1407,7 +1407,7 @@ struct ZigmaNativeStage {
 
         if (!gemm(ac.mlp_hidden, total_rows, F, false, lp.w_down.w, lp.w_down.w_f16, F, D, false, x_out_dst, total_rows, D, F, false, true, err_buf, err_cap)) return false;
         k_add_inplace_f32<<<(td + 255u) / 256u, 256, 0, stream>>>(x_out_dst, ac.x_mid, td);
-        return true;
+        return check_cuda(cudaGetLastError(), err_buf, err_cap, "layer_forward kernel launch");
     }
 
     bool layer_backward(
@@ -1459,7 +1459,7 @@ struct ZigmaNativeStage {
         if (compute_param_grads) {
             k_rmsnorm_bwd_dgamma<<<d_groups, 256, 0, stream>>>(d_z, ac.x_in, ac.inv_rms1, lp.norm1_gamma.grad, total_rows, D);
         }
-        return true;
+        return check_cuda(cudaGetLastError(), err_buf, err_cap, "layer_backward kernel launch");
     }
 
     bool head_loss_and_optional_backward(
@@ -1500,7 +1500,7 @@ struct ZigmaNativeStage {
                 k_rmsnorm_bwd_dgamma<<<d_groups, 256, 0, stream>>>(d_z, x_last, d_final_inv_rms, final_norm_gamma.grad, total_rows, D);
             }
         }
-        return true;
+        return check_cuda(cudaGetLastError(), err_buf, err_cap, "head_loss kernel launch");
     }
 };
 
@@ -2077,6 +2077,7 @@ int32_t zigma_native_stage_average_gradients(
         uint32_t count = static_cast<uint32_t>(param->len);
         k_scale_inplace_f32<<<(count + 255u) / 256u, 256, 0, stage->stream>>>(param->grad, scale, count);
     }
+    if (!check_cuda(cudaGetLastError(), err_buf, err_cap, "average_gradients launch")) return -1;
     return check_cuda(cudaStreamSynchronize(stage->stream), err_buf, err_cap, "average_gradients sync") ? 0 : -1;
 }
 
@@ -2101,6 +2102,7 @@ int32_t zigma_native_stage_grad_norm_sq_checked(
         );
         offset += blocks;
     }
+    if (!check_cuda(cudaGetLastError(), err_buf, err_cap, "grad_norm_sq launch")) return -1;
 
     if (!check_cuda(cudaMemcpyAsync(stage->h_finite_flag, stage->d_finite_flag, sizeof(uint32_t), cudaMemcpyDeviceToHost, stage->stream), err_buf, err_cap, "copy finite_flag")) return -1;
     if (!check_cuda(cudaMemcpyAsync(stage->h_partial_sq, stage->d_partial_sq, size_t(offset) * sizeof(double), cudaMemcpyDeviceToHost, stage->stream), err_buf, err_cap, "copy partial_sq")) return -1;
@@ -2161,6 +2163,7 @@ int32_t zigma_native_stage_adamw_step(
             inv_c1, inv_c2, cfg->eps, cfg->weight_decay, cfg->clip_scale
         );
     }
+    if (!check_cuda(cudaGetLastError(), err_buf, err_cap, "adamw_step launch")) return -1;
     return check_cuda(cudaStreamSynchronize(stage->stream), err_buf, err_cap, "adamw_step sync") ? 0 : -1;
 }
 

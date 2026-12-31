@@ -139,6 +139,7 @@ impl GgufModelBackend {
 
 struct CachedGgufModel {
     model_path: PathBuf,
+    tokenizer_path: Option<PathBuf>,
     modified_ns: u128,
     device_label: String,
     arch: String,
@@ -341,12 +342,22 @@ fn sample_from_logits(
         .map(|(_, p)| -p * p.ln())
         .sum();
 
-    probs.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let top5: Vec<(u32, f32)> = probs.iter().take(5).copied().collect();
-
     if temperature <= 1e-5 {
-        let (id, p) = probs[0];
-        return (id, p, entropy, top5);
+        let mut best_id = 0u32;
+        let mut best_p = -1.0f32;
+        for &(id, p) in &probs {
+            if p > best_p {
+                best_p = p;
+                best_id = id;
+            }
+        }
+        let top5_k = 5.min(probs.len());
+        if top5_k < probs.len() {
+            probs.select_nth_unstable_by(top5_k - 1, |a, b| b.1.total_cmp(&a.1));
+            probs.truncate(top5_k);
+        }
+        probs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        return (best_id, best_p.max(0.0), entropy, probs);
     }
 
     let k = if top_k == 0 {
@@ -354,7 +365,15 @@ fn sample_from_logits(
     } else {
         top_k.min(probs.len())
     };
-    let mut pool = &probs[..k];
+    let keep = k.max(5).min(probs.len());
+    if keep < probs.len() {
+        probs.select_nth_unstable_by(keep - 1, |a, b| b.1.total_cmp(&a.1));
+        probs.truncate(keep);
+    }
+    probs.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let top5: Vec<(u32, f32)> = probs.iter().take(5).copied().collect();
+
+    let mut pool = &probs[..k.min(probs.len())];
     if top_p > 0.0 && top_p < 1.0 {
         let mut cum = 0.0f32;
         let mut cutoff = pool.len();
@@ -492,6 +511,7 @@ where
 
     let needs_reload = guard.as_ref().is_none_or(|c| {
         c.model_path != params.model_path
+            || c.tokenizer_path != params.tokenizer_path
             || c.modified_ns != modified_ns
             || c.device_label != device_label
             || !c.model.supports_kv_reset()
@@ -541,10 +561,16 @@ where
                 quantized_phi3::ModelWeights::from_gguf(false, content, &mut reader, &device)
                     .map_err(|e| format!("Failed loading Phi-3 GGUF weights: {e}"))?,
             ),
-            "gemma" | "gemma2" | "gemma3" => GgufModelBackend::Gemma3(
+            "gemma3" => GgufModelBackend::Gemma3(
                 quantized_gemma3::ModelWeights::from_gguf(content, &mut reader, &device)
-                    .map_err(|e| format!("Failed loading Gemma GGUF weights: {e}"))?,
+                    .map_err(|e| format!("Failed loading Gemma 3 GGUF weights: {e}"))?,
             ),
+            "gemma" | "gemma2" => {
+                return Err(format!(
+                    "GGUF architecture '{arch}' is not supported by Candle's Gemma 3 quantized loader; \
+                     use a Gemma 3, Qwen2/2.5/3, Llama, or Phi-3 GGUF checkpoint."
+                ));
+            }
             _ => GgufModelBackend::Llama(
                 quantized_llama::ModelWeights::from_gguf(content, &mut reader, &device).map_err(
                     |e| format!("Failed loading Llama-family ({arch}) GGUF weights: {e}"),
@@ -554,6 +580,7 @@ where
 
         *guard = Some(CachedGgufModel {
             model_path: params.model_path.clone(),
+            tokenizer_path: params.tokenizer_path.clone(),
             modified_ns,
             device_label: device_label.to_string(),
             arch,
@@ -670,14 +697,17 @@ where
     let mut samples = Vec::with_capacity(params.max_new_tokens);
     let mut stop_reason: Option<String> = None;
     let t_decode = Instant::now();
+    let mut recent_window: Vec<u32> = Vec::with_capacity(64);
     for pos in prompt_ids.len()..(prompt_ids.len() + params.max_new_tokens) {
         if params.repeat_penalty.is_finite() && params.repeat_penalty > 1.0 {
-            let mut recent: Vec<u32> = Vec::with_capacity(prompt_ids.len() + generated_ids.len());
-            recent.extend_from_slice(&prompt_ids);
-            recent.extend_from_slice(&generated_ids);
+            recent_window.clear();
+            let gen_take = generated_ids.len().min(64);
+            let prompt_take = 64usize.saturating_sub(gen_take).min(prompt_ids.len());
+            recent_window.extend_from_slice(&prompt_ids[prompt_ids.len() - prompt_take..]);
+            recent_window.extend_from_slice(&generated_ids[generated_ids.len() - gen_take..]);
             crate::training::generator::TextGenerator::apply_repetition_penalty(
                 &mut logits_vec,
-                &recent,
+                &recent_window,
                 params.repeat_penalty,
                 64,
             );

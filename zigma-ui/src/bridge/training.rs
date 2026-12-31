@@ -90,14 +90,13 @@ pub(super) fn handle_kill_all_cli_runs(
             }
         }
     }
-    #[cfg(unix)]
-    {
-        let _ = Command::new("pkill")
-            .args(["-f", "zigma-cli.*--train"])
-            .status();
-    }
     if let Ok(mut guard) = attached_slot.lock() {
-        *guard = None;
+        if let Some(attached) = guard.take() {
+            #[cfg(unix)]
+            {
+                let _ = super::send_unix_signal(attached.pid, libc::SIGTERM);
+            }
+        }
     }
     let _ = tx.send(UiEvent::ExternalRunDetached);
     let _ = tx.send(UiEvent::TrainingFinished("Killed by user".into()));

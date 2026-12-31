@@ -168,9 +168,8 @@ pub struct StreamableHttpMcpClient {
 impl StreamableHttpMcpClient {
     /// Validates endpoint locality/policy and creates a client without connecting yet.
     pub fn new(config: StreamableHttpClientConfig) -> Result<Self, McpError> {
-        validate_streamable_http_endpoint(&config.endpoint, config.allow_remote).map_err(|e| {
-            McpError::new(McpErrorCode::PermissionDenied, e.to_string())
-        })?;
+        validate_streamable_http_endpoint(&config.endpoint, config.allow_remote)
+            .map_err(|e| McpError::new(McpErrorCode::PermissionDenied, e.to_string()))?;
         let url = parse_http_url(&config.endpoint)?;
         if url.scheme == "https" {
             return Err(McpError::new(
@@ -238,9 +237,10 @@ impl StreamableHttpMcpClient {
         let val = self
             .post_rpc(
                 "initialize",
-                Some(serde_json::to_value(params).map_err(|e| {
-                    McpError::new(McpErrorCode::InternalError, e.to_string())
-                })?),
+                Some(
+                    serde_json::to_value(params)
+                        .map_err(|e| McpError::new(McpErrorCode::InternalError, e.to_string()))?,
+                ),
             )
             .await?;
         let parsed: McpInitializeResult = serde_json::from_value(val).map_err(|e| {
@@ -399,7 +399,10 @@ impl StreamableHttpMcpClient {
             }
         }
         Err(last_err.unwrap_or_else(|| {
-            McpError::new(McpErrorCode::TransportError, "Streamable HTTP request failed")
+            McpError::new(
+                McpErrorCode::TransportError,
+                "Streamable HTTP request failed",
+            )
         }))
     }
 
@@ -425,7 +428,9 @@ impl StreamableHttpMcpClient {
                 (
                     McpError::new(
                         McpErrorCode::TransportError,
-                        format!("Failed connecting to MCP HTTP server '{server_name}' ({addr}): {e}"),
+                        format!(
+                            "Failed connecting to MCP HTTP server '{server_name}' ({addr}): {e}"
+                        ),
                     ),
                     true,
                 )
@@ -459,8 +464,9 @@ impl StreamableHttpMcpClient {
             })?;
 
             let mut reader = BufReader::new(stream);
-            let (status_code, headers, resp_body) =
-                read_http_response(&mut reader).await.map_err(|e| (e, true))?;
+            let (status_code, headers, resp_body) = read_http_response(&mut reader)
+                .await
+                .map_err(|e| (e, true))?;
             if status_code == 401 {
                 return Err((
                     McpError::new(
@@ -480,7 +486,7 @@ impl StreamableHttpMcpClient {
                 ));
             }
             if !(200..300).contains(&status_code) {
-                let retryable = matches!(status_code, 502 | 503 | 504);
+                let retryable = matches!(status_code, 502..=504);
                 return Err((
                     McpError::new(
                         McpErrorCode::TransportError,
@@ -771,7 +777,10 @@ pub async fn start_streamable_http_server<H: McpServerHandler + 'static>(
     let listener = TcpListener::bind(config.bind_addr).await.map_err(|e| {
         McpError::new(
             McpErrorCode::TransportError,
-            format!("Failed binding Streamable HTTP MCP server on {}: {e}", config.bind_addr),
+            format!(
+                "Failed binding Streamable HTTP MCP server on {}: {e}",
+                config.bind_addr
+            ),
         )
     })?;
     let local_addr = listener.local_addr().map_err(|e| {
@@ -878,7 +887,10 @@ async fn handle_http_connection<H: McpServerHandler + ?Sized>(
     if let Some(ref expected_token) = config.bearer_token {
         let provided = headers
             .get("authorization")
-            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+            .and_then(|v| {
+                v.strip_prefix("Bearer ")
+                    .or_else(|| v.strip_prefix("bearer "))
+            })
             .unwrap_or("");
         if !ct_eq_bytes(provided.as_bytes(), expected_token.as_bytes()) {
             return write_http_json_error(
@@ -1061,7 +1073,7 @@ async fn read_http_request<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
         return Err((400, "Empty HTTP request".into()));
     }
     header_bytes += request_line.len();
-    let mut parts = request_line.trim().split_whitespace();
+    let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_ascii_uppercase();
     let target = parts.next().unwrap_or("");
     let path = target.split('?').next().unwrap_or("/").to_string();
@@ -1087,10 +1099,7 @@ async fn read_http_request<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
             if key == "content-length" {
                 if let Some(prev) = headers.get(&key) {
                     if prev != &val {
-                        return Err((
-                            400,
-                            "Conflicting duplicate Content-Length headers".into(),
-                        ));
+                        return Err((400, "Conflicting duplicate Content-Length headers".into()));
                     }
                 }
             }
@@ -1106,12 +1115,9 @@ async fn read_http_request<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     }
 
     let content_length = match headers.get("content-length") {
-        Some(raw) => raw.parse::<usize>().map_err(|_| {
-            (
-                400,
-                format!("Invalid Content-Length header '{raw}'"),
-            )
-        })?,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| (400, format!("Invalid Content-Length header '{raw}'")))?,
         None => 0,
     };
     if content_length > max_body_bytes {

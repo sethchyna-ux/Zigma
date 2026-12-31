@@ -41,8 +41,8 @@ fn step() -> PipelineStepRequest {
 async fn worker_rejects_bad_requests_and_restores_complete_snapshot() {
     let dir = std::env::temp_dir().join(format!("zigma-worker-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let service = DistributedTrainingWorkerService::new("test")
-        .with_allowed_model_dirs(vec![dir.clone()]);
+    let service =
+        DistributedTrainingWorkerService::new("test").with_allowed_model_dirs(vec![dir.clone()]);
     service
         .init_training_session(Request::new(request()))
         .await

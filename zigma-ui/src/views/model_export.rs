@@ -105,12 +105,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             );
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button("📂 Browse…").clicked() {
+                                if ui.button("📂 File…").clicked() {
                                     file_dialog::pick_file(
                                         ui.ctx(),
                                         "model_export_checkpoint",
-                                        Some("Select Zigma Checkpoint (.zigma)"),
-                                        &[("Zigma Checkpoint", &["zigma"])],
+                                        Some("Select Zigma Checkpoint (.zigma / checkpoint.json)"),
+                                        &[("Zigma Checkpoint", &["zigma", "json"])],
+                                    );
+                                }
+                                if ui.button("📁 Folder…").clicked() {
+                                    file_dialog::pick_folder(
+                                        ui.ctx(),
+                                        "model_export_checkpoint",
+                                        Some("Select Zigma Checkpoint Directory (step_*)"),
                                     );
                                 }
                                 if ui
@@ -121,9 +128,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                     )
                                     .clicked()
                                 {
-                                    let p = PathBuf::from(
-                                        state.model_export.checkpoint_path.trim(),
-                                    );
+                                    let p =
+                                        PathBuf::from(state.model_export.checkpoint_path.trim());
                                     state.model_export.is_inspecting = true;
                                     state.model_export.status_line =
                                         format!("Inspecting {}…", p.display());
@@ -165,11 +171,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                     state.model_export.checkpoint_path = p_str;
                                     if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
                                         state.model_export.model_name = stem.to_string();
-                                        state.model_export.output_path =
-                                            default_output_for_format(
-                                                stem,
-                                                state.model_export.format,
-                                            );
+                                        state.model_export.output_path = default_output_for_format(
+                                            stem,
+                                            state.model_export.format,
+                                        );
                                     }
                                     state.model_export.is_inspecting = true;
                                     bridge.send(BridgeCommand::InspectCheckpointForExport(p));
@@ -193,11 +198,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 ExportFormat::SafetensorsF32,
                                 ExportFormat::ZigmaInferenceClean,
                             ] {
-                                ui.radio_value(
-                                    &mut state.model_export.format,
-                                    fmt,
-                                    fmt.label(),
-                                );
+                                ui.radio_value(&mut state.model_export.format, fmt, fmt.label());
                             }
                             if state.model_export.format != prev_fmt {
                                 state.model_export.output_path = default_output_for_format(
@@ -212,10 +213,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 let name_w = (ui.available_width() - 4.0).max(100.0);
                                 if ui
                                     .add(
-                                        TextEdit::singleline(
-                                            &mut state.model_export.model_name,
-                                        )
-                                        .desired_width(name_w),
+                                        TextEdit::singleline(&mut state.model_export.model_name)
+                                            .desired_width(name_w),
                                     )
                                     .changed()
                                 {
@@ -285,17 +284,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                         &[("JSON", &["json"])],
                                     );
                                 }
-                                let tok_entries =
-                                    state.tokenizer_studio.registry.entries.clone();
+                                let tok_entries = state.tokenizer_studio.registry.entries.clone();
                                 if !tok_entries.is_empty() {
                                     egui::ComboBox::from_id_salt("model_export_tok_picker")
                                         .selected_text("🏷 Labeled…")
                                         .show_ui(ui, |ui| {
                                             for entry in &tok_entries {
-                                                let lbl = format!(
-                                                    "{} [{}]",
-                                                    entry.label, entry.domain
-                                                );
+                                                let lbl =
+                                                    format!("{} [{}]", entry.label, entry.domain);
                                                 if ui
                                                     .selectable_label(
                                                         state.model_export.tokenizer_path

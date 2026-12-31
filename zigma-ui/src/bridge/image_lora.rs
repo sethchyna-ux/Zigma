@@ -487,8 +487,8 @@ async fn run_remote_lora(
         worker_addr.to_string(),
         crate::rpc_token::get(),
     )
-        .await
-        .map_err(|e| e.to_string())?;
+    .await
+    .map_err(|e| e.to_string())?;
 
     let inline_samples = if image_dir.is_dir() {
         let samples = collect_image_samples(image_dir, &launch.default_caption)?;

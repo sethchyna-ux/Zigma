@@ -401,9 +401,9 @@ impl PatchBoundaryPolicy for EntropyThresholdPatcher {
         }
         let mut out = vec![0usize];
         let mut last = 0usize;
-        for i in 1..tokens.len() {
+        for (i, &score) in scores.iter().enumerate().take(tokens.len()).skip(1) {
             let since = i - last;
-            let wants = (scores[i] > self.threshold && since >= min_patch) || since >= max_patch;
+            let wants = (score > self.threshold && since >= min_patch) || since >= max_patch;
             if !wants {
                 continue;
             }
@@ -447,9 +447,7 @@ impl FromStr for PatcherKind {
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "fixed-stride" | "fixed" | "fixed_stride" => Ok(Self::FixedStride),
-            "entropy-threshold" | "entropy" | "boundary-probability" => {
-                Ok(Self::EntropyThreshold)
-            }
+            "entropy-threshold" | "entropy" | "boundary-probability" => Ok(Self::EntropyThreshold),
             other => Err(format!(
                 "Unsupported patcher '{other}'; expected one of: {}",
                 Self::CLI_VALUES.join(", ")
@@ -772,9 +770,7 @@ impl ByteModeConfig {
                     ));
                 }
                 if self.patcher != PatcherConfig::default() {
-                    return Err(
-                        "byte-patch patcher settings require --tokenizer byte-patch".into(),
-                    );
+                    return Err("byte-patch patcher settings require --tokenizer byte-patch".into());
                 }
             }
             InputCodec::BytePatch => {
@@ -916,11 +912,10 @@ mod tests {
         }
         let raw = FixedStridePatcher::new(4, false).unwrap();
         assert_eq!(raw.boundaries(&ids, None), vec![0, 4, 8, 12, 16]);
-        assert!(
-            raw.boundaries(&ids, None)
-                .iter()
-                .any(|&p| is_continuation(ids[p]))
-        );
+        assert!(raw
+            .boundaries(&ids, None)
+            .iter()
+            .any(|&p| is_continuation(ids[p])));
         assert!(FixedStridePatcher::new(0, true).is_err());
         assert!(safe.boundaries(&[], None).is_empty());
     }

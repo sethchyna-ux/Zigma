@@ -256,7 +256,8 @@ pub struct ArenaComparisonReport {
     pub tokens_b: Vec<TokenSampleTelemetry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ClusterNodeEntry {
     pub label: String,
     pub endpoint: String,
@@ -322,6 +323,7 @@ pub fn default_cluster_nodes() -> Vec<ClusterNodeEntry> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PersistedWorkspaceState {
     pub worker_endpoint: String,
     #[serde(default = "default_recent_worker_endpoints")]
@@ -1761,9 +1763,8 @@ impl UiState {
                     applied_flags += 1;
                 }
                 "--patch-utf8-safe" => {
-                    self.training.patch_utf8_safe = take_val(&mut index)?
-                        .parse::<bool>()
-                        .unwrap_or(true);
+                    self.training.patch_utf8_safe =
+                        take_val(&mut index)?.parse::<bool>().unwrap_or(true);
                     applied_flags += 1;
                 }
                 "--tokenizer-path" => {
@@ -2369,7 +2370,8 @@ impl Default for ScratchDitUiState {
             gen_out_path: "scratch_dit_output.png".into(),
             is_training: false,
             is_generating: false,
-            status_line: "Ready — train a native Flow-Matching DiT from scratch (no SDXL, no LoRA).".into(),
+            status_line:
+                "Ready — train a native Flow-Matching DiT from scratch (no SDXL, no LoRA).".into(),
             preview_png_bytes: None,
             live_cli_summary: String::new(),
             live_last_poll_ms: 0,
@@ -3129,6 +3131,10 @@ pub fn load_lora_into_patcher(
     Ok(lora_id)
 }
 
+fn default_inference_repeat_penalty() -> String {
+    "1.12".into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{compute_ema, lttb_downsample, parse_shell_words, parse_tensor_split, UiState};
@@ -3220,7 +3226,9 @@ mod tests {
     fn hydrates_byte_patch_training_flags_with_legacy_defaults() {
         let mut state = UiState::default();
         let cmd = r#"zigma-cli --train --tokenizer byte-patch --patch-layout byte-grid --patch-stride 6 --patch-utf8-safe false --denoise noisy-byte --denoise-mask-ratio 0.2"#;
-        let parsed = state.hydrate_from_command_str(cmd).expect("parse byte-patch");
+        let parsed = state
+            .hydrate_from_command_str(cmd)
+            .expect("parse byte-patch");
         assert!(parsed >= 5);
         assert_eq!(state.training.tokenizer, "byte-patch");
         assert_eq!(state.training.patch_layout, "byte-grid");
@@ -3240,7 +3248,9 @@ mod tests {
 
         let mut pooled = UiState::default();
         pooled
-            .hydrate_from_command_str("zigma-cli --train --tokenizer byte-patch --patch-layout patch-pooled")
+            .hydrate_from_command_str(
+                "zigma-cli --train --tokenizer byte-patch --patch-layout patch-pooled",
+            )
             .expect("parse pooled");
         assert_eq!(pooled.training.patch_layout, "patch-pooled");
     }
@@ -3329,8 +3339,4 @@ mod tests {
         // Should drop the 44.0 and average 600, 610, 590 = 600.0
         assert_eq!(state.rolling_avg_tok_per_sec(), 600.0);
     }
-}
-
-fn default_inference_repeat_penalty() -> String {
-    "1.12".into()
 }

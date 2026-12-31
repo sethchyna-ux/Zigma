@@ -914,7 +914,12 @@ impl AutoFitEngine {
                         }
                     }
 
-                    let tier = allocated_tier.expect("Layer must have been placed or errored");
+                    let tier = allocated_tier.ok_or_else(|| AutoFitError::AllTiersExhausted {
+                        required_bytes: pipeline.total_weights_bytes(),
+                        available_bytes: gpu_usable_headrooms.iter().sum::<u64>()
+                            + host_usable_headroom
+                            + disk_usable_headroom,
+                    })?;
                     layer_placements.push(LayerPlacement {
                         layer_index: layer_idx,
                         tier,
@@ -991,8 +996,7 @@ impl AutoFitEngine {
         };
 
         // 7. Construct Disk Offload allocation record
-        let disk_offload_allocation = if disk_allocated_weights > 0 || disk_offload.is_some() {
-            let disk = disk_offload.expect("Disk spec present when disk offload configured");
+        let disk_offload_allocation = if let Some(disk) = disk_offload {
             let pages_count = if page_size_bytes > 0 {
                 (disk_allocated_weights as f64 / page_size_bytes as f64).ceil() as usize
             } else {

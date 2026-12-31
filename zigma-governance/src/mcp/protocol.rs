@@ -131,9 +131,7 @@ impl McpToolDefinition {
     pub fn namespaced_untrusted(&self, server_name: &str) -> Self {
         let mut annotations = self.annotations.clone().unwrap_or_default();
         annotations.untrusted = true;
-        annotations.title = annotations
-            .title
-            .map(|t| sanitize_untrusted_text(&t, 256));
+        annotations.title = annotations.title.map(|t| sanitize_untrusted_text(&t, 256));
         let desc = self.description.as_deref().map(|d| {
             format!(
                 "[UNTRUSTED external MCP tool description from '{server_name}'] {}",
@@ -451,7 +449,11 @@ fn sanitize_segment(raw: &str) -> String {
 
 /// Builds a canonical namespaced tool ID: `mcp.<server>.<tool>`.
 pub fn namespace_tool_id(server: &str, tool: &str) -> String {
-    format!("mcp.{}.{}", sanitize_segment(server), sanitize_segment(tool))
+    format!(
+        "mcp.{}.{}",
+        sanitize_segment(server),
+        sanitize_segment(tool)
+    )
 }
 
 /// Splits a canonical `mcp.<server>.<tool>` identifier into `(server, tool)`.
@@ -524,7 +526,9 @@ fn validate_at_path(
 
     if let Some(enum_vals) = obj.get("enum").and_then(|v| v.as_array()) {
         if !enum_vals.contains(value) {
-            return Err(format!("{path}: value is not one of the allowed enum entries"));
+            return Err(format!(
+                "{path}: value is not one of the allowed enum entries"
+            ));
         }
     }
 
@@ -543,10 +547,9 @@ fn validate_at_path(
         };
         let ok = match expected_type {
             serde_json::Value::String(ty) => type_matches(ty),
-            serde_json::Value::Array(list) => list
-                .iter()
-                .filter_map(|v| v.as_str())
-                .any(type_matches),
+            serde_json::Value::Array(list) => {
+                list.iter().filter_map(|v| v.as_str()).any(type_matches)
+            }
             _ => true,
         };
         if !ok {
@@ -618,7 +621,9 @@ fn validate_at_path(
                     if !known {
                         match additional {
                             serde_json::Value::Bool(false) => {
-                                return Err(format!("{path}: unexpected additional property '{k}'"));
+                                return Err(format!(
+                                    "{path}: unexpected additional property '{k}'"
+                                ));
                             }
                             serde_json::Value::Object(_) => {
                                 validate_at_path(v, additional, &format!("{path}.{k}"))?;

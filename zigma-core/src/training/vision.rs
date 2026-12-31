@@ -142,6 +142,7 @@ pub fn patchify_rgb_bytes(rgb: &[u8], config: &VisionConfig) -> Vec<f32> {
 }
 
 const CLIP_IMAGE_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
+#[allow(clippy::excessive_precision)]
 const CLIP_IMAGE_STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
 const CLIP_FEATURE_CACHE_LIMIT: usize = 512;
 

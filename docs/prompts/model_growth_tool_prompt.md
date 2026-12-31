@@ -1,6 +1,6 @@
 # Agent prompt: Zigma model growth tool (deeper + wider)
 
-You are working in the Zigma repo (`/Volumes/remove/Zigma`, Rust workspace: `zigma-core`, `zigma-cli`, `zigma-node`, `zigma-ui`). Implement a **checkpoint growth tool** that takes a trained from-scratch text-transformer checkpoint and produces a larger checkpoint that is **function-preserving** (same outputs/loss at step 0 of the grown model, within fp tolerance), so training can continue with `--warm-start`.
+You are working in the Zigma repo (Rust workspace: `zigma-core`, `zigma-cli`, `zigma-node`, `zigma-ui`). Implement a **checkpoint growth tool** that takes a trained from-scratch text-transformer checkpoint and produces a larger checkpoint that is **function-preserving** (same outputs/loss at step 0 of the grown model, within fp tolerance), so training can continue with `--warm-start`.
 
 ## Goal
 

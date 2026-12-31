@@ -48,9 +48,9 @@ pub struct ScratchDitGenLaunch {
     pub prefer_metal: bool,
 }
 
-fn build_encoder(
-    tokenizer_path: Option<&PathBuf>,
-) -> Result<(usize, Box<dyn Fn(&str) -> Vec<u32>>), String> {
+type ScratchTextEncoder = Box<dyn Fn(&str) -> Vec<u32>>;
+
+fn build_encoder(tokenizer_path: Option<&PathBuf>) -> Result<(usize, ScratchTextEncoder), String> {
     if let Some(tok_path) = tokenizer_path {
         let tok = CorpusBpeTokenizer::from_file(tok_path)?;
         let vocab = tok.vocab_size();

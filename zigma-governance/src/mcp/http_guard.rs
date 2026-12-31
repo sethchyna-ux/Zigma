@@ -25,10 +25,9 @@ fn parse_scheme_host(url: &str) -> Option<(&str, &str)> {
     let trimmed = url.trim();
     let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
         ("http", r)
-    } else if let Some(r) = trimmed.strip_prefix("https://") {
-        ("https", r)
     } else {
-        return None;
+        let r = trimmed.strip_prefix("https://")?;
+        ("https", r)
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() {
@@ -49,13 +48,19 @@ fn parse_scheme_host(url: &str) -> Option<(&str, &str)> {
     Some((scheme, host))
 }
 
-/// Returns `true` when the URL targets loopback (`127.0.0.1`, `localhost`, or `::1`).
+/// Returns `true` when the URL targets loopback (`127.0.0.0/8`, `localhost`, or `::1`).
 pub fn is_loopback_endpoint(url: &str) -> bool {
     let Some((_scheme, host)) = parse_scheme_host(url) else {
         return false;
     };
     let lower = host.to_ascii_lowercase();
-    lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower.starts_with("127.")
+    if lower == "localhost" {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
 }
 
 /// Validates a Streamable HTTP endpoint against Zigma's localhost-first policy.
@@ -80,7 +85,10 @@ pub fn validate_streamable_http_endpoint(
 
 /// Validates an incoming HTTP `Origin` header against an explicit allowlist.
 /// Absent `Origin` is accepted for non-browser CLI/daemon clients.
-pub fn validate_origin(origin: Option<&str>, allowed_origins: &[String]) -> Result<(), HttpGuardError> {
+pub fn validate_origin(
+    origin: Option<&str>,
+    allowed_origins: &[String],
+) -> Result<(), HttpGuardError> {
     let Some(raw) = origin.map(str::trim).filter(|o| !o.is_empty()) else {
         return Ok(());
     };
@@ -126,7 +134,10 @@ pub fn validate_http_request_consistency(
     if media_type != "application/json" {
         return Err(HttpGuardError::InvalidContentType(ct.to_string()));
     }
-    if let Some(len_raw) = content_length_header.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(len_raw) = content_length_header
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let parsed = len_raw.parse::<usize>().map_err(|_| {
             HttpGuardError::HeaderBodyMismatch(format!("invalid Content-Length '{len_raw}'"))
         })?;

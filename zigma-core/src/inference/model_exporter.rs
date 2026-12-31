@@ -108,7 +108,10 @@ fn transpose_2d(data: &[f32], rows: usize, cols: usize) -> Result<Vec<f32>, Stri
 fn estimate_params(cfg: &TransformerConfig) -> u64 {
     let emb = (cfg.vocab_size as u64) * (cfg.d_model as u64);
     let lm_head = emb;
-    let per_layer = 4 * (cfg.d_model as u64) * (cfg.d_model as u64)
+    let head_dim = cfg.d_model / cfg.num_heads.max(1);
+    let kv_dim = (cfg.num_kv_heads as u64) * (head_dim as u64);
+    let per_layer = 2 * (cfg.d_model as u64) * (cfg.d_model as u64)
+        + 2 * (cfg.d_model as u64) * kv_dim
         + 3 * (cfg.d_model as u64) * (cfg.d_ff as u64)
         + 2 * (cfg.d_model as u64);
     emb + lm_head + (cfg.num_layers as u64) * per_layer + (cfg.d_model as u64)
@@ -116,15 +119,15 @@ fn estimate_params(cfg: &TransformerConfig) -> u64 {
 
 /// Inspects a `.zigma` checkpoint and returns architecture + size estimates for export.
 pub fn inspect_checkpoint_for_export(path: &Path) -> Result<CheckpointExportPreview, String> {
-    let ckpt = CheckpointManager::load(path)
-        .map_err(|e| format!("Failed loading checkpoint {}: {e}", path.display()))?;
-    let cfg = &ckpt.config;
+    let meta = CheckpointManager::load_metadata(path)
+        .map_err(|e| format!("Failed loading checkpoint metadata {}: {e}", path.display()))?;
+    let cfg = &meta.config;
     let params = estimate_params(cfg);
     let mib = 1024.0 * 1024.0;
     Ok(CheckpointExportPreview {
         checkpoint_path: path.display().to_string(),
-        step: ckpt.step,
-        loss: ckpt.loss,
+        step: meta.step,
+        loss: meta.loss,
         vocab_size: cfg.vocab_size,
         d_model: cfg.d_model,
         num_layers: cfg.num_layers,
@@ -192,6 +195,9 @@ fn build_llama_named_tensors(
         (vec![cfg.vocab_size, cfg.d_model], lm_head_t),
     );
 
+    let head_dim = cfg.d_model / cfg.num_heads.max(1);
+    let kv_dim = cfg.num_kv_heads * head_dim;
+
     for i in 0..cfg.num_layers {
         let n1 = get(&format!("layer_{i}.norm1.gamma"))?;
         let n2 = get(&format!("layer_{i}.norm2.gamma"))?;
@@ -200,16 +206,8 @@ fn build_llama_named_tensors(
             cfg.d_model,
             cfg.d_model,
         )?;
-        let wk = transpose_2d(
-            get(&format!("layer_{i}.attn.w_k"))?,
-            cfg.d_model,
-            cfg.d_model,
-        )?;
-        let wv = transpose_2d(
-            get(&format!("layer_{i}.attn.w_v"))?,
-            cfg.d_model,
-            cfg.d_model,
-        )?;
+        let wk = transpose_2d(get(&format!("layer_{i}.attn.w_k"))?, cfg.d_model, kv_dim)?;
+        let wv = transpose_2d(get(&format!("layer_{i}.attn.w_v"))?, cfg.d_model, kv_dim)?;
         let wo = transpose_2d(
             get(&format!("layer_{i}.attn.w_out"))?,
             cfg.d_model,
@@ -242,11 +240,11 @@ fn build_llama_named_tensors(
             );
             out.insert(
                 format!("blk.{i}.attn_k.weight"),
-                (vec![cfg.d_model, cfg.d_model], wk),
+                (vec![kv_dim, cfg.d_model], wk),
             );
             out.insert(
                 format!("blk.{i}.attn_v.weight"),
-                (vec![cfg.d_model, cfg.d_model], wv),
+                (vec![kv_dim, cfg.d_model], wv),
             );
             out.insert(
                 format!("blk.{i}.attn_output.weight"),
@@ -279,11 +277,11 @@ fn build_llama_named_tensors(
             );
             out.insert(
                 format!("model.layers.{i}.self_attn.k_proj.weight"),
-                (vec![cfg.d_model, cfg.d_model], wk),
+                (vec![kv_dim, cfg.d_model], wk),
             );
             out.insert(
                 format!("model.layers.{i}.self_attn.v_proj.weight"),
-                (vec![cfg.d_model, cfg.d_model], wv),
+                (vec![kv_dim, cfg.d_model], wv),
             );
             out.insert(
                 format!("model.layers.{i}.self_attn.o_proj.weight"),

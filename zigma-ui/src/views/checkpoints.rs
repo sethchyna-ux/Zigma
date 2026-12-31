@@ -18,7 +18,10 @@ struct CheckpointShape {
 }
 
 fn format_shape_compact(shape: CheckpointShape) -> String {
-    format!("d{}·{}L·{}H", shape.d_model, shape.num_layers, shape.num_heads)
+    format!(
+        "d{}·{}L·{}H",
+        shape.d_model, shape.num_layers, shape.num_heads
+    )
 }
 
 fn format_shape_detail(shape: CheckpointShape) -> String {
@@ -90,8 +93,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
         },
     );
 
-    ui_kit::section_card(ui, "Directory & Dataset Verification Gate", CardTone::Neutral, |ui| {
-        egui::Grid::new("checkpoints_top_bar_grid")
+    ui_kit::section_card(
+        ui,
+        "Directory & Dataset Verification Gate",
+        CardTone::Neutral,
+        |ui| {
+            egui::Grid::new("checkpoints_top_bar_grid")
             .num_columns(3)
             .spacing([10.0, 6.0])
             .show(ui, |ui| {
@@ -225,21 +232,22 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 ui.end_row();
             });
 
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(format!(
-                "Dataset identity: {}",
-                if state.dataset_fingerprint.is_empty() {
-                    "not calculated"
-                } else {
-                    &state.dataset_fingerprint
-                }
-            ))
-            .monospace()
-            .small()
-            .color(palette::TEXT_SECONDARY),
-        );
-    });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Dataset identity: {}",
+                    if state.dataset_fingerprint.is_empty() {
+                        "not calculated"
+                    } else {
+                        &state.dataset_fingerprint
+                    }
+                ))
+                .monospace()
+                .small()
+                .color(palette::TEXT_SECONDARY),
+            );
+        },
+    );
     ui.add_space(6.0);
 
     if state.checkpoints.is_empty() {
@@ -528,7 +536,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 ui.label(&state.checkpoint_verification);
 
                 ui.horizontal_wrapped(|ui| {
-                    let dataset_matches = state.checkpoint_verification == "Dataset identity verified";
+                    let dataset_matches =
+                        state.checkpoint_verification == "Dataset identity verified";
                     let distributed_checkpoint = index.has_worker;
                     let distributed_form = state.training.distributed;
                     let topology_matches = distributed_checkpoint == distributed_form;

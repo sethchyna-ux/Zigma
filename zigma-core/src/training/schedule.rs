@@ -281,8 +281,8 @@ impl ScheduleConfig {
                     return floor_lr;
                 }
                 let decay_span = (max_steps - self.warmup_steps) as f64;
-                let progress = (step.saturating_sub(self.warmup_steps) as f64 / decay_span)
-                    .clamp(0.0, 1.0);
+                let progress =
+                    (step.saturating_sub(self.warmup_steps) as f64 / decay_span).clamp(0.0, 1.0);
                 let cosine = 0.5 * (1.0 + (std::f64::consts::PI * progress).cos());
                 floor_lr + (base_lr - floor_lr) * cosine
             }
@@ -303,9 +303,7 @@ impl ScheduleConfig {
                     (step.saturating_sub(stable_end) as f64 / decay_span).clamp(0.0, 1.0);
                 let factor = match self.decay_shape {
                     DecayShape::Linear => 1.0 - progress,
-                    DecayShape::Cosine => {
-                        0.5 * (1.0 + (std::f64::consts::PI * progress).cos())
-                    }
+                    DecayShape::Cosine => 0.5 * (1.0 + (std::f64::consts::PI * progress).cos()),
                 };
                 floor_lr + (base_lr - floor_lr) * factor
             }

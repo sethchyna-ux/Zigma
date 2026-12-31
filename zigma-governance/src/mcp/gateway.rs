@@ -87,7 +87,9 @@ impl GovernedMcpGateway {
     pub fn redact_text(&self, raw: &str) -> String {
         if let Some(after_prefix) = raw.strip_prefix("<untrusted_mcp_data ") {
             if let Some(open_end) = after_prefix.find(">\n") {
-                if let Some(body) = after_prefix[open_end + 2..].strip_suffix("\n</untrusted_mcp_data>") {
+                if let Some(body) =
+                    after_prefix[open_end + 2..].strip_suffix("\n</untrusted_mcp_data>")
+                {
                     let header = &raw[.."<untrusted_mcp_data ".len() + open_end + 2];
                     let no_secrets = self.guardrail.redact_secrets(body);
                     let clean_body = self
@@ -132,7 +134,14 @@ impl GovernedMcpGateway {
         // 1. Tenant isolation check
         if let Err(err) = ctx.tenant.assert_active() {
             let mcp_err = McpError::new(McpErrorCode::TenantViolation, err.to_string());
-            self.audit(ctx, &call.name, redacted_args, &mcp_err.message, start, false);
+            self.audit(
+                ctx,
+                &call.name,
+                redacted_args,
+                &mcp_err.message,
+                start,
+                false,
+            );
             return Err(mcp_err);
         }
 
@@ -146,7 +155,14 @@ impl GovernedMcpGateway {
                         call.name, skill.id
                     ),
                 );
-                self.audit(ctx, &call.name, redacted_args, &mcp_err.message, start, false);
+                self.audit(
+                    ctx,
+                    &call.name,
+                    redacted_args,
+                    &mcp_err.message,
+                    start,
+                    false,
+                );
                 return Err(mcp_err);
             }
         }
@@ -154,11 +170,21 @@ impl GovernedMcpGateway {
         // 3. Circuit breaker pre-execution check & iteration accounting
         {
             let mut breaker = self.breaker.lock().map_err(|_| {
-                McpError::new(McpErrorCode::InternalError, "Circuit breaker mutex poisoned")
+                McpError::new(
+                    McpErrorCode::InternalError,
+                    "Circuit breaker mutex poisoned",
+                )
             })?;
             if let Err(err) = breaker.record_iteration("McpToolCall") {
                 let mcp_err = McpError::new(McpErrorCode::CircuitBreakerTripped, err.to_string());
-                self.audit(ctx, &call.name, redacted_args, &mcp_err.message, start, false);
+                self.audit(
+                    ctx,
+                    &call.name,
+                    redacted_args,
+                    &mcp_err.message,
+                    start,
+                    false,
+                );
                 return Err(mcp_err);
             }
         }
@@ -178,7 +204,14 @@ impl GovernedMcpGateway {
                 format!("Tool '{}' not found", call.name),
             );
             self.record_failure(&mcp_err.message);
-            self.audit(ctx, &call.name, redacted_args, &mcp_err.message, start, false);
+            self.audit(
+                ctx,
+                &call.name,
+                redacted_args,
+                &mcp_err.message,
+                start,
+                false,
+            );
             return Err(mcp_err);
         };
 
@@ -188,7 +221,14 @@ impl GovernedMcpGateway {
                 McpErrorCode::SchemaValidationFailed,
                 format!("Invalid arguments for '{}': {schema_err}", call.name),
             );
-            self.audit(ctx, &call.name, redacted_args, &mcp_err.message, start, false);
+            self.audit(
+                ctx,
+                &call.name,
+                redacted_args,
+                &mcp_err.message,
+                start,
+                false,
+            );
             return Err(mcp_err);
         }
 
@@ -201,13 +241,27 @@ impl GovernedMcpGateway {
                     call.name
                 ),
             );
-            self.audit(ctx, &call.name, redacted_args, &mcp_err.message, start, false);
+            self.audit(
+                ctx,
+                &call.name,
+                redacted_args,
+                &mcp_err.message,
+                start,
+                false,
+            );
             return Err(mcp_err);
         }
         if let Some(ref hook) = self.permission_hook {
             if let McpPermissionOutcome::Deny(reason) = hook(def, call) {
                 let mcp_err = McpError::new(McpErrorCode::PermissionDenied, reason);
-                self.audit(ctx, &call.name, redacted_args, &mcp_err.message, start, false);
+                self.audit(
+                    ctx,
+                    &call.name,
+                    redacted_args,
+                    &mcp_err.message,
+                    start,
+                    false,
+                );
                 return Err(mcp_err);
             }
         }

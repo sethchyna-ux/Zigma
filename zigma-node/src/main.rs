@@ -286,12 +286,9 @@ mod tests {
             Some("127.0.0.1:50052")
         );
 
-        let opt_in_custom = Args::try_parse_from([
-            "zigma-node",
-            "--tunnel-json-listen",
-            "127.0.0.1:50060",
-        ])
-        .expect("parse --tunnel-json-listen with custom value");
+        let opt_in_custom =
+            Args::try_parse_from(["zigma-node", "--tunnel-json-listen", "127.0.0.1:50060"])
+                .expect("parse --tunnel-json-listen with custom value");
         assert_eq!(
             opt_in_custom.tunnel_json_listen.as_deref(),
             Some("127.0.0.1:50060")

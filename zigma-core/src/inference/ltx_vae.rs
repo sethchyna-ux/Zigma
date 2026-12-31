@@ -224,6 +224,15 @@ impl LtxCausalVideoVae {
             .map_err(|e| format!("Failed opening LTX VAE {}: {e}", path.display()))?;
         let mut map = HashMap::new();
         for (name, _) in mmap.tensors() {
+            let is_vae_key = name.starts_with("vae.")
+                || name.starts_with("first_stage_model.")
+                || name.starts_with("decoder.")
+                || name.starts_with("encoder.")
+                || name == "latents_mean"
+                || name == "latents_std";
+            if !is_vae_key {
+                continue;
+            }
             let clean = name
                 .strip_prefix("vae.")
                 .or_else(|| name.strip_prefix("first_stage_model."))
@@ -241,19 +250,27 @@ impl LtxCausalVideoVae {
                 .map_err(|e| format!("Failed loading VAE tensor {name}: {e}"))?;
             map.insert(clean, t);
         }
+        if map.is_empty() {
+            return Err(format!(
+                "No LTX VAE tensors found in {} (expected vae.*/decoder.* keys)",
+                path.display()
+            ));
+        }
 
         let latents_mean = map.get("latents_mean").cloned();
         let latents_std = map.get("latents_std").cloned();
         let vb = VarBuilder::from_tensors(map, dtype, device);
 
-        let conv_in = CausalConv3d::load(
-            cfg.latent_channels,
-            cfg.base_channels * 4,
-            (3, 3, 3),
-            (1, 1),
-            vb.pp("decoder.conv_in"),
-        )
-        .ok();
+        let conv_in = Some(
+            CausalConv3d::load(
+                cfg.latent_channels,
+                cfg.base_channels * 4,
+                (3, 3, 3),
+                (1, 1),
+                vb.pp("decoder.conv_in"),
+            )
+            .map_err(|e| format!("LTX VAE missing/incompatible decoder.conv_in: {e}"))?,
+        );
 
         let mut up_blocks = Vec::new();
         let stages = [
@@ -263,28 +280,34 @@ impl LtxCausalVideoVae {
         ];
         for (idx, (ic, oc, factors)) in stages.iter().enumerate() {
             let p = vb.pp(format!("decoder.up_blocks.{idx}"));
-            if let (Ok(res), Ok(up_conv)) = (
-                LtxResBlock3d::load(*ic, *ic, p.pp("resnets.0")),
-                CausalConv3d::load(
-                    *ic,
-                    *oc * factors.0 * factors.1 * factors.2,
-                    (3, 3, 3),
-                    (1, 1),
-                    p.pp("upsamplers.0.conv"),
-                ),
-            ) {
-                up_blocks.push((res, up_conv, *factors));
-            }
+            let res = LtxResBlock3d::load(*ic, *ic, p.pp("resnets.0")).map_err(|e| {
+                format!("LTX VAE missing/incompatible decoder.up_blocks.{idx}.resnets.0: {e}")
+            })?;
+            let up_conv = CausalConv3d::load(
+                *ic,
+                *oc * factors.0 * factors.1 * factors.2,
+                (3, 3, 3),
+                (1, 1),
+                p.pp("upsamplers.0.conv"),
+            )
+            .map_err(|e| {
+                format!(
+                    "LTX VAE missing/incompatible decoder.up_blocks.{idx}.upsamplers.0.conv: {e}"
+                )
+            })?;
+            up_blocks.push((res, up_conv, *factors));
         }
 
-        let conv_out = CausalConv3d::load(
-            cfg.base_channels,
-            3 * cfg.patch_size * cfg.patch_size,
-            (3, 3, 3),
-            (1, 1),
-            vb.pp("decoder.conv_out"),
-        )
-        .ok();
+        let conv_out = Some(
+            CausalConv3d::load(
+                cfg.base_channels,
+                3 * cfg.patch_size * cfg.patch_size,
+                (3, 3, 3),
+                (1, 1),
+                vb.pp("decoder.conv_out"),
+            )
+            .map_err(|e| format!("LTX VAE missing/incompatible decoder.conv_out: {e}"))?,
+        );
 
         Ok(Self {
             config: cfg,

@@ -333,8 +333,7 @@ fn synthesize_macos_wav(
     let started = Instant::now();
     let cleaned = text
         .replace("**", "")
-        .replace('`', "")
-        .replace('#', "")
+        .replace(['`', '#'], "")
         .trim()
         .to_string();
     if cleaned.is_empty() {
@@ -381,8 +380,7 @@ fn synthesize_local_kokoro_wav(
     let started = Instant::now();
     let cleaned = text
         .replace("**", "")
-        .replace('`', "")
-        .replace('#', "")
+        .replace(['`', '#'], "")
         .trim()
         .to_string();
     if cleaned.is_empty() {
@@ -420,6 +418,7 @@ fn synthesize_local_kokoro_wav(
     Ok((started.elapsed().as_secs_f64() * 1000.0, label))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn synthesize_remote_wav(
     endpoint: &str,
     text: &str,
@@ -480,6 +479,7 @@ fn synthesize_remote_wav(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_speak_only(
     text: String,
     tts_backend: VoiceTtsBackend,
@@ -1090,12 +1090,17 @@ pub(super) fn handle_voice_turn(
             format!("{llm_meta} · LLM {:.0}ms", llm_ms)
         };
 
-        append_voice_turn_to_alm_dataset(
-            user_wav_for_log.as_deref(),
-            &user_text,
-            reply_wav.as_deref(),
-            &reply_text,
-        );
+        if std::env::var("ZIGMA_SAVE_VOICE_DATASET")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+        {
+            append_voice_turn_to_alm_dataset(
+                user_wav_for_log.as_deref(),
+                &user_text,
+                reply_wav.as_deref(),
+                &reply_text,
+            );
+        }
 
         let _ = tx.send(UiEvent::VoiceAssistantTurn {
             text: reply_text,

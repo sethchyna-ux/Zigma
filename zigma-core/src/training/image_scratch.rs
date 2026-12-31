@@ -117,8 +117,8 @@ fn collect_pairs_recursive(
     if depth > 2 {
         return Ok(());
     }
-    let rd = std::fs::read_dir(dir)
-        .map_err(|e| format!("Failed to read {}: {e}", dir.display()))?;
+    let rd =
+        std::fs::read_dir(dir).map_err(|e| format!("Failed to read {}: {e}", dir.display()))?;
     for entry in rd.flatten() {
         let path = entry.path();
         if path.is_dir() {
@@ -336,8 +336,8 @@ impl ZigmaFlowDiT {
             .map_err(|e| e.to_string())?;
         let t_mlp1 = linear(dim, dim * 4, vb.pp("t_mlp1")).map_err(|e| e.to_string())?;
         let t_mlp2 = linear(dim * 4, dim, vb.pp("t_mlp2")).map_err(|e| e.to_string())?;
-        let text_emb = embedding(cfg.vocab_size, dim, vb.pp("text_emb"))
-            .map_err(|e| e.to_string())?;
+        let text_emb =
+            embedding(cfg.vocab_size, dim, vb.pp("text_emb")).map_err(|e| e.to_string())?;
         let text_pos_emb = vb
             .get_with_hints(
                 (1, cfg.max_text_len, dim),
@@ -375,8 +375,7 @@ impl ZigmaFlowDiT {
         )
         .map_err(|e| e.to_string())?;
         let final_ada = linear(dim, dim * 2, vb.pp("final_ada")).map_err(|e| e.to_string())?;
-        let patch_out =
-            linear(dim, patch_dim, vb.pp("patch_out")).map_err(|e| e.to_string())?;
+        let patch_out = linear(dim, patch_dim, vb.pp("patch_out")).map_err(|e| e.to_string())?;
         let refine_cfg = Conv2dConfig {
             padding: 1,
             ..Default::default()
@@ -405,12 +404,7 @@ impl ZigmaFlowDiT {
     }
 
     fn unpatchify_and_refine(&self, out_patches: &Tensor, b: usize) -> candle::Result<Tensor> {
-        let img = patches_to_image(
-            out_patches,
-            b,
-            self.cfg.grid_size(),
-            self.cfg.patch_size,
-        )?;
+        let img = patches_to_image(out_patches, b, self.cfg.grid_size(), self.cfg.patch_size)?;
         let res = self
             .refine_conv2
             .forward(&self.refine_conv1.forward(&img)?.silu()?)?;
@@ -438,9 +432,7 @@ impl ZigmaFlowDiT {
         h = h.broadcast_add(&self.img_pos_emb)?;
 
         let t_sin = sinusoidal_timestep_emb(timesteps, self.cfg.dim)?;
-        let t_cond = self
-            .t_mlp2
-            .forward(&self.t_mlp1.forward(&t_sin)?.silu()?)?;
+        let t_cond = self.t_mlp2.forward(&self.t_mlp1.forward(&t_sin)?.silu()?)?;
 
         for blk in &self.dit_blocks {
             h = blk.forward(&h, &t_cond, text_ctx)?;
@@ -471,9 +463,7 @@ impl ZigmaFlowDiT {
         h = h.broadcast_add(&self.img_pos_emb)?;
 
         let t_sin = sinusoidal_timestep_emb(timesteps, self.cfg.dim)?;
-        let t_cond = self
-            .t_mlp2
-            .forward(&self.t_mlp1.forward(&t_sin)?.silu()?)?;
+        let t_cond = self.t_mlp2.forward(&self.t_mlp1.forward(&t_sin)?.silu()?)?;
 
         let end = split_layer.min(self.dit_blocks.len());
         for blk in &self.dit_blocks[..end] {
@@ -519,12 +509,7 @@ fn image_to_patches(x: &Tensor, p: usize) -> candle::Result<Tensor> {
         .reshape((b, gh * gw, p * p * c))
 }
 
-fn patches_to_image(
-    patches: &Tensor,
-    b: usize,
-    g: usize,
-    p: usize,
-) -> candle::Result<Tensor> {
+fn patches_to_image(patches: &Tensor, b: usize, g: usize, p: usize) -> candle::Result<Tensor> {
     patches
         .reshape((b, g, g, p, p, 3))?
         .permute((0, 5, 1, 3, 2, 4))?
@@ -650,12 +635,12 @@ pub fn encode_f16_bytes(vals: &[f32]) -> Vec<u8> {
 }
 
 pub fn decode_f16_bytes(bytes: &[u8]) -> Result<Vec<f32>, String> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err(format!("Invalid f16 byte buffer length: {}", bytes.len()));
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
-        out.push(half::f16::from_le_bytes([chunk[0], chunk[1]]).to_f32());
+    for chunk in bytes.as_chunks::<2>().0 {
+        out.push(half::f16::from_le_bytes(*chunk).to_f32());
     }
     Ok(out)
 }
@@ -732,8 +717,7 @@ fn save_scratch_checkpoint(
     cfg: &ScratchDitConfig,
     varmap: &VarMap,
 ) -> Result<(), String> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
     let cfg_json = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("Failed to serialize ScratchDitConfig: {e}"))?;
     write_file_atomic(&dir.join("config.json"), cfg_json.as_bytes())
@@ -832,7 +816,9 @@ where
         let x0 = Tensor::from_vec(img_buf, (bs, 3, sz, sz), &dev).map_err(|e| e.to_string())?;
         let tokens = Tensor::from_vec(tok_buf, (bs, max_len), &dev).map_err(|e| e.to_string())?;
         let noise = Tensor::randn(0.0f32, 1.0f32, x0.shape(), &dev).map_err(|e| e.to_string())?;
-        let t_vals: Vec<f32> = (0..bs).map(|_| rng.random_range(0.001f32..0.999f32)).collect();
+        let t_vals: Vec<f32> = (0..bs)
+            .map(|_| rng.random_range(0.001f32..0.999f32))
+            .collect();
         let t_1d = Tensor::from_vec(t_vals, bs, &dev).map_err(|e| e.to_string())?;
         let t_4d = t_1d.reshape((bs, 1, 1, 1)).map_err(|e| e.to_string())?;
         let one_minus_t = (1.0 - &t_4d).map_err(|e| e.to_string())?;
@@ -841,11 +827,10 @@ where
         .map_err(|e| e.to_string())?;
         let v_target = (&noise - &x0).map_err(|e| e.to_string())?;
 
-        let text_ctx = model.encode_text(&tokens).map_err(|e| e.to_string())?.detach();
+        let text_ctx = model.encode_text(&tokens).map_err(|e| e.to_string())?;
         let v_pred = model
             .forward_velocity(&x_t, &t_1d, &text_ctx)
-            .map_err(|e| e.to_string())?
-            .detach();
+            .map_err(|e| e.to_string())?;
         let loss = (v_pred - v_target)
             .and_then(|d| d.sqr())
             .and_then(|s| s.mean_all())
@@ -869,7 +854,15 @@ where
                 "[SCRATCH DiT {step:05}/{}] loss: {final_loss:.4} | {step_ms:.1} ms | lr {lr:.3e} | grad {grad_norm:.4}",
                 params.steps
             );
-            append_scratch_metrics_line(step, params.steps, final_loss, None, step_ms, lr, grad_norm);
+            append_scratch_metrics_line(
+                step,
+                params.steps,
+                final_loss,
+                None,
+                step_ms,
+                lr,
+                grad_norm,
+            );
         }
 
         if params.eval_interval > 0 && step % params.eval_interval == 0 {
@@ -889,7 +882,9 @@ where
             }
         }
 
-        if params.checkpoint_interval > 0 && (step % params.checkpoint_interval == 0 || step == params.steps) {
+        if params.checkpoint_interval > 0
+            && (step % params.checkpoint_interval == 0 || step == params.steps)
+        {
             let ckpt_sub = params.checkpoint_dir.join(format!("step_{step:08}"));
             save_scratch_checkpoint(&ckpt_sub, &params.config, &varmap)?;
             let preview_prompt = train_ds.pairs[0].caption.as_str();
@@ -906,16 +901,16 @@ where
                 &dev,
                 &preview_path,
             )?;
-            println!(
-                "Checkpoint + preview saved: {}",
-                ckpt_sub.display()
-            );
+            println!("Checkpoint + preview saved: {}", ckpt_sub.display());
         }
     }
 
     let final_ckpt = params
         .checkpoint_dir
         .join(format!("step_{:08}", optimizer.step_count().max(1)));
+    if !final_ckpt.join("model.safetensors").is_file() {
+        save_scratch_checkpoint(&final_ckpt, &params.config, &varmap)?;
+    }
     Ok(ScratchDitTrainReport {
         final_loss,
         best_val_loss,
@@ -947,19 +942,21 @@ fn eval_scratch_dit(
         let x0 = Tensor::from_vec(img_buf, (bs, 3, sz, sz), dev).map_err(|e| e.to_string())?;
         let tokens = Tensor::from_vec(tok_buf, (bs, max_len), dev).map_err(|e| e.to_string())?;
         let noise = Tensor::randn(0.0f32, 1.0f32, x0.shape(), dev).map_err(|e| e.to_string())?;
-        let t_vals: Vec<f32> = (0..bs).map(|_| rng.random_range(0.05f32..0.95f32)).collect();
+        let t_vals: Vec<f32> = (0..bs)
+            .map(|_| rng.random_range(0.05f32..0.95f32))
+            .collect();
         let t_1d = Tensor::from_vec(t_vals, bs, dev).map_err(|e| e.to_string())?;
         let t_4d = t_1d.reshape((bs, 1, 1, 1)).map_err(|e| e.to_string())?;
-        let x_t = (x0.broadcast_mul(&(1.0 - &t_4d).map_err(|e| e.to_string())?)
+        let x_t = (x0
+            .broadcast_mul(&(1.0 - &t_4d).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?
             + noise.broadcast_mul(&t_4d).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
         let v_target = (&noise - &x0).map_err(|e| e.to_string())?;
-        let text_ctx = model.encode_text(&tokens).map_err(|e| e.to_string())?.detach();
+        let text_ctx = model.encode_text(&tokens).map_err(|e| e.to_string())?;
         let v_pred = model
             .forward_velocity(&x_t, &t_1d, &text_ctx)
-            .map_err(|e| e.to_string())?
-            .detach();
+            .map_err(|e| e.to_string())?;
         let loss = (v_pred - v_target)
             .and_then(|d| d.sqr())
             .and_then(|sq| sq.mean_all())
@@ -992,8 +989,14 @@ where
     let uncond_ids = encode_caption_padded(negative_prompt, max_len, encode_fn);
     let cond_t = Tensor::from_vec(cond_ids, (1, max_len), dev).map_err(|e| e.to_string())?;
     let uncond_t = Tensor::from_vec(uncond_ids, (1, max_len), dev).map_err(|e| e.to_string())?;
-    let cond_ctx = model.encode_text(&cond_t).map_err(|e| e.to_string())?.detach();
-    let uncond_ctx = model.encode_text(&uncond_t).map_err(|e| e.to_string())?.detach();
+    let cond_ctx = model
+        .encode_text(&cond_t)
+        .map_err(|e| e.to_string())?
+        .detach();
+    let uncond_ctx = model
+        .encode_text(&uncond_t)
+        .map_err(|e| e.to_string())?
+        .detach();
 
     let mut rng = StdRng::seed_from_u64(seed);
     let mut x_vec = Vec::with_capacity(3 * sz * sz);
@@ -1018,8 +1021,9 @@ where
                 .forward_velocity(&x, &t_tensor, &uncond_ctx)
                 .map_err(|e| e.to_string())?
                 .detach();
-            (&v_uncond + ((&v_cond - &v_uncond).map_err(|e| e.to_string())? * cfg_scale)
-                .map_err(|e| e.to_string())?)
+            (&v_uncond
+                + ((&v_cond - &v_uncond).map_err(|e| e.to_string())? * cfg_scale)
+                    .map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?
             .detach()
         } else {
@@ -1055,8 +1059,8 @@ where
 {
     let cfg_raw = std::fs::read_to_string(checkpoint_dir.join("config.json"))
         .map_err(|e| format!("Failed to read config.json: {e}"))?;
-    let cfg: ScratchDitConfig = serde_json::from_str(&cfg_raw)
-        .map_err(|e| format!("Failed to parse config.json: {e}"))?;
+    let cfg: ScratchDitConfig =
+        serde_json::from_str(&cfg_raw).map_err(|e| format!("Failed to parse config.json: {e}"))?;
     cfg.validate()?;
 
     let dev = select_compute_device(prefer_metal);
@@ -1124,7 +1128,8 @@ fn cosine_lr(step: usize, total_steps: usize, warmup_steps: usize, peak_lr: f64)
         return peak_lr * (step as f64 / warmup_steps as f64);
     }
     let decay_steps = total_steps.saturating_sub(warmup_steps).max(1);
-    let progress = ((step.saturating_sub(warmup_steps)) as f64 / decay_steps as f64).clamp(0.0, 1.0);
+    let progress =
+        ((step.saturating_sub(warmup_steps)) as f64 / decay_steps as f64).clamp(0.0, 1.0);
     let cos_val = 0.5 * (1.0 + (std::f64::consts::PI * progress).cos());
     min_lr + (peak_lr - min_lr) * cos_val
 }
@@ -1147,10 +1152,7 @@ pub fn select_worker_compute_device() -> Device {
 }
 
 fn is_stage2_var(name: &str, split_layer: usize) -> bool {
-    if name.starts_with("final_")
-        || name.starts_with("patch_out.")
-        || name.starts_with("refine_")
-    {
+    if name.starts_with("final_") || name.starts_with("patch_out.") || name.starts_with("refine_") {
         return true;
     }
     if let Some(rest) = name.strip_prefix("dit_blk_") {
@@ -1234,8 +1236,8 @@ fn decode_grad_map(
             return Err("Truncated grad payload".into());
         }
         let mut vals = Vec::with_capacity(vlen);
-        for chunk in bytes[pos..pos + byte_len].chunks_exact(4) {
-            vals.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for chunk in bytes[pos..pos + byte_len].as_chunks::<4>().0 {
+            vals.push(f32::from_le_bytes(*chunk));
         }
         pos += byte_len;
         if let Some(shape) = shape_map.get(name.as_str()) {
@@ -1258,8 +1260,8 @@ fn export_varmap_safetensors_bytes(varmap: &VarMap) -> Result<Vec<u8>, String> {
     varmap
         .save(&tmp)
         .map_err(|e| format!("Failed to save temporary safetensors: {e}"))?;
-    let bytes = std::fs::read(&tmp)
-        .map_err(|e| format!("Failed to read temporary safetensors: {e}"))?;
+    let bytes =
+        std::fs::read(&tmp).map_err(|e| format!("Failed to read temporary safetensors: {e}"))?;
     let _ = std::fs::remove_file(&tmp);
     Ok(bytes)
 }
@@ -1293,6 +1295,9 @@ fn load_safetensors_bytes_into_varmap(
 }
 
 /// Worker-side stateful session for distributed Pipeline or Data-Parallel Scratch DiT training.
+type WorkerScratchStageOutput = (f32, f32, Vec<f32>, Vec<f32>, Vec<f32>);
+type ScratchSampledBatch = (Vec<f32>, Vec<u32>, Vec<f32>, Vec<f32>);
+
 pub struct WorkerScratchDitSession {
     pub cfg: ScratchDitConfig,
     pub mode: String,
@@ -1364,7 +1369,7 @@ impl WorkerScratchDitSession {
         lr: f64,
         grad_clip: f64,
         accumulate_only: bool,
-    ) -> Result<(f32, f32, Vec<f32>, Vec<f32>, Vec<f32>), String> {
+    ) -> Result<WorkerScratchStageOutput, String> {
         let dim = self.cfg.dim;
         let sz = self.cfg.image_size;
         let h_var = Var::from_slice(&hidden_f32, (bs, num_patches, dim), &self.device)
@@ -1373,8 +1378,8 @@ impl WorkerScratchDitSession {
             Var::from_slice(&t_cond_f32, (bs, dim), &self.device).map_err(|e| e.to_string())?;
         let txt_var = Var::from_slice(&text_ctx_f32, (bs, text_len, dim), &self.device)
             .map_err(|e| e.to_string())?;
-        let v_target =
-            Tensor::from_vec(v_target_f32, (bs, 3, sz, sz), &self.device).map_err(|e| e.to_string())?;
+        let v_target = Tensor::from_vec(v_target_f32, (bs, 3, sz, sz), &self.device)
+            .map_err(|e| e.to_string())?;
 
         let v_pred = self
             .model
@@ -1468,8 +1473,8 @@ impl WorkerScratchDitSession {
         let t_1d = Tensor::from_vec(t_vals_f32, bs, &self.device).map_err(|e| e.to_string())?;
         let tokens =
             Tensor::from_vec(tokens_u32, (bs, max_len), &self.device).map_err(|e| e.to_string())?;
-        let v_target =
-            Tensor::from_vec(v_target_f32, (bs, 3, sz, sz), &self.device).map_err(|e| e.to_string())?;
+        let v_target = Tensor::from_vec(v_target_f32, (bs, 3, sz, sz), &self.device)
+            .map_err(|e| e.to_string())?;
 
         let text_ctx = self.model.encode_text(&tokens).map_err(|e| e.to_string())?;
         let v_pred = self
@@ -1543,7 +1548,9 @@ where
 
     let initial_bytes = export_varmap_safetensors_bytes(&varmap)?;
     let (mode_str, split_layer) = match dist_mode {
-        DistributedScratchDitMode::Pipeline { split_layer } => ("pipeline".to_string(), split_layer),
+        DistributedScratchDitMode::Pipeline { split_layer } => {
+            ("pipeline".to_string(), split_layer)
+        }
         DistributedScratchDitMode::DataParallel => ("data_parallel".to_string(), 0),
     };
 
@@ -1602,7 +1609,9 @@ where
         let t0 = Instant::now();
         let lr = cosine_lr(step, params.steps, warmup, params.learning_rate);
 
-        let sample_batch = |rng: &mut StdRng, sub_bs: usize| -> Result<(Vec<f32>, Vec<u32>, Vec<f32>, Vec<f32>), String> {
+        let sample_batch = |rng: &mut StdRng,
+                            sub_bs: usize|
+         -> Result<ScratchSampledBatch, String> {
             let mut img_buf = Vec::with_capacity(sub_bs * 3 * sz * sz);
             let mut tok_buf = Vec::with_capacity(sub_bs * max_len);
             for _ in 0..sub_bs {
@@ -1642,10 +1651,10 @@ where
                           tok_buf: Vec<u32>,
                           t_vals: Vec<f32>|
          -> Result<(Tensor, Tensor, Tensor), String> {
-            let x_t = Tensor::from_vec(x_t_v, (sub_bs, 3, sz, sz), &dev)
-                .map_err(|e| e.to_string())?;
-            let tokens = Tensor::from_vec(tok_buf, (sub_bs, max_len), &dev)
-                .map_err(|e| e.to_string())?;
+            let x_t =
+                Tensor::from_vec(x_t_v, (sub_bs, 3, sz, sz), &dev).map_err(|e| e.to_string())?;
+            let tokens =
+                Tensor::from_vec(tok_buf, (sub_bs, max_len), &dev).map_err(|e| e.to_string())?;
             let t_1d = Tensor::from_vec(t_vals, sub_bs, &dev).map_err(|e| e.to_string())?;
             let text_ctx = model.encode_text(&tokens).map_err(|e| e.to_string())?;
             let (h_split, t_cond) = model
@@ -1711,8 +1720,7 @@ where
             };
             let gh = Tensor::from_vec(gh_vec, (sub_bs, num_patches, dim), &dev)
                 .map_err(|e| e.to_string())?;
-            let gt =
-                Tensor::from_vec(gt_vec, (sub_bs, dim), &dev).map_err(|e| e.to_string())?;
+            let gt = Tensor::from_vec(gt_vec, (sub_bs, dim), &dev).map_err(|e| e.to_string())?;
             let gtxt = Tensor::from_vec(gtxt_vec, (sub_bs, max_len, dim), &dev)
                 .map_err(|e| e.to_string())?;
             Ok((gh, gt, gtxt))
@@ -1730,7 +1738,8 @@ where
                     let (txt0, h0, tc0) = run_stage1(bs0, x0_v, tok0, t0_v)?;
                     let req0 = build_pipe_req(bs0, &txt0, &h0, &tc0, &v_tgt0, true)?;
                     let mut c0 = client.clone();
-                    let rpc0 = tokio::spawn(async move { c0.step_scratch_dit_pipeline(req0).await });
+                    let rpc0 =
+                        tokio::spawn(async move { c0.step_scratch_dit_pipeline(req0).await });
 
                     let (txt1, h1, tc1) = run_stage1(bs1, x1_v, tok1, t1_v)?;
                     let resp0 = rpc0
@@ -1741,11 +1750,16 @@ where
                     // Dispatch mb1 to Arch while Mac computes mb0 backward.
                     let req1 = build_pipe_req(bs1, &txt1, &h1, &tc1, &v_tgt1, false)?;
                     let mut c1 = client.clone();
-                    let rpc1 = tokio::spawn(async move { c1.step_scratch_dit_pipeline(req1).await });
+                    let rpc1 =
+                        tokio::spawn(async move { c1.step_scratch_dit_pipeline(req1).await });
 
                     let (gh0, gt0, gtxt0) = decode_pipe_grads(bs0, &resp0)?;
-                    let surr0 = ((h0 * gh0).and_then(|t| t.sum_all()).map_err(|e| e.to_string())?
-                        + (tc0 * gt0).and_then(|t| t.sum_all()).map_err(|e| e.to_string())?
+                    let surr0 = ((h0 * gh0)
+                        .and_then(|t| t.sum_all())
+                        .map_err(|e| e.to_string())?
+                        + (tc0 * gt0)
+                            .and_then(|t| t.sum_all())
+                            .map_err(|e| e.to_string())?
                         + (txt0 * gtxt0)
                             .and_then(|t| t.sum_all())
                             .map_err(|e| e.to_string())?)
@@ -1759,8 +1773,12 @@ where
                     final_loss = 0.5 * (resp0.loss + resp1.loss);
 
                     let (gh1, gt1, gtxt1) = decode_pipe_grads(bs1, &resp1)?;
-                    let surr1 = ((h1 * gh1).and_then(|t| t.sum_all()).map_err(|e| e.to_string())?
-                        + (tc1 * gt1).and_then(|t| t.sum_all()).map_err(|e| e.to_string())?
+                    let surr1 = ((h1 * gh1)
+                        .and_then(|t| t.sum_all())
+                        .map_err(|e| e.to_string())?
+                        + (tc1 * gt1)
+                            .and_then(|t| t.sum_all())
+                            .map_err(|e| e.to_string())?
                         + (txt1 * gtxt1)
                             .and_then(|t| t.sum_all())
                             .map_err(|e| e.to_string())?)
@@ -1889,9 +1907,10 @@ where
                     grad_clip: params.grad_clip,
                 };
                 let mut c_apply = client.clone();
-                let rpc_apply = tokio::spawn(async move {
-                    c_apply.step_scratch_dit_data_parallel(apply_req).await
-                });
+                let rpc_apply =
+                    tokio::spawn(
+                        async move { c_apply.step_scratch_dit_data_parallel(apply_req).await },
+                    );
                 let gnorm =
                     optimizer.step_with_accumulated_grads(&avg_grads, lr, params.grad_clip)?;
                 let _ = rpc_apply
@@ -1978,13 +1997,19 @@ where
                 &dev,
                 &preview_path,
             )?;
-            println!("Distributed checkpoint + preview saved: {}", ckpt_sub.display());
+            println!(
+                "Distributed checkpoint + preview saved: {}",
+                ckpt_sub.display()
+            );
         }
     }
 
     let final_ckpt = params
         .checkpoint_dir
         .join(format!("step_{:08}", optimizer.step_count().max(1)));
+    if !final_ckpt.join("model.safetensors").is_file() {
+        save_scratch_checkpoint(&final_ckpt, &params.config, &varmap)?;
+    }
     Ok(ScratchDitTrainReport {
         final_loss,
         best_val_loss,
@@ -2055,6 +2080,74 @@ mod tests {
         )
         .expect("generate");
         assert!(out_png.is_file());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn train_scratch_dit_updates_parameters() {
+        let tmp = std::env::temp_dir().join(format!(
+            "zigma_scratch_dit_train_updates_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let data_dir = tmp.join("data");
+        let out_dir = tmp.join("out");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+
+        let img = image::RgbImage::from_fn(16, 16, |x, y| {
+            image::Rgb([(x * 15) as u8, (y * 15) as u8, 128])
+        });
+        img.save(data_dir.join("sample.png")).expect("save png");
+        std::fs::write(data_dir.join("sample.txt"), "bright gradient").expect("save txt");
+
+        let cfg = ScratchDitConfig {
+            image_size: 16,
+            patch_size: 4,
+            dim: 32,
+            layers: 1,
+            heads: 4,
+            vocab_size: 64,
+            max_text_len: 8,
+            text_layers: 1,
+        };
+        let init_dir = tmp.join("init");
+        let dev = Device::Cpu;
+        let varmap_init = VarMap::new();
+        let vb_init = VarBuilder::from_varmap(&varmap_init, DType::F32, &dev);
+        let _ = ZigmaFlowDiT::new(cfg.clone(), vb_init).expect("init model");
+        save_scratch_checkpoint(&init_dir, &cfg, &varmap_init).expect("save init");
+        let before_bytes = std::fs::read(init_dir.join("model.safetensors")).expect("read init");
+
+        let params = ScratchDitTrainParams {
+            data_dir,
+            val_dir: None,
+            checkpoint_dir: out_dir,
+            config: cfg,
+            steps: 2,
+            batch_size: 1,
+            learning_rate: 1e-2,
+            grad_clip: 1.0,
+            caption_dropout: 0.0,
+            eval_interval: 0,
+            eval_steps: 0,
+            checkpoint_interval: 0,
+            seed: 7,
+            prefer_metal: false,
+            warm_start: Some(init_dir),
+        };
+        let report = train_scratch_dit(
+            &params,
+            |s| s.bytes().map(|b| (b as u32 % 63) + 1).collect(),
+            None,
+        )
+        .expect("train_scratch_dit");
+        assert!(report.final_loss.is_finite());
+        let after_bytes =
+            std::fs::read(report.final_checkpoint.join("model.safetensors")).expect("read final");
+        assert_ne!(
+            before_bytes, after_bytes,
+            "train_scratch_dit must update model weights (graph must not be detached)"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

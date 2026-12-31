@@ -28,9 +28,15 @@ struct RunningWorker {
 }
 
 static WORKER_STATE: OnceLock<Mutex<Option<RunningWorker>>> = OnceLock::new();
-static THERMAL_PAUSED: AtomicBool = AtomicBool::new(false);
+static THERMAL_PAUSED: OnceLock<std::sync::Arc<AtomicBool>> = OnceLock::new();
 static LAST_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static STARTED_UNIX_MS: AtomicU64 = AtomicU64::new(0);
+
+fn thermal_pause_flag() -> std::sync::Arc<AtomicBool> {
+    std::sync::Arc::clone(
+        THERMAL_PAUSED.get_or_init(|| std::sync::Arc::new(AtomicBool::new(false))),
+    )
+}
 
 #[derive(Debug, Serialize)]
 struct AndroidWorkerStatus {
@@ -84,7 +90,8 @@ pub fn start_worker_inner(
     }
 
     set_last_error(None);
-    THERMAL_PAUSED.store(false, Ordering::SeqCst);
+    let thermal_flag = thermal_pause_flag();
+    thermal_flag.store(false, Ordering::SeqCst);
 
     let mut cap = detect_local_worker_capability();
     if vram_budget_mb > 0 {
@@ -109,7 +116,8 @@ pub fn start_worker_inner(
 
     let mut worker_service = DistributedTrainingWorkerService::new(&node_id)
         .with_hardware_capability(cap)
-        .with_allowed_model_dirs(app_model_dirs);
+        .with_allowed_model_dirs(app_model_dirs)
+        .with_thermal_pause_flag(thermal_flag);
     if let Some(tok) = auth_token
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -173,6 +181,10 @@ pub fn start_worker_inner(
                 if let Err(e) = serve_res {
                     set_last_error(Some(format!("gRPC server exited with error: {e}")));
                 }
+                if let Ok(mut g) = worker_lock().lock() {
+                    *g = None;
+                }
+                STARTED_UNIX_MS.store(0, Ordering::SeqCst);
             });
         })
         .map_err(|e| format!("Failed to spawn worker thread: {e}"))?;
@@ -220,7 +232,7 @@ pub fn status_json_inner() -> String {
             };
             AndroidWorkerStatus {
                 running: true,
-                thermal_paused: THERMAL_PAUSED.load(Ordering::SeqCst),
+                thermal_paused: thermal_pause_flag().load(Ordering::SeqCst),
                 node_id: w.node_id.clone(),
                 listen_addr: w.listen_addr.clone(),
                 backend: w.backend_label.clone(),
@@ -233,7 +245,7 @@ pub fn status_json_inner() -> String {
         Some(s) => s,
         None => AndroidWorkerStatus {
             running: false,
-            thermal_paused: THERMAL_PAUSED.load(Ordering::SeqCst),
+            thermal_paused: thermal_pause_flag().load(Ordering::SeqCst),
             node_id: String::new(),
             listen_addr: String::new(),
             backend: "idle".into(),
@@ -301,7 +313,7 @@ pub extern "system" fn Java_com_zigma_node_NativeBridge_nativeSetThermalPaused(
     _class: JClass,
     paused: jboolean,
 ) {
-    THERMAL_PAUSED.store(paused != JNI_FALSE, Ordering::SeqCst);
+    thermal_pause_flag().store(paused != JNI_FALSE, Ordering::SeqCst);
 }
 
 #[no_mangle]

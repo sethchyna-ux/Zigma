@@ -592,7 +592,9 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
 
     let mut sft_dataset = if let Some(ref sft_path) = ctx.args.sft_jsonl {
         let tok = ctx.tokenizer.ok_or_else(|| {
-            anyhow::anyhow!("--sft-jsonl requires a resolved tokenizer (--tokenizer / --tokenizer-path)")
+            anyhow::anyhow!(
+                "--sft-jsonl requires a resolved tokenizer (--tokenizer / --tokenizer-path)"
+            )
         })?;
         let ds = zigma_core::training::sft::SftDataset::from_jsonl_file(
             sft_path,
@@ -1388,7 +1390,10 @@ async fn evaluate_distributed_batches(
     eval_batches: &[(Vec<u32>, Vec<u32>)],
     client: &mut DistributedCoordinatorClient,
 ) -> anyhow::Result<f32> {
-    anyhow::ensure!(!eval_batches.is_empty(), "evaluation steps must be positive");
+    anyhow::ensure!(
+        !eval_batches.is_empty(),
+        "evaluation steps must be positive"
+    );
     let mut total = 0.0f32;
     for (inputs, targets) in eval_batches {
         zigma_core::training::autodiff::validate_batch(spec.model_config, inputs, targets)

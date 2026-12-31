@@ -53,6 +53,15 @@ impl ZigmaReadOnlyMcpServer {
         self
     }
 
+    fn open_db(&self) -> Option<ZirconDb> {
+        let db_path = self.workspace_root.join(".zigma").join("zircon.db");
+        if db_path.exists() {
+            ZirconDb::open(&db_path).ok()
+        } else {
+            None
+        }
+    }
+
     fn redact(&self, raw: &str) -> String {
         let no_secrets = self.guardrail.redact_secrets(raw);
         self.privacy
@@ -183,8 +192,8 @@ impl ZigmaReadOnlyMcpServer {
             })
             .collect();
 
-        let db_runs: Vec<serde_json::Value> = ZirconDb::open_default()
-            .ok()
+        let db_runs: Vec<serde_json::Value> = self
+            .open_db()
             .and_then(|db| db.list_recent_runs(limit).ok())
             .unwrap_or_default()
             .into_iter()
@@ -211,7 +220,7 @@ impl ZigmaReadOnlyMcpServer {
 
     fn handle_run_summary(&self, args: &serde_json::Value) -> McpToolResult {
         let run_id = args.get("run_id").and_then(|v| v.as_str());
-        let db = ZirconDb::open_default().ok();
+        let db = self.open_db();
         let packet = AgentContextPacket::assemble(
             &self.workspace_root,
             db.as_ref(),
@@ -262,7 +271,10 @@ impl ZigmaReadOnlyMcpServer {
         }))
     }
 
-    fn handle_checkpoint_metadata(&self, args: &serde_json::Value) -> Result<McpToolResult, McpError> {
+    fn handle_checkpoint_metadata(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<McpToolResult, McpError> {
         let raw_path = args
             .get("path")
             .and_then(|v| v.as_str())
@@ -274,7 +286,10 @@ impl ZigmaReadOnlyMcpServer {
         let meta = CheckpointManager::load_metadata(&target).map_err(|e| {
             McpError::new(
                 McpErrorCode::ToolExecutionError,
-                format!("Failed reading checkpoint metadata '{}': {e}", target.display()),
+                format!(
+                    "Failed reading checkpoint metadata '{}': {e}",
+                    target.display()
+                ),
             )
         })?;
         let byte_mode = meta.byte_mode();
@@ -308,7 +323,7 @@ impl ZigmaReadOnlyMcpServer {
             resolution: None,
             worker: None,
         });
-        let db = ZirconDb::open_default().ok();
+        let db = self.open_db();
         let packet = AgentContextPacket::assemble(
             &self.workspace_root,
             db.as_ref(),
@@ -433,7 +448,10 @@ impl McpServerHandler for ZigmaReadOnlyMcpServer {
         let Some(def) = defs.iter().find(|d| d.name == call.name) else {
             return Err(McpError::new(
                 McpErrorCode::MethodNotFound,
-                format!("Read-only Zigma MCP server does not expose tool '{}'", call.name),
+                format!(
+                    "Read-only Zigma MCP server does not expose tool '{}'",
+                    call.name
+                ),
             ));
         };
         if let Err(err) = validate_json_against_schema(&call.arguments, &def.input_schema) {
@@ -510,7 +528,7 @@ impl McpServerHandler for ZigmaReadOnlyMcpServer {
                 }])
             }
             "zigma://workspace/context" => {
-                let db = ZirconDb::open_default().ok();
+                let db = self.open_db();
                 let packet = AgentContextPacket::assemble(
                     &self.workspace_root,
                     db.as_ref(),

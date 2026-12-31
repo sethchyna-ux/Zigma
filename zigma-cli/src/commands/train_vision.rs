@@ -36,6 +36,7 @@ type PrefetchedBatch = (Vec<(Vec<f32>, Vec<u32>)>, usize, usize);
 
 /// Spawns a background worker thread that asynchronously reads, crops, and patchifies
 /// images and tokenizes captions ahead of the GPU training loop.
+#[allow(clippy::too_many_arguments)]
 fn spawn_vlm_prefetch_queue(
     mut dataset: VisionCaptionDataset,
     v_cfg: VisionConfig,

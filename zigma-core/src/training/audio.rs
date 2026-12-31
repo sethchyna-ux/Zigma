@@ -263,8 +263,8 @@ pub fn load_audio_mono_16khz(path: &Path) -> Result<Vec<f32>, String> {
         return Err(format!("Decoded empty audio from {}", path.display()));
     }
     let mut samples = Vec::with_capacity(out.stdout.len() / 4);
-    for chunk in out.stdout.chunks_exact(4) {
-        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for chunk in out.stdout.as_chunks::<4>().0 {
+        samples.push(f32::from_le_bytes(*chunk));
     }
     Ok(samples)
 }
@@ -300,12 +300,14 @@ fn load_whisper_config(safetensors_path: &Path) -> Result<WhisperConfig, String>
 /// Decodes audio to 16 kHz mono, computes Slaney log-mel spectrograms, runs the frozen
 /// Whisper `AudioEncoder`, temporally average-pools frames by `downsample_stride`,
 /// and caches recent clips in RAM.
+type AudioFeatureCache = HashMap<(PathBuf, usize, usize), (Vec<f32>, usize)>;
+
 pub struct PretrainedWhisperAudioTower {
     encoder: Mutex<WhisperAudioEncoder>,
     device: CandleDevice,
     config: WhisperConfig,
     mel_filters: Vec<f32>,
-    cache: Mutex<HashMap<(PathBuf, usize, usize), (Vec<f32>, usize)>>,
+    cache: Mutex<AudioFeatureCache>,
 }
 
 impl PretrainedWhisperAudioTower {

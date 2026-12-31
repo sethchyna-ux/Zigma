@@ -144,18 +144,10 @@ pub fn average_checkpoints(
         }
     }
     let weights_avg = average_tensor_map(checkpoints, &normalized, |c| &c.weights, "weights")?;
-    let optimizer_m = average_tensor_map(
-        checkpoints,
-        &normalized,
-        |c| &c.optimizer_m,
-        "optimizer_m",
-    )?;
-    let optimizer_v = average_tensor_map(
-        checkpoints,
-        &normalized,
-        |c| &c.optimizer_v,
-        "optimizer_v",
-    )?;
+    let optimizer_m =
+        average_tensor_map(checkpoints, &normalized, |c| &c.optimizer_m, "optimizer_m")?;
+    let optimizer_v =
+        average_tensor_map(checkpoints, &normalized, |c| &c.optimizer_v, "optimizer_v")?;
 
     let mut sources = Vec::with_capacity(checkpoints.len());
     for (idx, (ckpt, &weight)) in checkpoints.iter().zip(normalized.iter()).enumerate() {
@@ -240,9 +232,7 @@ pub fn average_checkpoints(
     }
     resume.artifact_lineage = Some(lineage);
     resume.wsd_phase = Some(SchedulePhase::Decay);
-    resume.replay_ratio = checkpoints
-        .first()
-        .and_then(|c| c.resume.replay_ratio);
+    resume.replay_ratio = checkpoints.first().and_then(|c| c.resume.replay_ratio);
     resume.mixture_hash = checkpoints
         .iter()
         .map(|c| c.resume.mixture_hash.clone())
@@ -386,7 +376,7 @@ mod tests {
             .mixture_hash
             .as_deref()
             .is_some_and(|h| h.starts_with("sha256:")));
-        assert!(lineage.is_empty() == false);
+        assert!(!lineage.is_empty());
     }
 
     #[test]
@@ -424,7 +414,7 @@ mod tests {
             save_model_soup(&[p1, p2], &[1.0, 1.0], &out_dir, Some("branch-a"), 2)
                 .expect("save soup");
         let meta = CheckpointManager::load_metadata(&saved).expect("metadata");
-        assert!(meta.has_worker == false);
+        assert!(!meta.has_worker);
         let loaded = CheckpointManager::load(&saved).expect("load");
         let art = loaded
             .resume

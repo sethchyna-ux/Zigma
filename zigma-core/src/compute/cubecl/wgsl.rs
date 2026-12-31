@@ -159,7 +159,7 @@ impl Emitter<'_> {
                 }
                 let x = self.value(src)?;
                 let d = self.dest(dest)?;
-                writeln!(self.source, "{d} = {x};").unwrap();
+                let _ = writeln!(self.source, "{d} = {x};");
             }
             Instruction::LoadGlobal {
                 dest,
@@ -176,7 +176,7 @@ impl Emitter<'_> {
                 }
                 let x = self.value(offset)?;
                 let d = self.dest(dest)?;
-                writeln!(self.source, "{d} = b{}[{x}];", tensor_id.0).unwrap();
+                let _ = writeln!(self.source, "{d} = b{}[{x}];", tensor_id.0);
             }
             Instruction::StoreGlobal {
                 tensor_id,
@@ -193,7 +193,7 @@ impl Emitter<'_> {
                 }
                 let x = self.value(offset)?;
                 let v = self.value(value)?;
-                writeln!(self.source, "b{}[{x}] = {v};", tensor_id.0).unwrap();
+                let _ = writeln!(self.source, "b{}[{x}] = {v};", tensor_id.0);
             }
             Instruction::LoadShared {
                 dest,
@@ -209,7 +209,7 @@ impl Emitter<'_> {
                 }
                 let x = self.value(offset)?;
                 let d = self.dest(dest)?;
-                writeln!(self.source, "{d} = s{}[{x}];", shared_id.0).unwrap();
+                let _ = writeln!(self.source, "{d} = s{}[{x}];", shared_id.0);
             }
             Instruction::StoreShared {
                 shared_id,
@@ -225,7 +225,7 @@ impl Emitter<'_> {
                 }
                 let x = self.value(offset)?;
                 let v = self.value(value)?;
-                writeln!(self.source, "s{}[{x}] = {v};", shared_id.0).unwrap();
+                let _ = writeln!(self.source, "s{}[{x}] = {v};", shared_id.0);
             }
             Instruction::BinaryOp { op, dest, lhs, rhs } => {
                 if lhs.elem_type != rhs.elem_type || lhs.vector_width != rhs.vector_width {
@@ -253,7 +253,7 @@ impl Emitter<'_> {
                 let a = self.value(lhs)?;
                 let b = self.value(rhs)?;
                 let d = self.dest(dest)?;
-                writeln!(self.source, "{d} = ({a} {op} {b});").unwrap();
+                let _ = writeln!(self.source, "{d} = ({a} {op} {b});");
             }
             Instruction::UnaryOp { op, dest, src } => {
                 if dest.elem_type != src.elem_type || dest.vector_width != src.vector_width {
@@ -266,7 +266,7 @@ impl Emitter<'_> {
                     UnaryOperator::Rsqrt => format!("inverseSqrt({x})"),
                     _ => format!("{op}({x})"),
                 };
-                writeln!(self.source, "{d} = {expression};").unwrap();
+                let _ = writeln!(self.source, "{d} = {expression};");
             }
             Instruction::Fma { dest, a, b, c } => {
                 if a.elem_type != b.elem_type
@@ -282,7 +282,7 @@ impl Emitter<'_> {
                 let b = self.value(b)?;
                 let c = self.value(c)?;
                 let d = self.dest(dest)?;
-                writeln!(self.source, "{d} = fma({a},{b},{c});").unwrap();
+                let _ = writeln!(self.source, "{d} = fma({a},{b},{c});");
             }
             Instruction::Branch {
                 condition,
@@ -291,7 +291,7 @@ impl Emitter<'_> {
             } => {
                 let c = self.value(condition)?;
                 let before = self.defined.clone();
-                writeln!(self.source, "if ({c}) {{").unwrap();
+                let _ = writeln!(self.source, "if ({c}) {{");
                 self.in_branch += 1;
                 self.scope(then_scope, depth + 1)?;
                 self.defined = before.clone();
@@ -317,7 +317,7 @@ impl Emitter<'_> {
                 let b = self.value(end)?;
                 let before = self.defined.clone();
                 let i = self.dest(iter_var)?;
-                writeln!(self.source, "for ({i} = {a}; {i} < {b}; {i} += {step}u) {{").unwrap();
+                let _ = writeln!(self.source, "for ({i} = {a}; {i} < {b}; {i} += {step}u) {{");
                 self.scope(body, depth + 1)?;
                 self.source.push_str("}\n");
                 self.defined = before;
@@ -375,13 +375,12 @@ pub fn compile(ir: &KernelIR) -> Result<CompiledWgsl> {
             input_alignments.push(align);
         }
         let ty = e.wgsl_ty(b.elem_type, b.vector_width)?;
-        writeln!(
+        let _ = writeln!(
             header,
             "@group(0) @binding({i}) var<storage, {}> b{}: array<{ty}>;",
             if b.is_output { "read_write" } else { "read" },
             b.id.0
-        )
-        .unwrap();
+        );
         e.bindings.insert(b.id.0, b);
     }
     let mut shared_bytes = 0;
@@ -396,16 +395,16 @@ pub fn compile(ir: &KernelIR) -> Result<CompiledWgsl> {
                 .ok_or_else(|| e.error("shared size overflow"))?,
         )
         .ok_or_else(|| e.error("shared size overflow"))?;
-        writeln!(header, "var<workgroup> s{}: array<{ty},{n}>;", id.0).unwrap();
+        let _ = writeln!(header, "var<workgroup> s{}: array<{ty},{n}>;", id.0);
     }
     e.scope(&ir.body, 0)?;
     let [x, y, z] = ir.local_workgroup_size;
-    writeln!(header,"@compute @workgroup_size({x},{y},{z}) fn main(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(local_invocation_id) lid:vec3<u32>, @builtin(workgroup_id) wid:vec3<u32>, @builtin(num_workgroups) nwg:vec3<u32>) {{").unwrap();
+    let _ = writeln!(header,"@compute @workgroup_size({x},{y},{z}) fn main(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(local_invocation_id) lid:vec3<u32>, @builtin(workgroup_id) wid:vec3<u32>, @builtin(num_workgroups) nwg:vec3<u32>) {{");
     for (id, &(t, w)) in &e.locals {
         if seen.contains(id) {
             return Err(e.error("local aliases a buffer"));
         }
-        writeln!(header, "var v{id}: {};", e.wgsl_ty(t, w)?).unwrap();
+        let _ = writeln!(header, "var v{id}: {};", e.wgsl_ty(t, w)?);
     }
     header.push_str(&e.source);
     header.push_str("}\n");

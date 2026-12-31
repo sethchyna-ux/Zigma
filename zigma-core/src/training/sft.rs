@@ -108,7 +108,11 @@ fn extract_turns(row: &Value) -> Vec<(bool, String)> {
         let mut turns = Vec::new();
         for msg in messages {
             let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
-            let content = msg.get("content").and_then(Value::as_str).unwrap_or("").trim();
+            let content = msg
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
             if content.is_empty() {
                 continue;
             }

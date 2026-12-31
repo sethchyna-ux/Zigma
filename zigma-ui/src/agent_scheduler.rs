@@ -210,9 +210,7 @@ impl AgentScheduleStore {
             task.last_run_ms = Some(now_ms);
             task.last_status = Some("triggered".to_string());
 
-            let reached_cap = task
-                .max_runs
-                .is_some_and(|cap| task.run_count >= cap);
+            let reached_cap = task.max_runs.is_some_and(|cap| task.run_count >= cap);
 
             match &task.kind {
                 ScheduleKind::OneShot { .. } => {
@@ -385,7 +383,9 @@ pub fn next_cron_fire_ms(expr: &str, after_ms: i64) -> Result<i64, String> {
             return Ok(candidate_min.saturating_mul(60_000));
         }
     }
-    Err(format!("no matching UTC time found within 366 days for '{expr}'"))
+    Err(format!(
+        "no matching UTC time found within 366 days for '{expr}'"
+    ))
 }
 
 /// Howard Hinnant's civil-from-days algorithm (UTC). Returns `(year, month 1..=12, day 1..=31, dow 0=Sun..=6=Sat)`.

@@ -47,7 +47,11 @@ pub(super) fn draw_live_viewport_and_gallery(
                     .changed()
                 {
                     state.image_studio.video_playing = false;
-                    state.image_studio.active_video_frame_idx = f_display.saturating_sub(1);
+                    let idx = f_display.saturating_sub(1);
+                    state.image_studio.active_video_frame_idx = idx;
+                    if let Some(frame_bytes) = state.image_studio.video_frames_png.get(idx) {
+                        state.image_studio.latest_png_bytes = Some(frame_bytes.clone());
+                    }
                 }
                 ui.label(
                     RichText::new(format!(

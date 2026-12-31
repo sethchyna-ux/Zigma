@@ -116,7 +116,10 @@ impl StdioMcpClient {
         let mut child = cmd.spawn().map_err(|e| {
             McpError::new(
                 McpErrorCode::TransportError,
-                format!("Failed spawning MCP server '{}' ({}): {e}", config.name, config.command),
+                format!(
+                    "Failed spawning MCP server '{}' ({}): {e}",
+                    config.name, config.command
+                ),
             )
         })?;
 
@@ -134,7 +137,9 @@ impl StdioMcpClient {
         })?;
         let stderr = child.stderr.take();
 
-        let stderr_tail = Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
+        let stderr_tail = Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(
+            MAX_STDERR_LINES,
+        )));
         if let Some(stderr_pipe) = stderr {
             let tail = stderr_tail.clone();
             let sname = config.name.clone();
@@ -230,15 +235,19 @@ impl StdioMcpClient {
         let val = self
             .request(
                 "initialize",
-                Some(serde_json::to_value(params).map_err(|e| {
-                    McpError::new(McpErrorCode::InternalError, e.to_string())
-                })?),
+                Some(
+                    serde_json::to_value(params)
+                        .map_err(|e| McpError::new(McpErrorCode::InternalError, e.to_string()))?,
+                ),
             )
             .await?;
         let parsed: McpInitializeResult = serde_json::from_value(val).map_err(|e| {
             McpError::new(
                 McpErrorCode::InvalidRequest,
-                format!("Invalid initialize response from '{}': {e}", self.server_name),
+                format!(
+                    "Invalid initialize response from '{}': {e}",
+                    self.server_name
+                ),
             )
         })?;
         *self.server_info.lock().await = Some(parsed);
@@ -272,7 +281,10 @@ impl StdioMcpClient {
         io.stdin.flush().await.map_err(|e| {
             McpError::new(
                 McpErrorCode::TransportError,
-                format!("Failed flushing notification to '{}': {e}", self.server_name),
+                format!(
+                    "Failed flushing notification to '{}': {e}",
+                    self.server_name
+                ),
             )
         })?;
         Ok(())
@@ -286,7 +298,10 @@ impl StdioMcpClient {
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(McpError::new(
                 McpErrorCode::Cancelled,
-                format!("MCP request '{method}' to '{}' was cancelled", self.server_name),
+                format!(
+                    "MCP request '{method}' to '{}' was cancelled",
+                    self.server_name
+                ),
             ));
         }
 
@@ -412,7 +427,10 @@ impl StdioMcpClient {
         serde_json::from_value(arr).map_err(|e| {
             McpError::new(
                 McpErrorCode::ParseError,
-                format!("Invalid resources/list response from '{}': {e}", self.server_name),
+                format!(
+                    "Invalid resources/list response from '{}': {e}",
+                    self.server_name
+                ),
             )
         })
     }
@@ -428,7 +446,10 @@ impl StdioMcpClient {
         serde_json::from_value(arr).map_err(|e| {
             McpError::new(
                 McpErrorCode::ParseError,
-                format!("Invalid resources/read response from '{}': {e}", self.server_name),
+                format!(
+                    "Invalid resources/read response from '{}': {e}",
+                    self.server_name
+                ),
             )
         })
     }
@@ -442,7 +463,10 @@ impl StdioMcpClient {
         serde_json::from_value(arr).map_err(|e| {
             McpError::new(
                 McpErrorCode::ParseError,
-                format!("Invalid prompts/list response from '{}': {e}", self.server_name),
+                format!(
+                    "Invalid prompts/list response from '{}': {e}",
+                    self.server_name
+                ),
             )
         })
     }
@@ -459,7 +483,10 @@ impl McpToolExecutor for StdioMcpClient {
         let tools: Vec<McpToolDefinition> = serde_json::from_value(arr).map_err(|e| {
             McpError::new(
                 McpErrorCode::ParseError,
-                format!("Invalid tools/list response from '{}': {e}", self.server_name),
+                format!(
+                    "Invalid tools/list response from '{}': {e}",
+                    self.server_name
+                ),
             )
         })?;
         Ok(tools
@@ -496,7 +523,10 @@ impl McpToolExecutor for StdioMcpClient {
         let mut res: McpToolResult = serde_json::from_value(val).map_err(|e| {
             McpError::new(
                 McpErrorCode::ParseError,
-                format!("Invalid tools/call response from '{}': {e}", self.server_name),
+                format!(
+                    "Invalid tools/call response from '{}': {e}",
+                    self.server_name
+                ),
             )
         })?;
 
@@ -699,7 +729,10 @@ pub(crate) async fn dispatch_server_request<H: McpServerHandler + ?Sized>(
                 McpError::new(McpErrorCode::InvalidParams, "tools/call requires params")
             })?;
             let call: McpToolCall = serde_json::from_value(p).map_err(|e| {
-                McpError::new(McpErrorCode::InvalidParams, format!("Invalid tools/call: {e}"))
+                McpError::new(
+                    McpErrorCode::InvalidParams,
+                    format!("Invalid tools/call: {e}"),
+                )
             })?;
             let res = handler.call_tool(&call).await?;
             serde_json::to_value(res)

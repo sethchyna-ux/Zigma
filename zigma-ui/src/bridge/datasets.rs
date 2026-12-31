@@ -353,10 +353,12 @@ fn looks_like_plain_utf8_text(sample: &[u8]) -> bool {
     }
     let text = match std::str::from_utf8(sample) {
         Ok(s) => s,
-        Err(err) if err.error_len().is_none() => match std::str::from_utf8(&sample[..err.valid_up_to()]) {
-            Ok(s) => s,
-            Err(_) => return false,
-        },
+        Err(err) if err.error_len().is_none() => {
+            match std::str::from_utf8(&sample[..err.valid_up_to()]) {
+                Ok(s) => s,
+                Err(_) => return false,
+            }
+        }
         Err(_) => return false,
     };
     let mut total_chars = 0usize;
@@ -391,9 +393,8 @@ fn validate_binary_dataset_preflight(path: &Path) -> Result<(), String> {
         ));
     }
 
-    let meta = std::fs::metadata(path).map_err(|err| {
-        format!("Binary validation cannot read '{display_name}': {err}")
-    })?;
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("Binary validation cannot read '{display_name}': {err}"))?;
     if !meta.is_file() {
         return Err(format!(
             "Binary validation rejected '{display_name}': path is not a regular file."
@@ -405,13 +406,12 @@ fn validate_binary_dataset_preflight(path: &Path) -> Result<(), String> {
         ));
     }
 
-    let mut file = std::fs::File::open(path).map_err(|err| {
-        format!("Binary validation cannot open '{display_name}': {err}")
-    })?;
+    let mut file = std::fs::File::open(path)
+        .map_err(|err| format!("Binary validation cannot open '{display_name}': {err}"))?;
     let mut buf = [0u8; 4096];
-    let n = file.read(&mut buf).map_err(|err| {
-        format!("Binary validation read error for '{display_name}': {err}")
-    })?;
+    let n = file
+        .read(&mut buf)
+        .map_err(|err| format!("Binary validation read error for '{display_name}': {err}"))?;
     if looks_like_plain_utf8_text(&buf[..n]) {
         return Err(format!(
             "Binary validation rejected '{display_name}': file content appears to be plain UTF-8 text rather than a little-endian u16 binary token stream."

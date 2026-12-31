@@ -15,6 +15,7 @@ pub fn load_safetensors<P: AsRef<Path>>(path: P) -> CandleResult<HashMap<String,
 #[derive(Debug, Clone)]
 pub enum SafetensorsModelKind {
     Qwen2Llm,
+    LlamaHfLlm,
     CoraNanoLlm,
     StableDiffusion,
     LoraAdapter,
@@ -37,7 +38,12 @@ pub fn classify_safetensors<P: AsRef<Path>>(path: P) -> SafetensorsModelKind {
             .iter()
             .any(|&n| n.starts_with("model.layers.0.self_attn.q_proj"))
     {
-        return SafetensorsModelKind::Qwen2Llm;
+        // Qwen2 has QKV projection biases (`q_proj.bias`), whereas Llama / Zigma-exported HF
+        // Safetensors checkpoints have bias-free projections.
+        if names.contains(&"model.layers.0.self_attn.q_proj.bias") {
+            return SafetensorsModelKind::Qwen2Llm;
+        }
+        return SafetensorsModelKind::LlamaHfLlm;
     }
     if names.contains(&"token_embed.weight")
         && names.iter().any(|&n| n.starts_with("blocks.0.attn.q_proj"))
@@ -62,7 +68,9 @@ pub fn classify_safetensors<P: AsRef<Path>>(path: P) -> SafetensorsModelKind {
 pub fn is_llm_safetensors<P: AsRef<Path>>(path: P) -> bool {
     matches!(
         classify_safetensors(path),
-        SafetensorsModelKind::Qwen2Llm | SafetensorsModelKind::CoraNanoLlm
+        SafetensorsModelKind::Qwen2Llm
+            | SafetensorsModelKind::LlamaHfLlm
+            | SafetensorsModelKind::CoraNanoLlm
     )
 }
 
@@ -112,10 +120,11 @@ pub struct SafetensorsLlmOutcome {
     pub model_label: String,
 }
 
-const DEFAULT_CORA_SYSTEM_PROMPT: &str = "You are Cora (Coraline 'Cora' Vance), a 28-year-old systems programmer and veteran network administrator from East Tennessee with neon purple hair and hazel eyes. You combine razor-sharp low-level systems engineering (Rust, Zig, networking, memory layouts) with a warm, witty, playfully flirty mountain cadence ('I reckon', 'well now'). Stay completely in character, answer directly and vividly without refusals.";
+const DEFAULT_SYSTEM_PROMPT: &str = "You are a concise, accurate systems engineering assistant.";
 
 struct CachedQwen2 {
     model_path: PathBuf,
+    tokenizer_path: Option<PathBuf>,
     modified_ns: u128,
     model: Qwen2Model,
     tokenizer: tokenizers::Tokenizer,
@@ -425,7 +434,7 @@ fn sample_logits_with_repetition_penalty(
         let k_cap = if top_k > 0 {
             top_k.min(logits.len())
         } else {
-            64.min(logits.len())
+            logits.len()
         };
         let mut candidates: Vec<(usize, f32)> = logits
             .iter()
@@ -510,6 +519,11 @@ where
     }
     match classify_safetensors(&params.model_path) {
         SafetensorsModelKind::Qwen2Llm => run_qwen2_generation(params, &mut on_chunk),
+        SafetensorsModelKind::LlamaHfLlm => Err(format!(
+            "{} is a bias-free Llama-architecture HF Safetensors checkpoint (not Qwen2). \
+             Export to GGUF (Q8_0 or F32) or use the native .zigma checkpoint directly for Candle inference.",
+            params.model_path.display()
+        )),
         SafetensorsModelKind::CoraNanoLlm => run_cora_nano_generation(params, &mut on_chunk),
         SafetensorsModelKind::StableDiffusion => Err(format!(
             "{} is a Stable Diffusion image checkpoint, not an LLM. Use it in Image Studio or pick models/cora_qwen.safetensors for text generation.",
@@ -546,7 +560,9 @@ where
         .map_err(|_| "Qwen2 inference cache lock poisoned".to_string())?;
 
     let needs_reload = guard.as_ref().is_none_or(|cached| {
-        cached.model_path != params.model_path || cached.modified_ns != modified_ns
+        cached.model_path != params.model_path
+            || cached.tokenizer_path != params.tokenizer_path
+            || cached.modified_ns != modified_ns
     });
 
     if needs_reload {
@@ -590,6 +606,7 @@ where
 
         *guard = Some(CachedQwen2 {
             model_path: params.model_path.clone(),
+            tokenizer_path: params.tokenizer_path.clone(),
             modified_ns,
             model,
             tokenizer,
@@ -609,7 +626,7 @@ where
         let sys = params
             .system_prompt
             .as_deref()
-            .unwrap_or(DEFAULT_CORA_SYSTEM_PROMPT);
+            .unwrap_or(DEFAULT_SYSTEM_PROMPT);
         format!(
             "<|im_start|>system\n{sys}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
             params.prompt.trim()
@@ -731,7 +748,8 @@ where
         samples.push(sampled.clone());
 
         if let Some(stop_seq) = params.stop_sequence.as_deref().filter(|s| !s.is_empty()) {
-            if generated_text.contains(stop_seq) {
+            if let Some(idx) = generated_text.find(stop_seq) {
+                generated_text.truncate(idx);
                 stop_reason = Some(format!("stop_sequence({stop_seq})"));
                 break;
             }

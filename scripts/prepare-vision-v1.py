@@ -15,10 +15,11 @@ import sys
 from pathlib import Path
 from PIL import Image
 
-OUT_ROOT = Path("/Volumes/remove/Zigma/data/vision_v1")
+REPO_ROOT = Path(os.environ.get("ZIGMA_REPO_ROOT", Path(__file__).resolve().parent.parent))
+OUT_ROOT = REPO_ROOT / "data" / "vision_v1"
 TRAIN_DIR = OUT_ROOT / "train"
 VAL_DIR = OUT_ROOT / "val"
-CORA_DIR = Path("/Volumes/remove/Zigma/data/cora_sdxl_train_images")
+CORA_DIR = REPO_ROOT / "data" / "cora_sdxl_train_images"
 
 TARGET_GENERAL_TRAIN = 9500
 TARGET_GENERAL_VAL = 500

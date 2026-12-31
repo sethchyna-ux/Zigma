@@ -15,7 +15,7 @@ import numpy as np
 import pyarrow.parquet as pq
 from tokenizers import Tokenizer
 
-ROOT = Path("/Volumes/remove/Zigma")
+ROOT = Path(os.environ.get("ZIGMA_REPO_ROOT", Path(__file__).resolve().parent.parent))
 OUT_DIR = ROOT / "data" / "zigma-foundation-v2-train"
 SRC_TOK = ROOT / "data" / "zigma-foundation-v1-train" / "tokenizer.json"
 SRC_META = ROOT / "data" / "zigma-foundation-v1-train" / "train.bin.meta.json"

@@ -72,11 +72,8 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
     }
 
     let db = ZirconDb::open_default().ok();
-    let worker_snap = probe_worker_snapshot(
-        args.arch_worker.as_deref(),
-        args.rpc_token.as_deref(),
-    )
-    .await;
+    let worker_snap =
+        probe_worker_snapshot(args.arch_worker.as_deref(), args.rpc_token.as_deref()).await;
 
     if args.agent_preflight {
         let dataset_path = args
@@ -378,7 +375,10 @@ async fn run_skills_and_mcp_commands(
             }
         }
         if reg.error_count() > 0 {
-            anyhow::bail!("Skill validation failed with {} error(s)", reg.error_count());
+            anyhow::bail!(
+                "Skill validation failed with {} error(s)",
+                reg.error_count()
+            );
         }
         return Ok(Some(true));
     }
@@ -404,10 +404,9 @@ async fn run_skills_and_mcp_commands(
     }
 
     if args.mcp_serve_http {
-        let bind_addr: std::net::SocketAddr = args
-            .mcp_http_bind
-            .parse()
-            .map_err(|e| anyhow::anyhow!("Invalid --mcp-http-bind '{}': {e}", args.mcp_http_bind))?;
+        let bind_addr: std::net::SocketAddr = args.mcp_http_bind.parse().map_err(|e| {
+            anyhow::anyhow!("Invalid --mcp-http-bind '{}': {e}", args.mcp_http_bind)
+        })?;
         let bearer_token = args
             .mcp_auth_token_env
             .as_deref()
@@ -495,11 +494,7 @@ async fn run_skills_and_mcp_commands(
                     .as_ref()
                     .and_then(|a| a.read_only_hint)
                     .unwrap_or(false);
-                let untrusted = t
-                    .annotations
-                    .as_ref()
-                    .map(|a| a.untrusted)
-                    .unwrap_or(false);
+                let untrusted = t.annotations.as_ref().map(|a| a.untrusted).unwrap_or(false);
                 println!(
                     "- {} [read_only={ro}, untrusted={untrusted}] {}",
                     t.name,

@@ -148,23 +148,29 @@ impl ZigmaTunnelService for ZigmaTunnelGrpcService {
                                 };
                                 let (tunnel_id, origin, payload) = decoded;
 
-                                // Verify frame HMAC when a signing key is configured and signature is provided.
+                                // Always require & verify frame HMAC when a signing key is configured.
                                 if let Some(ref key) = signing_key {
-                                    if !frame.hmac_signature.is_empty() {
-                                        let epoch = frame
-                                            .metadata
-                                            .get("key_epoch")
-                                            .and_then(|v| v.parse::<u64>().ok())
-                                            .or_else(|| hub.get_connection(&tunnel_id).map(|c| c.key_epoch))
-                                            .unwrap_or(1);
-                                        if !verify_frame_hmac(&frame, key, epoch) {
-                                            let _ = out_tx
-                                                .send(Err(Status::permission_denied(
-                                                    "Tunnel frame HMAC verification failed",
-                                                )))
-                                                .await;
-                                            break;
-                                        }
+                                    if frame.hmac_signature.is_empty() {
+                                        let _ = out_tx
+                                            .send(Err(Status::permission_denied(
+                                                "Tunnel frame missing required HMAC signature",
+                                            )))
+                                            .await;
+                                        break;
+                                    }
+                                    let epoch = frame
+                                        .metadata
+                                        .get("key_epoch")
+                                        .and_then(|v| v.parse::<u64>().ok())
+                                        .or_else(|| hub.get_connection(&tunnel_id).map(|c| c.key_epoch))
+                                        .unwrap_or(1);
+                                    if !verify_frame_hmac(&frame, key, epoch) {
+                                        let _ = out_tx
+                                            .send(Err(Status::permission_denied(
+                                                "Tunnel frame HMAC verification failed",
+                                            )))
+                                            .await;
+                                        break;
                                     }
                                 }
 
@@ -557,9 +563,13 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
     }
 }
 
-async fn write_json_error<W: AsyncWriteExt + Unpin>(writer: &mut W, msg: &str) -> std::io::Result<()> {
+async fn write_json_error<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    msg: &str,
+) -> std::io::Result<()> {
     let payload = serde_json::json!({ "error": msg });
-    let mut bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{\"error\":\"codec\"}\n".to_vec());
+    let mut bytes =
+        serde_json::to_vec(&payload).unwrap_or_else(|_| b"{\"error\":\"codec\"}\n".to_vec());
     bytes.push(b'\n');
     writer.write_all(&bytes).await
 }
@@ -601,12 +611,8 @@ mod tests {
 
     #[test]
     fn cli_and_repl_parsers_dispatch_expected_payloads() {
-        let hub = TunnelHub::new_loopback_starter(
-            "test-node",
-            "127.0.0.1:50051",
-            "Metal",
-            "Apple M4",
-        );
+        let hub =
+            TunnelHub::new_loopback_starter("test-node", "127.0.0.1:50051", "Metal", "Apple M4");
         let daemon = NodeTunnelDaemon::new(
             Arc::clone(&hub),
             "test-node",
@@ -681,9 +687,8 @@ mod tests {
 
         // 2. Authenticated duplex stream succeeds and receives Node-side StateSyncSnapshot ack
         let (tx, rx) = mpsc::channel::<TunnelFrame>(16);
-        let out_stream = stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|f| (f, rx))
-        });
+        let out_stream =
+            stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|f| (f, rx)) });
         let mut req = Request::new(out_stream);
         let bearer: MetadataValue<_> = format!("Bearer {}", token).parse().expect("header");
         req.metadata_mut().insert("authorization", bearer);
@@ -720,7 +725,10 @@ mod tests {
         let (tid, origin, payload) = proto_frame_to_payload(&reply).expect("decode reply");
         assert_eq!(tid, "zt-live-test-01");
         assert_eq!(origin, TunnelEndpoint::NodeEnd);
-        assert!(matches!(payload, TunnelPacketPayload::StateSyncSnapshot { .. }));
+        assert!(matches!(
+            payload,
+            TunnelPacketPayload::StateSyncSnapshot { .. }
+        ));
 
         // Verify the inbound peer was auto-registered on the Node hub
         assert!(hub.get_connection("zt-live-test-01").is_some());

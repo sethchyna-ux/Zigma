@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::training::byte_patch::ByteModeConfig;
@@ -297,7 +297,9 @@ impl Trainer {
             .byte_patch
             .validate_runtime(model.config.vocab_size, &config.backend)
             .map_err(|e| {
-                CheckpointError::CorruptedCheckpoint(format!("Invalid byte-patch configuration: {e}"))
+                CheckpointError::CorruptedCheckpoint(format!(
+                    "Invalid byte-patch configuration: {e}"
+                ))
             })?;
         let checkpoint_manager = CheckpointManager::new(checkpoint_dir)?;
         let pause_flag = Arc::new(AtomicBool::new(false));
@@ -391,7 +393,8 @@ impl Trainer {
         if config.build_lineage.is_some() {
             restored.build_lineage = config.build_lineage.clone();
         }
-        if ckpt.resume.version == RESUME_FORMAT_VERSION_DEFAULT && !restored.byte_patch.is_default() {
+        if ckpt.resume.version == RESUME_FORMAT_VERSION_DEFAULT && !restored.byte_patch.is_default()
+        {
             return Err(CheckpointError::CorruptedCheckpoint(
                 "Legacy resume format v2 cannot carry byte-patch settings; resave with this build or use --warm-start"
                     .into(),
@@ -2025,16 +2028,12 @@ mod tests {
         ));
         assert_eq!(train_losses.len(), 40);
         assert_eq!(validation_losses.len(), 8);
-        assert!(
-            train_losses
-                .last()
-                .is_some_and(|loss| *loss < train_losses[0] * 0.25)
-        );
-        assert!(
-            validation_losses
-                .last()
-                .is_some_and(|loss| *loss < validation_losses[0] * 0.25)
-        );
+        assert!(train_losses
+            .last()
+            .is_some_and(|loss| *loss < train_losses[0] * 0.25));
+        assert!(validation_losses
+            .last()
+            .is_some_and(|loss| *loss < validation_losses[0] * 0.25));
         assert!(trainer.is_state_finite());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -2345,10 +2344,8 @@ mod tests {
         };
         use crate::training::denoise::{DenoiseConfig, DenoiseMode};
 
-        let dir = std::env::temp_dir().join(format!(
-            "test_byte_grid_resume_{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("test_byte_grid_resume_{}", uuid::Uuid::new_v4()));
         let cfg = TransformerConfig {
             vocab_size: crate::training::BYTE_PATCH_VOCAB_SIZE,
             d_model: 32,
@@ -2396,14 +2393,13 @@ mod tests {
             build_lineage: Some(lineage.clone()),
             ..Default::default()
         };
-        let mut trainer =
-            Trainer::new(TransformerLm::new_seeded(cfg, 11), base_cfg.clone(), &dir)
-                .expect("create byte-grid trainer");
-        assert_eq!(trainer.config.byte_patch.layout, Some(SequenceLayout::ByteGrid));
+        let mut trainer = Trainer::new(TransformerLm::new_seeded(cfg, 11), base_cfg.clone(), &dir)
+            .expect("create byte-grid trainer");
         assert_eq!(
-            trainer.checkpoint_manager.base_dir(),
-            dir.as_path()
+            trainer.config.byte_patch.layout,
+            Some(SequenceLayout::ByteGrid)
         );
+        assert_eq!(trainer.checkpoint_manager.base_dir(), dir.as_path());
 
         let mut dataset = SyntheticTokenDataset::new(2048, 261);
         let status = trainer.train(&mut dataset);
@@ -2424,7 +2420,10 @@ mod tests {
         let meta = CheckpointManager::load_metadata(&ckpt_path).expect("metadata");
         assert_eq!(meta.byte_mode(), byte_patch);
         assert_eq!(meta.byte_layout(), Some(SequenceLayout::ByteGrid));
-        assert_eq!(meta.trainer.as_ref().and_then(|t| t.byte_patch.layout), Some(SequenceLayout::ByteGrid));
+        assert_eq!(
+            meta.trainer.as_ref().and_then(|t| t.byte_patch.layout),
+            Some(SequenceLayout::ByteGrid)
+        );
         assert_eq!(meta.build_lineage(), Some(&lineage));
         let saved = CheckpointManager::load(&ckpt_path).expect("load checkpoint");
         assert_eq!(saved.resume.version, RESUME_FORMAT_VERSION_BYTE_PATCH);
@@ -2456,7 +2455,10 @@ mod tests {
 
         let mut continue_ds = SyntheticTokenDataset::new(2048, 261);
         match resumed.train(&mut continue_ds) {
-            TrainExitStatus::Completed { final_step, final_loss } => {
+            TrainExitStatus::Completed {
+                final_step,
+                final_loss,
+            } => {
                 assert_eq!(final_step, 4);
                 assert!(final_loss.is_finite());
             }
@@ -2521,10 +2523,8 @@ mod tests {
         use crate::training::byte_patch::{ByteModeConfig, InputCodec, SequenceLayout};
         use crate::training::denoise::{DenoiseConfig, DenoiseMode};
 
-        let dir = std::env::temp_dir().join(format!(
-            "test_byte_grid_noisy_{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("test_byte_grid_noisy_{}", uuid::Uuid::new_v4()));
         let mut cfg = TransformerConfig::micro_config();
         cfg.vocab_size = crate::training::BYTE_PATCH_VOCAB_SIZE;
         let train_cfg = TrainerConfig {
@@ -2554,7 +2554,10 @@ mod tests {
             .expect("create noisy-byte trainer");
         let mut dataset = SyntheticTokenDataset::new(2048, 261);
         match trainer.train(&mut dataset) {
-            TrainExitStatus::Completed { final_step, final_loss } => {
+            TrainExitStatus::Completed {
+                final_step,
+                final_loss,
+            } => {
                 assert_eq!(final_step, 1);
                 assert!(final_loss.is_finite());
             }
@@ -2563,6 +2566,4 @@ mod tests {
         assert!(trainer.is_state_finite());
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-
 }

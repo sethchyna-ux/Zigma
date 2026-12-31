@@ -82,23 +82,23 @@ impl SecretGuardrail {
                 regex: Regex::new(r"(?:AKIA|ASIA)[0-9A-Z]{16}").expect("Valid regex"),
                 require_alnum_boundary: true,
             },
-            // GitHub tokens: classic (ghp_), fine-grained (github_pat_), OAuth (gho_, ghu_, ghs_)
+            // GitHub tokens: classic (ghp_), fine-grained (github_pat_), OAuth (gho_, ghu_, ghs_, ghr_)
             SecretPattern {
                 kind: SecretKind::GitHubToken,
-                regex: Regex::new(r"\b(ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{82}|gho_[A-Za-z0-9]{36}|ghs_[A-Za-z0-9]{36})\b")
+                regex: Regex::new(r"\b(ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{82}|gh[ousr]_[A-Za-z0-9]{36})\b")
                     .expect("Valid regex"),
                 require_alnum_boundary: false,
             },
             // Anthropic API Keys (sk-ant-...) - placed before OpenAI to ensure precedence
             SecretPattern {
                 kind: SecretKind::AnthropicApiKey,
-                regex: Regex::new(r"\bsk-ant-[A-Za-z0-9_-]{20,80}\b").expect("Valid regex"),
+                regex: Regex::new(r"\bsk-ant-[A-Za-z0-9_-]{20,160}\b").expect("Valid regex"),
                 require_alnum_boundary: false,
             },
             // OpenAI API Keys (sk-..., sk-proj-..., sk-admin-...)
             SecretPattern {
                 kind: SecretKind::OpenAiApiKey,
-                regex: Regex::new(r"\bsk-(?:proj-[A-Za-z0-9_-]{20,120}|admin-[A-Za-z0-9_-]{20,120}|[A-Za-z0-9]{20,64})\b")
+                regex: Regex::new(r"\bsk-(?:proj-[A-Za-z0-9_-]{20,160}|admin-[A-Za-z0-9_-]{20,160}|[A-Za-z0-9]{20,64})\b")
                     .expect("Valid regex"),
                 require_alnum_boundary: false,
             },
@@ -108,17 +108,20 @@ impl SecretGuardrail {
                 regex: Regex::new(r"\bhf_[A-Za-z0-9]{34,64}\b").expect("Valid regex"),
                 require_alnum_boundary: false,
             },
-            // Slack Tokens (xoxb-, xoxp-, xoxa-, xoxr-)
+            // Slack Tokens (xoxb-, xoxp-, xoxa-, xoxr-, xoxs-, including multi-segment hyphenated tokens)
             SecretPattern {
                 kind: SecretKind::SlackToken,
-                regex: Regex::new(r"\bxox[baprs]-[0-9A-Za-z]{10,48}\b").expect("Valid regex"),
+                regex: Regex::new(r"\bxox[baprs]-[0-9A-Za-z-]{10,80}\b").expect("Valid regex"),
                 require_alnum_boundary: false,
             },
-            // Private Keys (RSA, EC, DSA, OPENSSH, PGP)
+            // Private Keys (RSA, EC, DSA, OPENSSH, PGP): match full PEM block when END marker is present,
+            // or the BEGIN header line if truncated.
             SecretPattern {
                 kind: SecretKind::PrivateKey,
-                regex: Regex::new(r"-----BEGIN (?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED)? ?PRIVATE KEY-----")
-                    .expect("Valid regex"),
+                regex: Regex::new(
+                    r"-----BEGIN (?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED)? ?PRIVATE KEY-----(?:[\s\S]*?-----END (?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED)? ?PRIVATE KEY-----)?"
+                )
+                .expect("Valid regex"),
                 require_alnum_boundary: false,
             },
             // JSON Web Tokens (JWT: eyJ... . eyJ... . ...)

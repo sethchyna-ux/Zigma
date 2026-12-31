@@ -52,6 +52,12 @@ pub struct LtxGenerationParams {
 
 /// Encodes a prompt into `[1, seq_len, caption_channels]` using quantized T5-XXL GGUF when provided,
 /// or a deterministic hashed projection fallback when running without T5 weights.
+fn allow_synthetic_ltx_fallback() -> bool {
+    std::env::var("ZIGMA_ALLOW_SYNTHETIC_LTX_FALLBACK")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
 fn encode_ltx_prompt(
     prompt: &str,
     t5_path: Option<&Path>,
@@ -61,27 +67,44 @@ fn encode_ltx_prompt(
     dtype: DType,
     device: &Device,
 ) -> Result<(Tensor, bool), String> {
-    if let Some(t5_file) = t5_path.filter(|p| p.is_file()) {
+    if let Some(t5_file) = t5_path {
+        if !t5_file.is_file() {
+            return Err(format!(
+                "LTX T5 text encoder file not found: {}",
+                t5_file.display()
+            ));
+        }
         let ext = t5_file
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if ext == "gguf" {
-            if let Ok(emb) = encode_with_quantized_t5_gguf(
-                prompt,
-                t5_file,
-                t5_tokenizer_path,
-                max_len,
-                dtype,
-                device,
-            ) {
-                return Ok((emb, true));
-            }
+        if ext != "gguf" {
+            return Err(format!(
+                "LTX T5 encoder '{}' has unsupported extension '.{ext}' (quantized T5 .gguf required)",
+                t5_file.display()
+            ));
         }
+        let emb = encode_with_quantized_t5_gguf(
+            prompt,
+            t5_file,
+            t5_tokenizer_path,
+            max_len,
+            dtype,
+            device,
+        )?;
+        return Ok((emb, true));
     }
 
-    // Deterministic normalized token-hash fallback so pipelines & smoke tests still execute cleanly
+    if !allow_synthetic_ltx_fallback() {
+        return Err(
+            "LTX-Video requires a T5-XXL GGUF text encoder (--t5-path). Refusing to silently run \
+             with synthetic token-hash embeddings (set ZIGMA_ALLOW_SYNTHETIC_LTX_FALLBACK=1 for smoke tests only)."
+                .to_string(),
+        );
+    }
+
+    // Explicit synthetic smoke-test fallback (only when ZIGMA_ALLOW_SYNTHETIC_LTX_FALLBACK=1)
     let mut vec = vec![0.0f32; max_len * caption_channels];
     let words: Vec<&str> = prompt.split_whitespace().collect();
     for (ti, word) in words.iter().take(max_len).enumerate() {
@@ -248,6 +271,14 @@ where
 
     // 2. Optional I2V Frame-0 Latent Anchor
     let anchor_latent = if let Some(ref img_path) = params.i2v_source_image {
+        if !allow_synthetic_ltx_fallback() {
+            return Err(format!(
+                "LTX-Video I2V encoding for '{}' is not implemented with trained 3D Causal VAE encoder weights \
+                 (the fallback encoder repeats raw RGB values across 128 latent channels). \
+                 Set ZIGMA_ALLOW_SYNTHETIC_LTX_FALLBACK=1 only for synthetic smoke tests.",
+                img_path.display()
+            ));
+        }
         let vae_enc = LtxCausalVideoVae::fallback(vae_cfg.clone());
         Some(vae_enc.encode_first_frame(img_path, width, height, dtype, &device)?)
     } else {
@@ -461,18 +492,36 @@ where
         .and_then(|t| t.contiguous())
         .map_err(|e| format!("LTX latent 5D reshape error: {e}"))?;
 
-    let vae = if let Some(vae_file) = params.vae_path.as_ref().filter(|p| p.is_file()) {
+    let vae = if let Some(vae_file) = params.vae_path.as_ref() {
+        if !vae_file.is_file() {
+            return Err(format!("LTX VAE file not found: {}", vae_file.display()));
+        }
         LtxCausalVideoVae::load_from_safetensors(vae_file, vae_cfg, dtype, &device)?
     } else if !is_gguf {
-        LtxCausalVideoVae::load_from_safetensors(
+        match LtxCausalVideoVae::load_from_safetensors(
             &params.model_path,
             vae_cfg.clone(),
             dtype,
             &device,
-        )
-        .unwrap_or_else(|_| LtxCausalVideoVae::fallback(vae_cfg))
-    } else {
+        ) {
+            Ok(v) => v,
+            Err(_) if allow_synthetic_ltx_fallback() => LtxCausalVideoVae::fallback(vae_cfg),
+            Err(err) => {
+                return Err(format!(
+                    "LTX-Video checkpoint '{}' did not contain a compatible 3D Causal VAE ({err}). \
+                     Supply a companion VAE via --vae (or set ZIGMA_ALLOW_SYNTHETIC_LTX_FALLBACK=1 for smoke tests only).",
+                    params.model_path.display()
+                ));
+            }
+        }
+    } else if allow_synthetic_ltx_fallback() {
         LtxCausalVideoVae::fallback(vae_cfg)
+    } else {
+        return Err(
+            "LTX-Video GGUF inference requires a companion 3D Causal VAE (--vae). \
+             Refusing to silently project raw latents to RGB (set ZIGMA_ALLOW_SYNTHETIC_LTX_FALLBACK=1 for smoke tests only)."
+                .to_string(),
+        );
     };
 
     let frames: Vec<SdImageBuffer> = vae.decode_video(&lat_5d, width, height, num_frames)?;

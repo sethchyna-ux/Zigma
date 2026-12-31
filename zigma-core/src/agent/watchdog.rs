@@ -135,10 +135,16 @@ pub fn run_preflight_check(cfg: &PreflightConfig) -> PreflightReport {
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
             {
-                if let Ok(raw) = std::fs::read_to_string(ds) {
+                if let Ok(file) = std::fs::File::open(ds) {
+                    use std::io::{BufRead, BufReader};
                     let mut bad_lines = 0usize;
-                    for line in raw.lines().take(50).filter(|l| !l.trim().is_empty()) {
-                        if serde_json::from_str::<serde_json::Value>(line).is_err() {
+                    for line in BufReader::new(file)
+                        .lines()
+                        .take(50)
+                        .map_while(Result::ok)
+                        .filter(|l| !l.trim().is_empty())
+                    {
+                        if serde_json::from_str::<serde_json::Value>(&line).is_err() {
                             bad_lines += 1;
                         }
                     }

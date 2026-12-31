@@ -47,10 +47,7 @@ fn overlaps_any_node(nodes: &[StudioNode], pos: [f32; 2], size: [f32; 2], pad: f
         .any(|n| rects_overlap_padded(pos, size, n.pos, n.size, pad))
 }
 
-pub(super) fn find_non_overlapping_spawn_pos(
-    nodes: &[StudioNode],
-    new_size: [f32; 2],
-) -> [f32; 2] {
+pub(super) fn find_non_overlapping_spawn_pos(nodes: &[StudioNode], new_size: [f32; 2]) -> [f32; 2] {
     if nodes.is_empty() {
         return [20.0, 26.0];
     }
@@ -71,7 +68,10 @@ pub(super) fn find_non_overlapping_spawn_pos(
         candidates.push([n.pos[0].max(10.0), n.pos[1] + n.size[1] + 22.0]);
         candidates.push([n.pos[0] + n.size[0] + 28.0, n.pos[1].max(10.0)]);
         if n.pos[1] >= new_size[1] + 32.0 {
-            candidates.push([n.pos[0].max(10.0), (n.pos[1] - new_size[1] - 22.0).max(10.0)]);
+            candidates.push([
+                n.pos[0].max(10.0),
+                (n.pos[1] - new_size[1] - 22.0).max(10.0),
+            ]);
         }
     }
     candidates.push([min_x.max(10.0), max_y + 24.0]);
@@ -421,9 +421,8 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
     );
     let last_size_id = egui::Id::unique("image_studio_last_canvas_size");
     let prev_size = ui.ctx().data(|d| d.get_temp::<[f32; 2]>(last_size_id));
-    let resized = prev_size.is_none_or(|[pw, ph]| {
-        (pw - rect.width()).abs() > 8.0 || (ph - rect.height()).abs() > 8.0
-    });
+    let resized = prev_size
+        .is_none_or(|[pw, ph]| (pw - rect.width()).abs() > 8.0 || (ph - rect.height()).abs() > 8.0);
     if (state.image_studio.needs_auto_fit || resized)
         && rect.width() > 200.0
         && rect.height() > 160.0
@@ -693,7 +692,9 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
         };
         painter.rect_stroke(node_rect, corner, border_stroke, egui::StrokeKind::Inside);
 
-        let node_clip = node_rect.shrink2(Vec2::new(3.0 * zoom, 0.0)).intersect(rect);
+        let node_clip = node_rect
+            .shrink2(Vec2::new(3.0 * zoom, 0.0))
+            .intersect(rect);
         let node_painter = ui.painter_at(node_clip);
 
         let raw_title = if is_bypassed {

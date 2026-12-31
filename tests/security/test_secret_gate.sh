@@ -78,4 +78,22 @@ assert_staged_blocked "leak_ci.txt" "Case-insensitive API_KEY assignment"
 echo "SECRET_VAR=value" > "${ISOLATED_REPO}/.env"
 assert_staged_blocked ".env" "forbidden .env file"
 
+# 10. Forbidden .env inside an ignored fixture directory must still be blocked
+mkdir -p "${ISOLATED_REPO}/tests/fixtures"
+echo "SECRET_VAR=value" > "${ISOLATED_REPO}/tests/fixtures/.env"
+assert_staged_blocked "tests/fixtures/.env" "forbidden .env file inside tests/fixtures/"
+
+# 11. Scanner output must redact matched secret values (never leak secrets into CI logs)
+CANARY_SECRET="AKIA9988776655443322"
+printf 'const LEAK: &str = "%s";\n' "$CANARY_SECRET" > "${ISOLATED_REPO}/leak_redaction.rs"
+git -C "$ISOLATED_REPO" add -f leak_redaction.rs
+SCAN_OUT=$(cd "$ISOLATED_REPO" && bash "$SCANNER" --staged 2>&1 || true)
+if printf '%s' "$SCAN_OUT" | grep -q "$CANARY_SECRET"; then
+    echo "[Test ERROR] scan-secrets.sh leaked raw secret value into output!"
+    exit 1
+fi
+echo "[Test PASS] scan-secrets.sh redacted matched secret value from output."
+git -C "$ISOLATED_REPO" reset -q HEAD -- leak_redaction.rs
+rm -f "${ISOLATED_REPO}/leak_redaction.rs"
+
 echo "[Test PASS] Day-Zero secret scanning gate verification successful: all gates fully operational."

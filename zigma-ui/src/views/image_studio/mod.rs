@@ -607,9 +607,11 @@ pub(super) fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
         }
     };
 
-    if state.last_error.as_deref().is_some_and(|err| {
-        err.starts_with("Image graph error:") || err.contains("LoadI2vImage")
-    }) {
+    if state
+        .last_error
+        .as_deref()
+        .is_some_and(|err| err.starts_with("Image graph error:") || err.contains("LoadI2vImage"))
+    {
         state.last_error = None;
     }
 

@@ -838,6 +838,25 @@ impl<T: TokenStream + ?Sized> TokenStream for Box<T> {
     fn next_batch(&mut self, seq_len: usize) -> Result<(Vec<u32>, Vec<u32>), DatasetError> {
         (**self).next_batch(seq_len)
     }
+
+    fn source_descriptors(&self) -> Vec<SourceDescriptor> {
+        (**self).source_descriptors()
+    }
+
+    fn last_batch_source(&self) -> Option<String> {
+        (**self).last_batch_source()
+    }
+
+    fn replay_coverage(&self) -> Option<ReplayCoverage> {
+        (**self).replay_coverage()
+    }
+
+    fn restore_source_cursors(
+        &mut self,
+        accounting: &TrainingAccounting,
+    ) -> Result<(), DatasetError> {
+        (**self).restore_source_cursors(accounting)
+    }
 }
 
 /// Computes the SHA-256 hex digest (`sha256:<hex>`) of `path`, surfacing I/O failures.
@@ -1975,10 +1994,8 @@ impl DatasetManager {
         const BATCH_TARGET_BYTES: usize = 256 * 1024;
         const BATCH_MAX_LINES: usize = 512;
 
-        let write_result: Result<
-            (usize, usize, usize, String, usize, String, String),
-            std::io::Error,
-        > = (|| {
+        type TokenizeWriteSummary = (usize, usize, usize, String, usize, String, String);
+        let write_result: Result<TokenizeWriteSummary, std::io::Error> = (|| {
             let out_file = std::fs::File::create(&temp_path)?;
             let mut writer = BufWriter::with_capacity(512 * 1024, out_file);
             let mut bin_hasher = Sha256::new();
@@ -3279,11 +3296,9 @@ mod tests {
 
         // Test scan_directory
         let scanned = DatasetManager::scan_directory(&temp_dir);
-        assert!(
-            scanned
-                .iter()
-                .any(|d| d.format == DatasetFormat::PretokenizedBin)
-        );
+        assert!(scanned
+            .iter()
+            .any(|d| d.format == DatasetFormat::PretokenizedBin));
         assert!(scanned.iter().any(|d| d.format == DatasetFormat::RawText));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -3887,11 +3902,9 @@ mod tests {
                 .format,
             DatasetFormat::DatasetManifest
         );
-        assert!(
-            BinaryDatasetMeta::load_for(&result.tokenized_path)
-                .unwrap()
-                .is_some()
-        );
+        assert!(BinaryDatasetMeta::load_for(&result.tokenized_path)
+            .unwrap()
+            .is_some());
 
         let collision = DatasetManager::import_and_tokenize(
             &source,
@@ -3943,14 +3956,12 @@ mod tests {
             result.manifest.tokenizer_artifact,
             Some(PathBuf::from("custom-tokenizer.json"))
         );
-        assert!(
-            !result
-                .manifest
-                .tokenizer_artifact
-                .as_ref()
-                .unwrap()
-                .is_absolute()
-        );
+        assert!(!result
+            .manifest
+            .tokenizer_artifact
+            .as_ref()
+            .unwrap()
+            .is_absolute());
         let copied = result
             .dataset_dir
             .join(result.manifest.tokenizer_artifact.as_ref().unwrap());
@@ -3999,7 +4010,7 @@ mod scan_ignore_tests {
 #[cfg(test)]
 mod byte_patch_dataset_tests {
     use super::*;
-    use crate::training::byte_patch::{BYTE_PATCH_VOCAB_SIZE, ByteCodec};
+    use crate::training::byte_patch::{ByteCodec, BYTE_PATCH_VOCAB_SIZE};
 
     #[test]
     fn file_stream_yields_contiguous_byte_windows_that_round_trip() {
@@ -4046,10 +4057,9 @@ mod byte_patch_dataset_tests {
             vocab_size: 50257,
             ..meta
         };
-        assert!(
-            bpe.validate_for_byte_patch()
-                .unwrap_err()
-                .contains("raw-byte")
-        );
+        assert!(bpe
+            .validate_for_byte_patch()
+            .unwrap_err()
+            .contains("raw-byte"));
     }
 }

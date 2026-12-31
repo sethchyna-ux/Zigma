@@ -28,7 +28,8 @@ pub struct AgentMessage {
 }
 
 /// A persisted multi-turn conversation with the Zigma Agent.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AgentChatSession {
     pub id: String,
     pub title: String,
@@ -52,6 +53,7 @@ impl AgentChatSession {
 
 /// Persistent collection of Zigma Agent chats stored in `.zigma/agent_chats.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AgentChatStore {
     pub sessions: Vec<AgentChatSession>,
 }
@@ -173,7 +175,8 @@ pub struct PendingMcpApproval {
 
 impl PendingMcpApproval {
     pub fn can_retry(&self) -> bool {
-        matches!(self.status, McpApprovalStatus::Failed(_)) && self.attempt_count < self.max_attempts
+        matches!(self.status, McpApprovalStatus::Failed(_))
+            && self.attempt_count < self.max_attempts
     }
 
     /// Builds an approval card snapshot with arguments pre-redacted via

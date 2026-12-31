@@ -2,13 +2,13 @@
 //! (`zigma_core::mcp::skills`).
 
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use zigma_core::mcp::skills::parse_skill_document;
 pub use zigma_core::mcp::skills::{
     activate_skill_summary, format_progressive_disclosure_catalog, sanitize_skill_id,
     DiagnosticSeverity, SkillDiagnostic, SkillRegistry, SkillRiskTier,
     SkillSummary as AgentSkillSummary,
 };
-#[cfg(test)]
-use zigma_core::mcp::skills::parse_skill_document;
 
 /// Parses YAML frontmatter from a `SKILL.md` file and returns `(name, description, body)`.
 #[cfg(test)]

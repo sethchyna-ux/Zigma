@@ -138,7 +138,7 @@ pub(crate) fn redact_inline_secrets(input: &str) -> String {
 
 /// Redacts sensitive CLI flag values (`--rpc-token`, `--auth-token`, `--api-key`, `--token`,
 /// `--secret`, `--password` in both `--flag <val>` and `--flag=<val>` forms, case-insensitive),
-/// embedded URL credentials (`scheme://user:pass@host`), and `Bearer <token>` values before
+/// embedded URL credentials (`scheme://<user>:<pass>@<host>`), and `Bearer <token>` values before
 /// persisting `argv` to telemetry ledgers or run manifests.
 pub(crate) fn redact_cli_argv(argv: &[String]) -> Vec<String> {
     let mut redacted = Vec::with_capacity(argv.len());
@@ -323,9 +323,7 @@ impl CliTelemetrySink {
         if let Some(ref mut reg) = self.registry {
             if !byte_patch.is_default() {
                 if let Err(error) = reg.set_input_config(byte_patch) {
-                    eprintln!(
-                        "[ZIGMA WARN] Unable to record input codec in run manifest: {error}"
-                    );
+                    eprintln!("[ZIGMA WARN] Unable to record input codec in run manifest: {error}");
                 }
             }
             if let Err(error) = reg.set_build_lineage(build_lineage) {

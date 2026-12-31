@@ -226,7 +226,12 @@ impl TrainingAccounting {
         self.batches == 0 && self.tokens_seen == 0 && self.sources.is_empty()
     }
 
-    fn source_mut(&mut self, source_id: &str, identity: Option<&str>, rng_seed: u64) -> &mut SourceExposure {
+    fn source_mut(
+        &mut self,
+        source_id: &str,
+        identity: Option<&str>,
+        rng_seed: u64,
+    ) -> &mut SourceExposure {
         let role = if source_id == REPLAY_SOURCE_ID || source_id.starts_with("replay:") {
             SourceRole::Replay
         } else if source_id == PRIMARY_SOURCE_ID || source_id.starts_with("primary:") {
@@ -357,7 +362,12 @@ pub struct ReplayGuardedStream<P, R> {
 }
 
 impl<P: TokenStream, R: TokenStream> ReplayGuardedStream<P, R> {
-    pub fn new(primary: P, replay: R, floor_ratio: f64, seed: u64) -> Result<Self, MidTrainingError> {
+    pub fn new(
+        primary: P,
+        replay: R,
+        floor_ratio: f64,
+        seed: u64,
+    ) -> Result<Self, MidTrainingError> {
         if !floor_ratio.is_finite() || !(0.0..=1.0).contains(&floor_ratio) {
             return Err(MidTrainingError::Config(format!(
                 "replay_floor_ratio must be in [0, 1], got {floor_ratio}"
@@ -406,7 +416,8 @@ impl<P: TokenStream, R: TokenStream> ReplayGuardedStream<P, R> {
             return true;
         }
         // Seeded deterministic choice above the floor.
-        let mut rng = SplitMix64::new(self.seed ^ self.step_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut rng =
+            SplitMix64::new(self.seed ^ self.step_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let draw = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
         draw < self.floor_ratio
     }
@@ -458,19 +469,13 @@ impl<P: TokenStream, R: TokenStream> TokenStream for ReplayGuardedStream<P, R> {
             SourceDescriptor {
                 source_id: PRIMARY_SOURCE_ID.into(),
                 identity: self.primary.identity(),
-                source_path: self
-                    .primary
-                    .source_path()
-                    .map(|p| p.display().to_string()),
+                source_path: self.primary.source_path().map(|p| p.display().to_string()),
                 cursor: self.primary.cursor(),
             },
             SourceDescriptor {
                 source_id: REPLAY_SOURCE_ID.into(),
                 identity: self.replay.identity(),
-                source_path: self
-                    .replay
-                    .source_path()
-                    .map(|p| p.display().to_string()),
+                source_path: self.replay.source_path().map(|p| p.display().to_string()),
                 cursor: self.replay.cursor(),
             },
         ]
@@ -571,8 +576,7 @@ mod tests {
     fn replay_guarded_stream_enforces_floor_and_restores_cursors() {
         let primary = SyntheticTokenDataset::new(10_000, 64);
         let replay = SyntheticTokenDataset::new(5_000, 64);
-        let mut stream =
-            ReplayGuardedStream::new(primary, replay, 0.25, 77).expect("wrap");
+        let mut stream = ReplayGuardedStream::new(primary, replay, 0.25, 77).expect("wrap");
         for _ in 0..40 {
             let (inputs, targets) = stream.next_batch(8).expect("batch");
             assert_eq!(inputs.len(), 8);

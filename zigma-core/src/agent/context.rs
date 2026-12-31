@@ -189,8 +189,13 @@ pub fn read_workspace_file(
             canon.display()
         ));
     }
-    let raw =
-        std::fs::read(&canon).map_err(|e| format!("Failed reading {}: {e}", canon.display()))?;
+    use std::io::Read;
+    let file = std::fs::File::open(&canon)
+        .map_err(|e| format!("Failed opening {}: {e}", canon.display()))?;
+    let mut raw = Vec::new();
+    file.take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("Failed reading {}: {e}", canon.display()))?;
     let truncated = raw.len() > max_bytes;
     let slice = if truncated {
         raw.get(..max_bytes).unwrap_or(&raw)
@@ -344,7 +349,7 @@ pub fn inspect_key_specs(workspace_root: &Path) -> KeySpecsSnapshot {
     if let Ok(zig) = std::fs::read_to_string(workspace_root.join("zigma-core/zig/kernels.zig")) {
         for line in zig.lines() {
             let trimmed = line.trim();
-            if trimmed.starts_with("export fn ") {
+            if trimmed.starts_with("pub export fn ") || trimmed.starts_with("export fn ") {
                 zig_exports.push(trimmed.to_string());
             }
         }

@@ -66,21 +66,28 @@ pub fn draw(
         .tunnel_bridge
         .sync_from_cluster_nodes(&cluster_nodes, &worker_endpoint);
     state.tunnel_bridge.poll_remote_events();
-    state.tunnel_bridge.sync_live_telemetry(TunnelLiveTelemetry {
-        sys,
-        worker_stats,
-        worker_endpoint: &worker_endpoint,
-        mcp_tool_count: ZIGMA_MCP_TOOL_COUNT,
-        training_running: state.training_running,
-        current_step: state.current_step,
-        target_steps: state.target_steps,
-        inference_running: state.inference_running,
-        agent_busy: !state.agent.streaming_buffer.is_empty(),
-    });
+    state
+        .tunnel_bridge
+        .sync_live_telemetry(TunnelLiveTelemetry {
+            sys,
+            worker_stats,
+            worker_endpoint: &worker_endpoint,
+            mcp_tool_count: ZIGMA_MCP_TOOL_COUNT,
+            training_running: state.training_running,
+            current_step: state.current_step,
+            target_steps: state.target_steps,
+            inference_running: state.inference_running,
+            agent_busy: !state.agent.streaming_buffer.is_empty(),
+        });
 
     let mut persist_needed = false;
     let mut actions = Vec::new();
-    render_tunnel_linker_view(ui, &mut state.tunnel_bridge, &mut persist_needed, &mut actions);
+    render_tunnel_linker_view(
+        ui,
+        &mut state.tunnel_bridge,
+        &mut persist_needed,
+        &mut actions,
+    );
     for action in actions {
         execute_tunnel_action(action, state, app_bridge);
     }
@@ -113,10 +120,7 @@ fn execute_tunnel_action(action: TunnelUiAction, state: &mut UiState, app_bridge
         TunnelUiAction::RunAgentWatchdog => {
             let next_req_id = state.agent.active_watchdog_req_id.saturating_add(1);
             state.agent.active_watchdog_req_id = next_req_id;
-            let active_run_id = state
-                .attached_process
-                .as_ref()
-                .map(|p| p.run_id.clone());
+            let active_run_id = state.attached_process.as_ref().map(|p| p.run_id.clone());
             let worker_ep = state.tunnel_bridge.selected_node_endpoint().or_else(|| {
                 let trimmed = state.worker_endpoint.trim();
                 if trimmed.is_empty() {
@@ -218,8 +222,16 @@ fn dispatch_tunnel_inference(state: &mut UiState, app_bridge: &Bridge) {
         tokens: state.inference_tokens.trim().parse::<usize>().unwrap_or(64),
         custom: state.inference_custom,
         compare_kernels: state.inference_compare_kernels,
-        kernel_tile: state.inference_kernel_tile.trim().parse::<u32>().unwrap_or(16),
-        temperature: state.inference_temperature.trim().parse::<f32>().unwrap_or(0.8),
+        kernel_tile: state
+            .inference_kernel_tile
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(16),
+        temperature: state
+            .inference_temperature
+            .trim()
+            .parse::<f32>()
+            .unwrap_or(0.8),
         top_k: state.inference_top_k.trim().parse::<usize>().unwrap_or(40),
         top_p: state.inference_top_p.trim().parse::<f32>().unwrap_or(0.95),
         repeat_penalty: state
@@ -321,7 +333,12 @@ fn render_tunnel_linker_view(
                                 .id_salt("tunnel_sidebar_scroll")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    render_left_directory_sidebar(ui, bridge, persist_needed, actions);
+                                    render_left_directory_sidebar(
+                                        ui,
+                                        bridge,
+                                        persist_needed,
+                                        actions,
+                                    );
                                 });
                         },
                     );
@@ -917,7 +934,11 @@ fn render_program_end_card(
             }
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Control Priority:").size(11.0).color(TEXT_MUTED));
+                ui.label(
+                    RichText::new("Control Priority:")
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                );
                 if ui
                     .small_button(conn.permissions.control_priority.label())
                     .clicked()
@@ -1008,7 +1029,8 @@ fn render_center_routing_hub(
     ui.add_space(6.0);
 
     let canvas_h = 172.0;
-    let (rect, _resp) = ui.allocate_exact_size(Vec2::new(width.max(170.0), canvas_h), Sense::hover());
+    let (rect, _resp) =
+        ui.allocate_exact_size(Vec2::new(width.max(170.0), canvas_h), Sense::hover());
     let painter = ui.painter_at(rect);
 
     painter.rect_filled(rect, 8.0, Color32::from_rgb(13, 18, 27));
@@ -1027,7 +1049,10 @@ fn render_center_routing_hub(
     // Upper conduit: Program -> Node
     let upper_y = mid_y - 24.0;
     painter.line_segment(
-        [Pos2::new(left_x, upper_y - 14.0), Pos2::new(right_x, upper_y)],
+        [
+            Pos2::new(left_x, upper_y - 14.0),
+            Pos2::new(right_x, upper_y),
+        ],
         Stroke::new(2.5, ACCENT_PROGRAM_PURPLE),
     );
     painter.line_segment(
@@ -1042,7 +1067,10 @@ fn render_center_routing_hub(
         Stroke::new(3.5, ACCENT_NODE_CYAN),
     );
     painter.line_segment(
-        [Pos2::new(right_x, lower_y + 14.0), Pos2::new(left_x, lower_y)],
+        [
+            Pos2::new(right_x, lower_y + 14.0),
+            Pos2::new(left_x, lower_y),
+        ],
         Stroke::new(2.0, Color32::from_rgb(90, 180, 220)),
     );
 
@@ -1072,7 +1100,10 @@ fn render_center_routing_hub(
     painter.text(
         badge_rect.center(),
         egui::Align2::CENTER_CENTER,
-        format!("Epoch #{} • {:.1} MB/s", conn.key_epoch, conn.throughput_mb_s),
+        format!(
+            "Epoch #{} • {:.1} MB/s",
+            conn.key_epoch, conn.throughput_mb_s
+        ),
         FontId::monospace(10.0),
         TEXT_PRIMARY,
     );
@@ -1501,10 +1532,10 @@ fn render_new_link_modal(
             ui.add_space(10.0);
 
             ui.horizontal(|ui| {
-                if ui.button("Establish Duplex Link").clicked() {
-                    if bridge.create_new_tunnel_from_draft() {
-                        *persist_needed = true;
-                    }
+                if ui.button("Establish Duplex Link").clicked()
+                    && bridge.create_new_tunnel_from_draft()
+                {
+                    *persist_needed = true;
                 }
                 if ui.button("Cancel").clicked() {
                     bridge.show_new_link_modal = false;

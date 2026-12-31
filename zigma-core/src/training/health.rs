@@ -54,9 +54,7 @@ impl HealthConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !self.grad_norm_spike_multiplier.is_finite()
-            || self.grad_norm_spike_multiplier < 0.0
-        {
+        if !self.grad_norm_spike_multiplier.is_finite() || self.grad_norm_spike_multiplier < 0.0 {
             return Err(format!(
                 "grad_norm_spike_multiplier must be finite and non-negative, got {}",
                 self.grad_norm_spike_multiplier

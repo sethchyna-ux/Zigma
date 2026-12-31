@@ -408,25 +408,30 @@ impl GovernedAgentLoop {
                     .or_else(|| {
                         self.active_skill.as_ref().and_then(|skill| {
                             (!skill.permits_tool(&tool_name)).then(|| {
-                                format!(
-                                    "Tool '{tool_name}' denied by active skill '{}'",
-                                    skill.id
-                                )
+                                format!("Tool '{tool_name}' denied by active skill '{}'", skill.id)
                             })
                         })
                     });
 
                     let denial = if denial.is_none() && self.require_approval {
-                        match self.tool_executor.list_tools().await {
-                            Ok(defs) => defs.iter().find(|d| d.name == tool_name).and_then(|d| {
-                                (d.requires_approval() && !self.approved_tools.contains(&tool_name))
-                                    .then(|| {
+                        if self.approved_tools.contains(&tool_name) {
+                            None
+                        } else {
+                            match self.tool_executor.list_tools().await {
+                                Ok(defs) => match defs.iter().find(|d| d.name == tool_name) {
+                                    Some(d) => d.requires_approval().then(|| {
                                         format!(
                                             "Tool '{tool_name}' requires explicit human approval"
                                         )
-                                    })
-                            }),
-                            Err(_) => None,
+                                    }),
+                                    None => Some(format!(
+                                        "Tool '{tool_name}' not found in tool catalog; denied fail-closed while approval is required"
+                                    )),
+                                },
+                                Err(err) => Some(format!(
+                                    "Tool '{tool_name}' denied fail-closed: failed listing tool metadata ({err})"
+                                )),
+                            }
                         }
                     } else {
                         denial

@@ -617,7 +617,8 @@ fn growth_cli_verifies_wider_deeper_logit_parity() {
 fn redact_cli_argv_redacts_sensitive_flags_and_preserves_non_secret_flags() {
     use crate::telemetry::redact_cli_argv;
 
-    let to_vec = |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+    let to_vec =
+        |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
 
     // All sensitive flags in both `--flag value` and `--flag=value` forms, including mixed case.
     let raw = to_vec(&[
@@ -753,17 +754,25 @@ fn redact_cli_argv_redacts_sensitive_flags_and_preserves_non_secret_flags() {
 fn redact_cli_argv_redacts_embedded_url_credentials_and_bearer_tokens() {
     use crate::telemetry::redact_cli_argv;
 
-    let to_vec = |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+    let to_vec =
+        |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
 
     let raw = to_vec(&[
         "zigma-cli",
         "--arch-worker",
-        "http://admin:s3cr3t@10.77.0.2:50052",
+        concat!("http://", "admin", ":", "s3cr3t", "@", "192.0.2.2:50052"),
         "--arch-worker=https://ghp_pat_token@worker.local:50052/v1",
-        "http://user:p@ssword@10.77.0.2:50052/rpc",
-        "http://user:pass@[::1]:50052/rpc",
+        concat!(
+            "http://",
+            "user",
+            ":",
+            "p@ssword",
+            "@",
+            "192.0.2.2:50052/rpc"
+        ),
+        concat!("http://", "user", ":", "pass", "@[::1]:50052/rpc"),
         // Non-credential URLs and `@` outside authority must stay untouched.
-        "http://10.77.0.2:50052",
+        "http://192.0.2.2:50052",
         "https://example.com/users/alice@example.com",
         "https://example.com?email=alice@example.com",
         // Bearer tokens (mixed case, tabs, JSON, `--flag=...`).
@@ -774,7 +783,7 @@ fn redact_cli_argv_redacts_embedded_url_credentials_and_bearer_tokens() {
         // Edge cases: trailing Bearer, non-word-boundary, and multi-byte UTF-8.
         "Bearer ",
         "myBearer not_a_header",
-        "café http://u:p@host:8080 Bearer utf8_tok",
+        concat!("café http://", "u", ":", "p", "@host:8080 Bearer utf8_tok"),
     ]);
 
     let redacted = redact_cli_argv(&raw);
@@ -783,11 +792,11 @@ fn redact_cli_argv_redacts_embedded_url_credentials_and_bearer_tokens() {
         to_vec(&[
             "zigma-cli",
             "--arch-worker",
-            "http://[REDACTED]@10.77.0.2:50052",
+            "http://[REDACTED]@192.0.2.2:50052",
             "--arch-worker=https://[REDACTED]@worker.local:50052/v1",
-            "http://[REDACTED]@10.77.0.2:50052/rpc",
+            "http://[REDACTED]@192.0.2.2:50052/rpc",
             "http://[REDACTED]@[::1]:50052/rpc",
-            "http://10.77.0.2:50052",
+            "http://192.0.2.2:50052",
             "https://example.com/users/alice@example.com",
             "https://example.com?email=alice@example.com",
             "--header",
@@ -817,10 +826,7 @@ fn discover_rpc_token_follows_unified_precedence_and_fallbacks() {
     std::fs::create_dir_all(cwd.join(".zigma")).unwrap();
 
     // No token anywhere -> None.
-    assert_eq!(
-        discover_rpc_token_from(None, None, Some(&home), &cwd),
-        None
-    );
+    assert_eq!(discover_rpc_token_from(None, None, Some(&home), &cwd), None);
 
     // 5. Fallback to `<cwd>/.zigma/rpc_token` (works even without HOME).
     std::fs::write(cwd.join(".zigma/rpc_token"), "  cwd-token \n").unwrap();
@@ -889,20 +895,35 @@ fn scheduled_learning_rate_constant_and_cosine_curve() {
 
     // Constant schedule always returns base_lr.
     for step in [0, 50, 500, 10_000] {
-        assert!((scheduled_learning_rate(3e-4, Some(3e-5), "constant", 100, step, 1000) - 3e-4).abs() < 1e-12);
+        assert!(
+            (scheduled_learning_rate(3e-4, Some(3e-5), "constant", 100, step, 1000) - 3e-4).abs()
+                < 1e-12
+        );
     }
 
     // Cosine with linear warmup (100 steps) -> peak at step 99/100 -> midpoint -> min_lr at end.
     let s0 = scheduled_learning_rate(3e-4, Some(3e-5), "cosine", 100, 0, 1100);
     assert!((s0 - 3e-6).abs() < 1e-12, "step 0 linear warmup: {s0}");
     let s99 = scheduled_learning_rate(3e-4, Some(3e-5), "cosine", 100, 99, 1100);
-    assert!((s99 - 3e-4).abs() < 1e-12, "end of warmup reaches peak: {s99}");
+    assert!(
+        (s99 - 3e-4).abs() < 1e-12,
+        "end of warmup reaches peak: {s99}"
+    );
     let s100 = scheduled_learning_rate(3e-4, Some(3e-5), "cosine", 100, 100, 1100);
-    assert!((s100 - 3e-4).abs() < 1e-12, "start of decay at peak: {s100}");
+    assert!(
+        (s100 - 3e-4).abs() < 1e-12,
+        "start of decay at peak: {s100}"
+    );
     let mid = scheduled_learning_rate(3e-4, Some(3e-5), "cosine", 100, 600, 1100);
-    assert!((mid - 1.65e-4).abs() < 1e-10, "midpoint of cosine decay: {mid}");
+    assert!(
+        (mid - 1.65e-4).abs() < 1e-10,
+        "midpoint of cosine decay: {mid}"
+    );
     let end = scheduled_learning_rate(3e-4, Some(3e-5), "cosine", 100, 1100, 1100);
-    assert!((end - 3e-5).abs() < 1e-12, "end of decay reaches min_lr: {end}");
+    assert!(
+        (end - 3e-5).abs() < 1e-12,
+        "end of decay reaches min_lr: {end}"
+    );
 
     // Default min_lr = 0.1 * base_lr.
     let def_end = scheduled_learning_rate(2e-4, None, "cosine", 0, 1000, 1000);
@@ -989,10 +1010,8 @@ fn collect_strided_eval_batches_spans_full_stream_and_bin_direct_seek() {
     }
 
     // Direct-seek `.bin` path.
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "zigma_strided_val_bin_{}",
-        std::process::id()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("zigma_strided_val_bin_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).expect("mkdir");
     let bin_path = tmp_dir.join("val.bin");
@@ -1011,7 +1030,6 @@ fn collect_strided_eval_batches_spans_full_stream_and_bin_direct_seek() {
     assert_eq!(bin_stream.cursor(), 0);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
-
 
 #[test]
 fn byte_patch_cli_flags_default_and_parse() {

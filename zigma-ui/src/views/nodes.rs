@@ -15,10 +15,9 @@ fn rpc_auth_is_configured() -> bool {
 
 fn draw_rpc_auth_pill(ui: &mut egui::Ui, configured: bool) {
     if configured {
-        ui_kit::status_pill(ui, "🔒 RPC AUTH: CONFIGURED", CardTone::EmeraldSecure)
-            .on_hover_text(
-                "RPC bearer token is configured (value hidden). Manage via ZIGMA_RPC_TOKEN.",
-            );
+        ui_kit::status_pill(ui, "🔒 RPC AUTH: CONFIGURED", CardTone::EmeraldSecure).on_hover_text(
+            "RPC bearer token is configured (value hidden). Manage via ZIGMA_RPC_TOKEN.",
+        );
     } else {
         ui_kit::status_pill(ui, "⚠ RPC AUTH: UNSET", CardTone::AmberWarn).on_hover_text(
             "Set ZIGMA_RPC_TOKEN before binding workers to non-loopback interfaces.",

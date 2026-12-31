@@ -782,12 +782,18 @@ impl ZirconDb {
             tampered_row_ids: Vec::new(),
         };
         let mut expected_prev_hash = "0".repeat(64);
+        let mut saw_chained_row = false;
 
         for row in rows {
             if row.row_hash.is_empty() {
-                verification.legacy_unchained_rows += 1;
+                if saw_chained_row {
+                    verification.tampered_row_ids.push(row.id);
+                } else {
+                    verification.legacy_unchained_rows += 1;
+                }
                 continue;
             }
+            saw_chained_row = true;
             let recomputed = compute_audit_row_hash(
                 &row.prev_hash,
                 &row.tenant,

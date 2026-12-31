@@ -134,7 +134,7 @@ def try_system_fallback(text: str, out_wav: str, voice: str, speed: float) -> bo
         cmd = [say_bin, "-r", wpm, "-o", out_wav, "--data-format=LEI16@24000"]
         if voice:
             cmd.extend(["-v", voice])
-        cmd.append(text)
+        cmd.extend(["--", text])
         subprocess.run(cmd, check=True)
         print("ENGINE:macos-say", flush=True)
         return True
@@ -142,7 +142,7 @@ def try_system_fallback(text: str, out_wav: str, voice: str, speed: float) -> bo
     espeak_bin = shutil.which("espeak-ng")
     if espeak_bin:
         wpm = str(int(max(80, min(320, round(165 * speed)))))
-        subprocess.run([espeak_bin, "-s", wpm, "-w", out_wav, text], check=True)
+        subprocess.run([espeak_bin, "-s", wpm, "-w", out_wav, "--", text], check=True)
         print("ENGINE:espeak-ng", flush=True)
         return True
 

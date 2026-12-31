@@ -63,7 +63,15 @@ fn resolve_initial_token() -> Option<String> {
         }
     }
 
-    // 1. Primary user token file: ~/.zigma/rpc_token
+    // 1. Workspace metadata directory: .zigma/rpc_token or .zigma/token
+    // Checked before ~/.zigma/rpc_token so tokens saved via the Studio UI take precedence.
+    for candidate in [".zigma/rpc_token", ".zigma/token"] {
+        if let Some(tok) = read_trimmed_token_file(Path::new(candidate)) {
+            return Some(tok);
+        }
+    }
+
+    // 2. Primary user token file: ~/.zigma/rpc_token
     if let Some(home) = std::env::var_os("HOME") {
         let primary = PathBuf::from(&home).join(".zigma/rpc_token");
         if let Some(tok) = read_trimmed_token_file(&primary) {
@@ -71,20 +79,13 @@ fn resolve_initial_token() -> Option<String> {
         }
     }
 
-    // 2. App bundle Resources: <exe>/../Resources/rpc_token
+    // 3. App bundle Resources: <exe>/../Resources/rpc_token
     if let Ok(exe) = std::env::current_exe() {
         if let Some(macos_dir) = exe.parent() {
             let bundle_token = macos_dir.join("../Resources/rpc_token");
             if let Some(tok) = read_trimmed_token_file(&bundle_token) {
                 return Some(tok);
             }
-        }
-    }
-
-    // 3. Workspace metadata directory: .zigma/rpc_token or .zigma/token
-    for candidate in [".zigma/rpc_token", ".zigma/token"] {
-        if let Some(tok) = read_trimmed_token_file(Path::new(candidate)) {
-            return Some(tok);
         }
     }
 
@@ -166,10 +167,7 @@ pub fn persist_to_file(path: &Path, token: Option<&str>) -> Result<(), String> {
                 use std::os::unix::fs::PermissionsExt;
                 file.set_permissions(std::fs::Permissions::from_mode(0o600))
                     .map_err(|e| {
-                        format!(
-                            "Failed setting 0600 permissions on {}: {e}",
-                            path.display()
-                        )
+                        format!("Failed setting 0600 permissions on {}: {e}", path.display())
                     })?;
             }
 
@@ -280,7 +278,8 @@ mod tests {
         let out = cmd.output().expect("run env");
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
-            text.lines().any(|l| l == "ZIGMA_RPC_TOKEN=child-only-token"),
+            text.lines()
+                .any(|l| l == "ZIGMA_RPC_TOKEN=child-only-token"),
             "expected child env to contain ZIGMA_RPC_TOKEN"
         );
 

@@ -431,7 +431,9 @@ fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                             ui.label("TTS Node:");
                             ui.add(
                                 TextEdit::singleline(&mut state.voice.tts_worker_endpoint)
-                                    .desired_width((ui.available_width() - 80.0).clamp(140.0, 220.0))
+                                    .desired_width(
+                                        (ui.available_width() - 80.0).clamp(140.0, 220.0),
+                                    )
                                     .hint_text("http://10.77.0.2:50051"),
                             );
                         });
@@ -641,8 +643,7 @@ fn draw_talk_to_cora(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     .desired_width(f32::INFINITY)
                     .hint_text("Type to chat with Cora or synthesize speech…"),
             );
-            let enter_pressed =
-                edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let enter_pressed = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let has_text = !state.voice.text_input.trim().is_empty();
             let can_send = has_text && !state.voice.is_processing && !state.voice.is_recording;
 
@@ -1139,7 +1140,9 @@ fn build_voice_turn_request(
         speech_rate_wpm: if state.voice.tts_backend == VoiceTtsBackend::MacOsNative {
             state.voice.speech_rate_wpm
         } else {
-            (state.voice.clone_speed * 195.0).round().clamp(110.0, 300.0) as u32
+            (state.voice.clone_speed * 195.0)
+                .round()
+                .clamp(110.0, 300.0) as u32
         },
         exaggeration: state.voice.clone_exaggeration,
         cfg_weight: state.voice.clone_cfg_weight,

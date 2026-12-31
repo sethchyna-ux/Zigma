@@ -81,6 +81,7 @@ pub struct DistributedTrainingWorkerService {
         Arc<tokio::sync::Mutex<Option<crate::training::image_scratch::WorkerScratchDitSession>>>,
     image_lora_runner: Option<ImageLoraRunner>,
     auth_token: Option<String>,
+    thermal_pause_flag: Option<Arc<AtomicBool>>,
 }
 
 impl DistributedTrainingWorkerService {
@@ -100,6 +101,7 @@ impl DistributedTrainingWorkerService {
             scratch_dit_session: Arc::new(tokio::sync::Mutex::new(None)),
             image_lora_runner: None,
             auth_token: None,
+            thermal_pause_flag: None,
         }
     }
 
@@ -132,6 +134,26 @@ impl DistributedTrainingWorkerService {
             self.auth_token = Some(trimmed);
         }
         self
+    }
+
+    /// Attaches an external thermal/battery governor pause flag (e.g. from Android `ZigmaNodeService`).
+    /// When set to `true`, compute-bearing RPCs are rejected with `RESOURCE_EXHAUSTED`.
+    pub fn with_thermal_pause_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.thermal_pause_flag = Some(flag);
+        self
+    }
+
+    fn check_thermal_pause(&self) -> Result<(), Status> {
+        if self
+            .thermal_pause_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+        {
+            return Err(Status::resource_exhausted(
+                "Worker compute paused by thermal/battery governor",
+            ));
+        }
+        Ok(())
     }
 
     fn check_auth<T>(&self, request: &Request<T>) -> Result<(), Status> {
@@ -552,7 +574,10 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         request: Request<PipelineStepRequest>,
     ) -> Result<Response<PipelineStepResponse>, Status> {
         self.check_auth(&request)?;
+        self.check_thermal_pause()?;
         let req = request.into_inner();
+        let prefix_len = req.prefix_len as usize;
+        let vlm_grid = (req.vlm_grid > 0).then_some(req.vlm_grid as usize);
         let batch_size = (req.batch_size as usize).max(1);
         let seq = req.seq_len as usize;
         let hidden_dim = req.hidden_dim as usize;
@@ -642,6 +667,8 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     commit_update,
                     freeze_weights,
                     true,
+                    prefix_len,
+                    vlm_grid,
                 )
                 .await
                 .map_err(|e| match e {
@@ -684,7 +711,10 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
         request: Request<EvaluatePipelineRequest>,
     ) -> Result<Response<EvaluatePipelineResponse>, Status> {
         self.check_auth(&request)?;
+        self.check_thermal_pause()?;
         let req = request.into_inner();
+        let prefix_len = req.prefix_len as usize;
+        let vlm_grid = (req.vlm_grid > 0).then_some(req.vlm_grid as usize);
         let batch_size = (req.batch_size as usize).max(1);
         let seq = req.seq_len as usize;
         let hidden_dim = req.hidden_dim as usize;
@@ -750,6 +780,8 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                         batch_size,
                         seq,
                         true,
+                        prefix_len,
+                        vlm_grid,
                     )
                     .map_err(|error| Status::invalid_argument(error.to_string()))?
             };
@@ -2436,9 +2468,15 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
                     grad_hidden_f32: Vec::new(),
                     grad_t_cond_f32: Vec::new(),
                     grad_text_ctx_f32: Vec::new(),
-                    grad_hidden_f16: crate::training::image_scratch::encode_f16_bytes(&grad_hidden_f32),
-                    grad_t_cond_f16: crate::training::image_scratch::encode_f16_bytes(&grad_t_cond_f32),
-                    grad_text_ctx_f16: crate::training::image_scratch::encode_f16_bytes(&grad_text_ctx_f32),
+                    grad_hidden_f16: crate::training::image_scratch::encode_f16_bytes(
+                        &grad_hidden_f32,
+                    ),
+                    grad_t_cond_f16: crate::training::image_scratch::encode_f16_bytes(
+                        &grad_t_cond_f32,
+                    ),
+                    grad_text_ctx_f16: crate::training::image_scratch::encode_f16_bytes(
+                        &grad_text_ctx_f32,
+                    ),
                 })
             } else {
                 Ok(crate::zgeneration::ScratchDitPipelineStepResponse {
@@ -2500,9 +2538,9 @@ impl DistributedTrainingService for DistributedTrainingWorkerService {
     ) -> Result<Response<crate::zgeneration::ExportScratchDitWeightsResponse>, Status> {
         self.check_auth(&request)?;
         let guard = self.scratch_dit_session.lock().await;
-        let sess = guard
-            .as_ref()
-            .ok_or_else(|| Status::failed_precondition("Scratch DiT worker session not initialized"))?;
+        let sess = guard.as_ref().ok_or_else(|| {
+            Status::failed_precondition("Scratch DiT worker session not initialized")
+        })?;
         let safetensors_bytes = sess.export_safetensors_bytes().map_err(Status::internal)?;
         Ok(Response::new(
             crate::zgeneration::ExportScratchDitWeightsResponse { safetensors_bytes },
@@ -3415,10 +3453,12 @@ fn validate_writable_dir_within_roots(
     candidate: &Path,
     allowed_roots: &[PathBuf],
 ) -> Option<PathBuf> {
-    if candidate
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir))
-    {
+    if candidate.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
         return None;
     }
     let mut cur = candidate;
@@ -3496,7 +3536,10 @@ fn resolve_worker_checkpoint_dir(raw: &str, allowed_dirs: &[PathBuf]) -> Option<
         .iter()
         .find(|root| root.file_name() == Some(std::ffi::OsStr::new("checkpoints")))
         .or_else(|| allowed_roots.first())?;
-    validate_writable_dir_within_roots(&preferred_root.join(&clean_raw).join("worker"), &allowed_roots)
+    validate_writable_dir_within_roots(
+        &preferred_root.join(&clean_raw).join("worker"),
+        &allowed_roots,
+    )
 }
 
 fn resolve_worker_output_safetensors_path(raw: &str, allowed_dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -3716,8 +3759,19 @@ mod security_tests {
 
     #[test]
     fn validate_cli_token_enforces_allowlist_and_blocks_leading_dash() {
-        for valid in ["Samantha", "af_heart", "cora_warm", "en-us", "espeak-ng", "kokoro", "voice_clone"] {
-            assert!(validate_cli_token(valid, "test").is_ok(), "should allow {valid}");
+        for valid in [
+            "Samantha",
+            "af_heart",
+            "cora_warm",
+            "en-us",
+            "espeak-ng",
+            "kokoro",
+            "voice_clone",
+        ] {
+            assert!(
+                validate_cli_token(valid, "test").is_ok(),
+                "should allow {valid}"
+            );
         }
         for invalid in [
             "",
@@ -3732,7 +3786,8 @@ mod security_tests {
             "a\0b",
             &"a".repeat(65),
         ] {
-            let err = validate_cli_token(invalid, "test").expect_err(&format!("must reject {invalid:?}"));
+            let err =
+                validate_cli_token(invalid, "test").expect_err(&format!("must reject {invalid:?}"));
             assert_eq!(err.code(), tonic::Code::InvalidArgument);
         }
     }
@@ -3747,7 +3802,10 @@ mod security_tests {
             .iter()
             .position(|a| a == "--")
             .expect("say args must contain --");
-        assert_eq!(say_args.get(dd_idx + 1).and_then(|s| s.to_str()), Some(payload));
+        assert_eq!(
+            say_args.get(dd_idx + 1).and_then(|s| s.to_str()),
+            Some(payload)
+        );
 
         let espeak_args = build_espeak_args(165, out, payload);
         let espeak_dd = espeak_args
@@ -3823,16 +3881,13 @@ mod security_tests {
 
         // Valid absolute path inside allowed root
         let valid_abs = root.join("run_1");
-        let resolved = resolve_worker_checkpoint_dir(
-            valid_abs.to_str().expect("utf8"),
-            &allowed,
-        )
-        .expect("valid dir inside root");
+        let resolved = resolve_worker_checkpoint_dir(valid_abs.to_str().expect("utf8"), &allowed)
+            .expect("valid dir inside root");
         assert_eq!(resolved, canon_root.join("run_1").join("worker"));
 
         // Valid relative path inside allowed root
-        let resolved_rel = resolve_worker_checkpoint_dir("run_rel", &allowed)
-            .expect("valid relative dir");
+        let resolved_rel =
+            resolve_worker_checkpoint_dir("run_rel", &allowed).expect("valid relative dir");
         assert_eq!(resolved_rel, canon_root.join("run_rel").join("worker"));
 
         // Reject `..` traversal
@@ -3841,9 +3896,7 @@ mod security_tests {
         assert!(resolve_worker_checkpoint_dir(&dotted, &allowed).is_none());
 
         // Reject outside absolute path
-        assert!(
-            resolve_worker_checkpoint_dir(outside.to_str().expect("utf8"), &allowed).is_none()
-        );
+        assert!(resolve_worker_checkpoint_dir(outside.to_str().expect("utf8"), &allowed).is_none());
 
         // Reject existing regular file
         let file_path = root.join("not_a_dir");
@@ -3884,8 +3937,7 @@ mod security_tests {
             std::fs::create_dir_all(&host_dir).expect("create host_dir");
             symlink(&outside, host_dir.join("worker")).expect("symlink worker");
             assert!(
-                resolve_worker_checkpoint_dir(host_dir.to_str().expect("utf8"), &allowed)
-                    .is_none()
+                resolve_worker_checkpoint_dir(host_dir.to_str().expect("utf8"), &allowed).is_none()
             );
         }
 
@@ -3901,13 +3953,11 @@ mod security_tests {
 
         let forbidden_parent = outside.join("should_never_be_created");
         let forbidden_target = forbidden_parent.join("lora.safetensors");
-        assert!(
-            resolve_worker_output_safetensors_path(
-                forbidden_target.to_str().expect("utf8"),
-                &allowed
-            )
-            .is_none()
-        );
+        assert!(resolve_worker_output_safetensors_path(
+            forbidden_target.to_str().expect("utf8"),
+            &allowed
+        )
+        .is_none());
         assert!(
             !forbidden_parent.exists(),
             "rejected output path must not create directories outside allowed roots"
@@ -3915,11 +3965,9 @@ mod security_tests {
 
         // Valid nested output inside allowed root succeeds and creates its parent
         let ok_target = root.join("nested/out/model.safetensors");
-        let resolved = resolve_worker_output_safetensors_path(
-            ok_target.to_str().expect("utf8"),
-            &allowed,
-        )
-        .expect("allowed safetensors output should succeed");
+        let resolved =
+            resolve_worker_output_safetensors_path(ok_target.to_str().expect("utf8"), &allowed)
+                .expect("allowed safetensors output should succeed");
         assert_eq!(
             resolved,
             std::fs::canonicalize(&root)
@@ -3935,13 +3983,11 @@ mod security_tests {
             symlink(&outside, &link).expect("symlink outside");
             let escaped_dir = link.join("sneaky_dir");
             let escaped_file = escaped_dir.join("bad.safetensors");
-            assert!(
-                resolve_worker_output_safetensors_path(
-                    escaped_file.to_str().expect("utf8"),
-                    &allowed
-                )
-                .is_none()
-            );
+            assert!(resolve_worker_output_safetensors_path(
+                escaped_file.to_str().expect("utf8"),
+                &allowed
+            )
+            .is_none());
             assert!(
                 !outside.join("sneaky_dir").exists(),
                 "symlink escape must not create directories outside allowed roots"
@@ -3980,9 +4026,7 @@ mod security_tests {
                 .is_none(),
             "non-model extension must be rejected"
         );
-        assert!(
-            resolve_worker_whisper_model_path("../ggml-base.en.bin", &allowed).is_none()
-        );
+        assert!(resolve_worker_whisper_model_path("../ggml-base.en.bin", &allowed).is_none());
 
         #[cfg(unix)]
         {

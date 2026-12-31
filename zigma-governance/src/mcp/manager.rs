@@ -90,10 +90,7 @@ impl McpClientManager {
             } => {
                 let mut hcfg = StreamableHttpClientConfig::new(&entry.name, endpoint);
                 hcfg.headers = headers.clone();
-                if let Some(env_name) = auth_token_env
-                    .map(str::trim)
-                    .filter(|k| !k.is_empty())
-                {
+                if let Some(env_name) = auth_token_env.map(str::trim).filter(|k| !k.is_empty()) {
                     if let Ok(tok) = std::env::var(env_name) {
                         if !tok.is_empty() {
                             hcfg.headers
@@ -119,7 +116,9 @@ impl McpClientManager {
     }
 
     pub fn get_executor(&self, server_name: &str) -> Option<Arc<dyn McpToolExecutor>> {
-        self.clients.get(server_name).map(ManagedClient::as_executor)
+        self.clients
+            .get(server_name)
+            .map(ManagedClient::as_executor)
     }
 
     pub fn transport_label(&self, server_name: &str) -> Option<&'static str> {
@@ -182,7 +181,10 @@ impl McpToolExecutor for McpClientManager {
         let Some(client) = self.clients.get(server) else {
             return Err(McpError::new(
                 McpErrorCode::MethodNotFound,
-                format!("No connected MCP server named '{server}' for '{}'", call.name),
+                format!(
+                    "No connected MCP server named '{server}' for '{}'",
+                    call.name
+                ),
             ));
         };
         client.as_executor().execute_tool(call).await

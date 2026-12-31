@@ -16,8 +16,7 @@ use crate::zgeneration::{
     GenerateTextEvent, GenerateTextRequest, GenerateTextResponse, InitDiffusionWorkerRequest,
     InitDiffusionWorkerResponse, InitSessionRequest, InitSessionResponse, PipelineStepRequest,
     PipelineStepResponse, PreparePipelineCommitRequest, PreparePipelineCommitResponse,
-    ProbeWorkerRequest,
-    ProbeWorkerResponse, StepDiffusionUnetRequest, StepDiffusionUnetResponse,
+    ProbeWorkerRequest, ProbeWorkerResponse, StepDiffusionUnetRequest, StepDiffusionUnetResponse,
     StreamCheckpointRequest, SynthesizeSpeechRequest, SynthesizeSpeechResponse,
     TensorParallelMatmulRequest, TensorWireDtype, TerminateDiffusionWorkerRequest,
     TerminateSessionRequest, TokenizeBatchRequest, TokenizeBatchResponse, TrainImageLoraEvent,
@@ -609,6 +608,8 @@ impl DistributedCoordinatorClient {
                 freeze_weights: false,
                 commit_update,
                 batch_size: batch_size.max(1) as u32,
+                prefix_len: 0,
+                vlm_grid: 0,
             })
             .await?;
         let (grad_activations, recv_wire_bytes) = decode_wire_tensor_response(
@@ -655,6 +656,39 @@ impl DistributedCoordinatorClient {
         .await
     }
 
+    /// Executes a pipeline step with VLM bidirectional visual prefix and 2D spatial RoPE metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn step_pipeline_vlm_masked(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        seq_len: usize,
+        hidden_dim: usize,
+        activations: Vec<f32>,
+        masked_target_tokens: Vec<i64>,
+        commit_update: bool,
+        freeze_weights: bool,
+        wire_dtype: TensorWireDtype,
+        prefix_len: usize,
+        vlm_grid: Option<usize>,
+    ) -> Result<(f32, Vec<f32>, usize, usize), DistributedError> {
+        self.step_pipeline_batched_masked_with_vlm(
+            session_id,
+            step,
+            1,
+            seq_len,
+            hidden_dim,
+            activations,
+            masked_target_tokens,
+            commit_update,
+            freeze_weights,
+            wire_dtype,
+            prefix_len,
+            vlm_grid,
+        )
+        .await
+    }
+
     /// Executes a batched pipeline step with `IGNORE_INDEX` (`-100`) masked targets.
     #[allow(clippy::too_many_arguments)]
     pub async fn step_pipeline_batched_masked(
@@ -669,6 +703,39 @@ impl DistributedCoordinatorClient {
         commit_update: bool,
         freeze_weights: bool,
         wire_dtype: TensorWireDtype,
+    ) -> Result<(f32, Vec<f32>, usize, usize), DistributedError> {
+        self.step_pipeline_batched_masked_with_vlm(
+            session_id,
+            step,
+            batch_size,
+            seq_len,
+            hidden_dim,
+            activations,
+            masked_target_tokens,
+            commit_update,
+            freeze_weights,
+            wire_dtype,
+            0,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn step_pipeline_batched_masked_with_vlm(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        batch_size: usize,
+        seq_len: usize,
+        hidden_dim: usize,
+        activations: Vec<f32>,
+        masked_target_tokens: Vec<i64>,
+        commit_update: bool,
+        freeze_weights: bool,
+        wire_dtype: TensorWireDtype,
+        prefix_len: usize,
+        vlm_grid: Option<usize>,
     ) -> Result<(f32, Vec<f32>, usize, usize), DistributedError> {
         let activations_bin =
             encode_wire_tensor(&activations, wire_dtype).map_err(DistributedError::NonFinite)?;
@@ -688,6 +755,8 @@ impl DistributedCoordinatorClient {
                 freeze_weights,
                 commit_update,
                 batch_size: batch_size.max(1) as u32,
+                prefix_len: prefix_len as u32,
+                vlm_grid: vlm_grid.unwrap_or(0) as u32,
             })
             .await?;
         let (grad_activations, recv_wire_bytes) = decode_wire_tensor_response(
@@ -927,6 +996,8 @@ impl DistributedCoordinatorClient {
             activations_bin,
             wire_dtype: wire_dtype as i32,
             batch_size: batch_size.max(1) as u32,
+            prefix_len: 0,
+            vlm_grid: 0,
         })?;
         let response = self.client.evaluate_pipeline(req).await?.into_inner();
         Ok(response.loss)
@@ -943,6 +1014,33 @@ impl DistributedCoordinatorClient {
         masked_target_tokens: Vec<i64>,
         wire_dtype: TensorWireDtype,
     ) -> Result<f32, DistributedError> {
+        self.evaluate_pipeline_vlm_masked(
+            session_id,
+            step,
+            seq_len,
+            hidden_dim,
+            activations,
+            masked_target_tokens,
+            wire_dtype,
+            0,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn evaluate_pipeline_vlm_masked(
+        &mut self,
+        session_id: &str,
+        step: u64,
+        seq_len: usize,
+        hidden_dim: usize,
+        activations: Vec<f32>,
+        masked_target_tokens: Vec<i64>,
+        wire_dtype: TensorWireDtype,
+        prefix_len: usize,
+        vlm_grid: Option<usize>,
+    ) -> Result<f32, DistributedError> {
         let activations_bin =
             encode_wire_tensor(&activations, wire_dtype).map_err(DistributedError::NonFinite)?;
         let req = self.authorized_request(EvaluatePipelineRequest {
@@ -957,6 +1055,8 @@ impl DistributedCoordinatorClient {
             activations_bin,
             wire_dtype: wire_dtype as i32,
             batch_size: 1,
+            prefix_len: prefix_len as u32,
+            vlm_grid: vlm_grid.unwrap_or(0) as u32,
         })?;
         let response = self.client.evaluate_pipeline(req).await?.into_inner();
         Ok(response.loss)
@@ -1478,7 +1578,11 @@ impl DistributedCoordinatorClient {
         request: crate::zgeneration::ScratchDitPipelineStepRequest,
     ) -> Result<crate::zgeneration::ScratchDitPipelineStepResponse, DistributedError> {
         let req = self.authorized_request(request)?;
-        Ok(self.client.step_scratch_dit_pipeline(req).await?.into_inner())
+        Ok(self
+            .client
+            .step_scratch_dit_pipeline(req)
+            .await?
+            .into_inner())
     }
 
     pub async fn step_scratch_dit_data_parallel(

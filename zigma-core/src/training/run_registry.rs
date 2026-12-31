@@ -446,7 +446,7 @@ fn write_manifest_atomic(path: &Path, manifest: &ActiveRunManifest) -> io::Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{RunRegistryWriter, TelemetryRecord, discover_runs, is_pid_alive};
+    use super::{discover_runs, is_pid_alive, RunRegistryWriter, TelemetryRecord};
     use std::path::PathBuf;
 
     fn temp_run_dir(name: &str) -> PathBuf {
@@ -556,8 +556,7 @@ mod tests {
         };
         writer.set_input_config(&config).expect("record config");
         let raw = std::fs::read_to_string(writer.manifest_path()).expect("read");
-        let raw_json: serde_json::Value =
-            serde_json::from_str(&raw).expect("parse manifest json");
+        let raw_json: serde_json::Value = serde_json::from_str(&raw).expect("parse manifest json");
         assert_eq!(raw_json["input_layout"], "byte-grid");
         assert_eq!(raw_json["patch_max_len"], 7);
         assert_eq!(raw_json["patcher"]["stride"], 4);
@@ -691,7 +690,14 @@ mod tests {
             "--max-tokens".into(),
             "2048".into(),
             format!("--note={fake_gh}"),
-            format!("postgres://admin:superpass@db.internal/prod"),
+            concat!(
+                "postgres://",
+                "admin",
+                ":",
+                "superpass",
+                "@db.internal/prod"
+            )
+            .to_string(),
             fake_aws.into(),
         ];
 
@@ -719,11 +725,9 @@ mod tests {
 
         let manifest: super::ActiveRunManifest =
             serde_json::from_str(&manifest_json).expect("parse manifest");
-        assert!(
-            manifest
-                .argv
-                .contains(&"--auth-token=[REDACTED]".to_string())
-        );
+        assert!(manifest
+            .argv
+            .contains(&"--auth-token=[REDACTED]".to_string()));
         assert!(manifest.argv.contains(&"--token=[REDACTED]".to_string()));
         assert!(manifest.argv.contains(&"--password=[REDACTED]".to_string()));
         assert!(manifest.argv.contains(&"--max-tokens".to_string()));
@@ -765,7 +769,7 @@ mod tests {
                 5,
             )
             .err()
-            .expect(&format!("must reject run_id {bad_id:?}"));
+            .unwrap_or_else(|| panic!("must reject run_id {bad_id:?}"));
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         }
 

@@ -1629,7 +1629,7 @@ pub fn dispatch_agent_prompt(
         }
     }
     if !explicit_skill_body.is_empty() {
-        effective_system_prompt.push_str(&explicit_skill_body);
+        effective_system_prompt.push_str(explicit_skill_body);
     }
 
     let turn_id = state.agent.next_turn_id();

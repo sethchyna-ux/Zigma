@@ -141,10 +141,13 @@ pub fn build_sigma_schedule(
             }
         }
         KSigmaSchedule::Normal => {
-            // Leading spacing matching Diffusers default (e.g. 10 steps -> 900, 800, ..., 0)
-            let step_ratio = 1000usize / n;
+            // Leading spacing matching Diffusers default (e.g. 10 steps -> 900, 800, ..., 0).
+            // Float ratio avoids integer truncation to 0 when n > 1000.
+            let step_ratio = 1000.0 / n as f64;
             for i in 0..n {
-                let t = ((n - 1 - i) * step_ratio).min(999) as f64;
+                let t = (((n - 1 - i) as f64) * step_ratio)
+                    .round()
+                    .clamp(0.0, 999.0);
                 let s = t_to_sigma(t, &sigmas_all);
                 sigmas.push(s);
                 timesteps.push(t as usize);
@@ -232,6 +235,7 @@ pub struct KDiffusionScheduler {
     step_index: usize,
     prev_denoised: Option<Tensor>,
     prev_derivative: Option<Tensor>,
+    prev_dt: Option<f64>,
     prev_lambda: Option<f64>,
     rng: StdRng,
 }
@@ -247,6 +251,7 @@ impl KDiffusionScheduler {
             step_index: 0,
             prev_denoised: None,
             prev_derivative: None,
+            prev_dt: None,
             prev_lambda: None,
             rng: StdRng::seed_from_u64(seed.wrapping_add(0x9E37_79B9_7F4A_7C15)),
         }
@@ -428,15 +433,23 @@ impl Scheduler for KDiffusionScheduler {
                 }
             }
             KSamplerKind::Heun => {
-                // 2nd-order Adams-Bashforth / Heun multistep using previous derivative
+                // Variable-step 2nd-order Adams-Bashforth multistep using previous derivative
+                // and previous step size (reduces to 1.5*eps - 0.5*prev_d on uniform sigma grids).
                 let dt = sigma_next - sigma;
-                let next = if let Some(ref prev_d) = self.prev_derivative {
-                    let d_ab2 = ((&eps * 1.5)? - (prev_d * 0.5)?)?;
-                    (&x + (d_ab2 * dt)?)?
-                } else {
-                    (&x + (&eps * dt)?)?
+                let next = match (&self.prev_derivative, self.prev_dt) {
+                    (Some(prev_d), Some(prev_dt))
+                        if prev_dt.is_finite() && prev_dt.abs() > 1e-12 =>
+                    {
+                        let r = dt / prev_dt;
+                        let c1 = 1.0 + 0.5 * r;
+                        let c2 = 0.5 * r;
+                        let d_ab2 = ((&eps * c1)? - (prev_d * c2)?)?;
+                        (&x + (d_ab2 * dt)?)?
+                    }
+                    _ => (&x + (&eps * dt)?)?,
                 };
                 self.prev_derivative = Some(eps);
+                self.prev_dt = Some(dt);
                 next
             }
             KSamplerKind::Lcm => {

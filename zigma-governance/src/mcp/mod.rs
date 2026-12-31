@@ -16,11 +16,11 @@ pub use manager::McpClientManager;
 pub use protocol::{
     namespace_tool_id, parse_namespaced_tool_id, sanitize_untrusted_text,
     validate_json_against_schema, wrap_untrusted_payload, McpContent, McpError, McpErrorCode,
-    McpImplementationInfo, McpInitializeParams, McpInitializeResult, McpMessage,
-    McpPromptArgument, McpPromptDefinition, McpResourceContents, McpResourceDefinition,
-    McpServerCapabilities, McpServerEntryConfig, McpServerTransportConfig, McpToolAnnotations,
-    McpToolCall, McpToolDefinition, McpToolResult, McpWorkspaceConfig, RequestId,
-    DEFAULT_UNTRUSTED_TEXT_LIMIT, MCP_PROTOCOL_VERSION_LEGACY, MCP_PROTOCOL_VERSION_STATELESS,
+    McpImplementationInfo, McpInitializeParams, McpInitializeResult, McpMessage, McpPromptArgument,
+    McpPromptDefinition, McpResourceContents, McpResourceDefinition, McpServerCapabilities,
+    McpServerEntryConfig, McpServerTransportConfig, McpToolAnnotations, McpToolCall,
+    McpToolDefinition, McpToolResult, McpWorkspaceConfig, RequestId, DEFAULT_UNTRUSTED_TEXT_LIMIT,
+    MCP_PROTOCOL_VERSION_LEGACY, MCP_PROTOCOL_VERSION_STATELESS,
 };
 pub use runtime::{DecoupledMcpRuntime, InMemoryMcpRegistry, McpToolExecutor};
 pub use skills::{

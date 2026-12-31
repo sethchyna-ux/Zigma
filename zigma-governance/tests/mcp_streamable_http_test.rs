@@ -208,7 +208,10 @@ async fn streamable_http_client_round_trips_through_gateway_with_redacted_audit(
         active_skill: None,
         explicitly_approved: false,
     };
-    let denied = gw.execute_governed(&unapproved_ctx, &call).await.unwrap_err();
+    let denied = gw
+        .execute_governed(&unapproved_ctx, &call)
+        .await
+        .unwrap_err();
     assert_eq!(denied.code, McpErrorCode::PermissionDenied);
 
     // Explicit approval executes, wraps untrusted output, and redacts PII/secrets
@@ -235,13 +238,19 @@ async fn streamable_http_client_round_trips_through_gateway_with_redacted_audit(
     let mut remote_http = StreamableHttpClientConfig::new("r", "http://example.com/mcp");
     remote_http.allow_remote = true;
     assert_eq!(
-        StreamableHttpMcpClient::new(remote_http).err().unwrap().code,
+        StreamableHttpMcpClient::new(remote_http)
+            .err()
+            .unwrap()
+            .code,
         McpErrorCode::PermissionDenied
     );
     let mut remote_https = StreamableHttpClientConfig::new("r", "https://example.com/mcp");
     remote_https.allow_remote = true;
     assert_eq!(
-        StreamableHttpMcpClient::new(remote_https).err().unwrap().code,
+        StreamableHttpMcpClient::new(remote_https)
+            .err()
+            .unwrap()
+            .code,
         McpErrorCode::TransportError
     );
 
@@ -271,7 +280,10 @@ async fn streamable_http_framing_and_header_hardening() {
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: null\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
     )
     .await;
-    assert!(r.starts_with("HTTP/1.1 403"), "expected 403 for Origin: null, got {r}");
+    assert!(
+        r.starts_with("HTTP/1.1 403"),
+        "expected 403 for Origin: null, got {r}"
+    );
 
     // 2. Transfer-Encoding: chunked rejected with 400
     let r = send_raw_http(
@@ -279,7 +291,10 @@ async fn streamable_http_framing_and_header_hardening() {
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n0\r\n\r\n",
     )
     .await;
-    assert!(r.starts_with("HTTP/1.1 400"), "expected 400 for chunked TE, got {r}");
+    assert!(
+        r.starts_with("HTTP/1.1 400"),
+        "expected 400 for chunked TE, got {r}"
+    );
 
     // 3. Invalid non-numeric Content-Length rejected with 400
     let r = send_raw_http(
@@ -287,7 +302,10 @@ async fn streamable_http_framing_and_header_hardening() {
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: abc\r\nConnection: close\r\n\r\n",
     )
     .await;
-    assert!(r.starts_with("HTTP/1.1 400"), "expected 400 for bad Content-Length, got {r}");
+    assert!(
+        r.starts_with("HTTP/1.1 400"),
+        "expected 400 for bad Content-Length, got {r}"
+    );
 
     // 4. Conflicting duplicate Content-Length headers rejected with 400
     let r = send_raw_http(
@@ -295,7 +313,10 @@ async fn streamable_http_framing_and_header_hardening() {
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 5\r\nConnection: close\r\n\r\n{}",
     )
     .await;
-    assert!(r.starts_with("HTTP/1.1 400"), "expected 400 for duplicate Content-Length, got {r}");
+    assert!(
+        r.starts_with("HTTP/1.1 400"),
+        "expected 400 for duplicate Content-Length, got {r}"
+    );
 
     // 5. Post-initialize request missing MCP-Protocol-Version fails closed with 400
     let body = serde_json::json!({
@@ -330,16 +351,24 @@ async fn streamable_http_framing_and_header_hardening() {
     let giant = format!("X-Junk: {}\r\n", "a".repeat(70 * 1024));
     let req = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n{giant}\r\n");
     let r = send_raw_http(addr, &req).await;
-    assert!(r.starts_with("HTTP/1.1 431"), "expected 431 for oversized header, got {r}");
+    assert!(
+        r.starts_with("HTTP/1.1 431"),
+        "expected 431 for oversized header, got {r}"
+    );
 
     // 8. Slow/stalled client triggers 408 Request Timeout
     let mut s = TcpStream::connect(addr).await.unwrap();
-    s.write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n").await.unwrap();
+    s.write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        .await
+        .unwrap();
     s.flush().await.unwrap();
     let mut resp = Vec::new();
     s.read_to_end(&mut resp).await.unwrap();
     let r = String::from_utf8_lossy(&resp);
-    assert!(r.starts_with("HTTP/1.1 408"), "expected 408 for stalled request, got {r}");
+    assert!(
+        r.starts_with("HTTP/1.1 408"),
+        "expected 408 for stalled request, got {r}"
+    );
 
     handle.shutdown();
 }
@@ -379,7 +408,10 @@ async fn streamable_http_client_retries_transient_503_but_not_403() {
     cfg.max_retries = 2;
     cfg.retry_base_backoff = Duration::from_millis(10);
     let client = StreamableHttpMcpClient::new(cfg).unwrap();
-    let val = client.post_rpc("ping", None).await.expect("should succeed on retry");
+    let val = client
+        .post_rpc("ping", None)
+        .await
+        .expect("should succeed on retry");
     assert_eq!(val["ok"], true);
     assert_eq!(hits_503.load(Ordering::SeqCst), 2);
     let _ = srv.await;
