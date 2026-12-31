@@ -23,6 +23,9 @@ fn consume_file_dialogs(state: &mut UiState) {
     if let Some(p) = file_dialog::take("scratch_dit.warm_start") {
         sd.warm_start = p.display().to_string();
     }
+    if let Some(p) = file_dialog::take("scratch_dit.vae_path") {
+        sd.vae_path = p.display().to_string();
+    }
     if let Some(p) = file_dialog::take("scratch_dit.gen_checkpoint_dir") {
         sd.gen_checkpoint_dir = p.display().to_string();
     }
@@ -175,6 +178,40 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 "1. Train Flow-Matching DiT from Scratch",
                 CardTone::Neutral,
                 |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Preset:").small().strong());
+                        if ui
+                            .small_button("Scaled Latent DiT (128px · 8ch VAE · 12L/384d)")
+                            .clicked()
+                        {
+                            sd.image_size = "128".into();
+                            sd.patch_size = "2".into();
+                            sd.dim = "384".into();
+                            sd.layers = "12".into();
+                            sd.heads = "6".into();
+                            sd.text_layers = "4".into();
+                            sd.latent_channels = "8".into();
+                            sd.vae_downsample = "4".into();
+                            sd.vae_steps = "800".into();
+                            sd.split_layer = "6".into();
+                            sd.dist_mode = "pipeline".into();
+                        }
+                        if ui
+                            .small_button("Pixel DiT (64px · No VAE · 8L/256d)")
+                            .clicked()
+                        {
+                            sd.image_size = "64".into();
+                            sd.patch_size = "2".into();
+                            sd.dim = "256".into();
+                            sd.layers = "8".into();
+                            sd.heads = "4".into();
+                            sd.text_layers = "2".into();
+                            sd.latent_channels = "0".into();
+                            sd.vae_downsample = "1".into();
+                            sd.split_layer = "4".into();
+                        }
+                    });
+                    ui.add_space(4.0);
                     egui::Grid::new("scratch_dit_train_grid")
                         .num_columns(2)
                         .spacing([10.0, 6.0])
@@ -274,6 +311,46 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 ui.add(TextEdit::singleline(&mut sd.layers).desired_width(45.0));
                                 ui.label("/");
                                 ui.add(TextEdit::singleline(&mut sd.heads).desired_width(45.0));
+                                ui.label("txt");
+                                ui.add(
+                                    TextEdit::singleline(&mut sd.text_layers).desired_width(35.0),
+                                );
+                            });
+                            ui.end_row();
+
+                            ui.label("Latent VAE (Ch / Down / Steps)");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    TextEdit::singleline(&mut sd.latent_channels)
+                                        .desired_width(42.0),
+                                );
+                                ui.label("ch  |  ÷");
+                                ui.add(
+                                    TextEdit::singleline(&mut sd.vae_downsample)
+                                        .desired_width(36.0),
+                                );
+                                ui.label("steps");
+                                ui.add(TextEdit::singleline(&mut sd.vae_steps).desired_width(55.0));
+                            });
+                            ui.end_row();
+
+                            ui.label("Pretrained VAE");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    TextEdit::singleline(&mut sd.vae_path)
+                                        .desired_width(220.0)
+                                        .hint_text(
+                                            "Optional vae.safetensors (blank trains new VAE)",
+                                        ),
+                                );
+                                if ui.small_button("Browse…").clicked() {
+                                    file_dialog::pick_file(
+                                        ui.ctx(),
+                                        "scratch_dit.vae_path",
+                                        Some("Select Pretrained ZigmaConvVAE Safetensors"),
+                                        &[("Safetensors", &["safetensors"])],
+                                    );
+                                }
                             });
                             ui.end_row();
 
@@ -379,6 +456,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 .then(|| PathBuf::from(sd.tokenizer_path.trim()));
                             let ws = (!sd.warm_start.trim().is_empty())
                                 .then(|| PathBuf::from(sd.warm_start.trim()));
+                            let vp = (!sd.vae_path.trim().is_empty())
+                                .then(|| PathBuf::from(sd.vae_path.trim()));
                             bridge.send(BridgeCommand::StartScratchDitTrain(Box::new(
                                 ScratchDitTrainLaunch {
                                     data_dir: PathBuf::from(sd.data_dir.trim()),
@@ -386,12 +465,21 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                     tokenizer_path: tok,
                                     checkpoint_dir: PathBuf::from(sd.checkpoint_dir.trim()),
                                     warm_start: ws,
-                                    image_size: sd.image_size.trim().parse().unwrap_or(64),
-                                    patch_size: sd.patch_size.trim().parse().unwrap_or(4),
+                                    image_size: sd.image_size.trim().parse().unwrap_or(128),
+                                    patch_size: sd.patch_size.trim().parse().unwrap_or(2),
                                     dim: sd.dim.trim().parse().unwrap_or(384),
-                                    layers: sd.layers.trim().parse().unwrap_or(8),
+                                    layers: sd.layers.trim().parse().unwrap_or(12),
                                     heads: sd.heads.trim().parse().unwrap_or(6),
-                                    steps: sd.steps.trim().parse().unwrap_or(2000),
+                                    text_layers: sd.text_layers.trim().parse().unwrap_or(4),
+                                    latent_channels: sd
+                                        .latent_channels
+                                        .trim()
+                                        .parse()
+                                        .unwrap_or(8),
+                                    vae_downsample: sd.vae_downsample.trim().parse().unwrap_or(4),
+                                    vae_steps: sd.vae_steps.trim().parse().unwrap_or(800),
+                                    vae_path: vp,
+                                    steps: sd.steps.trim().parse().unwrap_or(5000),
                                     batch_size: sd.batch_size.trim().parse().unwrap_or(4),
                                     learning_rate: sd.learning_rate.trim().parse().unwrap_or(2e-4),
                                     grad_clip: sd.grad_clip.trim().parse().unwrap_or(1.0),

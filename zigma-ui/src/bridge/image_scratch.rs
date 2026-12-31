@@ -23,6 +23,11 @@ pub struct ScratchDitTrainLaunch {
     pub dim: usize,
     pub layers: usize,
     pub heads: usize,
+    pub text_layers: usize,
+    pub latent_channels: usize,
+    pub vae_downsample: usize,
+    pub vae_steps: usize,
+    pub vae_path: Option<PathBuf>,
     pub steps: usize,
     pub batch_size: usize,
     pub learning_rate: f64,
@@ -84,7 +89,14 @@ pub(super) fn handle_start_scratch_dit(
                 heads: launch.heads,
                 vocab_size,
                 max_text_len: 64,
-                text_layers: 2,
+                text_layers: launch.text_layers.max(1),
+                latent_channels: launch.latent_channels,
+                vae_downsample: if launch.latent_channels > 0 {
+                    launch.vae_downsample.max(2)
+                } else {
+                    1
+                },
+                latent_scale: 1.0,
             },
             data_dir: launch.data_dir,
             val_dir: launch.val_dir,
@@ -100,6 +112,8 @@ pub(super) fn handle_start_scratch_dit(
             warm_start: launch.warm_start,
             seed: 42,
             prefer_metal: launch.prefer_metal,
+            vae_steps: launch.vae_steps,
+            vae_path: launch.vae_path,
         };
         let res = if launch.dist_mode == "pipeline" || launch.dist_mode == "data_parallel" {
             let mode = if launch.dist_mode == "data_parallel" {

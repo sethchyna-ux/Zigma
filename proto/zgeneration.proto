@@ -778,6 +778,8 @@ message InitScratchDitRequest {
   uint32 split_layer = 10;
   uint64 seed = 11;
   bytes initial_weights_safetensors = 12;
+  uint32 latent_channels = 13;
+  uint32 vae_downsample = 14;
 }
 
 message InitScratchDitResponse {

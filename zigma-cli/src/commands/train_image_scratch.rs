@@ -39,7 +39,14 @@ pub(crate) async fn run(args: &Args) -> Result<bool> {
             heads: args.scratch_heads,
             vocab_size,
             max_text_len: 64,
-            text_layers: 2,
+            text_layers: args.scratch_text_layers.max(1),
+            latent_channels: args.scratch_latent_channels,
+            vae_downsample: if args.scratch_latent_channels > 0 {
+                args.scratch_vae_downsample.max(2)
+            } else {
+                1
+            },
+            latent_scale: 1.0,
         };
         let prefer_metal = !args.training_backend.eq_ignore_ascii_case("cpu");
         let params = ScratchDitTrainParams {
@@ -61,6 +68,8 @@ pub(crate) async fn run(args: &Args) -> Result<bool> {
             warm_start: args.warm_start.clone(),
             seed: args.seed,
             prefer_metal,
+            vae_steps: args.scratch_vae_steps,
+            vae_path: args.scratch_vae.clone(),
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let report = if let Some(ref worker_ep) = args.arch_worker {

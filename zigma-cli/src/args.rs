@@ -688,6 +688,26 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 6)]
     pub(crate) scratch_heads: usize,
 
+    /// Text encoder transformer block depth for --train-image-scratch
+    #[arg(long, default_value_t = 2)]
+    pub(crate) scratch_text_layers: usize,
+
+    /// Latent channel count (> 0 enables ZigmaConvVAE latent space; 0 = raw pixels)
+    #[arg(long, default_value_t = 0)]
+    pub(crate) scratch_latent_channels: usize,
+
+    /// Spatial downsample factor of ZigmaConvVAE (2, 4, or 8 when latent channels > 0)
+    #[arg(long, default_value_t = 4)]
+    pub(crate) scratch_vae_downsample: usize,
+
+    /// Pre-training steps for ZigmaConvVAE when --scratch-latent-channels > 0 and no --scratch-vae is provided
+    #[arg(long, default_value_t = 800)]
+    pub(crate) scratch_vae_steps: usize,
+
+    /// Optional pre-trained vae.safetensors path for --train-image-scratch
+    #[arg(long, value_name = "SAFETENSORS")]
+    pub(crate) scratch_vae: Option<PathBuf>,
+
     /// Classifier-free guidance scale for --generate-image-scratch
     #[arg(long, default_value_t = 3.5)]
     pub(crate) scratch_cfg_scale: f64,
@@ -1022,7 +1042,10 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
             args.image_dir.is_some() || args.vision_data.is_some(),
             "--train-image-scratch requires --image-dir DIR or --vision-data DIR"
         );
-        anyhow::ensure!(args.steps > 0, "--steps must be positive");
+        anyhow::ensure!(
+            args.steps > 0 || (args.scratch_latent_channels > 0 && args.scratch_vae_steps > 0),
+            "--steps must be positive unless running standalone VAE pre-training (--scratch-latent-channels > 0 --scratch-vae-steps > 0)"
+        );
     }
 
     if args.generate_image_scratch {
@@ -1065,21 +1088,6 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
         anyhow::ensure!(
             args.caption_dropout.is_finite() && (0.0..=1.0).contains(&args.caption_dropout),
             "--caption-dropout must be between 0.0 and 1.0"
-        );
-    }
-
-    if args.train_image_scratch {
-        anyhow::ensure!(
-            args.image_dir.is_some() || args.vision_data.is_some(),
-            "--train-image-scratch requires --image-dir DIR or --vision-data DIR"
-        );
-        anyhow::ensure!(args.steps > 0, "--steps must be positive");
-    }
-
-    if args.generate_image_scratch {
-        anyhow::ensure!(
-            args.checkpoint.is_some(),
-            "--generate-image-scratch requires --checkpoint DIR"
         );
     }
 

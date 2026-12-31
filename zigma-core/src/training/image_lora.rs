@@ -502,6 +502,11 @@ impl LoraAdamW {
         })
     }
 
+    pub fn with_weight_decay(mut self, weight_decay: f64) -> Self {
+        self.weight_decay = weight_decay.max(0.0);
+        self
+    }
+
     pub fn step_count(&self) -> usize {
         self.step_t
     }
