@@ -1,8 +1,14 @@
 use super::add_node_palette_items;
 use super::profiles::{save_profile_store_to_disk, with_profile_store};
+use crate::image_graph::{
+    default_params_for_kind, effective_exec_mode, group_nodes_into_compound,
+    min_node_height_for_layout, preview_utility_node_output, ungroup_compound_node,
+    validate_edge_connection, NodeExecMode, NodeLifecycleState,
+};
 use crate::state::{GraphEdge, GraphPort, PortType, StudioNode, StudioNodeKind, UiState};
 use crate::theme::palette;
 use eframe::egui::{self, Color32, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use std::collections::HashSet;
 
 fn default_node_size(kind: StudioNodeKind) -> [f32; 2] {
     match kind {
@@ -18,6 +24,18 @@ fn default_node_size(kind: StudioNodeKind) -> [f32; 2] {
         StudioNodeKind::VaeDecode => [185.0, 96.0],
         StudioNodeKind::SavePreviewImage => [185.0, 88.0],
         StudioNodeKind::VideoCombineSave => [205.0, 92.0],
+        StudioNodeKind::FloatConstant => [175.0, 84.0],
+        StudioNodeKind::IntConstant => [175.0, 84.0],
+        StudioNodeKind::MathExpression => [200.0, 102.0],
+        StudioNodeKind::CurveMapper => [195.0, 94.0],
+        StudioNodeKind::XyParamSweep => [210.0, 104.0],
+        StudioNodeKind::CompoundSubgraph => [225.0, 118.0],
+        StudioNodeKind::CustomWgsl => [215.0, 108.0],
+        StudioNodeKind::LtxDitLoader => [210.0, 104.0],
+        StudioNodeKind::LtxI2vSampler => [220.0, 148.0],
+        StudioNodeKind::LtxVaeDecode => [205.0, 102.0],
+        StudioNodeKind::StageToLoraDataset => [215.0, 102.0],
+        StudioNodeKind::McpToolNode => [220.0, 112.0],
     }
 }
 
@@ -123,24 +141,33 @@ pub fn spawn_studio_node(state: &mut UiState, kind: StudioNodeKind, world_pos: [
         .unwrap_or(0)
         + 1;
 
+    if kind == StudioNodeKind::McpToolNode {
+        let def = zigma_core::mcp::protocol::McpToolDefinition::new(
+            "prompt_enhancer",
+            "Governed MCP prompt enrichment & metadata tool",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "style_weight": { "type": "number" }
+                }
+            }),
+        );
+        let node = crate::image_graph::mcp_tool_definition_to_node(next_id, &def, world_pos);
+        state.image_studio.nodes.push(node);
+        state.image_studio.selected_node = Some(next_id);
+        return next_id;
+    }
+
     let (title, size, inputs, outputs, badge) = match kind {
         StudioNodeKind::CheckpointLoader => (
             "Load Safetensors Checkpoint",
             [205.0, 118.0],
             vec![],
             vec![
-                GraphPort {
-                    name: "MODEL".into(),
-                    port_type: PortType::Model,
-                },
-                GraphPort {
-                    name: "CLIP".into(),
-                    port_type: PortType::Clip,
-                },
-                GraphPort {
-                    name: "VAE".into(),
-                    port_type: PortType::Vae,
-                },
+                GraphPort::static_port("MODEL", PortType::Model),
+                GraphPort::static_port("CLIP", PortType::Clip),
+                GraphPort::static_port("VAE", PortType::Vae),
             ],
             "VRAM Tier 1 (Auto-Fit)",
         ),
@@ -148,24 +175,12 @@ pub fn spawn_studio_node(state: &mut UiState, kind: StudioNodeKind, world_pos: [
             "LoRA Adapter Patcher",
             [190.0, 100.0],
             vec![
-                GraphPort {
-                    name: "model".into(),
-                    port_type: PortType::Model,
-                },
-                GraphPort {
-                    name: "clip".into(),
-                    port_type: PortType::Clip,
-                },
+                GraphPort::static_port("model", PortType::Model),
+                GraphPort::static_port("clip", PortType::Clip),
             ],
             vec![
-                GraphPort {
-                    name: "MODEL".into(),
-                    port_type: PortType::Model,
-                },
-                GraphPort {
-                    name: "CLIP".into(),
-                    port_type: PortType::Clip,
-                },
+                GraphPort::static_port("MODEL", PortType::Model),
+                GraphPort::static_port("CLIP", PortType::Clip),
             ],
             "Dynamic / Static",
         ),
@@ -173,80 +188,53 @@ pub fn spawn_studio_node(state: &mut UiState, kind: StudioNodeKind, world_pos: [
             "Zigma LLM Prompt Expander",
             [205.0, 92.0],
             vec![],
-            vec![GraphPort {
-                name: "STRING".into(),
-                port_type: PortType::PromptText,
-            }],
+            vec![GraphPort::static_port("STRING", PortType::PromptText)],
             "Prompt expansion (local or remote)",
         ),
         StudioNodeKind::ClipTextEncodePos => (
             "CLIP Text Encode (+)",
             [185.0, 96.0],
             vec![
-                GraphPort {
-                    name: "clip".into(),
-                    port_type: PortType::Clip,
-                },
-                GraphPort {
-                    name: "text".into(),
-                    port_type: PortType::PromptText,
-                },
+                GraphPort::static_port("clip", PortType::Clip),
+                GraphPort::static_port("text", PortType::PromptText),
             ],
-            vec![GraphPort {
-                name: "CONDITIONING".into(),
-                port_type: PortType::Conditioning,
-            }],
+            vec![GraphPort::static_port(
+                "CONDITIONING",
+                PortType::Conditioning,
+            )],
             "Conditioning stage (planned by target)",
         ),
         StudioNodeKind::ClipTextEncodeNeg => (
             "CLIP Text Encode (-)",
             [185.0, 90.0],
-            vec![GraphPort {
-                name: "clip".into(),
-                port_type: PortType::Clip,
-            }],
-            vec![GraphPort {
-                name: "CONDITIONING".into(),
-                port_type: PortType::Conditioning,
-            }],
+            vec![GraphPort::static_port("clip", PortType::Clip)],
+            vec![GraphPort::static_port(
+                "CONDITIONING",
+                PortType::Conditioning,
+            )],
             "Conditioning stage (planned by target)",
         ),
         StudioNodeKind::EmptyLatentImage => (
             "Empty Latent Image",
             [175.0, 84.0],
             vec![],
-            vec![GraphPort {
-                name: "LATENT".into(),
-                port_type: PortType::Latent,
-            }],
+            vec![GraphPort::static_port("LATENT", PortType::Latent)],
             "Latent Allocator",
         ),
         StudioNodeKind::LoadI2vImage => (
             "I2V Source Image -> Video Latent",
             [215.0, 92.0],
             vec![],
-            vec![GraphPort {
-                name: "LATENT".into(),
-                port_type: PortType::Latent,
-            }],
+            vec![GraphPort::static_port("LATENT", PortType::Latent)],
             "Frame 0 Anchor + 16f Latent",
         ),
         StudioNodeKind::MotionModuleLoader => (
             "Motion Module (AnimateDiff / SVD)",
             [215.0, 102.0],
-            vec![GraphPort {
-                name: "model".into(),
-                port_type: PortType::Model,
-            }],
+            vec![GraphPort::static_port("model", PortType::Model)],
             vec![
-                GraphPort {
-                    name: "MODEL".into(),
-                    port_type: PortType::Model,
-                },
-                GraphPort {
-                    name: "MOTION".into(),
-                    port_type: PortType::MotionCtrl,
-                },
+                GraphPort::static_port("MODEL", PortType::Model),
+                GraphPort::static_port("MOTION", PortType::MotionModule),
             ],
             "Temporal stage (capability-dependent)",
         ),
@@ -254,67 +242,145 @@ pub fn spawn_studio_node(state: &mut UiState, kind: StudioNodeKind, world_pos: [
             "KSampler (CubeCL/WGPU)",
             [210.0, 140.0],
             vec![
-                GraphPort {
-                    name: "model".into(),
-                    port_type: PortType::Model,
-                },
-                GraphPort {
-                    name: "positive".into(),
-                    port_type: PortType::Conditioning,
-                },
-                GraphPort {
-                    name: "negative".into(),
-                    port_type: PortType::Conditioning,
-                },
-                GraphPort {
-                    name: "latent_image".into(),
-                    port_type: PortType::Latent,
-                },
+                GraphPort::static_port("model", PortType::Model),
+                GraphPort::static_port("positive", PortType::Conditioning),
+                GraphPort::static_port("negative", PortType::Conditioning),
+                GraphPort::static_port("latent_image", PortType::Latent),
             ],
-            vec![GraphPort {
-                name: "LATENT".into(),
-                port_type: PortType::Latent,
-            }],
+            vec![GraphPort::static_port("LATENT", PortType::Latent)],
             "Auto-fit execution stage",
         ),
         StudioNodeKind::VaeDecode => (
             "VAE Decode (Tiled FP32)",
             [185.0, 96.0],
             vec![
-                GraphPort {
-                    name: "samples".into(),
-                    port_type: PortType::Latent,
-                },
-                GraphPort {
-                    name: "vae".into(),
-                    port_type: PortType::Vae,
-                },
+                GraphPort::static_port("samples", PortType::Latent),
+                GraphPort::static_port("vae", PortType::Vae),
             ],
-            vec![GraphPort {
-                name: "IMAGE".into(),
-                port_type: PortType::Image,
-            }],
+            vec![GraphPort::static_port("IMAGE", PortType::Image)],
             "Tiled decode (planned by target)",
         ),
         StudioNodeKind::SavePreviewImage => (
             "Preview & SQLite Save",
             [185.0, 88.0],
-            vec![GraphPort {
-                name: "images".into(),
-                port_type: PortType::Image,
-            }],
+            vec![GraphPort::static_port("images", PortType::Image)],
             vec![],
             ".zigma/outputs/*.png",
         ),
         StudioNodeKind::VideoCombineSave => (
             "Video Combine (GIF / MP4)",
             [205.0, 92.0],
-            vec![GraphPort {
-                name: "images".into(),
-                port_type: PortType::Image,
-            }],
+            vec![GraphPort::static_port("images", PortType::Image)],
             vec![],
             ".zigma/outputs/*.gif + .mp4",
+        ),
+        StudioNodeKind::FloatConstant => (
+            "Float Constant",
+            [175.0, 84.0],
+            vec![],
+            vec![GraphPort::static_port("FLOAT", PortType::Float)],
+            "Scalar generator",
+        ),
+        StudioNodeKind::IntConstant => (
+            "Int Constant",
+            [175.0, 84.0],
+            vec![],
+            vec![GraphPort::static_port("INT", PortType::Int)],
+            "Integer generator",
+        ),
+        StudioNodeKind::MathExpression => (
+            "Math Expression",
+            [200.0, 102.0],
+            vec![
+                GraphPort::static_port("a", PortType::Float),
+                GraphPort::static_port("b", PortType::Float),
+            ],
+            vec![GraphPort::static_port("VALUE", PortType::Float)],
+            "a + b",
+        ),
+        StudioNodeKind::CurveMapper => (
+            "Curve Mapper",
+            [195.0, 94.0],
+            vec![GraphPort::static_port("x", PortType::Float)],
+            vec![GraphPort::static_port("VALUE", PortType::Float)],
+            "Remap / easing",
+        ),
+        StudioNodeKind::XyParamSweep => (
+            "XY Parameter Grid Sweep",
+            [210.0, 104.0],
+            vec![],
+            vec![
+                GraphPort::static_port("X", PortType::Float),
+                GraphPort::static_port("Y", PortType::Float),
+            ],
+            "Cartesian sweep",
+        ),
+        StudioNodeKind::CompoundSubgraph => (
+            "Compound Subgraph",
+            [225.0, 118.0],
+            vec![],
+            vec![],
+            "Subgraph (0 nodes)",
+        ),
+        StudioNodeKind::CustomWgsl => (
+            "Custom WGSL Compute Shader",
+            [215.0, 108.0],
+            vec![
+                GraphPort::static_port("image", PortType::Image),
+                GraphPort::static_port("mask", PortType::Mask),
+            ],
+            vec![GraphPort::static_port("IMAGE", PortType::Image)],
+            "WGSL GPU Kernel",
+        ),
+        StudioNodeKind::LtxDitLoader => (
+            "LTX-Video 2B DiT Loader",
+            [210.0, 104.0],
+            vec![],
+            vec![
+                GraphPort::static_port("MODEL", PortType::Model),
+                GraphPort::static_port("VAE", PortType::Vae),
+            ],
+            "3D-RoPE Flow-Match DiT",
+        ),
+        StudioNodeKind::LtxI2vSampler => (
+            "LTX Image-to-Video Sampler",
+            [220.0, 148.0],
+            vec![
+                GraphPort::static_port("model", PortType::Model),
+                GraphPort::static_port("positive", PortType::Conditioning),
+                GraphPort::static_port("negative", PortType::Conditioning),
+                GraphPort::static_port("hero_image", PortType::Image),
+                GraphPort::static_port("latent_image", PortType::Latent),
+            ],
+            vec![GraphPort::static_port("LATENT", PortType::Latent)],
+            "In-memory Hero -> Video",
+        ),
+        StudioNodeKind::LtxVaeDecode => (
+            "LTX 3D Causal VAE Decode",
+            [205.0, 102.0],
+            vec![
+                GraphPort::static_port("samples", PortType::Latent),
+                GraphPort::static_port("vae", PortType::Vae),
+            ],
+            vec![GraphPort::static_port("VIDEO", PortType::VideoFrames)],
+            "8x Temporal / 32x Spatial",
+        ),
+        StudioNodeKind::StageToLoraDataset => (
+            "Stage to LoRA Dataset",
+            [215.0, 102.0],
+            vec![GraphPort::static_port("images", PortType::Image)],
+            vec![GraphPort::static_port("IMAGE", PortType::Image)],
+            "Closed-Loop LoRA Sink",
+        ),
+        StudioNodeKind::McpToolNode => (
+            "MCP Governed Tool",
+            [220.0, 112.0],
+            vec![],
+            vec![
+                GraphPort::static_port("TEXT", PortType::Text),
+                GraphPort::static_port("JSON", PortType::Json),
+            ],
+            "MCP + Breaker + PII Guard",
         ),
     };
 
@@ -328,6 +394,13 @@ pub fn spawn_studio_node(state: &mut UiState, kind: StudioNodeKind, world_pos: [
         outputs,
         placement_badge: badge.into(),
         last_ms: None,
+        exec_mode: NodeExecMode::Active,
+        custom_color: None,
+        target_device: String::new(),
+        params: default_params_for_kind(kind),
+        show_thumbnail: false,
+        subgraph: (kind == StudioNodeKind::CompoundSubgraph)
+            .then(crate::image_graph::CompoundSubgraphData::default),
     });
     state.image_studio.selected_node = Some(next_id);
     next_id
@@ -391,14 +464,23 @@ fn port_color(pt: PortType) -> Color32 {
         PortType::Conditioning => Color32::from_rgb(180, 140, 255),
         PortType::Latent => palette::CYAN,
         PortType::Image => palette::CYAN,
-        PortType::PromptText => palette::EMERALD,
-        PortType::MotionCtrl => palette::AMBER,
-        PortType::VideoFrames => palette::CYAN,
+        PortType::Mask => Color32::from_rgb(245, 245, 250),
+        PortType::PromptText | PortType::Text => palette::EMERALD,
+        PortType::MotionCtrl | PortType::MotionModule => palette::AMBER,
+        PortType::VideoFrames => Color32::from_rgb(90, 210, 255),
+        PortType::LoraStack => Color32::from_rgb(215, 130, 255),
+        PortType::Float => Color32::from_rgb(125, 235, 215),
+        PortType::Int => Color32::from_rgb(115, 185, 255),
+        PortType::Bool => Color32::from_rgb(255, 165, 110),
+        PortType::Json => Color32::from_rgb(225, 200, 120),
     }
 }
 
-fn node_header_color(kind: StudioNodeKind) -> Color32 {
-    match kind {
+fn node_header_color(node: &StudioNode) -> Color32 {
+    if let Some([r, g, b]) = node.custom_color {
+        return Color32::from_rgb(r, g, b);
+    }
+    match node.kind {
         StudioNodeKind::CheckpointLoader
         | StudioNodeKind::LoraPatcher
         | StudioNodeKind::MotionModuleLoader
@@ -411,10 +493,90 @@ fn node_header_color(kind: StudioNodeKind) -> Color32 {
         StudioNodeKind::VaeDecode
         | StudioNodeKind::SavePreviewImage
         | StudioNodeKind::VideoCombineSave => palette::EMERALD_FILL,
+        StudioNodeKind::FloatConstant
+        | StudioNodeKind::IntConstant
+        | StudioNodeKind::MathExpression
+        | StudioNodeKind::CurveMapper
+        | StudioNodeKind::XyParamSweep => Color32::from_rgb(74, 56, 30),
+        StudioNodeKind::CompoundSubgraph => Color32::from_rgb(56, 48, 108),
+        StudioNodeKind::CustomWgsl => Color32::from_rgb(20, 82, 102),
+        StudioNodeKind::LtxDitLoader
+        | StudioNodeKind::LtxI2vSampler
+        | StudioNodeKind::LtxVaeDecode => Color32::from_rgb(42, 66, 128),
+        StudioNodeKind::StageToLoraDataset => Color32::from_rgb(30, 96, 74),
+        StudioNodeKind::McpToolNode => Color32::from_rgb(46, 72, 108),
     }
 }
 
-pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, height: f32) {
+fn resolve_subgraph_breadcrumbs(
+    root_nodes: &[StudioNode],
+    nav_stack: &[usize],
+) -> Vec<(Option<usize>, String)> {
+    let mut crumbs = vec![(None, "Root Graph".to_string())];
+    let mut cur_nodes = root_nodes;
+    for &sg_id in nav_stack {
+        if let Some(node) = cur_nodes
+            .iter()
+            .find(|n| n.id == sg_id && n.kind == StudioNodeKind::CompoundSubgraph)
+        {
+            crumbs.push((Some(sg_id), node.title.clone()));
+            if let Some(ref sg) = node.subgraph {
+                cur_nodes = &sg.inner_nodes;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    crumbs
+}
+
+pub(super) fn draw_comfy_node_canvas(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    height: f32,
+    preview_texture: Option<&egui::TextureHandle>,
+) {
+    if !state.image_studio.subgraph_nav_stack.is_empty() {
+        let crumbs = resolve_subgraph_breadcrumbs(
+            &state.image_studio.nodes,
+            &state.image_studio.subgraph_nav_stack,
+        );
+        let mut truncate_to: Option<usize> = None;
+        egui::Frame::new()
+            .fill(palette::BG_CARD)
+            .stroke(Stroke::new(1.0_f32, palette::VIOLET))
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .corner_radius(egui::CornerRadius::same(4))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("📦 Subgraph:")
+                            .small()
+                            .strong()
+                            .color(palette::CYAN),
+                    );
+                    for (idx, (_, label)) in crumbs.iter().enumerate() {
+                        if idx > 0 {
+                            ui.label(RichText::new("›").small().color(palette::TEXT_MUTED));
+                        }
+                        if ui.small_button(label).clicked() {
+                            truncate_to = Some(idx);
+                        }
+                    }
+                    ui.separator();
+                    if ui.small_button("⬅ Exit Subgraph").clicked() {
+                        truncate_to = Some(0);
+                    }
+                });
+            });
+        if let Some(depth) = truncate_to {
+            state.image_studio.subgraph_nav_stack.truncate(depth);
+            state.image_studio.needs_auto_fit = true;
+        }
+        ui.add_space(3.0);
+    }
     let (rect, canvas_resp) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), height),
         Sense::click_and_drag(),
@@ -556,18 +718,29 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
 
     // 3. Draw Interactive Scaled Nodes
     let bypassed_snapshot = with_profile_store(|s| s.bypassed_nodes.clone());
-    let mut clicked_node = None;
+    let bypassed_set: HashSet<usize> = bypassed_snapshot.iter().copied().collect();
+    let nodes_snapshot_for_eval = state.image_studio.nodes.clone();
+    let edges_snapshot_for_eval = state.image_studio.edges.clone();
+    let mut clicked_node: Option<(usize, bool)> = None;
+    let mut double_clicked_compound: Option<usize> = None;
     let mut node_to_delete = None;
     let mut node_to_clone = None;
+    let mut node_mode_change: Option<(usize, NodeExecMode)> = None;
+    let mut node_thumb_toggle: Option<usize> = None;
+    let mut trigger_group_selected = false;
+    let mut compound_to_ungroup: Option<usize> = None;
 
     for idx in 0..state.image_studio.nodes.len() {
         let node = state.image_studio.nodes[idx].clone();
-        let is_bypassed = bypassed_snapshot.contains(&node.id);
+        let exec_mode = effective_exec_mode(&node, &bypassed_set);
+        let is_bypassed = exec_mode == NodeExecMode::Bypass;
+        let is_muted = exec_mode == NodeExecMode::Mute;
+        let eff_h = node.size[1].max(min_node_height_for_layout(&node));
         let min = Pos2::new(
             rect.left() + pan.x + node.pos[0] * zoom,
             rect.top() + pan.y + node.pos[1] * zoom,
         );
-        let scaled_size = Vec2::new(node.size[0] * zoom, node.size[1] * zoom);
+        let scaled_size = Vec2::new(node.size[0] * zoom, eff_h * zoom);
         let node_rect = Rect::from_min_size(min, scaled_size);
 
         let node_resp = ui.interact(
@@ -576,8 +749,11 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
             Sense::click_and_drag(),
         );
 
-        if node_resp.clicked() || node_resp.drag_started() {
-            clicked_node = Some(node.id);
+        if node_resp.double_clicked() && node.kind == StudioNodeKind::CompoundSubgraph {
+            double_clicked_compound = Some(node.id);
+        } else if node_resp.clicked() || node_resp.drag_started() {
+            let shift = ui.input(|i| i.modifiers.shift);
+            clicked_node = Some((node.id, shift));
         }
         if node_resp.dragged_by(egui::PointerButton::Primary)
             && state.image_studio.dragging_link_from.is_none()
@@ -606,6 +782,23 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
                     node.placement_badge.clone()
                 }
             }
+            StudioNodeKind::CompoundSubgraph => {
+                if let Some(ref sg) = node.subgraph {
+                    format!(
+                        "📦 {} nodes • v{} (double-click)",
+                        sg.inner_nodes.len(),
+                        sg.schema_version
+                    )
+                } else {
+                    "📦 Empty Subgraph".into()
+                }
+            }
+            kind if kind.is_utility() => preview_utility_node_output(
+                &nodes_snapshot_for_eval,
+                &edges_snapshot_for_eval,
+                &bypassed_snapshot,
+                node.id,
+            ),
             _ => node.placement_badge.clone(),
         };
 
@@ -613,37 +806,84 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
             .last_ms
             .map(|ms| format!("\nLast run: {ms:.1} ms"))
             .unwrap_or_default();
-        let hover_state = if is_bypassed { " (MUTED)" } else { "" };
+        let hover_state = match exec_mode {
+            NodeExecMode::Active => "",
+            NodeExecMode::Bypass => " (BYPASSED)",
+            NodeExecMode::Mute => " (MUTED)",
+        };
+        let hover_device = if !node.target_device.trim().is_empty()
+            && !node.target_device.eq_ignore_ascii_case("auto")
+        {
+            format!("\nTarget device: {}", node.target_device)
+        } else {
+            String::new()
+        };
         node_resp.clone().on_hover_text(format!(
-            "{}{}\n{}{}\nRight-click to Mute, Disconnect, Duplicate, or Delete",
-            node.title, hover_state, footer_text, hover_timing
+            "{}{}\n{}{}{}\nRight-click for Active/Bypass/Mute, Thumbnail, Disconnect, Duplicate, or Delete",
+            node.title, hover_state, footer_text, hover_device, hover_timing
         ));
 
         node_resp.context_menu(|ui| {
             ui.strong(&node.title);
             ui.separator();
-            let mute_label = if is_bypassed {
-                "🔊 Unmute / Enable Node"
-            } else {
-                "🔇 Mute / Bypass Node"
-            };
-            if ui.button(mute_label).clicked() {
-                with_profile_store(|store| {
-                    if let Some(pos) = store.bypassed_nodes.iter().position(|&id| id == node.id) {
-                        store.bypassed_nodes.remove(pos);
-                    } else {
-                        store.bypassed_nodes.push(node.id);
-                    }
-                    save_profile_store_to_disk(store);
-                });
-                if node.kind == StudioNodeKind::ZigmaLlmExpander {
-                    state.image_studio.use_llm_expander = is_bypassed;
-                    if !is_bypassed {
-                        state.image_studio.expanded_prompt.clear();
-                    }
-                }
+            if ui
+                .selectable_label(exec_mode == NodeExecMode::Active, "▶ Active")
+                .clicked()
+            {
+                node_mode_change = Some((node.id, NodeExecMode::Active));
                 ui.close();
             }
+            if ui
+                .selectable_label(exec_mode == NodeExecMode::Bypass, "⏭ Bypass (Passthrough)")
+                .clicked()
+            {
+                node_mode_change = Some((node.id, NodeExecMode::Bypass));
+                ui.close();
+            }
+            if ui
+                .selectable_label(exec_mode == NodeExecMode::Mute, "🔇 Mute (Silence)")
+                .clicked()
+            {
+                node_mode_change = Some((node.id, NodeExecMode::Mute));
+                ui.close();
+            }
+            if node.kind.supports_inline_thumbnail() {
+                ui.separator();
+                let thumb_label = if node.show_thumbnail {
+                    "🖼 Hide 128px Thumbnail"
+                } else {
+                    "🖼 Show 128px Thumbnail"
+                };
+                if ui.button(thumb_label).clicked() {
+                    node_thumb_toggle = Some(node.id);
+                    ui.close();
+                }
+            }
+            if state.image_studio.selected_nodes.len() >= 2 {
+                ui.separator();
+                if ui
+                    .button(format!(
+                        "📦 Group {} Selected into Compound",
+                        state.image_studio.selected_nodes.len()
+                    ))
+                    .clicked()
+                {
+                    trigger_group_selected = true;
+                    ui.close();
+                }
+            }
+            if node.kind == StudioNodeKind::CompoundSubgraph {
+                ui.separator();
+                if ui.button("🔎 Inspect / Step Inside").clicked() {
+                    double_clicked_compound = Some(node.id);
+                    ui.close();
+                }
+                if ui.button("📂 Ungroup Compound Node").clicked() {
+                    compound_to_ungroup = Some(node.id);
+                    ui.close();
+                }
+            }
+            ui.separator();
             if ui.button("🔌 Disconnect All Wires").clicked() {
                 state
                     .image_studio
@@ -664,22 +904,27 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
             }
         });
 
-        let is_selected = state.image_studio.selected_node == Some(node.id);
+        let is_selected = state.image_studio.selected_node == Some(node.id)
+            || state.image_studio.selected_nodes.contains(&node.id);
         let is_executing = state.image_studio.active_execution_node == Some(node.id);
 
         let corner = (6.0 * zoom).max(3.0);
-        let body_color = if is_bypassed {
-            Color32::from_rgba_unmultiplied(17, 22, 34, 165)
+        let body_color = if is_muted {
+            Color32::from_rgba_unmultiplied(34, 18, 22, 175)
+        } else if is_bypassed {
+            Color32::from_rgba_unmultiplied(24, 24, 30, 165)
         } else {
             palette::BG_CARD
         };
         painter.rect_filled(node_rect, corner, body_color);
         let header_h = 24.0 * zoom;
         let header_rect = Rect::from_min_size(node_rect.min, Vec2::new(scaled_size.x, header_h));
-        let hdr_color = if is_bypassed {
-            palette::BORDER_SUBTLE
+        let hdr_color = if is_muted {
+            Color32::from_rgb(95, 32, 40)
+        } else if is_bypassed {
+            Color32::from_rgb(76, 62, 26)
         } else {
-            node_header_color(node.kind)
+            node_header_color(&node)
         };
         painter.rect_filled(header_rect, corner, hdr_color);
 
@@ -687,6 +932,10 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
             Stroke::new(2.5_f32, palette::EMERALD)
         } else if is_selected {
             Stroke::new(1.8_f32, palette::CYAN)
+        } else if is_muted {
+            Stroke::new(1.2_f32, palette::CORAL)
+        } else if is_bypassed {
+            Stroke::new(1.2_f32, palette::AMBER)
         } else {
             Stroke::new(1.0_f32, palette::BORDER_STRONG)
         };
@@ -697,18 +946,118 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
             .intersect(rect);
         let node_painter = ui.painter_at(node_clip);
 
-        let raw_title = if is_bypassed {
-            format!("🔇 {}", node.title)
-        } else {
-            node.title.clone()
+        let mode_prefix = match exec_mode {
+            NodeExecMode::Active => "",
+            NodeExecMode::Bypass => "⏭ ",
+            NodeExecMode::Mute => "🔇 ",
         };
+        let raw_title = format!("{mode_prefix}{}", node.title);
         let title_font_px = (11.5 * zoom).clamp(8.0, 14.0);
-        let timing_reserve = if node.last_ms.is_some() {
-            42.0 * zoom
-        } else {
-            0.0
-        };
-        let title_avail_w = (node_rect.width() - 16.0 * zoom - timing_reserve).max(18.0);
+        let mut right_cursor = header_rect.right() - 6.0 * zoom;
+
+        if let Some(ms) = node.last_ms {
+            let pill_text = format!("{ms:.0}ms");
+            node_painter.text(
+                Pos2::new(right_cursor, header_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                &pill_text,
+                egui::FontId::monospace((9.5 * zoom).clamp(7.0, 11.5)),
+                Color32::from_rgb(140, 235, 165),
+            );
+            right_cursor -= (pill_text.len() as f32 * 6.0 + 6.0) * zoom;
+        }
+
+        if node.kind.supports_inline_thumbnail() {
+            let thumb_btn_size = Vec2::splat((16.0 * zoom).clamp(11.0, 18.0));
+            let thumb_btn_rect = Rect::from_center_size(
+                Pos2::new(
+                    right_cursor - thumb_btn_size.x * 0.5,
+                    header_rect.center().y,
+                ),
+                thumb_btn_size,
+            );
+            let thumb_resp = ui.interact(
+                thumb_btn_rect,
+                egui::Id::unique(("node_thumb_toggle", node.id)),
+                Sense::click(),
+            );
+            if thumb_resp.clicked() {
+                node_thumb_toggle = Some(node.id);
+            }
+            node_painter.text(
+                thumb_btn_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                if node.show_thumbnail { "▾" } else { "🖼" },
+                egui::FontId::proportional((10.0 * zoom).clamp(7.5, 12.0)),
+                if node.show_thumbnail {
+                    palette::CYAN
+                } else {
+                    Color32::from_rgb(185, 198, 218)
+                },
+            );
+            right_cursor -= thumb_btn_size.x + 4.0 * zoom;
+        }
+
+        let lifecycle = state
+            .image_studio
+            .node_lifecycle
+            .get(&node.id)
+            .copied()
+            .unwrap_or(NodeLifecycleState::Idle);
+        let lifecycle_label = lifecycle.badge_label();
+        if !lifecycle_label.is_empty() {
+            let lc_col = match lifecycle {
+                NodeLifecycleState::Running => palette::EMERALD,
+                NodeLifecycleState::Cached => palette::CYAN,
+                NodeLifecycleState::Queued => palette::TEXT_MUTED,
+                NodeLifecycleState::Bypassed => palette::AMBER,
+                NodeLifecycleState::Muted | NodeLifecycleState::Error => palette::CORAL,
+                NodeLifecycleState::Idle => palette::TEXT_MUTED,
+            };
+            node_painter.text(
+                Pos2::new(right_cursor, header_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                lifecycle_label,
+                egui::FontId::monospace((8.8 * zoom).clamp(6.8, 10.5)),
+                lc_col,
+            );
+            right_cursor -= (lifecycle_label.len() as f32 * 5.6 + 6.0) * zoom;
+        }
+
+        let dev_badge = node.target_device.trim();
+        if !dev_badge.is_empty() && !dev_badge.eq_ignore_ascii_case("auto") {
+            let short_dev = if dev_badge.starts_with("peer:") || dev_badge.starts_with("http") {
+                "PEER"
+            } else {
+                dev_badge
+            };
+            let badge_txt = short_dev.to_ascii_uppercase();
+            node_painter.text(
+                Pos2::new(right_cursor, header_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                &badge_txt,
+                egui::FontId::monospace((8.8 * zoom).clamp(6.8, 10.5)),
+                palette::CYAN,
+            );
+            right_cursor -= (badge_txt.len() as f32 * 5.6 + 6.0) * zoom;
+        } else if exec_mode != NodeExecMode::Active {
+            let badge_txt = if is_muted { "MUTE" } else { "BYPASS" };
+            let badge_col = if is_muted {
+                palette::CORAL
+            } else {
+                palette::AMBER
+            };
+            node_painter.text(
+                Pos2::new(right_cursor, header_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                badge_txt,
+                egui::FontId::monospace((8.8 * zoom).clamp(6.8, 10.5)),
+                badge_col,
+            );
+            right_cursor -= (badge_txt.len() as f32 * 5.6 + 6.0) * zoom;
+        }
+
+        let title_avail_w = (right_cursor - (header_rect.left() + 8.0 * zoom)).max(18.0);
         let max_title_chars = ((title_avail_w / (title_font_px * 0.56)).floor() as usize).max(4);
         let display_title = truncate_with_ellipsis(&raw_title, max_title_chars);
 
@@ -717,23 +1066,12 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
             egui::Align2::LEFT_CENTER,
             display_title,
             egui::FontId::proportional(title_font_px),
-            if is_bypassed {
-                Color32::GRAY
+            if is_muted || is_bypassed {
+                Color32::from_rgb(200, 204, 212)
             } else {
                 Color32::WHITE
             },
         );
-
-        if let Some(ms) = node.last_ms {
-            let pill_text = format!("{ms:.0}ms");
-            node_painter.text(
-                Pos2::new(header_rect.right() - 6.0 * zoom, header_rect.center().y),
-                egui::Align2::RIGHT_CENTER,
-                pill_text,
-                egui::FontId::monospace((9.8 * zoom).clamp(7.2, 12.0)),
-                Color32::from_rgb(140, 235, 165),
-            );
-        }
 
         let port_r = (5.0 * zoom).clamp(3.0, 6.5);
         let port_font = egui::FontId::monospace((10.0 * zoom).clamp(7.0, 12.0));
@@ -745,14 +1083,31 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
                 node_rect.top() + (44.0 + in_idx as f32 * 20.0) * zoom,
             );
             let p_color = port_color(port.port_type);
+            let is_promoted = port.param_key.is_some();
+            if is_promoted {
+                painter.circle_stroke(
+                    p_pos,
+                    port_r + (2.0 * zoom).max(1.2),
+                    Stroke::new(1.2_f32, palette::CYAN),
+                );
+            }
             painter.circle_filled(p_pos, port_r, p_color);
             painter.circle_stroke(p_pos, port_r, Stroke::new(1.0_f32, Color32::BLACK));
+            let label = if is_promoted {
+                format!("📌 {}", port.name)
+            } else {
+                port.name.clone()
+            };
             node_painter.text(
                 Pos2::new(p_pos.x + 8.5 * zoom, p_pos.y),
                 egui::Align2::LEFT_CENTER,
-                &port.name,
+                label,
                 port_font.clone(),
-                Color32::from_rgb(200, 205, 215),
+                if is_promoted {
+                    palette::CYAN
+                } else {
+                    Color32::from_rgb(200, 205, 215)
+                },
             );
 
             let in_rect = Rect::from_center_size(p_pos, Vec2::splat(14.0 * zoom));
@@ -770,21 +1125,33 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
 
             if let Some(ptr) = pointer_pos {
                 if ptr.distance(p_pos) < 12.0 * zoom && ui.input(|i| i.pointer.any_released()) {
-                    if let Some((from_node, from_out, out_type)) =
+                    if let Some((from_node, from_out, _out_type)) =
                         state.image_studio.dragging_link_from
                     {
-                        if out_type == port.port_type && from_node != node.id {
-                            state
-                                .image_studio
-                                .edges
-                                .retain(|e| !(e.to_node == node.id && e.to_input == in_idx));
-                            state.image_studio.edges.push(GraphEdge {
-                                from_node,
-                                from_output: from_out,
-                                to_node: node.id,
-                                to_input: in_idx,
-                                port_type: out_type,
-                            });
+                        match validate_edge_connection(
+                            &state.image_studio.nodes,
+                            &state.image_studio.edges,
+                            from_node,
+                            from_out,
+                            node.id,
+                            in_idx,
+                        ) {
+                            Ok(wire_type) => {
+                                state
+                                    .image_studio
+                                    .edges
+                                    .retain(|e| !(e.to_node == node.id && e.to_input == in_idx));
+                                state.image_studio.edges.push(GraphEdge {
+                                    from_node,
+                                    from_output: from_out,
+                                    to_node: node.id,
+                                    to_input: in_idx,
+                                    port_type: wire_type,
+                                });
+                            }
+                            Err(err) => {
+                                state.image_studio.status_line = format!("Wire rejected: {err}");
+                            }
                         }
                     }
                 }
@@ -819,8 +1186,58 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
             }
         }
 
+        // Collapsible 128px inline output thumbnail
+        if node.show_thumbnail && node.kind.supports_inline_thumbnail() {
+            let port_rows = node.inputs.len().max(node.outputs.len());
+            let thumb_top = node_rect.top() + (44.0 + port_rows as f32 * 20.0 + 4.0) * zoom;
+            let thumb_dim = (128.0 * zoom)
+                .min(node_rect.width() - 16.0 * zoom)
+                .max(24.0);
+            let thumb_rect = Rect::from_min_size(
+                Pos2::new(node_rect.center().x - thumb_dim * 0.5, thumb_top),
+                Vec2::splat(thumb_dim),
+            );
+            node_painter.rect_filled(thumb_rect, 4.0, palette::BG_WELL);
+            if let Some(tex) = preview_texture {
+                let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+                node_painter.image(tex.id(), thumb_rect, uv, Color32::WHITE);
+            } else {
+                node_painter.text(
+                    thumb_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "No output",
+                    egui::FontId::monospace((9.0 * zoom).clamp(7.0, 11.0)),
+                    palette::TEXT_MUTED,
+                );
+            }
+            node_painter.rect_stroke(
+                thumb_rect,
+                4.0,
+                Stroke::new(1.0_f32, palette::BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let vram_est_mib = state
+            .image_studio
+            .node_vram_mib
+            .get(&node.id)
+            .copied()
+            .unwrap_or(0.0);
+        let vram_badge_text = if vram_est_mib >= 1024.0 {
+            Some(format!("{:.1}G", vram_est_mib / 1024.0))
+        } else if vram_est_mib >= 16.0 {
+            Some(format!("{:.0}M", vram_est_mib))
+        } else {
+            None
+        };
         let footer_font_px = (9.5 * zoom).clamp(6.8, 11.5);
-        let footer_avail_w = (node_rect.width() - 16.0 * zoom).max(16.0);
+        let vram_reserve = if vram_badge_text.is_some() {
+            42.0 * zoom
+        } else {
+            0.0
+        };
+        let footer_avail_w = (node_rect.width() - 16.0 * zoom - vram_reserve).max(16.0);
         let max_footer_chars = ((footer_avail_w / (footer_font_px * 0.62)).floor() as usize).max(4);
         let display_footer = truncate_with_ellipsis(&footer_text, max_footer_chars);
         node_painter.text(
@@ -833,10 +1250,108 @@ pub(super) fn draw_comfy_node_canvas(ui: &mut egui::Ui, state: &mut UiState, hei
             egui::FontId::monospace(footer_font_px),
             Color32::from_rgb(135, 165, 200),
         );
+        if let Some(vram_txt) = vram_badge_text {
+            node_painter.text(
+                Pos2::new(
+                    node_rect.right() - 8.0 * zoom,
+                    node_rect.bottom() - 10.0 * zoom,
+                ),
+                egui::Align2::RIGHT_CENTER,
+                vram_txt,
+                egui::FontId::monospace((8.8 * zoom).clamp(6.8, 10.5)),
+                palette::AMBER,
+            );
+        }
     }
 
-    if let Some(cid) = clicked_node {
+    if let Some((nid, mode)) = node_mode_change {
+        if let Some(node) = state.image_studio.nodes.iter_mut().find(|n| n.id == nid) {
+            node.exec_mode = mode;
+            if node.kind == StudioNodeKind::ZigmaLlmExpander {
+                state.image_studio.use_llm_expander = mode == NodeExecMode::Active;
+                if mode != NodeExecMode::Active {
+                    state.image_studio.expanded_prompt.clear();
+                }
+            }
+        }
+        with_profile_store(|store| {
+            store.bypassed_nodes.retain(|&id| id != nid);
+            if mode == NodeExecMode::Bypass {
+                store.bypassed_nodes.push(nid);
+            }
+            save_profile_store_to_disk(store);
+        });
+    }
+    if let Some(nid) = node_thumb_toggle {
+        if let Some(node) = state.image_studio.nodes.iter_mut().find(|n| n.id == nid) {
+            node.show_thumbnail = !node.show_thumbnail;
+            node.size[1] = min_node_height_for_layout(node).max(default_node_size(node.kind)[1]);
+        }
+    }
+
+    if let Some((cid, shift)) = clicked_node {
         state.image_studio.selected_node = Some(cid);
+        if shift {
+            if let Some(pos) = state
+                .image_studio
+                .selected_nodes
+                .iter()
+                .position(|&id| id == cid)
+            {
+                state.image_studio.selected_nodes.remove(pos);
+            } else {
+                state.image_studio.selected_nodes.push(cid);
+            }
+        } else {
+            state.image_studio.selected_nodes = vec![cid];
+        }
+    }
+    if let Some(sg_id) = double_clicked_compound {
+        state.image_studio.subgraph_nav_stack.push(sg_id);
+        state.image_studio.selected_node = Some(sg_id);
+        state.image_studio.status_line = format!(
+            "Inspecting Compound Subgraph #{sg_id} — use Breadcrumb bar or Ungroup to edit internals"
+        );
+    }
+    if trigger_group_selected {
+        let sel = state.image_studio.selected_nodes.clone();
+        match group_nodes_into_compound(
+            &mut state.image_studio.nodes,
+            &mut state.image_studio.edges,
+            &sel,
+            "Compound Group",
+        ) {
+            Ok(cid) => {
+                state.image_studio.selected_node = Some(cid);
+                state.image_studio.selected_nodes = vec![cid];
+                state.image_studio.needs_auto_fit = true;
+                state.image_studio.status_line =
+                    format!("Grouped {} nodes into Compound Subgraph #{cid}", sel.len());
+            }
+            Err(err) => {
+                state.image_studio.status_line = format!("Group failed: {err}");
+            }
+        }
+    }
+    if let Some(cid) = compound_to_ungroup {
+        match ungroup_compound_node(
+            &mut state.image_studio.nodes,
+            &mut state.image_studio.edges,
+            cid,
+        ) {
+            Ok(restored) => {
+                state.image_studio.selected_nodes = restored.clone();
+                state.image_studio.selected_node = restored.first().copied();
+                state.image_studio.needs_auto_fit = true;
+                state.image_studio.status_line = format!(
+                    "Ungrouped Compound #{cid} ({} nodes restored)",
+                    restored.len()
+                );
+            }
+            Err(err) => {
+                state.image_studio.status_line = format!("Ungroup failed: {err}");
+            }
+        }
     }
     if let Some((kind, pos)) = node_to_clone {
         spawn_studio_node(state, kind, pos);

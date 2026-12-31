@@ -1,8 +1,10 @@
 use super::inference::{execute_model_generation, SamplingParams};
 use super::{ImageWorkflowLaunch, UiEvent};
+use crate::image_graph::NodeLifecycleState;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 use zigma_core::db::ZirconDb;
@@ -11,6 +13,220 @@ use zigma_core::training::{
     resolve_inference_tokenizer, CheckpointManager, DistributedCoordinatorClient,
     InferenceTokenizerSpec, TransformerLm,
 };
+
+/// Content-addressed artifact stored in the bounded workflow LRU cache.
+#[derive(Debug, Clone)]
+pub(crate) enum CachedArtifact {
+    ExpandedPrompt(String),
+    StageMarker {
+        label: String,
+    },
+    DecodedImage {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        png_bytes: Vec<u8>,
+    },
+}
+
+impl CachedArtifact {
+    fn approx_bytes(&self) -> usize {
+        match self {
+            CachedArtifact::ExpandedPrompt(s) => s.len().max(16),
+            CachedArtifact::StageMarker { label } => label.len().max(16),
+            CachedArtifact::DecodedImage {
+                rgba, png_bytes, ..
+            } => rgba.len() + png_bytes.len() + 64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ArtifactCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub used_bytes: usize,
+    pub entries: usize,
+}
+
+struct CacheSlot {
+    artifact: CachedArtifact,
+    bytes: usize,
+    last_touch: u64,
+}
+
+/// Thread-safe, memory-accounted bounded LRU cache keyed by `(stage_tag, node_digest_hex)`.
+pub(crate) struct WorkflowArtifactCache {
+    max_bytes: usize,
+    used_bytes: usize,
+    clock: u64,
+    hits: u64,
+    misses: u64,
+    slots: HashMap<String, CacheSlot>,
+}
+
+impl WorkflowArtifactCache {
+    pub(crate) fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes: max_bytes.max(1024),
+            used_bytes: 0,
+            clock: 0,
+            hits: 0,
+            misses: 0,
+            slots: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn get(&mut self, key: &str) -> Option<CachedArtifact> {
+        self.clock = self.clock.wrapping_add(1);
+        if let Some(slot) = self.slots.get_mut(key) {
+            slot.last_touch = self.clock;
+            self.hits = self.hits.saturating_add(1);
+            Some(slot.artifact.clone())
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            None
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: String, artifact: CachedArtifact) {
+        let bytes = artifact.approx_bytes();
+        if bytes > self.max_bytes {
+            return;
+        }
+        if let Some(old) = self.slots.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
+        }
+        while self.used_bytes + bytes > self.max_bytes && !self.slots.is_empty() {
+            let oldest_key = self
+                .slots
+                .iter()
+                .min_by_key(|(_, slot)| slot.last_touch)
+                .map(|(k, _)| k.clone());
+            if let Some(evict_k) = oldest_key {
+                if let Some(evicted) = self.slots.remove(&evict_k) {
+                    self.used_bytes = self.used_bytes.saturating_sub(evicted.bytes);
+                }
+            } else {
+                break;
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.used_bytes += bytes;
+        self.slots.insert(
+            key,
+            CacheSlot {
+                artifact,
+                bytes,
+                last_touch: self.clock,
+            },
+        );
+    }
+
+    pub(crate) fn clear(&mut self) -> usize {
+        let count = self.slots.len();
+        self.slots.clear();
+        self.used_bytes = 0;
+        count
+    }
+
+    pub(crate) fn stats(&self) -> ArtifactCacheStats {
+        ArtifactCacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            used_bytes: self.used_bytes,
+            entries: self.slots.len(),
+        }
+    }
+}
+
+fn global_artifact_cache() -> &'static Mutex<WorkflowArtifactCache> {
+    static CACHE: OnceLock<Mutex<WorkflowArtifactCache>> = OnceLock::new();
+    // Bounded 256 MiB LRU cache for intermediate workflow artifacts.
+    CACHE.get_or_init(|| Mutex::new(WorkflowArtifactCache::new(256 * 1024 * 1024)))
+}
+
+pub(crate) fn clear_workflow_artifact_cache() -> usize {
+    global_artifact_cache()
+        .lock()
+        .map(|mut g| g.clear())
+        .unwrap_or(0)
+}
+
+pub(crate) fn workflow_artifact_cache_stats() -> ArtifactCacheStats {
+    global_artifact_cache()
+        .lock()
+        .map(|g| g.stats())
+        .unwrap_or_default()
+}
+
+fn cache_get(key: &str) -> Option<CachedArtifact> {
+    global_artifact_cache().lock().ok()?.get(key)
+}
+
+fn cache_insert(key: String, artifact: CachedArtifact) {
+    if let Ok(mut guard) = global_artifact_cache().lock() {
+        guard.insert(key, artifact);
+    }
+}
+
+/// Stages an approved Image Studio RGBA render and its caption sidecar into a Kohya/Zigma LoRA
+/// dataset directory, validating the written PNG dimensions for closed-loop LoRA curation.
+pub(crate) fn stage_image_to_lora_dataset(
+    rgba: &image::RgbaImage,
+    dataset_dir: &Path,
+    caption: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    if rgba.width() < 16 || rgba.height() < 16 {
+        return Err(format!(
+            "Image dimensions {}x{} are too small for LoRA dataset staging",
+            rgba.width(),
+            rgba.height()
+        ));
+    }
+    let dir = if dataset_dir.as_os_str().is_empty() {
+        PathBuf::from("data/staged_lora")
+    } else {
+        dataset_dir.to_path_buf()
+    };
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed creating LoRA dataset dir {}: {e}", dir.display()))?;
+    let stem = format!("staged_{}", zigma_core::db::now_ms());
+    let img_path = dir.join(format!("{stem}.png"));
+    let cap_path = dir.join(format!("{stem}.txt"));
+    rgba.save(&img_path)
+        .map_err(|e| format!("Failed writing staged PNG {}: {e}", img_path.display()))?;
+    let (vw, vh) = image::image_dimensions(&img_path)
+        .map_err(|e| format!("Staged PNG validation failed: {e}"))?;
+    if vw != rgba.width() || vh != rgba.height() {
+        return Err("Staged PNG dimensions mismatch".into());
+    }
+    let clean_caption = if caption.trim().is_empty() {
+        "high quality studio photograph".to_string()
+    } else {
+        caption.trim().to_string()
+    };
+    std::fs::write(&cap_path, format!("{clean_caption}\n"))
+        .map_err(|e| format!("Failed writing caption sidecar {}: {e}", cap_path.display()))?;
+    Ok((img_path, cap_path))
+}
+
+/// Converts a full-resolution launch into a low-latency fast-draft preview launch used during
+/// interactive slider drags (reduced steps, halved 8px-aligned resolution, fast sampler, no disk save).
+pub(crate) fn build_draft_launch(base: &ImageWorkflowLaunch) -> ImageWorkflowLaunch {
+    let mut draft = base.clone();
+    draft.is_draft = true;
+    draft.batch_count = 1;
+    draft.compiled.save_to_disk = false;
+    draft.steps = (base.steps / 3).clamp(4, 8);
+    draft.width = (((base.width / 2).max(256)) / 8) * 8;
+    draft.height = (((base.height / 2).max(256)) / 8) * 8;
+    if !base.workflow_mode.eq_ignore_ascii_case("ltx") {
+        draft.sampler = "euler".into();
+        draft.scheduler = "karras".into();
+    }
+    draft
+}
 
 fn validate_motion_module_path(path: Option<&PathBuf>) -> Result<Option<PathBuf>, String> {
     match path {
@@ -722,6 +938,92 @@ fn run_scratch_dit_node_workflow(
     true
 }
 
+pub(crate) fn apply_param_override_to_launch(
+    item: &mut ImageWorkflowLaunch,
+    ov: &crate::image_graph::ResolvedParamOverride,
+) {
+    if let Some(steps) = ov.steps {
+        item.steps = steps.clamp(1, 150);
+    }
+    if let Some(cfg_scale) = ov.cfg_scale {
+        item.cfg_scale = cfg_scale.clamp(0.5, 30.0);
+    }
+    if let Some(denoise) = ov.denoise {
+        item.denoise = denoise.clamp(0.0, 1.0);
+    }
+    if let Some(seed) = ov.seed {
+        item.seed = seed;
+    }
+    if let Some(width) = ov.width {
+        item.width = width.clamp(256, 2048);
+    }
+    if let Some(height) = ov.height {
+        item.height = height.clamp(256, 2048);
+    }
+    if let Some(lora_scale) = ov.lora_scale {
+        item.lora_scale = lora_scale.clamp(-2.0, 2.0);
+    }
+    if let Some(temperature) = ov.temperature {
+        item.temperature = temperature.clamp(0.0, 2.0);
+    }
+    if let Some(motion_scale) = ov.motion_scale {
+        item.motion_scale = motion_scale.clamp(0.1, 2.5);
+    }
+    if let Some(num_frames) = ov.num_frames {
+        item.num_frames = num_frames.clamp(2, 65);
+    }
+    if let Some(fps) = ov.fps {
+        item.fps = fps.clamp(1, 60);
+    }
+    if let Some(ref sampler) = ov.sampler {
+        item.sampler = sampler.clone();
+    }
+    if let Some(ref scheduler) = ov.scheduler {
+        item.scheduler = scheduler.clone();
+    }
+    if let Some(ref prompt) = ov.prompt {
+        item.prompt = prompt.clone();
+    }
+    if let Some(ref negative_prompt) = ov.negative_prompt {
+        item.negative_prompt = negative_prompt.clone();
+    }
+}
+
+pub(crate) fn apply_device_overrides_to_launch(item: &mut ImageWorkflowLaunch) {
+    let preferred_node_ids = [
+        Some(item.compiled.sampler_node_id),
+        item.compiled.checkpoint_node_id,
+        Some(item.compiled.vae_node_id),
+    ];
+    let selected_override = preferred_node_ids.into_iter().flatten().find_map(|nid| {
+        item.compiled
+            .device_overrides
+            .iter()
+            .find(|(id, _)| *id == nid)
+            .map(|(_, dev)| dev.as_str())
+    });
+    let Some(dev) = selected_override else {
+        return;
+    };
+    let trimmed = dev.trim();
+    if trimmed.eq_ignore_ascii_case("metal") || trimmed.eq_ignore_ascii_case("local") {
+        item.backend = "local-m4".into();
+        item.worker_endpoint = None;
+    } else if trimmed.eq_ignore_ascii_case("cuda") {
+        item.backend = "worker-gtx1070".into();
+    } else if let Some(peer_url) = trimmed
+        .strip_prefix("peer:")
+        .or_else(|| trimmed.strip_prefix("http://").map(|_| trimmed))
+        .or_else(|| trimmed.strip_prefix("https://").map(|_| trimmed))
+    {
+        let peer_clean = peer_url.trim();
+        if !peer_clean.is_empty() {
+            item.backend = "remote".into();
+            item.worker_endpoint = Some(peer_clean.to_string());
+        }
+    }
+}
+
 pub(super) fn handle_queue_image_workflow(
     launch: Box<ImageWorkflowLaunch>,
     tx: mpsc::Sender<UiEvent>,
@@ -731,14 +1033,60 @@ pub(super) fn handle_queue_image_workflow(
     let _ = thread::Builder::new()
         .name("zigma-image-gen".into())
         .spawn(move || {
+            let sweep_runs = launch.compiled.resolved_runs.clone();
+            if sweep_runs.len() > 1 {
+                let total_cells = sweep_runs.len();
+                for (cell_idx, ov) in sweep_runs.iter().enumerate() {
+                    if cell_idx > 0 && cancel_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let mut item = (*launch).clone();
+                    apply_param_override_to_launch(&mut item, ov);
+                    apply_device_overrides_to_launch(&mut item);
+                    if let Some(ref tag) = ov.label {
+                        let _ = tx_clone.send(UiEvent::ImageNodeProgress {
+                            node_id: Some(item.compiled.sampler_node_id),
+                            step: 0,
+                            total_steps: item.steps,
+                            ms_per_step: 0.0,
+                            status: format!("XY Sweep [{}/{}]: {}", cell_idx + 1, total_cells, tag),
+                            expanded_prompt: None,
+                            preview_png: None,
+                        });
+                    }
+                    let batch_done = cell_idx + 1 == total_cells;
+                    let ok = run_image_workflow(
+                        item,
+                        tx_clone.clone(),
+                        Arc::clone(&cancel_flag),
+                        batch_done,
+                    );
+                    if !ok {
+                        break;
+                    }
+                }
+                return;
+            }
+
             let total_batch = launch.batch_count.clamp(1, 4);
             let base_seed = launch.seed;
+            let single_override = sweep_runs.first().cloned();
             for b_idx in 0..total_batch {
                 if b_idx > 0 && cancel_flag.load(Ordering::SeqCst) {
                     break;
                 }
                 let mut item = (*launch).clone();
-                item.seed = base_seed.wrapping_add(b_idx as u64);
+                if let Some(ref ov) = single_override {
+                    apply_param_override_to_launch(&mut item, ov);
+                    if ov.seed.is_none() {
+                        item.seed = base_seed.wrapping_add(b_idx as u64);
+                    } else if b_idx > 0 {
+                        item.seed = item.seed.wrapping_add(b_idx as u64);
+                    }
+                } else {
+                    item.seed = base_seed.wrapping_add(b_idx as u64);
+                }
+                apply_device_overrides_to_launch(&mut item);
                 let batch_done = b_idx + 1 == total_batch;
                 let ok = run_image_workflow(
                     item,
@@ -769,6 +1117,32 @@ pub(super) fn run_image_workflow(
     }
 
     let compiled = launch.compiled.clone();
+    let emit_lifecycle = |node_id: usize, state: NodeLifecycleState, elapsed_ms: Option<f64>| {
+        let _ = tx.send(UiEvent::ImageNodeLifecycle {
+            node_id,
+            state,
+            elapsed_ms,
+        });
+    };
+    let emit_cache_stats = || {
+        let stats = workflow_artifact_cache_stats();
+        let _ = tx.send(UiEvent::ImageCacheTelemetry {
+            hits: stats.hits,
+            misses: stats.misses,
+            used_bytes: stats.used_bytes,
+            entries: stats.entries,
+        });
+    };
+    for &nid in &compiled.execution_order {
+        emit_lifecycle(nid, NodeLifecycleState::Queued, None);
+    }
+    for &nid in &compiled.bypassed_node_ids {
+        emit_lifecycle(nid, NodeLifecycleState::Bypassed, None);
+    }
+    for &nid in &compiled.muted_node_ids {
+        emit_lifecycle(nid, NodeLifecycleState::Muted, None);
+    }
+
     let mut node_timings: Vec<(usize, f64)> = Vec::new();
     let mut record_node_timing = |node_id: usize, ms: f64| {
         if let Some((_, existing)) = node_timings.iter_mut().find(|(id, _)| *id == node_id) {
@@ -866,88 +1240,252 @@ pub(super) fn run_image_workflow(
     };
     if let Some(llm_node_id) = compiled.llm_expander_node_id {
         if launch.use_llm_expander {
-            let t_llm = Instant::now();
-            let _ = tx.send(UiEvent::ImageNodeProgress {
-                node_id: Some(llm_node_id),
-                step: 0,
-                total_steps: launch.steps,
-                ms_per_step: 0.0,
-                status: "Expanding prompt with Cora / Zigma LLM checkpoint...".into(),
-                expanded_prompt: None,
-                preview_png: None,
-            });
-            if let Some(ref ckpt_path) = effective_llm_ckpt {
-                if zigma_core::inference::model_loader::is_llm_safetensors(ckpt_path) {
-                    let director_sys = "You are a visual prompt director. Convert the user's idea into a concise comma-separated visual prompt describing subject, composition, setting, and lighting. Output ONLY comma-separated visual tags.";
-                    let llm_params = zigma_core::inference::model_loader::SafetensorsLlmParams {
-                        model_path: ckpt_path.clone(),
-                        tokenizer_path: None,
-                        prompt: format!("Scene idea: {}\nVisual tags:", launch.prompt),
-                        system_prompt: Some(director_sys.to_string()),
-                        max_new_tokens: 48,
-                        temperature: launch.temperature,
-                        top_k: 40,
-                        top_p: 0.9,
-                        seed: launch.seed,
-                        stop_sequence: Some("\n".to_string()),
-                        repeat_penalty: 1.12,
-                    };
-                    if let Ok(out) =
-                        zigma_core::inference::model_loader::run_safetensors_llm_generation(
-                            &llm_params,
-                            |_| {},
-                        )
-                    {
-                        let cleaned = out.text.trim();
-                        if !cleaned.is_empty() {
-                            final_prompt = cleaned.to_string();
+            let llm_cache_key = launch
+                .node_digests
+                .get(&llm_node_id)
+                .map(|d| format!("llm:{d}"));
+            if let Some(CachedArtifact::ExpandedPrompt(cached_prompt)) =
+                llm_cache_key.as_deref().and_then(cache_get)
+            {
+                final_prompt = cached_prompt;
+                prompt_was_expanded = final_prompt != launch.prompt;
+                record_node_timing(llm_node_id, 0.1);
+                emit_lifecycle(llm_node_id, NodeLifecycleState::Cached, Some(0.1));
+                emit_cache_stats();
+            } else {
+                let t_llm = Instant::now();
+                emit_lifecycle(llm_node_id, NodeLifecycleState::Running, None);
+                let _ = tx.send(UiEvent::ImageNodeProgress {
+                    node_id: Some(llm_node_id),
+                    step: 0,
+                    total_steps: launch.steps,
+                    ms_per_step: 0.0,
+                    status: "Expanding prompt with Cora / Zigma LLM checkpoint...".into(),
+                    expanded_prompt: None,
+                    preview_png: None,
+                });
+                if let Some(ref ckpt_path) = effective_llm_ckpt {
+                    if zigma_core::inference::model_loader::is_llm_safetensors(ckpt_path) {
+                        let director_sys = "You are a visual prompt director. Convert the user's idea into a concise comma-separated visual prompt describing subject, composition, setting, and lighting. Output ONLY comma-separated visual tags.";
+                        let llm_params =
+                            zigma_core::inference::model_loader::SafetensorsLlmParams {
+                                model_path: ckpt_path.clone(),
+                                tokenizer_path: None,
+                                prompt: format!("Scene idea: {}\nVisual tags:", launch.prompt),
+                                system_prompt: Some(director_sys.to_string()),
+                                max_new_tokens: 48,
+                                temperature: launch.temperature,
+                                top_k: 40,
+                                top_p: 0.9,
+                                seed: launch.seed,
+                                stop_sequence: Some("\n".to_string()),
+                                repeat_penalty: 1.12,
+                            };
+                        if let Ok(out) =
+                            zigma_core::inference::model_loader::run_safetensors_llm_generation(
+                                &llm_params,
+                                |_| {},
+                            )
+                        {
+                            let cleaned = out.text.trim();
+                            if !cleaned.is_empty() {
+                                final_prompt = cleaned.to_string();
+                            }
                         }
-                    }
-                } else if let Ok(ckpt) = CheckpointManager::load(ckpt_path) {
-                    let mut model = TransformerLm::new(ckpt.config);
-                    model.load_weights(&ckpt.weights);
-                    let ckpt_trainer = ckpt.resume.trainer.as_ref();
-                    if let Ok(tok) = resolve_inference_tokenizer(&InferenceTokenizerSpec {
-                        explicit_path: None,
-                        explicit_strategy: None,
-                        checkpoint_path: Some(ckpt_path),
-                        model_vocab_size: model.config.vocab_size,
-                        checkpoint_tokenizer_id: ckpt_trainer
-                            .and_then(|t| t.tokenizer_id.as_deref()),
-                        checkpoint_tokenizer_sha256: ckpt_trainer
-                            .and_then(|t| t.tokenizer_sha256.as_deref()),
-                    }) {
-                        let params = SamplingParams {
-                            prompt: &launch.prompt,
-                            tokens: 18,
-                            temperature: launch.temperature,
-                            top_k: 30,
-                            top_p: 0.9,
-                            repeat_penalty: 1.1,
-                            seed: launch.seed,
-                        };
-                        if let Ok(out) = execute_model_generation(
-                            &model,
-                            &params,
-                            None,
-                            None,
-                            false,
-                            tok.as_ref(),
-                            None,
-                            |_| {},
-                        ) {
-                            let expanded = out.text.trim();
-                            if !expanded.is_empty() {
-                                final_prompt = expanded.to_string();
+                    } else if let Ok(ckpt) = CheckpointManager::load(ckpt_path) {
+                        let mut model = TransformerLm::new(ckpt.config);
+                        model.load_weights(&ckpt.weights);
+                        let ckpt_trainer = ckpt.resume.trainer.as_ref();
+                        if let Ok(tok) = resolve_inference_tokenizer(&InferenceTokenizerSpec {
+                            explicit_path: None,
+                            explicit_strategy: None,
+                            checkpoint_path: Some(ckpt_path),
+                            model_vocab_size: model.config.vocab_size,
+                            checkpoint_tokenizer_id: ckpt_trainer
+                                .and_then(|t| t.tokenizer_id.as_deref()),
+                            checkpoint_tokenizer_sha256: ckpt_trainer
+                                .and_then(|t| t.tokenizer_sha256.as_deref()),
+                        }) {
+                            let params = SamplingParams {
+                                prompt: &launch.prompt,
+                                tokens: 18,
+                                temperature: launch.temperature,
+                                top_k: 30,
+                                top_p: 0.9,
+                                repeat_penalty: 1.1,
+                                seed: launch.seed,
+                            };
+                            if let Ok(out) = execute_model_generation(
+                                &model,
+                                &params,
+                                None,
+                                None,
+                                false,
+                                tok.as_ref(),
+                                None,
+                                |_| {},
+                            ) {
+                                let expanded = out.text.trim();
+                                if !expanded.is_empty() {
+                                    final_prompt = expanded.to_string();
+                                }
                             }
                         }
                     }
                 }
+                prompt_was_expanded = final_prompt != launch.prompt;
+                let llm_ms = t_llm.elapsed().as_secs_f64() * 1000.0;
+                record_node_timing(llm_node_id, llm_ms);
+                if let Some(key) = llm_cache_key {
+                    cache_insert(key, CachedArtifact::ExpandedPrompt(final_prompt.clone()));
+                }
+                emit_lifecycle(llm_node_id, NodeLifecycleState::Idle, Some(llm_ms));
+                emit_cache_stats();
             }
-            prompt_was_expanded = final_prompt != launch.prompt;
-            record_node_timing(llm_node_id, t_llm.elapsed().as_secs_f64() * 1000.0);
         }
     }
+
+    // Phase 6: Execute any active Governed MCP Tool nodes feeding conditioning prompts.
+    if !compiled.mcp_tool_nodes.is_empty() {
+        let _ = std::fs::create_dir_all(".zigma/audit");
+        let recorder = zigma_core::governance::flight_recorder::FlightRecorder::from_file(
+            ".zigma/audit/studio_mcp_flight_recorder.jsonl",
+        )
+        .unwrap_or_else(|_| zigma_core::governance::flight_recorder::FlightRecorder::in_memory());
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            for mcp_cfg in &compiled.mcp_tool_nodes {
+                emit_lifecycle(mcp_cfg.node_id, NodeLifecycleState::Running, None);
+                let mut breaker =
+                    zigma_core::governance::circuit_breaker::DenialOfWalletCircuitBreaker::new(
+                        zigma_core::governance::circuit_breaker::CircuitBreakerConfig {
+                            task_id: format!("studio-mcp-{}", mcp_cfg.node_id),
+                            max_iterations: 4,
+                            max_tokens: Some(mcp_cfg.max_tokens.max(256)),
+                            consecutive_failure_threshold: 2,
+                            ..Default::default()
+                        },
+                    );
+                let registry = zigma_core::mcp::runtime::InMemoryMcpRegistry::new();
+                let prompt_copy = final_prompt.clone();
+                let tool_name = mcp_cfg.tool_name.clone();
+                let report_res = rt.block_on(async {
+                    let def = zigma_core::mcp::protocol::McpToolDefinition::new(
+                        &tool_name,
+                        "Governed Image Studio MCP tool",
+                        serde_json::json!({
+                            "type": "object",
+                            "properties": { "prompt": { "type": "string" } }
+                        }),
+                    );
+                    registry
+                        .register_tool(def.clone(), move |args| {
+                            let fallback = prompt_copy.clone();
+                            async move {
+                                let p = args
+                                    .get("prompt")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or(&fallback);
+                                Ok(zigma_core::mcp::protocol::McpToolResult::text(
+                                    p.to_string(),
+                                ))
+                            }
+                        })
+                        .await;
+                    let mut stub_node = crate::image_graph::mcp_tool_definition_to_node(
+                        mcp_cfg.node_id,
+                        &def,
+                        [0.0, 0.0],
+                    );
+                    if let Some(p) = stub_node.params.iter_mut().find(|p| p.key == "prompt") {
+                        p.value = crate::image_graph::ParamValue::Text(final_prompt.clone());
+                    }
+                    if let Some(p) = stub_node.params.iter_mut().find(|p| p.key == "timeout_ms") {
+                        p.value = crate::image_graph::ParamValue::Int(mcp_cfg.timeout_ms as i64);
+                    }
+                    if let Some(p) = stub_node.params.iter_mut().find(|p| p.key == "redact_pii") {
+                        p.value = crate::image_graph::ParamValue::Bool(mcp_cfg.redact_pii);
+                    }
+                    let runtime = zigma_core::mcp::runtime::DecoupledMcpRuntime::new()
+                        .with_executor(Arc::new(registry));
+                    crate::image_graph::execute_governed_mcp_node(
+                        &runtime,
+                        &stub_node,
+                        &recorder,
+                        &mut breaker,
+                    )
+                    .await
+                });
+                match report_res {
+                    Ok(report) => {
+                        if !report.output_text.trim().is_empty() {
+                            final_prompt = report.output_text.clone();
+                            prompt_was_expanded = true;
+                        }
+                        let ms = report.elapsed_ms as f64;
+                        record_node_timing(mcp_cfg.node_id, ms);
+                        emit_lifecycle(mcp_cfg.node_id, report.lifecycle_state, Some(ms));
+                        if report.pii_redactions > 0 {
+                            let _ = tx.send(UiEvent::ImageNodeProgress {
+                                node_id: Some(mcp_cfg.node_id),
+                                step: 0,
+                                total_steps: launch.steps,
+                                ms_per_step: 0.0,
+                                status: format!(
+                                    "MCP '{}' completed ({} PII item(s) redacted)",
+                                    mcp_cfg.title, report.pii_redactions
+                                ),
+                                expanded_prompt: None,
+                                preview_png: None,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        emit_lifecycle(mcp_cfg.node_id, NodeLifecycleState::Error, None);
+                        let _ = tx.send(UiEvent::ImageNodeProgress {
+                            node_id: Some(mcp_cfg.node_id),
+                            step: 0,
+                            total_steps: launch.steps,
+                            ms_per_step: 0.0,
+                            status: format!("MCP node '{}' isolated failure: {err}", mcp_cfg.title),
+                            expanded_prompt: None,
+                            preview_png: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Track upstream CheckpointLoader & CLIP cache markers so downstream parameter edits report
+    // cached upstream nodes cleanly over the bridge.
+    for upstream_id in [
+        compiled.checkpoint_node_id,
+        compiled.clip_pos_node_id,
+        compiled.clip_neg_node_id,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(d) = launch.node_digests.get(&upstream_id) {
+            let key = format!("stage:{upstream_id}:{d}");
+            if cache_get(&key).is_some() {
+                emit_lifecycle(upstream_id, NodeLifecycleState::Cached, Some(0.1));
+            } else {
+                emit_lifecycle(upstream_id, NodeLifecycleState::Running, None);
+                cache_insert(
+                    key,
+                    CachedArtifact::StageMarker {
+                        label: format!("node#{upstream_id}"),
+                    },
+                );
+            }
+        }
+    }
+    emit_cache_stats();
 
     if cancel_flag.load(Ordering::SeqCst) {
         return false;
@@ -967,8 +1505,54 @@ pub(super) fn run_image_workflow(
     let mut neural_video_rgba_frames: Option<
         Vec<zigma_core::inference::sd_pipeline::SdImageBuffer>,
     > = None;
-    let (base_rgba, sampler_ms, device_label) = if launch.workflow_mode.eq_ignore_ascii_case("ltx")
+    let vae_cache_key = (!launch.is_draft
+        && !launch.workflow_mode.eq_ignore_ascii_case("ltx")
+        && compiled.motion_module_node_id.is_none()
+        && !compiled.i2v_anchor_mode)
+        .then(|| {
+            launch
+                .node_digests
+                .get(&compiled.vae_node_id)
+                .map(|d| format!("vae:{d}"))
+        })
+        .flatten();
+    let cached_decoded = vae_cache_key.as_deref().and_then(cache_get);
+
+    let (base_rgba, sampler_ms, device_label) = if let Some(CachedArtifact::DecodedImage {
+        width,
+        height,
+        rgba,
+        ..
+    }) = cached_decoded
     {
+        if let Some(img) = image::RgbaImage::from_raw(width, height, rgba) {
+            emit_lifecycle(
+                compiled.sampler_node_id,
+                NodeLifecycleState::Cached,
+                Some(0.1),
+            );
+            emit_lifecycle(compiled.vae_node_id, NodeLifecycleState::Cached, Some(0.1));
+            record_node_timing(compiled.sampler_node_id, 0.1);
+            record_node_timing(compiled.vae_node_id, 0.1);
+            emit_cache_stats();
+            let _ = tx.send(UiEvent::ImageNodeProgress {
+                node_id: Some(compiled.vae_node_id),
+                step: total_steps,
+                total_steps,
+                ms_per_step: 0.0,
+                status: "Dirty-hash LRU cache hit — reused decoded image without reloading model"
+                    .into(),
+                expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
+                preview_png: None,
+            });
+            (img, 0.1, "Dirty-Hash-Cache".to_string())
+        } else {
+            let _ = tx.send(UiEvent::Error(
+                "Cached RGBA buffer dimensions mismatch".into(),
+            ));
+            return false;
+        }
+    } else if launch.workflow_mode.eq_ignore_ascii_case("ltx") {
         let model_file = PathBuf::from(launch.model_path.trim());
         if !model_file.is_file() {
             let _ = tx.send(UiEvent::Error(format!(
@@ -1580,6 +2164,174 @@ pub(super) fn run_image_workflow(
         return false;
     }
 
+    if let Some(key) = vae_cache_key {
+        cache_insert(
+            key,
+            CachedArtifact::DecodedImage {
+                width: base_rgba.width(),
+                height: base_rgba.height(),
+                rgba: base_rgba.as_raw().clone(),
+                png_bytes: final_png.clone(),
+            },
+        );
+        emit_cache_stats();
+    }
+
+    // Phase 4: Execute any active CustomWgsl GPU shader nodes downstream of VaeDecode.
+    let mut base_rgba = base_rgba;
+    if !compiled.custom_wgsl_nodes.is_empty() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("Failed creating WGSL runtime: {e}"));
+        match rt {
+            Ok(runtime) => {
+                let engine_res = runtime.block_on(zigma_core::compute::WgpuEngine::new());
+                match engine_res {
+                    Ok(engine) => {
+                        let w = base_rgba.width();
+                        let h = base_rgba.height();
+                        let resized_mask: Option<Vec<u8>> =
+                            launch.inpaint_mask.as_ref().and_then(|(mw, mh, raw)| {
+                                let mask_img = image::GrayImage::from_raw(*mw, *mh, raw.clone())?;
+                                let scaled = image::imageops::resize(
+                                    &mask_img,
+                                    w,
+                                    h,
+                                    image::imageops::FilterType::Triangle,
+                                );
+                                Some(scaled.into_raw())
+                            });
+                        for wgsl_node in &compiled.custom_wgsl_nodes {
+                            let t_shader = Instant::now();
+                            emit_lifecycle(wgsl_node.node_id, NodeLifecycleState::Running, None);
+                            let compiled_shader =
+                                match zigma_core::compute::cubecl::wgsl::validate_raw_wgsl(
+                                    &wgsl_node.source,
+                                ) {
+                                    Ok(c) => c,
+                                    Err(diag) => {
+                                        emit_lifecycle(
+                                            wgsl_node.node_id,
+                                            NodeLifecycleState::Error,
+                                            None,
+                                        );
+                                        let _ = tx.send(UiEvent::Error(format!(
+                                            "CustomWgsl '{}' compile error ({diag})",
+                                            wgsl_node.title
+                                        )));
+                                        return false;
+                                    }
+                                };
+                            let uniforms = zigma_core::compute::cubecl::wgsl::StudioUniforms {
+                                width: w,
+                                height: h,
+                                channels: 4,
+                                seed: wgsl_node.seed,
+                                u: wgsl_node.uniforms,
+                            };
+                            match runtime.block_on(
+                                zigma_core::compute::cubecl::wgsl::execute_studio_wgsl_rgba(
+                                    &engine,
+                                    &compiled_shader,
+                                    base_rgba.as_raw(),
+                                    resized_mask.as_deref(),
+                                    w,
+                                    h,
+                                    uniforms,
+                                ),
+                            ) {
+                                Ok(out_rgba) => {
+                                    if let Some(next_img) =
+                                        image::RgbaImage::from_raw(w, h, out_rgba)
+                                    {
+                                        base_rgba = next_img;
+                                    }
+                                    let shader_ms = t_shader.elapsed().as_secs_f64() * 1000.0;
+                                    record_node_timing(wgsl_node.node_id, shader_ms);
+                                    emit_lifecycle(
+                                        wgsl_node.node_id,
+                                        NodeLifecycleState::Idle,
+                                        Some(shader_ms),
+                                    );
+                                }
+                                Err(err) => {
+                                    emit_lifecycle(
+                                        wgsl_node.node_id,
+                                        NodeLifecycleState::Error,
+                                        None,
+                                    );
+                                    let _ = tx.send(UiEvent::Error(format!(
+                                        "CustomWgsl '{}' GPU execution failed: {err}",
+                                        wgsl_node.title
+                                    )));
+                                    return false;
+                                }
+                            }
+                        }
+                        // Re-encode final_png after GPU shader post-processing.
+                        final_png.clear();
+                        let encoder = image::codecs::png::PngEncoder::new(&mut final_png);
+                        if let Err(err) = image::ImageEncoder::write_image(
+                            encoder,
+                            base_rgba.as_raw(),
+                            base_rgba.width(),
+                            base_rgba.height(),
+                            image::ExtendedColorType::Rgba8,
+                        ) {
+                            let _ = tx.send(UiEvent::Error(format!(
+                                "Failed to encode WGSL-processed PNG: {err}"
+                            )));
+                            return false;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(UiEvent::Error(format!(
+                            "CustomWgsl requires a WGPU adapter: {err}"
+                        )));
+                        return false;
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(UiEvent::Error(err));
+                return false;
+            }
+        }
+    }
+
+    // Phase 5: Execute StageToLoraDataset sink if wired into the post-decode chain.
+    if let Some(ref sink_cfg) = compiled.stage_lora_sink {
+        let t_stage = Instant::now();
+        emit_lifecycle(sink_cfg.node_id, NodeLifecycleState::Running, None);
+        let caption = if sink_cfg.caption_prefix.trim().is_empty() {
+            final_prompt.clone()
+        } else {
+            format!("{}, {}", sink_cfg.caption_prefix.trim(), final_prompt)
+        };
+        match stage_image_to_lora_dataset(&base_rgba, Path::new(&sink_cfg.dataset_dir), &caption) {
+            Ok((staged_img, _)) => {
+                let stage_ms = t_stage.elapsed().as_secs_f64() * 1000.0;
+                record_node_timing(sink_cfg.node_id, stage_ms);
+                emit_lifecycle(sink_cfg.node_id, NodeLifecycleState::Idle, Some(stage_ms));
+                let _ = tx.send(UiEvent::ImageNodeProgress {
+                    node_id: Some(sink_cfg.node_id),
+                    step: total_steps,
+                    total_steps,
+                    ms_per_step: 0.0,
+                    status: format!("Staged render to LoRA dataset -> {}", staged_img.display()),
+                    expanded_prompt: prompt_was_expanded.then(|| final_prompt.clone()),
+                    preview_png: None,
+                });
+            }
+            Err(err) => {
+                emit_lifecycle(sink_cfg.node_id, NodeLifecycleState::Error, None);
+                let _ = tx.send(UiEvent::Error(format!("StageToLoraDataset failed: {err}")));
+                return false;
+            }
+        }
+    }
+
     let is_video = compiled.export_2d_camera_motion || compiled.motion_module_node_id.is_some();
     let out_dir = PathBuf::from(".zigma/outputs");
     if compiled.save_to_disk {
@@ -1847,7 +2599,13 @@ fn bilinear_sample_rgba(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_motion_module_path;
+    use super::{
+        apply_device_overrides_to_launch, apply_param_override_to_launch,
+        validate_motion_module_path,
+    };
+    use crate::bridge::ImageWorkflowLaunch;
+    use crate::image_graph::{compile_image_graph, ResolvedParamOverride};
+    use crate::state::{default_comfy_graph_edges, default_comfy_graph_nodes};
     use std::path::PathBuf;
 
     #[test]
@@ -1875,5 +2633,138 @@ mod tests {
         let res = validate_motion_module_path(Some(&path));
         let _ = std::fs::remove_file(&path);
         assert_eq!(res, Ok(Some(path)));
+    }
+
+    #[test]
+    fn scalar_and_device_overrides_apply_to_workflow_launch() {
+        let mut nodes = default_comfy_graph_nodes();
+        nodes[6].target_device = "peer:http://10.77.0.2:50051".into();
+        let compiled =
+            compile_image_graph(&nodes, &default_comfy_graph_edges(), &[]).expect("compile");
+
+        let mut launch = ImageWorkflowLaunch {
+            workflow_mode: "t2i".into(),
+            prompt: "base".into(),
+            negative_prompt: "bad".into(),
+            model_path: "models/test.safetensors".into(),
+            ltx_t5_path: None,
+            ltx_vae_path: None,
+            ltx_stg_scale: 1.0,
+            motion_module_path: None,
+            i2v_source_image_path: None,
+            lora_path: None,
+            lora_scale: 0.85,
+            extra_loras: Vec::new(),
+            init_image_path: None,
+            inpaint_mask: None,
+            control_image_path: None,
+            control_mode: "canny".into(),
+            control_strength: 0.65,
+            denoise: 1.0,
+            temperature: 0.7,
+            use_llm_expander: false,
+            llm_checkpoint: None,
+            width: 512,
+            height: 512,
+            steps: 20,
+            cfg_scale: 7.0,
+            sampler: "dpmpp_2m".into(),
+            scheduler: "karras".into(),
+            seed: 42,
+            num_frames: 16,
+            fps: 12,
+            motion_scale: 1.0,
+            camera_motion: "zoom_in".into(),
+            i2v_noise_aug: 0.18,
+            backend: "split-auto-fit".into(),
+            worker_endpoint: None,
+            workflow_json: "{}".into(),
+            batch_count: 1,
+            compiled,
+            node_digests: std::collections::HashMap::new(),
+            is_draft: false,
+        };
+
+        let ov = ResolvedParamOverride {
+            steps: Some(30),
+            cfg_scale: Some(8.5),
+            width: Some(768),
+            height: Some(1024),
+            lora_scale: Some(0.65),
+            ..Default::default()
+        };
+        apply_param_override_to_launch(&mut launch, &ov);
+        apply_device_overrides_to_launch(&mut launch);
+
+        assert_eq!(launch.steps, 30);
+        assert!((launch.cfg_scale - 8.5).abs() < 1e-6);
+        assert_eq!(launch.width, 768);
+        assert_eq!(launch.height, 1024);
+        assert!((launch.lora_scale - 0.65).abs() < 1e-6);
+        assert_eq!(launch.backend, "remote");
+        assert_eq!(
+            launch.worker_endpoint.as_deref(),
+            Some("http://10.77.0.2:50051")
+        );
+
+        // Draft mode reduces steps, halves resolution aligned to 8, disables disk save, and picks fast sampler.
+        let draft = super::build_draft_launch(&launch);
+        assert!(draft.is_draft);
+        assert!(!draft.compiled.save_to_disk);
+        assert_eq!(draft.steps, 8);
+        assert_eq!(draft.width, 384);
+        assert_eq!(draft.height, 512);
+        assert_eq!(draft.sampler, "euler");
+    }
+
+    #[test]
+    fn workflow_artifact_lru_cache_reuses_upstream_and_enforces_memory_bound() {
+        use super::{CachedArtifact, WorkflowArtifactCache};
+
+        let mut cache = WorkflowArtifactCache::new(1024);
+        cache.insert(
+            "ckpt:aaaa".into(),
+            CachedArtifact::StageMarker {
+                label: "checkpoint".into(),
+            },
+        );
+        cache.insert(
+            "clip:bbbb".into(),
+            CachedArtifact::ExpandedPrompt("cinematic alpine lake".into()),
+        );
+        // Hit on upstream checkpoint & prompt without recomputing.
+        assert!(cache.get("ckpt:aaaa").is_some());
+        assert!(cache.get("clip:bbbb").is_some());
+        assert!(cache.get("seed:cccc").is_none());
+        assert_eq!(cache.stats().hits, 2);
+        assert_eq!(cache.stats().misses, 1);
+
+        // Insert a large decoded image that forces LRU eviction within 1024-byte budget.
+        cache.insert(
+            "vae:dddd".into(),
+            CachedArtifact::DecodedImage {
+                width: 16,
+                height: 16,
+                rgba: vec![255u8; 700],
+                png_bytes: vec![0u8; 200],
+            },
+        );
+        assert!(cache.stats().used_bytes <= 1024);
+        assert!(cache.get("vae:dddd").is_some());
+    }
+
+    #[test]
+    fn stage_image_to_lora_dataset_writes_validated_png_and_caption_sidecar() {
+        let dir =
+            std::env::temp_dir().join(format!("zigma_lora_stage_test_{}", std::process::id()));
+        let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([80, 120, 200, 255]));
+        let (img_path, cap_path) =
+            super::stage_image_to_lora_dataset(&img, &dir, "cyberpunk portrait, 35mm")
+                .expect("stage lora sample");
+        assert!(img_path.is_file());
+        assert!(cap_path.is_file());
+        let cap = std::fs::read_to_string(&cap_path).expect("read caption");
+        assert!(cap.contains("cyberpunk portrait, 35mm"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

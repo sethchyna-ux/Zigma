@@ -1,5 +1,10 @@
-use super::profiles::with_profile_store;
-use crate::state::UiState;
+use super::profiles::{save_profile_store_to_disk, with_profile_store};
+use crate::image_graph::{
+    ensure_default_params, min_node_height_for_layout, preview_utility_node_output,
+    set_param_promoted, NodeExecMode, ParamValue,
+};
+use crate::state::{StudioNodeKind, UiState};
+use crate::theme::palette;
 use crate::views::drag_num;
 use eframe::egui::{self, Color32, RichText, TextEdit};
 use std::path::PathBuf;
@@ -35,7 +40,14 @@ pub(super) fn scan_local_safetensors() -> Vec<String> {
     found
 }
 
-pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut UiState) {
+pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut UiState) -> bool {
+    let before_sampling = (
+        state.image_studio.steps.clone(),
+        state.image_studio.cfg_scale.clone(),
+        state.image_studio.denoise.clone(),
+        state.image_studio.temperature.clone(),
+        state.image_studio.lora_scale.clone(),
+    );
     egui::Frame::group(ui.style()).show(ui, |ui| {
         let avail_w = ui.available_width().max(300.0);
         ui.set_width(avail_w);
@@ -73,6 +85,8 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
             }
         });
 
+        ui.add_space(4.0);
+        draw_selected_node_customization_panel(ui, state);
         ui.add_space(4.0);
 
         // --- Model (.safetensors / .gguf) ---
@@ -454,6 +468,7 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                     None,
                     Some("W:"),
                 );
+                draw_quick_pin_toggle(ui, state, StudioNodeKind::EmptyLatentImage, "width");
                 drag_num(
                     ui,
                     &mut state.image_studio.height,
@@ -462,6 +477,7 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                     None,
                     Some("H:"),
                 );
+                draw_quick_pin_toggle(ui, state, StudioNodeKind::EmptyLatentImage, "height");
                 if ui
                     .small_button("⇄")
                     .on_hover_text("Swap Width and Height (Portrait <-> Landscape)")
@@ -499,6 +515,7 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                     None,
                     Some("W:"),
                 );
+                draw_quick_pin_toggle(ui, state, StudioNodeKind::EmptyLatentImage, "width");
                 drag_num(
                     ui,
                     &mut state.image_studio.height,
@@ -507,6 +524,7 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                     None,
                     Some("H:"),
                 );
+                draw_quick_pin_toggle(ui, state, StudioNodeKind::EmptyLatentImage, "height");
                 if ui
                     .small_button("⇄")
                     .on_hover_text("Swap Width and Height (Portrait <-> Landscape)")
@@ -549,6 +567,7 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                     None,
                     Some("S:"),
                 );
+                draw_quick_pin_toggle(ui, state, StudioNodeKind::KSampler, "steps");
                 drag_num(
                     ui,
                     &mut state.image_studio.cfg_scale,
@@ -557,6 +576,7 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                     Some(1),
                     Some("CFG:"),
                 );
+                draw_quick_pin_toggle(ui, state, StudioNodeKind::KSampler, "cfg_scale");
                 drag_num(
                     ui,
                     &mut state.image_studio.denoise,
@@ -565,6 +585,7 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                     Some(2),
                     Some("D:"),
                 );
+                draw_quick_pin_toggle(ui, state, StudioNodeKind::KSampler, "denoise");
                 drag_num(
                     ui,
                     &mut state.image_studio.temperature,
@@ -573,6 +594,7 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                     Some(2),
                     Some("T:"),
                 );
+                draw_quick_pin_toggle(ui, state, StudioNodeKind::ZigmaLlmExpander, "temperature");
             });
         } else {
             ui.label("Steps / CFG / Denoise / Temp").on_hover_text(sampling_tip);
@@ -586,6 +608,7 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                         None,
                         Some("S:"),
                     );
+                    draw_quick_pin_toggle(ui, state, StudioNodeKind::KSampler, "steps");
                     drag_num(
                         ui,
                         &mut state.image_studio.cfg_scale,
@@ -594,6 +617,7 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                         Some(1),
                         Some("CFG:"),
                     );
+                    draw_quick_pin_toggle(ui, state, StudioNodeKind::KSampler, "cfg_scale");
                     drag_num(
                         ui,
                         &mut state.image_studio.denoise,
@@ -602,6 +626,7 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                         Some(2),
                         Some("D:"),
                     );
+                    draw_quick_pin_toggle(ui, state, StudioNodeKind::KSampler, "denoise");
                     drag_num(
                         ui,
                         &mut state.image_studio.temperature,
@@ -609,6 +634,12 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                         0.05,
                         Some(2),
                         Some("T:"),
+                    );
+                    draw_quick_pin_toggle(
+                        ui,
+                        state,
+                        StudioNodeKind::ZigmaLlmExpander,
+                        "temperature",
                     );
                 });
             } else {
@@ -621,6 +652,7 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                         None,
                         Some("S:"),
                     );
+                    draw_quick_pin_toggle(ui, state, StudioNodeKind::KSampler, "steps");
                     drag_num(
                         ui,
                         &mut state.image_studio.cfg_scale,
@@ -629,6 +661,7 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                         Some(1),
                         Some("CFG:"),
                     );
+                    draw_quick_pin_toggle(ui, state, StudioNodeKind::KSampler, "cfg_scale");
                 });
                 ui.horizontal(|ui| {
                     drag_num(
@@ -639,6 +672,7 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                         Some(2),
                         Some("D:"),
                     );
+                    draw_quick_pin_toggle(ui, state, StudioNodeKind::KSampler, "denoise");
                     drag_num(
                         ui,
                         &mut state.image_studio.temperature,
@@ -646,6 +680,12 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
                         0.05,
                         Some(2),
                         Some("T:"),
+                    );
+                    draw_quick_pin_toggle(
+                        ui,
+                        state,
+                        StudioNodeKind::ZigmaLlmExpander,
+                        "temperature",
                     );
                 });
             }
@@ -947,6 +987,14 @@ pub(super) fn draw_node_inspector_and_prompt_dock(ui: &mut egui::Ui, state: &mut
             );
         }
     });
+    let after_sampling = (
+        state.image_studio.steps.clone(),
+        state.image_studio.cfg_scale.clone(),
+        state.image_studio.denoise.clone(),
+        state.image_studio.temperature.clone(),
+        state.image_studio.lora_scale.clone(),
+    );
+    before_sampling != after_sampling && ui.input(|i| i.pointer.any_down())
 }
 
 fn draw_sampler_and_scheduler_combos(
@@ -1002,6 +1050,7 @@ fn draw_seed_controls(ui: &mut egui::Ui, state: &mut UiState) {
         None,
         None,
     );
+    draw_quick_pin_toggle(ui, state, StudioNodeKind::KSampler, "seed");
     with_profile_store(|store| {
         egui::ComboBox::from_id_salt("comfy-seed-mode")
             .width(74.0)
@@ -1086,4 +1135,462 @@ fn estimate_clip_tokens(prompt: &str) -> usize {
         .filter(|tok| !tok.is_empty())
         .map(|tok| (tok.len() / 6).max(1))
         .sum()
+}
+
+fn draw_quick_pin_toggle(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    kind: StudioNodeKind,
+    param_key: &str,
+) {
+    let target_node_id = state
+        .image_studio
+        .selected_node
+        .filter(|&id| {
+            state
+                .image_studio
+                .nodes
+                .iter()
+                .any(|n| n.id == id && n.kind == kind)
+        })
+        .or_else(|| {
+            state
+                .image_studio
+                .nodes
+                .iter()
+                .find(|n| n.kind == kind)
+                .map(|n| n.id)
+        });
+    let Some(node_id) = target_node_id else {
+        return;
+    };
+    let is_promoted = state
+        .image_studio
+        .nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .is_some_and(|n| {
+            n.params
+                .iter()
+                .any(|p| p.key == param_key && p.promoted_to_input)
+        });
+    let label = if is_promoted {
+        RichText::new("📌").small().color(palette::CYAN)
+    } else {
+        RichText::new("📌").small().color(palette::TEXT_MUTED)
+    };
+    if ui
+        .small_button(label)
+        .on_hover_text(if is_promoted {
+            format!("Unpromote '{param_key}' input socket from canvas node")
+        } else {
+            format!("Promote '{param_key}' to a left-side input pin on canvas node")
+        })
+        .clicked()
+    {
+        let _ = set_param_promoted(
+            &mut state.image_studio.nodes,
+            &mut state.image_studio.edges,
+            node_id,
+            param_key,
+            !is_promoted,
+        );
+    }
+}
+
+fn draw_selected_node_customization_panel(ui: &mut egui::Ui, state: &mut UiState) {
+    let Some(sel_id) = state.image_studio.selected_node else {
+        return;
+    };
+    let Some(node_idx) = state.image_studio.nodes.iter().position(|n| n.id == sel_id) else {
+        return;
+    };
+    ensure_default_params(&mut state.image_studio.nodes[node_idx]);
+
+    let node_kind = state.image_studio.nodes[node_idx].kind;
+    let bypassed_snapshot = with_profile_store(|s| s.bypassed_nodes.clone());
+    let eval_preview = if node_kind.is_utility() {
+        Some(preview_utility_node_output(
+            &state.image_studio.nodes,
+            &state.image_studio.edges,
+            &bypassed_snapshot,
+            sel_id,
+        ))
+    } else {
+        None
+    };
+
+    let mut device_options: Vec<String> = vec!["auto".into(), "metal".into(), "cuda".into()];
+    let ep = state.worker_endpoint.trim();
+    if !ep.is_empty() {
+        device_options.push(format!("peer:{ep}"));
+    }
+
+    let mut promote_toggle: Option<(String, bool)> = None;
+    let mut mode_sync: Option<NodeExecMode> = None;
+    let mut state_sync_edits: Vec<(StudioNodeKind, String, ParamValue)> = Vec::new();
+
+    egui::Frame::new()
+        .fill(palette::BG_WELL)
+        .stroke(egui::Stroke::new(1.0_f32, palette::BORDER_SUBTLE))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .corner_radius(egui::CornerRadius::same(6))
+        .show(ui, |ui| {
+            let node = &mut state.image_studio.nodes[node_idx];
+
+            // Header customization row: Title, Exec Mode, Device, Thumbnail
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Title").small().color(palette::TEXT_MUTED));
+                ui.add(TextEdit::singleline(&mut node.title).desired_width(175.0));
+
+                ui.separator();
+                ui.label(RichText::new("Mode").small().color(palette::TEXT_MUTED));
+                for (m, lbl, col) in [
+                    (NodeExecMode::Active, "▶ Active", palette::EMERALD),
+                    (NodeExecMode::Bypass, "⏭ Bypass", palette::AMBER),
+                    (NodeExecMode::Mute, "🔇 Mute", palette::CORAL),
+                ] {
+                    let active = node.exec_mode == m;
+                    let text = if active {
+                        RichText::new(lbl).small().strong().color(col)
+                    } else {
+                        RichText::new(lbl).small().color(palette::TEXT_MUTED)
+                    };
+                    if ui.selectable_label(active, text).clicked() {
+                        node.exec_mode = m;
+                        mode_sync = Some(m);
+                    }
+                }
+
+                ui.separator();
+                ui.label(RichText::new("Device").small().color(palette::TEXT_MUTED));
+                let cur_dev = if node.target_device.trim().is_empty() {
+                    "auto".to_string()
+                } else {
+                    node.target_device.clone()
+                };
+                egui::ComboBox::from_id_salt(("node-target-device", sel_id))
+                    .width(96.0)
+                    .selected_text(&cur_dev)
+                    .show_ui(ui, |ui| {
+                        for opt in &device_options {
+                            let val = if opt == "auto" {
+                                String::new()
+                            } else {
+                                opt.clone()
+                            };
+                            if ui
+                                .selectable_label(node.target_device == val, opt)
+                                .clicked()
+                            {
+                                node.target_device = val;
+                            }
+                        }
+                    });
+
+                if node.kind.supports_inline_thumbnail()
+                    && ui
+                        .checkbox(&mut node.show_thumbnail, "🖼 128px Thumb")
+                        .changed()
+                {
+                    node.size[1] = min_node_height_for_layout(node).max(84.0);
+                }
+            });
+
+            // Color swatch row + utility live evaluation preview
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Color").small().color(palette::TEXT_MUTED));
+                if ui
+                    .selectable_label(node.custom_color.is_none(), "Default")
+                    .clicked()
+                {
+                    node.custom_color = None;
+                }
+                for (name, rgb) in [
+                    ("Cyan", [22, 82, 108]),
+                    ("Violet", [74, 44, 118]),
+                    ("Emerald", [22, 88, 66]),
+                    ("Amber", [104, 72, 22]),
+                    ("Coral", [112, 42, 44]),
+                    ("Slate", [48, 58, 76]),
+                ] {
+                    let is_cur = node.custom_color == Some(rgb);
+                    let btn = egui::Button::new(
+                        RichText::new(name).small().color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                    .stroke(if is_cur {
+                        egui::Stroke::new(1.5_f32, palette::CYAN)
+                    } else {
+                        egui::Stroke::new(1.0_f32, palette::BORDER_SUBTLE)
+                    });
+                    if ui.add(btn).clicked() {
+                        node.custom_color = Some(rgb);
+                    }
+                }
+
+                if let Some(ref preview) = eval_preview {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("Output: {preview}"))
+                            .monospace()
+                            .small()
+                            .strong()
+                            .color(palette::CYAN),
+                    );
+                }
+            });
+
+            // Declarative ParamSpec list with widget-to-pin promotion toggles
+            if !node.params.is_empty() {
+                ui.separator();
+                ui.label(
+                    RichText::new("Declarative Parameters & Pin Promotion")
+                        .small()
+                        .strong()
+                        .color(palette::TEXT_MUTED),
+                );
+                for param in &mut node.params {
+                    ui.horizontal_wrapped(|ui| {
+                        let pin_btn = egui::Button::new(
+                            RichText::new(if param.promoted_to_input {
+                                "🔌 Pinned"
+                            } else {
+                                "📌 Pin"
+                            })
+                            .small()
+                            .color(if param.promoted_to_input {
+                                Color32::BLACK
+                            } else {
+                                palette::TEXT_MUTED
+                            }),
+                        )
+                        .fill(if param.promoted_to_input {
+                            palette::CYAN
+                        } else {
+                            palette::BG_CARD
+                        });
+                        if ui
+                            .add(pin_btn)
+                            .on_hover_text(
+                                "Promote this parameter to a left-side input socket on the canvas",
+                            )
+                            .clicked()
+                        {
+                            promote_toggle = Some((param.key.clone(), !param.promoted_to_input));
+                        }
+
+                        ui.label(
+                            RichText::new(format!(
+                                "{} [{}]",
+                                param.label,
+                                param.value.socket_type().short_label()
+                            ))
+                            .small(),
+                        );
+
+                        let mut changed = false;
+                        match &mut param.value {
+                            ParamValue::Float(v) => {
+                                let lo = param.constraint.min.unwrap_or(-10_000.0);
+                                let hi = param.constraint.max.unwrap_or(10_000.0);
+                                let step = param.constraint.step.unwrap_or(0.1);
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(v)
+                                            .range(lo..=hi)
+                                            .speed(step)
+                                            .max_decimals(3),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                            ParamValue::Int(v) => {
+                                let lo = param.constraint.min.map(|x| x as i64).unwrap_or(-1_000_000);
+                                let hi = param.constraint.max.map(|x| x as i64).unwrap_or(1_000_000);
+                                let step = param.constraint.step.unwrap_or(1.0);
+                                if ui
+                                    .add(egui::DragValue::new(v).range(lo..=hi).speed(step))
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                            ParamValue::Bool(b) => {
+                                if ui.checkbox(b, "").changed() {
+                                    changed = true;
+                                }
+                            }
+                            ParamValue::Text(s) | ParamValue::Json(s) => {
+                                if ui.add(TextEdit::singleline(s).desired_width(175.0)).changed() {
+                                    changed = true;
+                                }
+                            }
+                            ParamValue::CodeWgsl(src) => {
+                                ui.end_row();
+                                ui.add(
+                                    TextEdit::multiline(src)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(6),
+                                );
+                                match zigma_core::compute::cubecl::wgsl::validate_raw_wgsl(src) {
+                                    Ok(compiled) => {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "✅ Valid WGSL (wg={:?}, hash={}…)",
+                                                compiled.workgroup_size(),
+                                                &compiled.hash()[..10.min(compiled.hash().len())]
+                                            ))
+                                            .monospace()
+                                            .small()
+                                            .color(palette::EMERALD),
+                                        );
+                                    }
+                                    Err(diag) => {
+                                        ui.label(
+                                            RichText::new(format!("⚠ WGSL Error: {diag}"))
+                                                .monospace()
+                                                .small()
+                                                .color(palette::CORAL),
+                                        );
+                                    }
+                                }
+                            }
+                            ParamValue::Choice { selected, options } => {
+                                let opts = if options.is_empty() {
+                                    &param.constraint.options
+                                } else {
+                                    options
+                                };
+                                egui::ComboBox::from_id_salt(("param-choice", sel_id, &param.key))
+                                    .width(120.0)
+                                    .selected_text(selected.as_str())
+                                    .show_ui(ui, |ui| {
+                                        for opt in opts {
+                                            if ui
+                                                .selectable_label(selected == opt, opt)
+                                                .clicked()
+                                            {
+                                                *selected = opt.clone();
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                            }
+                        }
+
+                        if changed {
+                            state_sync_edits.push((
+                                node.kind,
+                                param.key.clone(),
+                                param.value.clone(),
+                            ));
+                        }
+
+                        ui.checkbox(&mut param.exposed_on_parent, "Expose")
+                            .on_hover_text("Expose this parameter on parent Compound Subgraphs & Form-Mode profiles");
+                    });
+                }
+            }
+        });
+
+    if let Some((key, next_promoted)) = promote_toggle {
+        let _ = set_param_promoted(
+            &mut state.image_studio.nodes,
+            &mut state.image_studio.edges,
+            sel_id,
+            &key,
+            next_promoted,
+        );
+    }
+
+    if let Some(mode) = mode_sync {
+        if node_kind == StudioNodeKind::ZigmaLlmExpander {
+            state.image_studio.use_llm_expander = mode == NodeExecMode::Active;
+            if mode != NodeExecMode::Active {
+                state.image_studio.expanded_prompt.clear();
+            }
+        }
+        with_profile_store(|store| {
+            store.bypassed_nodes.retain(|&id| id != sel_id);
+            if mode == NodeExecMode::Bypass {
+                store.bypassed_nodes.push(sel_id);
+            }
+            save_profile_store_to_disk(store);
+        });
+    }
+
+    for (kind, key, val) in state_sync_edits {
+        match (kind, key.as_str(), val) {
+            (StudioNodeKind::KSampler, "steps", ParamValue::Int(v)) => {
+                state.image_studio.steps = v.clamp(1, 150).to_string();
+            }
+            (StudioNodeKind::KSampler, "cfg_scale", ParamValue::Float(v)) => {
+                state.image_studio.cfg_scale = format!("{v:.1}");
+            }
+            (StudioNodeKind::KSampler, "denoise", ParamValue::Float(v)) => {
+                state.image_studio.denoise = format!("{v:.2}");
+            }
+            (StudioNodeKind::KSampler, "seed", ParamValue::Int(v)) => {
+                state.image_studio.seed = v.max(0).to_string();
+            }
+            (StudioNodeKind::KSampler, "sampler", ParamValue::Choice { selected, .. }) => {
+                state.image_studio.sampler = selected;
+            }
+            (StudioNodeKind::KSampler, "scheduler", ParamValue::Choice { selected, .. }) => {
+                state.image_studio.scheduler = selected;
+            }
+            (StudioNodeKind::EmptyLatentImage, "width", ParamValue::Int(v)) => {
+                state.image_studio.width = v.clamp(256, 2048).to_string();
+            }
+            (StudioNodeKind::EmptyLatentImage, "height", ParamValue::Int(v)) => {
+                state.image_studio.height = v.clamp(256, 2048).to_string();
+            }
+            (StudioNodeKind::LoraPatcher, "lora_scale", ParamValue::Float(v)) => {
+                state.image_studio.lora_scale = format!("{v:.2}");
+            }
+            (StudioNodeKind::ZigmaLlmExpander, "temperature", ParamValue::Float(v)) => {
+                state.image_studio.temperature = format!("{v:.2}");
+            }
+            (StudioNodeKind::MotionModuleLoader, "motion_scale", ParamValue::Float(v)) => {
+                state.image_studio.motion_scale = format!("{v:.2}");
+            }
+            (StudioNodeKind::VideoCombineSave, "num_frames", ParamValue::Int(v)) => {
+                state.image_studio.num_frames = v.clamp(2, 65).to_string();
+            }
+            (StudioNodeKind::VideoCombineSave, "fps", ParamValue::Int(v)) => {
+                state.image_studio.fps = v.clamp(1, 60).to_string();
+            }
+            (StudioNodeKind::ClipTextEncodePos, "prompt", ParamValue::Text(s)) => {
+                state.image_studio.prompt = s;
+            }
+            (StudioNodeKind::ClipTextEncodeNeg, "negative_prompt", ParamValue::Text(s)) => {
+                state.image_studio.negative_prompt = s;
+            }
+            (StudioNodeKind::CustomWgsl, "preset", ParamValue::Choice { selected, .. }) => {
+                if let Some(preset) = zigma_core::compute::cubecl::wgsl::studio_wgsl_presets()
+                    .into_iter()
+                    .find(|p| p.id == selected)
+                {
+                    if let Some(n) = state.image_studio.nodes.iter_mut().find(|n| n.id == sel_id) {
+                        for (idx, u_key) in ["u0", "u1", "u2", "u3"].iter().enumerate() {
+                            if let Some(p) = n.params.iter_mut().find(|p| p.key == *u_key) {
+                                p.label = preset.uniform_labels[idx].into();
+                                p.value =
+                                    ParamValue::Float(f64::from(preset.default_uniforms[idx]));
+                            }
+                        }
+                        if let Some(p) = n.params.iter_mut().find(|p| p.key == "wgsl_source") {
+                            p.value = ParamValue::CodeWgsl(preset.source.into());
+                        }
+                        n.placement_badge = format!("WGSL • {}", preset.label);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }

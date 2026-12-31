@@ -4,6 +4,7 @@ mod datasets;
 mod image_lora;
 pub mod image_scratch;
 mod image_workflow;
+pub(crate) use image_workflow::{build_draft_launch, stage_image_to_lora_dataset};
 mod inference;
 mod paths;
 mod probes;
@@ -442,6 +443,8 @@ pub struct ImageWorkflowLaunch {
     pub workflow_json: String,
     pub batch_count: usize,
     pub compiled: crate::image_graph::CompiledImageGraph,
+    pub node_digests: std::collections::HashMap<usize, String>,
+    pub is_draft: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -532,6 +535,17 @@ pub enum UiEvent {
         status: String,
         expanded_prompt: Option<String>,
         preview_png: Option<Vec<u8>>,
+    },
+    ImageNodeLifecycle {
+        node_id: usize,
+        state: crate::image_graph::NodeLifecycleState,
+        elapsed_ms: Option<f64>,
+    },
+    ImageCacheTelemetry {
+        hits: u64,
+        misses: u64,
+        used_bytes: usize,
+        entries: usize,
     },
     ImageWorkflowFinished {
         row: Box<zigma_core::db::ImageGenerationRow>,
@@ -1111,10 +1125,20 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         }
         BridgeCommand::ClearDiffusionCache => {
             let freed = zigma_core::inference::sd_pipeline::clear_sd_model_cache();
-            let msg = if freed {
-                "Freed GPU-resident SD diffusion model cache.".to_string()
+            let cleared_artifacts = image_workflow::clear_workflow_artifact_cache();
+            let stats = image_workflow::workflow_artifact_cache_stats();
+            let _ = tx.send(UiEvent::ImageCacheTelemetry {
+                hits: stats.hits,
+                misses: stats.misses,
+                used_bytes: stats.used_bytes,
+                entries: stats.entries,
+            });
+            let msg = if freed || cleared_artifacts > 0 {
+                format!(
+                    "Freed GPU-resident diffusion cache and cleared {cleared_artifacts} dirty-hash graph artifact(s)."
+                )
             } else {
-                "Diffusion model cache was already empty.".to_string()
+                "Diffusion & graph artifact caches were already empty.".to_string()
             };
             let _ = tx.send(UiEvent::ImageNodeProgress {
                 node_id: None,

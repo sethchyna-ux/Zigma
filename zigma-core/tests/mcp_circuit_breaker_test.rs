@@ -250,3 +250,71 @@ async fn test_governed_agent_loop_terminates_runaway_denial_of_wallet_loop() {
     assert_eq!(outcome.iterations, 4);
     assert_eq!(outcome.total_tokens, 800); // 4 iterations * 200 tokens
 }
+
+#[tokio::test]
+async fn test_timing_out_mcp_branch_trips_circuit_breaker_without_blocking_healthy_branch() {
+    let registry = InMemoryMcpRegistry::new();
+    registry
+        .register_tool(
+            McpToolDefinition::new(
+                "healthy_branch",
+                "Returns immediately",
+                serde_json::json!({}),
+            ),
+            |_| async move { Ok(McpToolResult::text("healthy-ok")) },
+        )
+        .await;
+    registry
+        .register_tool(
+            McpToolDefinition::new(
+                "timeout_branch",
+                "Sleeps past deadline",
+                serde_json::json!({}),
+            ),
+            |_| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                Ok(McpToolResult::text("too-late"))
+            },
+        )
+        .await;
+
+    let runtime = DecoupledMcpRuntime::new().with_executor(Arc::new(registry));
+    let mut bad_branch_cb = DenialOfWalletCircuitBreaker::new(CircuitBreakerConfig {
+        task_id: "branch-bad".into(),
+        consecutive_failure_threshold: 2,
+        ..Default::default()
+    });
+    let mut good_branch_cb = DenialOfWalletCircuitBreaker::new(CircuitBreakerConfig {
+        task_id: "branch-good".into(),
+        consecutive_failure_threshold: 2,
+        ..Default::default()
+    });
+
+    for _ in 0..2 {
+        let call = McpToolCall {
+            name: "timeout_branch".into(),
+            arguments: serde_json::json!({}),
+            meta: None,
+        };
+        let timed = tokio::time::timeout(
+            std::time::Duration::from_millis(25),
+            runtime.dispatch_call(&call),
+        )
+        .await;
+        assert!(timed.is_err());
+        let _ = bad_branch_cb.record_failure("timeout", "timeout_branch");
+    }
+    assert!(bad_branch_cb.is_tripped());
+
+    // Unaffected healthy branch continues to succeed independently.
+    assert!(good_branch_cb.check_pre_execution("healthy_branch").is_ok());
+    let ok_res = runtime
+        .dispatch_call(&McpToolCall {
+            name: "healthy_branch".into(),
+            arguments: serde_json::json!({}),
+            meta: None,
+        })
+        .await
+        .expect("healthy branch succeeds");
+    assert_eq!(ok_res.content[0].as_text(), Some("healthy-ok"));
+}

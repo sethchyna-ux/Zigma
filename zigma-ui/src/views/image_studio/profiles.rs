@@ -53,7 +53,18 @@ fn default_inpaint_mask_size() -> (u32, u32) {
     (128, 128)
 }
 fn default_profile_schema_version() -> u32 {
-    2
+    3
+}
+
+/// Migrates legacy saved profiles (schema v1/v2) cleanly to schema v3 by backfilling
+/// declarative `ParamSpec` entries and syncing promoted input ports without discarding user data.
+pub fn migrate_legacy_profile(profile: &mut ImageStudioProfile) {
+    for node in &mut profile.nodes {
+        crate::image_graph::ensure_default_params(node);
+    }
+    if profile.schema_version < default_profile_schema_version() {
+        profile.schema_version = default_profile_schema_version();
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -334,6 +345,12 @@ pub(super) fn with_profile_store<R>(f: impl FnOnce(&mut ProfileStore) -> R) -> R
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        if let Some(ref mut last) = loaded.last_used {
+            migrate_legacy_profile(last);
+        }
+        for profile in &mut loaded.profiles {
+            migrate_legacy_profile(profile);
+        }
         loaded.discovered_models = scan_local_safetensors();
         loaded
     });
@@ -451,6 +468,9 @@ pub fn apply_profile_to_state(state: &mut UiState, p: &ImageStudioProfile) {
     s.inpaint_mask = p.inpaint_mask.clone();
     if !p.nodes.is_empty() {
         s.nodes = p.nodes.clone();
+        for node in &mut s.nodes {
+            crate::image_graph::ensure_default_params(node);
+        }
         s.edges = p.edges.clone();
         s.canvas_pan = p.canvas_pan;
     }
@@ -718,7 +738,8 @@ pub(super) fn draw_profile_toolbar(ui: &mut egui::Ui, state: &mut UiState) {
         }
         if let Some(path) = crate::file_dialog::take("image_studio.import_workflow") {
             if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(p) = serde_json::from_str::<ImageStudioProfile>(&raw) {
+                if let Ok(mut p) = serde_json::from_str::<ImageStudioProfile>(&raw) {
+                    migrate_legacy_profile(&mut p);
                     profile_to_apply = Some(p);
                 }
             }
@@ -759,5 +780,326 @@ pub(super) fn draw_profile_toolbar(ui: &mut egui::Ui, state: &mut UiState) {
             save_profile_store_to_disk(store);
         });
         state.image_studio.status_line = format!("Deleted profile '{name}'");
+    }
+}
+
+/// Workbench "Simple Form" view rendering saved profiles and promoted/exposed parameters
+/// alongside the live viewport without requiring direct node-canvas interaction.
+pub(super) fn draw_simple_form_workbench(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    bridge: &crate::bridge::Bridge,
+) {
+    use crate::image_graph::ParamValue;
+    use crate::theme::palette;
+
+    egui::Frame::new()
+        .fill(palette::BG_CARD)
+        .stroke(egui::Stroke::new(1.0_f32, palette::BORDER_SUBTLE))
+        .inner_margin(egui::Margin::same(12))
+        .corner_radius(egui::CornerRadius::same(8))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("📋 Simple Form Workbench")
+                        .strong()
+                        .size(15.0)
+                        .color(palette::CYAN),
+                );
+                ui.separator();
+                ui.label(
+                    RichText::new("Artist form driven by promoted & exposed workflow parameters")
+                        .small()
+                        .color(palette::TEXT_MUTED),
+                );
+            });
+            ui.separator();
+
+            ui.label(RichText::new("Positive Prompt").strong());
+            ui.add(
+                TextEdit::multiline(&mut state.image_studio.prompt)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(3),
+            );
+            ui.add_space(4.0);
+            ui.label(RichText::new("Negative Prompt").strong());
+            ui.add(
+                TextEdit::multiline(&mut state.image_studio.negative_prompt)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(2),
+            );
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Width:");
+                ui.add(TextEdit::singleline(&mut state.image_studio.width).desired_width(60.0));
+                ui.label("Height:");
+                ui.add(TextEdit::singleline(&mut state.image_studio.height).desired_width(60.0));
+                ui.label("Steps:");
+                ui.add(TextEdit::singleline(&mut state.image_studio.steps).desired_width(48.0));
+                ui.label("CFG:");
+                ui.add(TextEdit::singleline(&mut state.image_studio.cfg_scale).desired_width(48.0));
+                ui.label("Seed:");
+                ui.add(TextEdit::singleline(&mut state.image_studio.seed).desired_width(96.0));
+            });
+
+            // Render any promoted or exposed parameters from root nodes & Compound Subgraphs.
+            let mut exposed_count = 0usize;
+            for node in &mut state.image_studio.nodes {
+                for param in &mut node.params {
+                    if !(param.exposed_on_parent || param.promoted_to_input) {
+                        continue;
+                    }
+                    if exposed_count == 0 {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.label(
+                            RichText::new("Exposed Workflow & Subgraph Controls")
+                                .strong()
+                                .color(palette::EMERALD),
+                        );
+                    }
+                    exposed_count += 1;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} • {}", node.title, param.label))
+                                .small()
+                                .strong(),
+                        );
+                        match &mut param.value {
+                            ParamValue::Float(v) => {
+                                let lo = param.constraint.min.unwrap_or(-10_000.0);
+                                let hi = param.constraint.max.unwrap_or(10_000.0);
+                                let step = param.constraint.step.unwrap_or(0.1);
+                                ui.add(
+                                    egui::DragValue::new(v)
+                                        .range(lo..=hi)
+                                        .speed(step)
+                                        .max_decimals(3),
+                                );
+                            }
+                            ParamValue::Int(v) => {
+                                let lo = param.constraint.min.map(|x| x as i64).unwrap_or(0);
+                                let hi =
+                                    param.constraint.max.map(|x| x as i64).unwrap_or(1_000_000);
+                                ui.add(egui::DragValue::new(v).range(lo..=hi));
+                            }
+                            ParamValue::Bool(b) => {
+                                ui.checkbox(b, "");
+                            }
+                            ParamValue::Text(s) | ParamValue::Json(s) | ParamValue::CodeWgsl(s) => {
+                                ui.add(TextEdit::singleline(s).desired_width(220.0));
+                            }
+                            ParamValue::Choice { selected, options } => {
+                                egui::ComboBox::from_id_salt(("form-choice", node.id, &param.key))
+                                    .selected_text(selected.as_str())
+                                    .show_ui(ui, |ui| {
+                                        for opt in options.iter() {
+                                            ui.selectable_value(selected, opt.clone(), opt);
+                                        }
+                                    });
+                            }
+                        }
+                    });
+                }
+            }
+            if exposed_count == 0 {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Tip: Flag parameters with 'Expose' or '📌 Pin' in Node Canvas mode to surface custom controls here.",
+                    )
+                    .small()
+                    .color(palette::TEXT_MUTED),
+                );
+            }
+
+            ui.add_space(10.0);
+            let can_run = !state.image_studio.is_generating;
+            if ui
+                .add_enabled(
+                    can_run,
+                    egui::Button::new(
+                        RichText::new("▶ Generate from Form")
+                            .strong()
+                            .color(Color32::BLACK),
+                    )
+                    .fill(palette::EMERALD),
+                )
+                .clicked()
+            {
+                super::queue_active_graph(state, bridge);
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{migrate_legacy_profile, ImageStudioProfile};
+    use crate::image_graph::{compile_image_graph, NodeExecMode};
+
+    #[test]
+    fn legacy_v2_profile_deserializes_migrates_and_roundtrips_cleanly() {
+        // Legacy pre-Phase-1 JSON lacking exec_mode, custom_color, target_device, params,
+        // show_thumbnail, and GraphPort.param_key.
+        let legacy_json = r#"{
+            "schema_version": 2,
+            "name": "Legacy SDXL Preset",
+            "is_favorite": true,
+            "pipeline_preset": "SDXL 1024x1024",
+            "model_path": "models/sdxl_base_1.0.safetensors",
+            "lora_path": "",
+            "lora_scale": "0.85",
+            "lora_mode": "runtime",
+            "width": "1024",
+            "height": "1024",
+            "steps": "24",
+            "cfg_scale": "6.5",
+            "denoise": "1.00",
+            "sampler": "dpmpp_2m",
+            "scheduler": "karras",
+            "seed": "42",
+            "execution_target": "split-auto-fit",
+            "auto_fit_enabled": true,
+            "use_llm_expander": false,
+            "llm_checkpoint": "",
+            "prompt": "alpine lake at sunrise",
+            "negative_prompt": "blurry",
+            "nodes": [
+                {
+                    "id": 0,
+                    "title": "Load Checkpoint",
+                    "kind": "CheckpointLoader",
+                    "pos": [20.0, 20.0],
+                    "size": [200.0, 110.0],
+                    "placement_badge": "Auto",
+                    "inputs": [],
+                    "outputs": [
+                        {"name": "MODEL", "port_type": "Model"},
+                        {"name": "CLIP", "port_type": "Clip"},
+                        {"name": "VAE", "port_type": "Vae"}
+                    ],
+                    "last_ms": null
+                },
+                {
+                    "id": 3,
+                    "title": "CLIP (+)",
+                    "kind": "ClipTextEncodePos",
+                    "pos": [260.0, 120.0],
+                    "size": [190.0, 96.0],
+                    "placement_badge": "",
+                    "inputs": [
+                        {"name": "clip", "port_type": "Clip"},
+                        {"name": "text", "port_type": "PromptText"}
+                    ],
+                    "outputs": [{"name": "CONDITIONING", "port_type": "Conditioning"}],
+                    "last_ms": null
+                },
+                {
+                    "id": 5,
+                    "title": "Empty Latent",
+                    "kind": "EmptyLatentImage",
+                    "pos": [260.0, 260.0],
+                    "size": [180.0, 84.0],
+                    "placement_badge": "",
+                    "inputs": [],
+                    "outputs": [{"name": "LATENT", "port_type": "Latent"}],
+                    "last_ms": null
+                },
+                {
+                    "id": 6,
+                    "title": "KSampler",
+                    "kind": "KSampler",
+                    "pos": [500.0, 120.0],
+                    "size": [210.0, 140.0],
+                    "placement_badge": "",
+                    "inputs": [
+                        {"name": "model", "port_type": "Model"},
+                        {"name": "positive", "port_type": "Conditioning"},
+                        {"name": "negative", "port_type": "Conditioning"},
+                        {"name": "latent_image", "port_type": "Latent"}
+                    ],
+                    "outputs": [{"name": "LATENT", "port_type": "Latent"}],
+                    "last_ms": null
+                },
+                {
+                    "id": 7,
+                    "title": "VAE Decode",
+                    "kind": "VaeDecode",
+                    "pos": [760.0, 120.0],
+                    "size": [185.0, 96.0],
+                    "placement_badge": "",
+                    "inputs": [
+                        {"name": "samples", "port_type": "Latent"},
+                        {"name": "vae", "port_type": "Vae"}
+                    ],
+                    "outputs": [{"name": "IMAGE", "port_type": "Image"}],
+                    "last_ms": null
+                },
+                {
+                    "id": 8,
+                    "title": "Save",
+                    "kind": "SavePreviewImage",
+                    "pos": [760.0, 250.0],
+                    "size": [185.0, 88.0],
+                    "placement_badge": "",
+                    "inputs": [{"name": "images", "port_type": "Image"}],
+                    "outputs": [],
+                    "last_ms": null
+                }
+            ],
+            "edges": [
+                {"from_node": 0, "from_output": 0, "to_node": 6, "to_input": 0, "port_type": "Model"},
+                {"from_node": 0, "from_output": 1, "to_node": 3, "to_input": 0, "port_type": "Clip"},
+                {"from_node": 3, "from_output": 0, "to_node": 6, "to_input": 1, "port_type": "Conditioning"},
+                {"from_node": 5, "from_output": 0, "to_node": 6, "to_input": 3, "port_type": "Latent"},
+                {"from_node": 6, "from_output": 0, "to_node": 7, "to_input": 0, "port_type": "Latent"},
+                {"from_node": 0, "from_output": 2, "to_node": 7, "to_input": 1, "port_type": "Vae"},
+                {"from_node": 7, "from_output": 0, "to_node": 8, "to_input": 0, "port_type": "Image"}
+            ],
+            "canvas_pan": [0.0, 0.0]
+        }"#;
+
+        let mut profile: ImageStudioProfile =
+            serde_json::from_str(legacy_json).expect("legacy v2 profile must deserialize cleanly");
+        assert_eq!(profile.schema_version, 2);
+        assert!(profile
+            .nodes
+            .iter()
+            .all(|n| n.exec_mode == NodeExecMode::Active));
+        assert!(profile.nodes.iter().all(|n| n.params.is_empty()));
+
+        migrate_legacy_profile(&mut profile);
+        assert_eq!(profile.schema_version, 3);
+        let ksampler = profile.nodes.iter().find(|n| n.id == 6).expect("ksampler");
+        assert!(ksampler.params.iter().any(|p| p.key == "cfg_scale"));
+        assert!(ksampler.params.iter().any(|p| p.key == "steps"));
+
+        // Migrated profile compiles and round-trips through JSON.
+        let compiled = compile_image_graph(&profile.nodes, &profile.edges, &[])
+            .expect("migrated legacy profile compiles");
+        assert_eq!(compiled.sampler_node_id, 6);
+
+        let serialized = serde_json::to_string(&profile).expect("serialize migrated profile");
+        let reparsed: ImageStudioProfile =
+            serde_json::from_str(&serialized).expect("reparse migrated profile");
+        assert_eq!(reparsed.schema_version, 3);
+        assert_eq!(reparsed.nodes.len(), profile.nodes.len());
+
+        // CompoundSubgraph inside a version-pinned profile serializes and compiles cleanly.
+        let mut compound_profile = reparsed;
+        let cid = crate::image_graph::group_nodes_into_compound(
+            &mut compound_profile.nodes,
+            &mut compound_profile.edges,
+            &[3, 5],
+            "Prompt + Latent Bundle",
+        )
+        .expect("group nodes inside profile");
+        assert!(compound_profile.nodes.iter().any(|n| n.id == cid));
+        let sg_json = serde_json::to_string(&compound_profile).expect("serialize compound profile");
+        let sg_loaded: ImageStudioProfile =
+            serde_json::from_str(&sg_json).expect("deserialize compound profile");
+        compile_image_graph(&sg_loaded.nodes, &sg_loaded.edges, &[])
+            .expect("deserialized compound profile compiles");
     }
 }

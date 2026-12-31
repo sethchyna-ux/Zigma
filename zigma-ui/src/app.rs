@@ -440,6 +440,38 @@ impl ZigmaApp {
                         self.studio_preview_texture = None;
                     }
                 }
+                UiEvent::ImageNodeLifecycle {
+                    node_id,
+                    state,
+                    elapsed_ms,
+                } => {
+                    self.state
+                        .image_studio
+                        .node_lifecycle
+                        .insert(node_id, state);
+                    if let Some(ms) = elapsed_ms {
+                        if let Some(node) = self
+                            .state
+                            .image_studio
+                            .nodes
+                            .iter_mut()
+                            .find(|n| n.id == node_id)
+                        {
+                            node.last_ms = Some(ms);
+                        }
+                    }
+                }
+                UiEvent::ImageCacheTelemetry {
+                    hits,
+                    misses,
+                    used_bytes,
+                    entries,
+                } => {
+                    self.state.image_studio.cache_hits = hits;
+                    self.state.image_studio.cache_misses = misses;
+                    self.state.image_studio.cache_used_mb = used_bytes as f64 / (1024.0 * 1024.0);
+                    self.state.image_studio.cache_entries = entries;
+                }
                 UiEvent::ImageWorkflowFinished {
                     row,
                     png_bytes,
@@ -468,6 +500,9 @@ impl ZigmaApp {
                         }
                     }
                     self.state.image_studio.latest_output_path = Some(row.output_png_path.clone());
+                    if let Some(prev) = self.state.image_studio.latest_png_bytes.take() {
+                        self.state.image_studio.previous_png_bytes = Some(prev);
+                    }
                     self.state.image_studio.latest_png_bytes = Some(png_bytes);
                     self.state.image_studio.video_frames_png = video_frames_png;
                     self.state.image_studio.active_video_frame_idx = 0;
@@ -522,13 +557,24 @@ impl ZigmaApp {
                     lora_layers,
                     device_label,
                 } => {
-                    let lt = &mut self.state.image_studio.lora_trainer;
-                    lt.is_training = false;
-                    lt.current_step = steps_completed;
-                    lt.finished_lora_path = Some(output_path.clone());
-                    lt.status_line = format!(
-                        "Finished {steps_completed} steps on {device_label} ({lora_layers} LoRA layers, final loss {final_loss:.4}) -> {output_path}"
-                    );
+                    let auto_reload = self.state.image_studio.lora_trainer.auto_hot_reload_lora;
+                    {
+                        let lt = &mut self.state.image_studio.lora_trainer;
+                        lt.is_training = false;
+                        lt.current_step = steps_completed;
+                        lt.finished_lora_path = Some(output_path.clone());
+                        lt.status_line = format!(
+                            "Finished {steps_completed} steps on {device_label} ({lora_layers} LoRA layers, final loss {final_loss:.4}) -> {output_path}"
+                        );
+                    }
+                    if auto_reload {
+                        let mut dummy_bypassed = Vec::new();
+                        let _ = crate::state::load_lora_into_patcher(
+                            &mut self.state,
+                            &output_path,
+                            &mut dummy_bypassed,
+                        );
+                    }
                     self.trigger_completion_signal(
                         View::ImageStudio,
                         "LoRA Ready",

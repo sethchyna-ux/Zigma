@@ -87,6 +87,43 @@ pub(super) fn draw_live_viewport_and_gallery(
                         state.image_studio.inpaint_mask = vec![0u8; (mw as usize) * (mh as usize)];
                     }
                 }
+                if state.image_studio.previous_png_bytes.is_some()
+                    && ui
+                        .selectable_label(state.image_studio.viewport_split_compare, "◧ Split Wipe")
+                        .on_hover_text("Before/After split wipe comparison against previous render")
+                        .clicked()
+                {
+                    state.image_studio.viewport_split_compare =
+                        !state.image_studio.viewport_split_compare;
+                }
+                if ui
+                    .small_button("▢ +Region")
+                    .on_hover_text("Add a colored regional prompt conditioning bounding box")
+                    .clicked()
+                {
+                    let n = state.image_studio.regional_boxes.len() + 1;
+                    let palette_cols = [
+                        [90, 210, 255],
+                        [255, 175, 90],
+                        [130, 235, 155],
+                        [210, 140, 255],
+                    ];
+                    let color = palette_cols[(n - 1) % palette_cols.len()];
+                    state
+                        .image_studio
+                        .regional_boxes
+                        .push(crate::state::RegionalConditioningBox {
+                            label: format!("Region {n}"),
+                            prompt: String::new(),
+                            rect_norm: [
+                                (0.10 + (n as f32 - 1.0) * 0.12).min(0.55),
+                                0.15,
+                                (0.48 + (n as f32 - 1.0) * 0.12).min(0.92),
+                                0.72,
+                            ],
+                            color,
+                        });
+                }
             }
         });
         if let Some(out_path) = state.image_studio.latest_output_path.clone() {
@@ -169,6 +206,11 @@ pub(super) fn draw_live_viewport_and_gallery(
                         .text("Radius")
                         .fixed_decimals(2),
                 );
+                ui.add(
+                    egui::Slider::new(&mut state.image_studio.inpaint_brush_hardness, 0.05..=1.0)
+                        .text("Hardness")
+                        .fixed_decimals(2),
+                );
                 if ui.small_button("Invert").clicked() {
                     for px in &mut state.image_studio.inpaint_mask {
                         *px = 255 - *px;
@@ -206,7 +248,84 @@ pub(super) fn draw_live_viewport_and_gallery(
                     queue_active_graph(state, bridge);
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Outpaint Pad (px):").small().weak());
+                for (lbl, idx) in [("L", 0usize), ("R", 1), ("T", 2), ("B", 3)] {
+                    ui.add(
+                        egui::DragValue::new(&mut state.image_studio.outpaint_pad[idx])
+                            .range(0..=512)
+                            .speed(8.0)
+                            .prefix(format!("{lbl}:")),
+                    );
+                }
+                let has_pad = state.image_studio.outpaint_pad.iter().any(|&p| p > 0);
+                if has_pad
+                    && ui
+                        .small_button("↔ Build Outpaint Canvas")
+                        .on_hover_text(
+                            "Expand latest image by L/R/T/B pixels and auto-generate border inpaint mask",
+                        )
+                        .clicked()
+                {
+                    if let Some(ref bytes) = state.image_studio.latest_png_bytes.clone() {
+                        match build_outpaint_canvas_and_mask(bytes, state.image_studio.outpaint_pad)
+                        {
+                            Ok(res) => {
+                                state.image_studio.init_image_path =
+                                    res.expanded_path.display().to_string();
+                                state.image_studio.inpaint_mask_size = res.mask_size;
+                                state.image_studio.inpaint_mask = res.mask;
+                                state.image_studio.width = res.width.to_string();
+                                state.image_studio.height = res.height.to_string();
+                                state.image_studio.inpaint_mode = true;
+                                state.image_studio.denoise = "0.85".into();
+                                state.image_studio.status_line = format!(
+                                    "Outpaint canvas staged ({}x{}) with automatic border mask -> {}",
+                                    res.width,
+                                    res.height,
+                                    res.expanded_path.display()
+                                );
+                            }
+                            Err(err) => {
+                                state.image_studio.status_line = format!("Outpaint failed: {err}");
+                            }
+                        }
+                    }
+                }
+            });
             ui.add_space(2.0);
+        }
+
+        if state.image_studio.viewport_split_compare && state.image_studio.previous_png_bytes.is_some()
+        {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("◧ Before / After Split:").small().strong());
+                ui.add(
+                    egui::Slider::new(&mut state.image_studio.viewport_split_ratio, 0.05..=0.95)
+                        .fixed_decimals(2),
+                );
+            });
+        }
+
+        if !state.image_studio.regional_boxes.is_empty() {
+            let mut remove_region: Option<usize> = None;
+            for (ridx, rbox) in state.image_studio.regional_boxes.iter_mut().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    let col = Color32::from_rgb(rbox.color[0], rbox.color[1], rbox.color[2]);
+                    ui.label(RichText::new(&rbox.label).small().strong().color(col));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut rbox.prompt)
+                            .desired_width(150.0)
+                            .hint_text("regional prompt…"),
+                    );
+                    if ui.small_button("×").clicked() {
+                        remove_region = Some(ridx);
+                    }
+                });
+            }
+            if let Some(idx) = remove_region {
+                state.image_studio.regional_boxes.remove(idx);
+            }
         }
 
         let vp_height = (total_avail_h - if state.image_studio.inpaint_mode { 340.0 } else { 310.0 })
@@ -260,6 +379,12 @@ pub(super) fn draw_live_viewport_and_gallery(
                                 .inner
                             };
 
+                            if state.image_studio.viewport_split_compare {
+                                draw_split_wipe_overlay(ui, state, &img_resp);
+                            }
+                            if !state.image_studio.regional_boxes.is_empty() {
+                                draw_regional_boxes_overlay(ui, state, &img_resp);
+                            }
                             if state.image_studio.inpaint_mode {
                                 draw_and_edit_inpaint_mask_overlay(ui, state, &img_resp);
                             }
@@ -358,6 +483,51 @@ pub(super) fn draw_live_viewport_and_gallery(
                     {
                         state.image_studio.prompt =
                             format!("{}, {}", state.image_studio.prompt.trim_end_matches(','), tag);
+                    }
+                }
+            }
+
+            if ui
+                .add_enabled(
+                    has_render,
+                    egui::Button::new(
+                        RichText::new("🎓 Stage to LoRA")
+                            .small()
+                            .color(Color32::from_rgb(130, 225, 255)),
+                    ),
+                )
+                .on_hover_text(
+                    "Stage current render + auto-caption sidecar directly into the LoRA Trainer dataset directory",
+                )
+                .clicked()
+            {
+                if let Some(ref bytes) = state.image_studio.latest_png_bytes.clone() {
+                    let dir = std::path::PathBuf::from(
+                        state.image_studio.lora_trainer.image_dir.trim(),
+                    );
+                    let caption = if !state.image_studio.expanded_prompt.trim().is_empty() {
+                        state.image_studio.expanded_prompt.clone()
+                    } else {
+                        state.image_studio.prompt.clone()
+                    };
+                    match image::load_from_memory(bytes)
+                        .map_err(|e| format!("decode image failed: {e}"))
+                        .and_then(|img| {
+                            crate::bridge::stage_image_to_lora_dataset(
+                                &img.to_rgba8(),
+                                &dir,
+                                &caption,
+                            )
+                        }) {
+                        Ok((img_path, _cap_path)) => {
+                            state.image_studio.status_line = format!(
+                                "🎓 Staged approved render + caption to {}",
+                                img_path.display()
+                            );
+                        }
+                        Err(err) => {
+                            state.image_studio.status_line = format!("LoRA staging error: {err}");
+                        }
                     }
                 }
             }
@@ -531,17 +701,29 @@ fn draw_and_edit_inpaint_mask_overlay(
             let x1 = (cx + rad_x).ceil().min((mw_u - 1) as f32) as usize;
             let y0 = (cy - rad_y).floor().max(0.0) as usize;
             let y1 = (cy + rad_y).ceil().min((mh_u - 1) as f32) as usize;
-            let paint_val: u8 = if state.image_studio.inpaint_erase {
-                0
-            } else {
-                255
-            };
+            let hardness = state.image_studio.inpaint_brush_hardness.clamp(0.05, 1.0);
             for y in y0..=y1 {
                 let dy = (y as f32 + 0.5 - cy) / rad_y;
                 for x in x0..=x1 {
                     let dx = (x as f32 + 0.5 - cx) / rad_x;
-                    if dx * dx + dy * dy <= 1.0 {
-                        state.image_studio.inpaint_mask[y * mw_u + x] = paint_val;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist <= 1.0 {
+                        let falloff = if dist <= hardness {
+                            1.0
+                        } else {
+                            ((1.0 - dist) / (1.0 - hardness).max(0.001)).clamp(0.0, 1.0)
+                        };
+                        let idx = y * mw_u + x;
+                        if state.image_studio.inpaint_erase {
+                            let next = (f32::from(state.image_studio.inpaint_mask[idx])
+                                * (1.0 - falloff))
+                                .round() as u8;
+                            state.image_studio.inpaint_mask[idx] = next;
+                        } else {
+                            let brush_alpha = (falloff * 255.0).round() as u8;
+                            state.image_studio.inpaint_mask[idx] =
+                                state.image_studio.inpaint_mask[idx].max(brush_alpha);
+                        }
                     }
                 }
             }
@@ -580,5 +762,180 @@ fn draw_and_edit_inpaint_mask_overlay(
         };
         ui.painter()
             .circle_stroke(hover, radius_px, egui::Stroke::new(1.5, stroke_color));
+    }
+}
+
+fn draw_split_wipe_overlay(ui: &mut egui::Ui, state: &mut UiState, img_resp: &egui::Response) {
+    let Some(ref prev_bytes) = state.image_studio.previous_png_bytes else {
+        return;
+    };
+    let rect = img_resp.rect;
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+    let ratio = state.image_studio.viewport_split_ratio.clamp(0.05, 0.95);
+    let split_x = rect.left() + rect.width() * ratio;
+
+    if let Ok(prev_img) = image::load_from_memory(prev_bytes) {
+        let rgba = prev_img.to_rgba8();
+        let color_img = egui::ColorImage::from_rgba_unmultiplied(
+            [rgba.width() as usize, rgba.height() as usize],
+            rgba.as_raw(),
+        );
+        let prev_tex = ui.ctx().load_texture(
+            "zigma_viewport_prev_split",
+            color_img,
+            egui::TextureOptions::LINEAR,
+        );
+        let left_rect = egui::Rect::from_min_max(rect.min, egui::pos2(split_x, rect.bottom()));
+        let uv_rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(ratio, 1.0));
+        ui.painter()
+            .image(prev_tex.id(), left_rect, uv_rect, Color32::WHITE);
+    }
+
+    ui.painter().line_segment(
+        [
+            egui::pos2(split_x, rect.top()),
+            egui::pos2(split_x, rect.bottom()),
+        ],
+        egui::Stroke::new(2.0, Color32::from_rgb(90, 225, 255)),
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 6.0, rect.top() + 12.0),
+        egui::Align2::LEFT_CENTER,
+        "BEFORE",
+        egui::FontId::monospace(10.0),
+        Color32::from_rgb(245, 210, 120),
+    );
+    ui.painter().text(
+        egui::pos2(rect.right() - 6.0, rect.top() + 12.0),
+        egui::Align2::RIGHT_CENTER,
+        "AFTER",
+        egui::FontId::monospace(10.0),
+        Color32::from_rgb(110, 235, 165),
+    );
+}
+
+fn draw_regional_boxes_overlay(ui: &mut egui::Ui, state: &UiState, img_resp: &egui::Response) {
+    let rect = img_resp.rect;
+    for rbox in &state.image_studio.regional_boxes {
+        let min = egui::pos2(
+            rect.left() + rbox.rect_norm[0].clamp(0.0, 1.0) * rect.width(),
+            rect.top() + rbox.rect_norm[1].clamp(0.0, 1.0) * rect.height(),
+        );
+        let max = egui::pos2(
+            rect.left() + rbox.rect_norm[2].clamp(0.0, 1.0) * rect.width(),
+            rect.top() + rbox.rect_norm[3].clamp(0.0, 1.0) * rect.height(),
+        );
+        let box_rect = egui::Rect::from_min_max(min, max);
+        let col = Color32::from_rgb(rbox.color[0], rbox.color[1], rbox.color[2]);
+        ui.painter().rect_stroke(
+            box_rect,
+            3.0,
+            egui::Stroke::new(1.8, col),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            egui::pos2(box_rect.left() + 4.0, box_rect.top() + 10.0),
+            egui::Align2::LEFT_CENTER,
+            &rbox.label,
+            egui::FontId::monospace(10.0),
+            col,
+        );
+    }
+}
+
+pub(crate) struct OutpaintCanvasResult {
+    pub expanded_path: std::path::PathBuf,
+    pub mask_size: (u32, u32),
+    pub mask: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Expands a PNG image by `[left, right, top, bottom]` pixels and synthesizes a matching border
+/// inpainting mask (`255` in expanded border, `0` inside preserved original image).
+pub(crate) fn build_outpaint_canvas_and_mask(
+    png_bytes: &[u8],
+    pad: [u32; 4],
+) -> Result<OutpaintCanvasResult, String> {
+    let src = image::load_from_memory(png_bytes)
+        .map_err(|e| format!("Failed decoding source image: {e}"))?
+        .to_rgba8();
+    let [pad_l, pad_r, pad_t, pad_b] = pad;
+    let new_w = (((src.width() + pad_l + pad_r).clamp(256, 2048)) / 8) * 8;
+    let new_h = (((src.height() + pad_t + pad_b).clamp(256, 2048)) / 8) * 8;
+    let mut canvas = image::RgbaImage::from_pixel(new_w, new_h, image::Rgba([24, 26, 32, 255]));
+    for y in 0..src.height() {
+        let dy = y + pad_t;
+        if dy >= new_h {
+            break;
+        }
+        for x in 0..src.width() {
+            let dx = x + pad_l;
+            if dx >= new_w {
+                break;
+            }
+            canvas.put_pixel(dx, dy, *src.get_pixel(x, y));
+        }
+    }
+
+    let mask_w = 128u32;
+    let mask_h = 128u32;
+    let mut mask = vec![255u8; (mask_w * mask_h) as usize];
+    let x0 = ((pad_l as f32 / new_w as f32) * mask_w as f32).round() as u32;
+    let x1 =
+        (((pad_l + src.width()).min(new_w) as f32 / new_w as f32) * mask_w as f32).round() as u32;
+    let y0 = ((pad_t as f32 / new_h as f32) * mask_h as f32).round() as u32;
+    let y1 =
+        (((pad_t + src.height()).min(new_h) as f32 / new_h as f32) * mask_h as f32).round() as u32;
+    for my in y0..y1.min(mask_h) {
+        for mx in x0..x1.min(mask_w) {
+            mask[(my * mask_w + mx) as usize] = 0;
+        }
+    }
+
+    let out_dir = std::path::PathBuf::from(".zigma/outputs");
+    std::fs::create_dir_all(&out_dir).map_err(|e| format!("Failed creating outputs dir: {e}"))?;
+    let out_path = out_dir.join(format!("outpaint_{}.png", zigma_core::db::now_ms()));
+    canvas
+        .save(&out_path)
+        .map_err(|e| format!("Failed saving outpaint canvas: {e}"))?;
+    Ok(OutpaintCanvasResult {
+        expanded_path: out_path,
+        mask_size: (mask_w, mask_h),
+        mask,
+        width: new_w,
+        height: new_h,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_outpaint_canvas_and_mask;
+
+    #[test]
+    fn outpaint_canvas_expands_dimensions_and_masks_only_border() {
+        let src = image::RgbaImage::from_pixel(256, 256, image::Rgba([120, 140, 160, 255]));
+        let mut png = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut png);
+        image::ImageEncoder::write_image(
+            encoder,
+            src.as_raw(),
+            256,
+            256,
+            image::ExtendedColorType::Rgba8,
+        )
+        .expect("encode src png");
+
+        let res = build_outpaint_canvas_and_mask(&png, [64, 64, 64, 64]).expect("outpaint canvas");
+        let _ = std::fs::remove_file(&res.expanded_path);
+        assert_eq!(res.width, 384);
+        assert_eq!(res.height, 384);
+        assert_eq!(res.mask_size, (128, 128));
+        assert_eq!(res.mask.len(), 128 * 128);
+        // Corner border must be masked (255); center of original image must be preserved (0).
+        assert_eq!(res.mask[0], 255);
+        assert_eq!(res.mask[64 * 128 + 64], 0);
     }
 }

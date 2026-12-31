@@ -6,6 +6,587 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 use thiserror::Error;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgslDiagnostic {
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub message: String,
+}
+
+impl std::fmt::Display for WgslDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.line, self.column) {
+            (Some(l), Some(c)) => write!(f, "line {l}, col {c}: {}", self.message),
+            (Some(l), None) => write!(f, "line {l}: {}", self.message),
+            _ => write!(f, "{}", self.message),
+        }
+    }
+}
+
+/// Uniform payload bound at `@group(0) @binding(2)` for Image Studio custom WGSL compute nodes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StudioUniforms {
+    pub width: u32,
+    pub height: u32,
+    pub channels: u32,
+    pub seed: u32,
+    pub u: [f32; 8],
+}
+
+impl Default for StudioUniforms {
+    fn default() -> Self {
+        Self {
+            width: 1,
+            height: 1,
+            channels: 4,
+            seed: 42,
+            u: [0.0; 8],
+        }
+    }
+}
+
+impl StudioUniforms {
+    pub fn to_le_bytes(self) -> [u8; 48] {
+        let mut out = [0u8; 48];
+        out[0..4].copy_from_slice(&self.width.to_le_bytes());
+        out[4..8].copy_from_slice(&self.height.to_le_bytes());
+        out[8..12].copy_from_slice(&self.channels.to_le_bytes());
+        out[12..16].copy_from_slice(&self.seed.to_le_bytes());
+        for (i, v) in self.u.iter().enumerate() {
+            let start = 16 + i * 4;
+            out[start..start + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Built-in Image Studio WGSL shader template metadata.
+#[derive(Debug, Clone)]
+pub struct StudioWgslPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub default_uniforms: [f32; 8],
+    pub uniform_labels: [&'static str; 4],
+    pub source: &'static str,
+}
+
+/// Validates arbitrary user-authored WGSL source using Naga and returns a `CompiledWgsl`
+/// ready for cached execution on `WgpuEngine`, or a structured diagnostic with line/column info.
+pub fn validate_raw_wgsl(source: &str) -> std::result::Result<CompiledWgsl, WgslDiagnostic> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err(WgslDiagnostic {
+            line: Some(1),
+            column: Some(1),
+            message: "WGSL source is empty".into(),
+        });
+    }
+    let module = naga::front::wgsl::parse_str(source).map_err(|err| {
+        let loc = err.location(source);
+        WgslDiagnostic {
+            line: loc.map(|l| l.line_number as usize),
+            column: loc.map(|l| l.line_position as usize),
+            message: err.emit_to_string(source),
+        }
+    })?;
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .map_err(|err| WgslDiagnostic {
+        line: None,
+        column: None,
+        message: err.emit_to_string(source),
+    })?;
+
+    let main_ep = module
+        .entry_points
+        .iter()
+        .find(|ep| ep.stage == naga::ShaderStage::Compute && ep.name == "main")
+        .ok_or_else(|| WgslDiagnostic {
+            line: Some(1),
+            column: Some(1),
+            message: "WGSL shader must define `@compute @workgroup_size(...) fn main(...)`".into(),
+        })?;
+
+    let mut read_bindings = 0usize;
+    let mut write_bindings = 0usize;
+    for (_, gv) in module.global_variables.iter() {
+        if gv.binding.is_some() {
+            match gv.space {
+                naga::AddressSpace::Storage { access } => {
+                    if access.contains(naga::StorageAccess::STORE) {
+                        write_bindings += 1;
+                    } else {
+                        read_bindings += 1;
+                    }
+                }
+                naga::AddressSpace::Uniform => {
+                    read_bindings += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    if write_bindings == 0 {
+        return Err(WgslDiagnostic {
+            line: None,
+            column: None,
+            message:
+                "Compute shader must declare at least one `var<storage, read_write>` output buffer"
+                    .into(),
+        });
+    }
+
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(format!("zigma-raw-wgsl-v1:{source}"))
+    );
+    Ok(CompiledWgsl {
+        source: source.to_string(),
+        hash,
+        workgroup_size: main_ep.workgroup_size,
+        inputs: read_bindings,
+        outputs: write_bindings,
+        input_alignments: vec![4; read_bindings],
+        output_alignments: vec![4; write_bindings],
+        shared_bytes: 0,
+    })
+}
+
+/// Returns the 5 built-in Image Studio WGSL post-processing & latent kernel templates.
+pub fn studio_wgsl_presets() -> Vec<StudioWgslPreset> {
+    vec![
+        StudioWgslPreset {
+            id: "film_grain_halation",
+            label: "Film Grain & Halation",
+            description: "Organic luminance-weighted film grain plus warm highlight halation bloom",
+            default_uniforms: [0.06, 0.25, 0.78, 0.0, 0.0, 0.0, 0.0, 0.0],
+            uniform_labels: [
+                "Grain Amount",
+                "Halation Strength",
+                "Highlight Thresh",
+                "Unused",
+            ],
+            source: STUDIO_WGSL_FILM_GRAIN_HALATION,
+        },
+        StudioWgslPreset {
+            id: "levels_rgb_curves",
+            label: "Levels / RGB Curves",
+            description: "Black/white level remapping, midtone gamma, and RGB channel balance",
+            default_uniforms: [0.02, 0.98, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+            uniform_labels: ["Black Point", "White Point", "Gamma", "Red Gain"],
+            source: STUDIO_WGSL_LEVELS_RGB,
+        },
+        StudioWgslPreset {
+            id: "frequency_sharpen",
+            label: "Frequency-Separated Sharpen",
+            description: "3x3 Gaussian low-pass subtraction high-frequency detail sharpen",
+            default_uniforms: [0.65, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            uniform_labels: ["Sharpen Amount", "Threshold", "Unused", "Unused"],
+            source: STUDIO_WGSL_FREQUENCY_SHARPEN,
+        },
+        StudioWgslPreset {
+            id: "chromatic_aberration_vignette",
+            label: "Chromatic Aberration & Vignette",
+            description: "Radial red/blue channel dispersion with smooth optical lens vignette",
+            default_uniforms: [3.0, 0.35, 0.65, 0.0, 0.0, 0.0, 0.0, 0.0],
+            uniform_labels: ["CA Pixels", "Vignette Depth", "Vignette Radius", "Unused"],
+            source: STUDIO_WGSL_CA_VIGNETTE,
+        },
+        StudioWgslPreset {
+            id: "latent_noise_inject",
+            label: "Latent Perlin / Gaussian Noise",
+            description: "Structured spatial + Gaussian noise injection on flat f32 latent tensors",
+            default_uniforms: [0.08, 0.35, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            uniform_labels: ["Noise Sigma", "Perlin Mix", "Spatial Freq", "Unused"],
+            source: STUDIO_WGSL_LATENT_NOISE,
+        },
+    ]
+}
+
+const STUDIO_WGSL_HEADER: &str = r#"struct StudioUniforms {
+    width: u32,
+    height: u32,
+    channels: u32,
+    seed: u32,
+    u0: f32,
+    u1: f32,
+    u2: f32,
+    u3: f32,
+    u4: f32,
+    u5: f32,
+    u6: f32,
+    u7: f32,
+};
+@group(0) @binding(0) var<storage, read> input_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> mask_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> params: StudioUniforms;
+@group(0) @binding(3) var<storage, read_write> output_buf: array<f32>;
+"#;
+
+const STUDIO_WGSL_FILM_GRAIN_HALATION: &str = r#"struct StudioUniforms {
+    width: u32,
+    height: u32,
+    channels: u32,
+    seed: u32,
+    u0: f32,
+    u1: f32,
+    u2: f32,
+    u3: f32,
+    u4: f32,
+    u5: f32,
+    u6: f32,
+    u7: f32,
+};
+@group(0) @binding(0) var<storage, read> input_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> mask_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> params: StudioUniforms;
+@group(0) @binding(3) var<storage, read_write> output_buf: array<f32>;
+
+fn hash_u32(v: u32) -> f32 {
+    var x = v ^ (v >> 16u);
+    x = x * 0x7feb352du;
+    x = x ^ (x >> 15u);
+    x = x * 0x846ca68bu;
+    x = x ^ (x >> 16u);
+    return f32(x & 0x00ffffffu) / 16777216.0;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let total = params.width * params.height;
+    let idx = gid.x;
+    if (idx >= total) {
+        return;
+    }
+    let base = idx * 4u;
+    let r = input_buf[base];
+    let g = input_buf[base + 1u];
+    let b = input_buf[base + 2u];
+    let a = input_buf[base + 3u];
+    let m = clamp(mask_buf[idx], 0.0, 1.0);
+
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let n = (hash_u32(idx * 747796405u + params.seed * 2891336453u) - 0.5) * 2.0;
+    let grain = n * params.u0 * (1.0 - abs(luma - 0.5) * 0.65);
+
+    let hal = max(luma - params.u2, 0.0) * params.u1;
+    let nr = clamp(r + grain + hal * 1.15, 0.0, 1.0);
+    let ng = clamp(g + grain + hal * 0.35, 0.0, 1.0);
+    let nb = clamp(b + grain + hal * 0.10, 0.0, 1.0);
+
+    output_buf[base] = mix(r, nr, m);
+    output_buf[base + 1u] = mix(g, ng, m);
+    output_buf[base + 2u] = mix(b, nb, m);
+    output_buf[base + 3u] = a;
+}
+"#;
+
+const STUDIO_WGSL_LEVELS_RGB: &str = r#"struct StudioUniforms {
+    width: u32,
+    height: u32,
+    channels: u32,
+    seed: u32,
+    u0: f32,
+    u1: f32,
+    u2: f32,
+    u3: f32,
+    u4: f32,
+    u5: f32,
+    u6: f32,
+    u7: f32,
+};
+@group(0) @binding(0) var<storage, read> input_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> mask_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> params: StudioUniforms;
+@group(0) @binding(3) var<storage, read_write> output_buf: array<f32>;
+
+fn remap_level(v: f32, lo: f32, hi: f32, inv_gamma: f32, gain: f32) -> f32 {
+    let span = max(hi - lo, 0.001);
+    let norm = clamp((v - lo) / span, 0.0, 1.0);
+    return clamp(pow(norm, inv_gamma) * gain, 0.0, 1.0);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let total = params.width * params.height;
+    let idx = gid.x;
+    if (idx >= total) {
+        return;
+    }
+    let base = idx * 4u;
+    let m = clamp(mask_buf[idx], 0.0, 1.0);
+    let inv_gamma = 1.0 / max(params.u2, 0.05);
+    let rg = select(params.u3, 1.0, params.u3 <= 0.0);
+    let gg = select(params.u4, 1.0, params.u4 <= 0.0);
+    let bg = select(params.u5, 1.0, params.u5 <= 0.0);
+
+    let r = input_buf[base];
+    let g = input_buf[base + 1u];
+    let b = input_buf[base + 2u];
+    output_buf[base] = mix(r, remap_level(r, params.u0, params.u1, inv_gamma, rg), m);
+    output_buf[base + 1u] = mix(g, remap_level(g, params.u0, params.u1, inv_gamma, gg), m);
+    output_buf[base + 2u] = mix(b, remap_level(b, params.u0, params.u1, inv_gamma, bg), m);
+    output_buf[base + 3u] = input_buf[base + 3u];
+}
+"#;
+
+const STUDIO_WGSL_FREQUENCY_SHARPEN: &str = r#"struct StudioUniforms {
+    width: u32,
+    height: u32,
+    channels: u32,
+    seed: u32,
+    u0: f32,
+    u1: f32,
+    u2: f32,
+    u3: f32,
+    u4: f32,
+    u5: f32,
+    u6: f32,
+    u7: f32,
+};
+@group(0) @binding(0) var<storage, read> input_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> mask_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> params: StudioUniforms;
+@group(0) @binding(3) var<storage, read_write> output_buf: array<f32>;
+
+fn sample_ch(x: i32, y: i32, ch: u32) -> f32 {
+    let cx = u32(clamp(x, 0, i32(params.width) - 1));
+    let cy = u32(clamp(y, 0, i32(params.height) - 1));
+    return input_buf[(cy * params.width + cx) * 4u + ch];
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let total = params.width * params.height;
+    let idx = gid.x;
+    if (idx >= total) {
+        return;
+    }
+    let x = i32(idx % params.width);
+    let y = i32(idx / params.width);
+    let base = idx * 4u;
+    let m = clamp(mask_buf[idx], 0.0, 1.0);
+
+    for (var ch: u32 = 0u; ch < 3u; ch = ch + 1u) {
+        let c = sample_ch(x, y, ch);
+        let blur = (
+            sample_ch(x - 1, y - 1, ch) + 2.0 * sample_ch(x, y - 1, ch) + sample_ch(x + 1, y - 1, ch) +
+            2.0 * sample_ch(x - 1, y, ch) + 4.0 * c + 2.0 * sample_ch(x + 1, y, ch) +
+            sample_ch(x - 1, y + 1, ch) + 2.0 * sample_ch(x, y + 1, ch) + sample_ch(x + 1, y + 1, ch)
+        ) / 16.0;
+        let hp = c - blur;
+        let sharpened = select(c, clamp(c + hp * params.u0, 0.0, 1.0), abs(hp) >= params.u1);
+        output_buf[base + ch] = mix(c, sharpened, m);
+    }
+    output_buf[base + 3u] = input_buf[base + 3u];
+}
+"#;
+
+const STUDIO_WGSL_CA_VIGNETTE: &str = r#"struct StudioUniforms {
+    width: u32,
+    height: u32,
+    channels: u32,
+    seed: u32,
+    u0: f32,
+    u1: f32,
+    u2: f32,
+    u3: f32,
+    u4: f32,
+    u5: f32,
+    u6: f32,
+    u7: f32,
+};
+@group(0) @binding(0) var<storage, read> input_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> mask_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> params: StudioUniforms;
+@group(0) @binding(3) var<storage, read_write> output_buf: array<f32>;
+
+fn sample_ch(x: i32, y: i32, ch: u32) -> f32 {
+    let cx = u32(clamp(x, 0, i32(params.width) - 1));
+    let cy = u32(clamp(y, 0, i32(params.height) - 1));
+    return input_buf[(cy * params.width + cx) * 4u + ch];
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let total = params.width * params.height;
+    let idx = gid.x;
+    if (idx >= total) {
+        return;
+    }
+    let px = f32(idx % params.width);
+    let py = f32(idx / params.width);
+    let nx = (px / max(f32(params.width), 1.0)) * 2.0 - 1.0;
+    let ny = (py / max(f32(params.height), 1.0)) * 2.0 - 1.0;
+    let dist = sqrt(nx * nx + ny * ny);
+    let shift_x = i32(round(nx * params.u0));
+    let shift_y = i32(round(ny * params.u0));
+
+    let x = i32(idx % params.width);
+    let y = i32(idx / params.width);
+    let base = idx * 4u;
+    let m = clamp(mask_buf[idx], 0.0, 1.0);
+
+    let vig_start = clamp(params.u2, 0.1, 1.4);
+    let vig_t = clamp((dist - vig_start) / max(1.42 - vig_start, 0.05), 0.0, 1.0);
+    let vig = 1.0 - vig_t * vig_t * clamp(params.u1, 0.0, 1.0);
+
+    let r = sample_ch(x + shift_x, y + shift_y, 0u) * vig;
+    let g = sample_ch(x, y, 1u) * vig;
+    let b = sample_ch(x - shift_x, y - shift_y, 2u) * vig;
+
+    output_buf[base] = mix(input_buf[base], clamp(r, 0.0, 1.0), m);
+    output_buf[base + 1u] = mix(input_buf[base + 1u], clamp(g, 0.0, 1.0), m);
+    output_buf[base + 2u] = mix(input_buf[base + 2u], clamp(b, 0.0, 1.0), m);
+    output_buf[base + 3u] = input_buf[base + 3u];
+}
+"#;
+
+const STUDIO_WGSL_LATENT_NOISE: &str = r#"struct StudioUniforms {
+    width: u32,
+    height: u32,
+    channels: u32,
+    seed: u32,
+    u0: f32,
+    u1: f32,
+    u2: f32,
+    u3: f32,
+    u4: f32,
+    u5: f32,
+    u6: f32,
+    u7: f32,
+};
+@group(0) @binding(0) var<storage, read> input_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> mask_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> params: StudioUniforms;
+@group(0) @binding(3) var<storage, read_write> output_buf: array<f32>;
+
+fn hash_f(v: u32) -> f32 {
+    var x = v ^ (v >> 16u);
+    x = x * 0x7feb352du;
+    x = x ^ (x >> 15u);
+    x = x * 0x846ca68bu;
+    x = x ^ (x >> 16u);
+    return f32(x & 0x00ffffffu) / 16777216.0;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let total = params.width * params.height * max(params.channels, 1u);
+    let idx = gid.x;
+    if (idx >= total) {
+        return;
+    }
+    let u_a = max(hash_f(idx * 747796405u + params.seed * 2891336453u + 1u), 0.0001);
+    let u_b = hash_f(idx * 277803737u + params.seed * 1597334677u + 7u);
+    let gauss = sqrt(-2.0 * log(u_a)) * cos(6.2831853 * u_b);
+
+    let px = f32(idx % max(params.width, 1u)) / max(params.u2, 1.0);
+    let py = f32((idx / max(params.width, 1u)) % max(params.height, 1u)) / max(params.u2, 1.0);
+    let smooth_n = sin(px * 6.2831853) * cos(py * 6.2831853);
+
+    let combined = mix(gauss, smooth_n, clamp(params.u1, 0.0, 1.0)) * params.u0;
+    let m = clamp(mask_buf[idx % max(params.width * params.height, 1u)], 0.0, 1.0);
+    output_buf[idx] = input_buf[idx] + combined * m;
+}
+"#;
+
+/// Executes a validated Image Studio WGSL compute shader over a flat `f32` buffer (image or latent)
+/// using `WgpuEngine`'s shader-hash-keyed pipeline cache.
+pub async fn execute_studio_wgsl_f32(
+    engine: &crate::compute::WgpuEngine,
+    compiled: &CompiledWgsl,
+    input_f32: &[f32],
+    mask_f32: &[f32],
+    uniforms: StudioUniforms,
+) -> Result<Vec<f32>> {
+    if input_f32.is_empty() {
+        return Err(CompileError::Execution("empty input tensor".into()));
+    }
+    let _header_ref = STUDIO_WGSL_HEADER;
+    let mut in_bytes = Vec::with_capacity(input_f32.len() * 4);
+    for &v in input_f32 {
+        in_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut mask_bytes = Vec::with_capacity(mask_f32.len().max(1) * 4);
+    if mask_f32.is_empty() {
+        mask_bytes.extend_from_slice(&1.0f32.to_le_bytes());
+    } else {
+        for &m in mask_f32 {
+            mask_bytes.extend_from_slice(&m.to_le_bytes());
+        }
+    }
+    let uniform_bytes = uniforms.to_le_bytes();
+    let work_items = if uniforms.channels == 4
+        && input_f32.len() == (uniforms.width as usize) * (uniforms.height as usize) * 4
+    {
+        (uniforms.width as usize) * (uniforms.height as usize)
+    } else {
+        input_f32.len()
+    };
+    let wg_x = compiled.workgroup_size[0].max(1);
+    let groups_x = ((work_items as u32).saturating_add(wg_x - 1) / wg_x).max(1);
+    let exec = compiled
+        .execute_slices(
+            engine,
+            &[&in_bytes, &mask_bytes, &uniform_bytes],
+            &[input_f32.len()],
+            [groups_x, 1, 1],
+        )
+        .await?;
+    let raw = exec
+        .outputs
+        .first()
+        .ok_or_else(|| CompileError::Execution("WGSL shader produced no output buffer".into()))?;
+    let mut out = Vec::with_capacity(raw.len() / 4);
+    for &chunk in raw.as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(chunk));
+    }
+    Ok(out)
+}
+
+/// Executes a validated Image Studio WGSL compute shader over an RGBA8 image buffer.
+pub async fn execute_studio_wgsl_rgba(
+    engine: &crate::compute::WgpuEngine,
+    compiled: &CompiledWgsl,
+    rgba_u8: &[u8],
+    mask_u8: Option<&[u8]>,
+    width: u32,
+    height: u32,
+    mut uniforms: StudioUniforms,
+) -> Result<Vec<u8>> {
+    let expected = (width as usize) * (height as usize) * 4;
+    if rgba_u8.len() != expected {
+        return Err(CompileError::Execution(format!(
+            "RGBA length {} does not match {}x{}x4 ({expected})",
+            rgba_u8.len(),
+            width,
+            height
+        )));
+    }
+    uniforms.width = width;
+    uniforms.height = height;
+    uniforms.channels = 4;
+
+    let input_f32: Vec<f32> = rgba_u8.iter().map(|&b| f32::from(b) / 255.0).collect();
+    let pixels = (width as usize) * (height as usize);
+    let mask_f32: Vec<f32> = match mask_u8 {
+        Some(m) if m.len() == pixels => m.iter().map(|&b| f32::from(b) / 255.0).collect(),
+        _ => vec![1.0f32; pixels],
+    };
+
+    let out_f32 =
+        execute_studio_wgsl_f32(engine, compiled, &input_f32, &mask_f32, uniforms).await?;
+    Ok(out_f32
+        .into_iter()
+        .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect())
+}
+
 #[derive(Debug, Error)]
 pub enum CompileError {
     #[error("kernel {kernel}: {message}")]

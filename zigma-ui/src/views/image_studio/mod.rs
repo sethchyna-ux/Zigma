@@ -23,7 +23,7 @@ use crate::state::{
 use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
 
-pub(super) fn add_node_palette_items() -> [(&'static str, StudioNodeKind); 12] {
+pub(super) fn add_node_palette_items() -> [(&'static str, StudioNodeKind); 23] {
     [
         (
             "📦 Load Safetensors Checkpoint",
@@ -47,11 +47,34 @@ pub(super) fn add_node_palette_items() -> [(&'static str, StudioNodeKind); 12] {
         ),
         ("⚡ KSampler (CubeCL/WGPU)", StudioNodeKind::KSampler),
         ("🎨 VAE Decode (Tiled FP32)", StudioNodeKind::VaeDecode),
+        ("🧪 Custom WGSL Shader (GPU)", StudioNodeKind::CustomWgsl),
+        ("🚀 LTX-Video 2B DiT Loader", StudioNodeKind::LtxDitLoader),
+        (
+            "🎥 LTX Image-to-Video Sampler",
+            StudioNodeKind::LtxI2vSampler,
+        ),
+        ("🎞 LTX 3D Causal VAE Decode", StudioNodeKind::LtxVaeDecode),
+        (
+            "🎓 Stage to LoRA Dataset (Sink)",
+            StudioNodeKind::StageToLoraDataset,
+        ),
+        (
+            "🔌 MCP Tools: Governed Tool Node",
+            StudioNodeKind::McpToolNode,
+        ),
         ("💾 Preview & SQLite Save", StudioNodeKind::SavePreviewImage),
         (
             "🎥 2D Camera Motion Export (GIF / MP4)",
             StudioNodeKind::VideoCombineSave,
         ),
+        ("🔢 Float Constant (Utility)", StudioNodeKind::FloatConstant),
+        ("🔢 Int Constant (Utility)", StudioNodeKind::IntConstant),
+        (
+            "ƒx Math Expression (Utility)",
+            StudioNodeKind::MathExpression,
+        ),
+        ("📈 Curve Mapper (Utility)", StudioNodeKind::CurveMapper),
+        ("⊞ XY Parameter Grid Sweep", StudioNodeKind::XyParamSweep),
     ]
 }
 
@@ -290,10 +313,45 @@ pub fn draw(
         }
         if ui
             .button("🧹 Free VRAM")
-            .on_hover_text("Drop cached GPU diffusion weights to reclaim unified RAM / VRAM")
+            .on_hover_text("Drop cached GPU diffusion weights and dirty-hash graph artifacts")
             .clicked()
         {
             bridge.send(BridgeCommand::ClearDiffusionCache);
+        }
+        ui.checkbox(&mut state.image_studio.draft_mode_on_drag, "⚡ Draft on Drag")
+            .on_hover_text(
+                "While dragging sampling sliders, run a fast low-step half-res draft preview and auto-render full resolution on release",
+            );
+        if ui
+            .selectable_label(state.image_studio.simple_form_mode, "📋 Simple Form")
+            .on_hover_text("Toggle between Node Canvas and Simple Form Workbench view")
+            .clicked()
+        {
+            state.image_studio.simple_form_mode = !state.image_studio.simple_form_mode;
+        }
+        if state.image_studio.selected_nodes.len() >= 2
+            && ui
+                .small_button(format!("📦 Group ({})", state.image_studio.selected_nodes.len()))
+                .on_hover_text("Group Shift-selected nodes into a Compound Subgraph")
+                .clicked()
+        {
+            push_graph_undo(state);
+            let sel = state.image_studio.selected_nodes.clone();
+            match crate::image_graph::group_nodes_into_compound(
+                &mut state.image_studio.nodes,
+                &mut state.image_studio.edges,
+                &sel,
+                "Compound Group",
+            ) {
+                Ok(cid) => {
+                    state.image_studio.selected_node = Some(cid);
+                    state.image_studio.selected_nodes = vec![cid];
+                    state.image_studio.needs_auto_fit = true;
+                    state.image_studio.status_line =
+                        format!("Grouped {} nodes into Compound Subgraph #{cid}", sel.len());
+                }
+                Err(err) => state.image_studio.status_line = format!("Group failed: {err}"),
+            }
         }
 
         ui.separator();
@@ -470,9 +528,16 @@ pub fn draw(
             let expander_ids: Vec<usize> = state
                 .image_studio
                 .nodes
-                .iter()
+                .iter_mut()
                 .filter(|n| n.kind == StudioNodeKind::ZigmaLlmExpander)
-                .map(|n| n.id)
+                .map(|n| {
+                    n.exec_mode = if enabled {
+                        crate::image_graph::NodeExecMode::Active
+                    } else {
+                        crate::image_graph::NodeExecMode::Bypass
+                    };
+                    n.id
+                })
                 .collect();
             let snap = capture_profile_from_state(state, "⚡ Last Used (Auto-Saved)", false);
             profiles::with_profile_store(|store| {
@@ -489,8 +554,122 @@ pub fn draw(
         }
     });
 
+    // Refresh live per-node VRAM estimates using auto_fit + buffer_accounting.
+    {
+        let bypassed_now = profiles::with_profile_store(|s| s.bypassed_nodes.clone());
+        let est_w = state.image_studio.width.parse::<u32>().unwrap_or(512);
+        let est_h = state.image_studio.height.parse::<u32>().unwrap_or(512);
+        let local_ram = *cached_local_ram_bytes();
+        let vram_plan = crate::image_graph::estimate_graph_vram_plan(
+            &state.image_studio.nodes,
+            &bypassed_now,
+            est_w,
+            est_h,
+            &state.image_studio.model_path,
+            local_ram,
+            local_ram,
+        );
+        state.image_studio.node_vram_mib = vram_plan.per_node_vram_mib;
+        state.image_studio.total_estimated_vram_mib = vram_plan.total_peak_vram_mib;
+        state.image_studio.vram_fits_local = vram_plan.fits_local_vram;
+        state.image_studio.vram_plan_warning = vram_plan.warning;
+    }
+
     // --- ROW 2: PROFILE & FAVORITES BAR + WORKFLOW JSON IMPORT/EXPORT ---
     profiles::draw_profile_toolbar(ui, state);
+
+    // --- ROW 2B: NATURAL-LANGUAGE AGENT GRAPH CO-PILOT ---
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("🤖 Graph Co-Pilot:")
+                        .small()
+                        .strong()
+                        .color(Color32::from_rgb(130, 225, 255)),
+                );
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.image_studio.copilot_prompt)
+                        .desired_width(340.0)
+                        .hint_text(
+                            "e.g. 'set cfg 8.5, promote steps, add film grain, group clip nodes'",
+                        ),
+                );
+                let submitted =
+                    resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.small_button("✨ Apply Edit").clicked() || submitted)
+                    && !state.image_studio.copilot_prompt.trim().is_empty()
+                {
+                    let instr = state.image_studio.copilot_prompt.clone();
+                    let ops = crate::image_graph::plan_copilot_graph_mutations(
+                        &instr,
+                        &state.image_studio.nodes,
+                    );
+                    if ops.is_empty() {
+                        state.image_studio.copilot_last_summary =
+                            "No matching graph edits recognized (try 'set cfg 8', 'promote steps', 'add film grain', 'group clip nodes', or JSON tool block).".into();
+                    } else {
+                        push_graph_undo(state);
+                        let mut summaries = Vec::new();
+                        for op in &ops {
+                            match crate::image_graph::apply_graph_mutation_tool(
+                                &mut state.image_studio.nodes,
+                                &mut state.image_studio.edges,
+                                op,
+                            ) {
+                                Ok(msg) => {
+                                    if let crate::image_graph::GraphMutationTool::SetParam {
+                                        param_key,
+                                        value,
+                                        ..
+                                    } = op
+                                    {
+                                        match (param_key.as_str(), value) {
+                                            ("cfg_scale", crate::image_graph::ParamValue::Float(v)) => {
+                                                state.image_studio.cfg_scale = format!("{v:.1}");
+                                            }
+                                            ("steps", crate::image_graph::ParamValue::Int(v)) => {
+                                                state.image_studio.steps = v.to_string();
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    summaries.push(msg);
+                                }
+                                Err(err) => summaries.push(format!("Error: {err}")),
+                            }
+                        }
+                        state.image_studio.needs_auto_fit = true;
+                        let joined = summaries.join(" • ");
+                        state.image_studio.copilot_last_summary = joined.clone();
+                        state.image_studio.status_line = format!("🤖 Co-Pilot: {joined}");
+                    }
+                }
+                if !state.image_studio.graph_undo_stack.is_empty()
+                    && ui
+                        .small_button("↩ Undo Co-Pilot")
+                        .on_hover_text("Revert last Graph Co-Pilot edit snapshot")
+                        .clicked()
+                {
+                    if let Some((prev_nodes, prev_edges)) =
+                        state.image_studio.graph_undo_stack.pop()
+                    {
+                        state.image_studio.nodes = prev_nodes;
+                        state.image_studio.edges = prev_edges;
+                        state.image_studio.copilot_last_summary =
+                            "Reverted last Co-Pilot edit.".into();
+                    }
+                }
+                if !state.image_studio.copilot_last_summary.is_empty() {
+                    ui.label(
+                        RichText::new(&state.image_studio.copilot_last_summary)
+                            .small()
+                            .color(Color32::from_rgb(155, 225, 185)),
+                    );
+                }
+            });
+        });
 
     // Live Progress & Status Bar (dedicated indicator spacing so icon never overlaps status text)
     let progress = if state.image_studio.total_steps > 0 {
@@ -530,6 +709,33 @@ pub fn draw(
                 ui.add(
                     egui::Label::new(RichText::new(&state.image_studio.status_line).small()).wrap(),
                 );
+                ui.separator();
+                ui.label(
+                    RichText::new(format!(
+                        "VRAM ~{:.1} GiB{} • Cache {}/{} hits ({} items, {:.1} MiB)",
+                        state.image_studio.total_estimated_vram_mib / 1024.0,
+                        if state.image_studio.vram_fits_local {
+                            ""
+                        } else {
+                            " [Offload]"
+                        },
+                        state.image_studio.cache_hits,
+                        state.image_studio.cache_hits + state.image_studio.cache_misses,
+                        state.image_studio.cache_entries,
+                        state.image_studio.cache_used_mb
+                    ))
+                    .monospace()
+                    .small()
+                    .color(
+                        if !state.image_studio.vram_fits_local
+                            || state.image_studio.vram_plan_warning.is_some()
+                        {
+                            Color32::from_rgb(245, 190, 95)
+                        } else {
+                            Color32::from_rgb(130, 200, 235)
+                        },
+                    ),
+                );
             });
         });
     if let Some(err) = state.last_error.clone() {
@@ -558,6 +764,7 @@ pub fn draw(
     let left_max = (avail.x - 280.0).max(360.0);
     let left_default = (avail.x * 0.60).clamp(360.0, left_max);
 
+    let mut slider_dragged = false;
     egui::Panel::left("image_studio_canvas_pane")
         .resizable(true)
         .default_size(left_default)
@@ -567,11 +774,35 @@ pub fn draw(
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    canvas::draw_comfy_node_canvas(ui, state, canvas_height);
-                    ui.add_space(6.0);
-                    inspector::draw_node_inspector_and_prompt_dock(ui, state);
+                    if state.image_studio.simple_form_mode {
+                        profiles::draw_simple_form_workbench(ui, state, bridge);
+                    } else {
+                        canvas::draw_comfy_node_canvas(ui, state, canvas_height, preview_texture);
+                        ui.add_space(6.0);
+                        slider_dragged = inspector::draw_node_inspector_and_prompt_dock(ui, state);
+                    }
                 });
         });
+
+    if state.image_studio.draft_mode_on_drag {
+        let now = zigma_core::db::now_ms();
+        let pointer_down = ui.input(|i| i.pointer.any_down());
+        if slider_dragged {
+            state.image_studio.draft_pending_full_pass = true;
+            if !state.image_studio.is_generating
+                && now.saturating_sub(state.image_studio.last_draft_dispatch_ms) >= 280
+            {
+                state.image_studio.last_draft_dispatch_ms = now;
+                queue_graph_with_mode(state, bridge, true);
+            }
+        } else if state.image_studio.draft_pending_full_pass
+            && !pointer_down
+            && !state.image_studio.is_generating
+        {
+            state.image_studio.draft_pending_full_pass = false;
+            queue_graph_with_mode(state, bridge, false);
+        }
+    }
 
     egui::CentralPanel::default().show(ui, |ui| {
         fill_available_width(ui);
@@ -586,6 +817,10 @@ pub fn draw(
 }
 
 pub(super) fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
+    queue_graph_with_mode(state, bridge, false);
+}
+
+fn queue_graph_with_mode(state: &mut UiState, bridge: &Bridge, draft_mode: bool) {
     let (seed_mode, batch_count, bypassed) = profiles::with_profile_store(|store| {
         (
             store.seed_mode.clone(),
@@ -674,6 +909,22 @@ pub(super) fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
 
     let fb = load_learned_feedback();
     let mut effective_prompt = state.image_studio.prompt.clone();
+    // Append active regional bounding box conditioning directives cleanly.
+    for rbox in &state.image_studio.regional_boxes {
+        let rp = rbox.prompt.trim();
+        if !rp.is_empty() {
+            effective_prompt = format!(
+                "{}, [region {} ({:.2},{:.2}-{:.2},{:.2}): {}]",
+                effective_prompt.trim_end_matches(','),
+                rbox.label,
+                rbox.rect_norm[0],
+                rbox.rect_norm[1],
+                rbox.rect_norm[2],
+                rbox.rect_norm[3],
+                rp
+            );
+        }
+    }
     if llm_node_active && !fb.preferred_modifiers.is_empty() {
         for tag in fb.preferred_modifiers.iter().rev().take(2) {
             if !effective_prompt
@@ -695,7 +946,12 @@ pub(super) fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
     state.image_studio.total_steps = steps;
     state.image_studio.video_frames_png.clear();
     state.image_studio.active_video_frame_idx = 0;
-    state.image_studio.status_line = if compiled.motion_module_node_id.is_some() {
+    state.image_studio.status_line = if compiled.resolved_runs.len() > 1 {
+        format!(
+            "Dispatching XY Parameter Grid Sweep ({} cells) to background worker...",
+            compiled.resolved_runs.len()
+        )
+    } else if compiled.motion_module_node_id.is_some() {
         format!(
             "Dispatching {}x Neural {} Video Diffusion ({} frames @ {} FPS)...",
             batch_count,
@@ -824,80 +1080,155 @@ pub(super) fn queue_active_graph(state: &mut UiState, bridge: &Bridge) {
         .unwrap_or(1.0)
         .clamp(0.0, 4.0);
 
-    bridge.send(BridgeCommand::QueueImageWorkflow(Box::new(
-        ImageWorkflowLaunch {
-            workflow_mode: state.image_studio.workflow_mode.clone(),
-            prompt: effective_prompt,
-            negative_prompt,
-            model_path: state.image_studio.model_path.clone(),
-            ltx_t5_path: (!state.image_studio.ltx_t5_path.trim().is_empty())
-                .then(|| PathBuf::from(state.image_studio.ltx_t5_path.trim())),
-            ltx_vae_path: (!state.image_studio.ltx_vae_path.trim().is_empty())
-                .then(|| PathBuf::from(state.image_studio.ltx_vae_path.trim())),
-            ltx_stg_scale,
-            motion_module_path: (!state.image_studio.motion_module_path.trim().is_empty())
-                .then(|| PathBuf::from(state.image_studio.motion_module_path.trim())),
-            i2v_source_image_path: (!state.image_studio.i2v_source_image_path.trim().is_empty())
-                .then(|| PathBuf::from(state.image_studio.i2v_source_image_path.trim())),
-            lora_path: (lora_node_active && !state.image_studio.lora_path.trim().is_empty())
-                .then(|| state.image_studio.lora_path.trim().to_string()),
-            lora_scale,
-            extra_loras: if lora_node_active {
-                state
-                    .image_studio
-                    .extra_loras
-                    .iter()
-                    .filter_map(|(path, scale_str)| {
-                        let p = path.trim();
-                        if p.is_empty() {
-                            return None;
-                        }
-                        let s = scale_str
-                            .trim()
-                            .parse::<f32>()
-                            .unwrap_or(0.85)
-                            .clamp(-2.0, 2.0);
-                        Some((PathBuf::from(p), s))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            },
-            init_image_path,
-            inpaint_mask,
-            control_image_path: (!state.image_studio.control_image_path.trim().is_empty())
-                .then(|| PathBuf::from(state.image_studio.control_image_path.trim())),
-            control_mode: state.image_studio.control_mode.clone(),
-            control_strength: state
+    let inpaint_mask_hash = if has_active_mask {
+        format!(
+            "{}x{}:{}",
+            state.image_studio.inpaint_mask_size.0,
+            state.image_studio.inpaint_mask_size.1,
+            state
                 .image_studio
-                .control_strength
-                .trim()
-                .parse::<f32>()
-                .unwrap_or(0.65)
-                .clamp(0.0, 1.5),
-            denoise,
-            temperature,
-            use_llm_expander: llm_node_active,
-            llm_checkpoint: llm_ckpt,
-            width,
-            height,
-            steps,
-            cfg_scale,
-            sampler: state.image_studio.sampler.clone(),
-            scheduler: state.image_studio.scheduler.clone(),
-            seed: base_seed,
-            num_frames,
-            fps,
-            motion_scale,
-            camera_motion: state.image_studio.camera_motion.clone(),
-            i2v_noise_aug,
-            backend: state.image_studio.execution_target.clone(),
-            worker_endpoint,
-            workflow_json,
-            batch_count,
-            compiled,
+                .inpaint_mask
+                .iter()
+                .filter(|&&b| b > 0)
+                .count()
+        )
+    } else {
+        String::new()
+    };
+    let digest_ctx = crate::image_graph::GraphDigestContext {
+        schema_version: 3,
+        workflow_mode: state.image_studio.workflow_mode.clone(),
+        model_path: state.image_studio.model_path.clone(),
+        lora_path: state.image_studio.lora_path.clone(),
+        lora_scale: state.image_studio.lora_scale.clone(),
+        extra_loras: state.image_studio.extra_loras.clone(),
+        llm_checkpoint: llm_ckpt
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        prompt: effective_prompt.clone(),
+        negative_prompt: negative_prompt.clone(),
+        width,
+        height,
+        steps,
+        cfg_scale,
+        denoise,
+        temperature,
+        sampler: state.image_studio.sampler.clone(),
+        scheduler: state.image_studio.scheduler.clone(),
+        seed: base_seed,
+        num_frames,
+        fps,
+        motion_module_path: state.image_studio.motion_module_path.clone(),
+        motion_scale,
+        camera_motion: state.image_studio.camera_motion.clone(),
+        init_image_path: init_image_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        control_image_path: state.image_studio.control_image_path.clone(),
+        control_mode: state.image_studio.control_mode.clone(),
+        control_strength: state
+            .image_studio
+            .control_strength
+            .trim()
+            .parse::<f32>()
+            .unwrap_or(0.65)
+            .clamp(0.0, 1.5),
+        inpaint_mask_hash,
+    };
+    let node_digests = crate::image_graph::compute_graph_node_digests(
+        &state.image_studio.nodes,
+        &state.image_studio.edges,
+        &bypassed,
+        &digest_ctx,
+    );
+    state.image_studio.draft_active_pass = draft_mode;
+    if draft_mode {
+        state.image_studio.status_line =
+            "⚡ Fast-Draft Preview pass (low steps, half-res)...".into();
+    }
+
+    let base_launch = ImageWorkflowLaunch {
+        workflow_mode: state.image_studio.workflow_mode.clone(),
+        prompt: effective_prompt,
+        negative_prompt,
+        model_path: state.image_studio.model_path.clone(),
+        ltx_t5_path: (!state.image_studio.ltx_t5_path.trim().is_empty())
+            .then(|| PathBuf::from(state.image_studio.ltx_t5_path.trim())),
+        ltx_vae_path: (!state.image_studio.ltx_vae_path.trim().is_empty())
+            .then(|| PathBuf::from(state.image_studio.ltx_vae_path.trim())),
+        ltx_stg_scale,
+        motion_module_path: (!state.image_studio.motion_module_path.trim().is_empty())
+            .then(|| PathBuf::from(state.image_studio.motion_module_path.trim())),
+        i2v_source_image_path: (!state.image_studio.i2v_source_image_path.trim().is_empty())
+            .then(|| PathBuf::from(state.image_studio.i2v_source_image_path.trim())),
+        lora_path: (lora_node_active && !state.image_studio.lora_path.trim().is_empty())
+            .then(|| state.image_studio.lora_path.trim().to_string()),
+        lora_scale,
+        extra_loras: if lora_node_active {
+            state
+                .image_studio
+                .extra_loras
+                .iter()
+                .filter_map(|(path, scale_str)| {
+                    let p = path.trim();
+                    if p.is_empty() {
+                        return None;
+                    }
+                    let s = scale_str
+                        .trim()
+                        .parse::<f32>()
+                        .unwrap_or(0.85)
+                        .clamp(-2.0, 2.0);
+                    Some((PathBuf::from(p), s))
+                })
+                .collect()
+        } else {
+            Vec::new()
         },
-    )));
+        init_image_path,
+        inpaint_mask,
+        control_image_path: (!state.image_studio.control_image_path.trim().is_empty())
+            .then(|| PathBuf::from(state.image_studio.control_image_path.trim())),
+        control_mode: state.image_studio.control_mode.clone(),
+        control_strength: state
+            .image_studio
+            .control_strength
+            .trim()
+            .parse::<f32>()
+            .unwrap_or(0.65)
+            .clamp(0.0, 1.5),
+        denoise,
+        temperature,
+        use_llm_expander: llm_node_active,
+        llm_checkpoint: llm_ckpt,
+        width,
+        height,
+        steps,
+        cfg_scale,
+        sampler: state.image_studio.sampler.clone(),
+        scheduler: state.image_studio.scheduler.clone(),
+        seed: base_seed,
+        num_frames,
+        fps,
+        motion_scale,
+        camera_motion: state.image_studio.camera_motion.clone(),
+        i2v_noise_aug,
+        backend: state.image_studio.execution_target.clone(),
+        worker_endpoint,
+        workflow_json,
+        batch_count,
+        compiled,
+        node_digests,
+        is_draft: false,
+    };
+    let final_launch = if draft_mode {
+        crate::bridge::build_draft_launch(&base_launch)
+    } else {
+        base_launch
+    };
+    bridge.send(BridgeCommand::QueueImageWorkflow(Box::new(final_launch)));
 }
 
 pub(super) fn push_graph_undo(state: &mut UiState) {
@@ -909,4 +1240,13 @@ pub(super) fn push_graph_undo(state: &mut UiState) {
         state.image_studio.graph_undo_stack.remove(0);
     }
     state.image_studio.graph_redo_stack.clear();
+}
+
+fn cached_local_ram_bytes() -> &'static u64 {
+    static RAM_BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    RAM_BYTES.get_or_init(|| {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        sys.total_memory().max(16 * 1024 * 1024 * 1024)
+    })
 }

@@ -309,3 +309,102 @@ async fn hardware_kernels_and_inference_parity() {
         );
     }
 }
+
+#[test]
+fn studio_wgsl_presets_validate_and_malformed_shaders_return_line_diagnostics() {
+    let presets = wgsl::studio_wgsl_presets();
+    assert_eq!(presets.len(), 5);
+    for preset in &presets {
+        let compiled = wgsl::validate_raw_wgsl(preset.source)
+            .unwrap_or_else(|e| panic!("preset '{}' failed Naga validation: {e}", preset.id));
+        assert_eq!(compiled.input_count(), 3);
+        assert_eq!(compiled.output_count(), 1);
+        assert!(!compiled.hash().is_empty());
+    }
+
+    // Malformed WGSL surfaces structured line/column error cleanly without panicking.
+    let broken_src = "@compute @workgroup_size(64, 1, 1)\nfn main() {\n    let x: f32 = ???;\n}\n";
+    let diag = wgsl::validate_raw_wgsl(broken_src).expect_err("malformed WGSL must fail");
+    assert_eq!(diag.line, Some(3));
+    assert!(diag.column.is_some());
+    assert!(!diag.message.is_empty());
+
+    // Missing compute entry point fails cleanly.
+    let no_main = "fn helper(x: f32) -> f32 { return x; }\n";
+    let err = wgsl::validate_raw_wgsl(no_main).expect_err("missing main must fail");
+    assert!(err.message.contains("main"));
+}
+
+#[tokio::test]
+async fn studio_wgsl_texture_and_latent_roundtrip_on_wgpu_if_available() {
+    let Ok(engine) = WgpuEngine::new().await else {
+        return;
+    };
+    let presets = wgsl::studio_wgsl_presets();
+
+    // 1. RGBA texture round-trip with Levels/RGB Curves preset
+    let levels = presets
+        .iter()
+        .find(|p| p.id == "levels_rgb_curves")
+        .expect("levels preset");
+    let compiled_levels = wgsl::validate_raw_wgsl(levels.source).expect("compile levels");
+    let width = 8u32;
+    let height = 8u32;
+    let rgba: Vec<u8> = (0..(width * height) as usize)
+        .flat_map(|i| [(i as u8).wrapping_mul(3), 128, 200, 255])
+        .collect();
+    let uniforms = wgsl::StudioUniforms {
+        width,
+        height,
+        channels: 4,
+        seed: 42,
+        u: [0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+    };
+    let out_rgba = wgsl::execute_studio_wgsl_rgba(
+        &engine,
+        &compiled_levels,
+        &rgba,
+        None,
+        width,
+        height,
+        uniforms,
+    )
+    .await
+    .expect("execute levels WGSL on WGPU");
+    assert_eq!(out_rgba.len(), rgba.len());
+    for (&a, &b) in out_rgba.iter().zip(&rgba) {
+        assert!(a.abs_diff(b) <= 1, "identity levels mismatch: {a} vs {b}");
+    }
+
+    // 2. Latent tensor round-trip with Latent Perlin/Gaussian Noise preset
+    let latent_preset = presets
+        .iter()
+        .find(|p| p.id == "latent_noise_inject")
+        .expect("latent preset");
+    let compiled_latent = wgsl::validate_raw_wgsl(latent_preset.source).expect("compile latent");
+    let latent_in = vec![0.25f32; 4 * 8 * 8];
+    let latent_mask = vec![1.0f32; 8 * 8];
+    let latent_uniforms = wgsl::StudioUniforms {
+        width: 8,
+        height: 8,
+        channels: 4,
+        seed: 123,
+        u: [0.15, 0.4, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    };
+    let latent_out = wgsl::execute_studio_wgsl_f32(
+        &engine,
+        &compiled_latent,
+        &latent_in,
+        &latent_mask,
+        latent_uniforms,
+    )
+    .await
+    .expect("execute latent noise WGSL on WGPU");
+    assert_eq!(latent_out.len(), latent_in.len());
+    assert!(latent_out.iter().all(|v| v.is_finite()));
+    let changed = latent_out
+        .iter()
+        .zip(&latent_in)
+        .any(|(a, b)| (a - b).abs() > 1e-4);
+    assert!(changed, "latent noise shader must perturb latent values");
+}

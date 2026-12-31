@@ -2168,7 +2168,7 @@ pub fn parse_tensor_split(input: &str) -> Option<Vec<f64>> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PortType {
     Model,
     Clip,
@@ -2176,12 +2176,58 @@ pub enum PortType {
     Conditioning,
     Latent,
     Image,
+    Mask,
     PromptText,
     MotionCtrl,
+    MotionModule,
     VideoFrames,
+    LoraStack,
+    Float,
+    Int,
+    Bool,
+    Text,
+    Json,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+impl PortType {
+    /// Returns `true` when an output of type `self` can legally wire into an input of type `target`.
+    pub fn is_compatible_with(self, target: PortType) -> bool {
+        if self == target {
+            return true;
+        }
+        matches!(
+            (self, target),
+            (PortType::Text, PortType::PromptText)
+                | (PortType::PromptText, PortType::Text)
+                | (PortType::MotionModule, PortType::MotionCtrl)
+                | (PortType::MotionCtrl, PortType::MotionModule)
+                | (PortType::Int, PortType::Float)
+                | (PortType::Float, PortType::Int)
+        )
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            PortType::Model => "MODEL",
+            PortType::Clip => "CLIP",
+            PortType::Vae => "VAE",
+            PortType::Conditioning => "COND",
+            PortType::Latent => "LATENT",
+            PortType::Image => "IMAGE",
+            PortType::Mask => "MASK",
+            PortType::PromptText | PortType::Text => "TEXT",
+            PortType::MotionCtrl | PortType::MotionModule => "MOTION",
+            PortType::VideoFrames => "FRAMES",
+            PortType::LoraStack => "LORA",
+            PortType::Float => "FLOAT",
+            PortType::Int => "INT",
+            PortType::Bool => "BOOL",
+            PortType::Json => "JSON",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StudioNodeKind {
     CheckpointLoader,
     LoraPatcher,
@@ -2195,12 +2241,72 @@ pub enum StudioNodeKind {
     VaeDecode,
     SavePreviewImage,
     VideoCombineSave,
+    FloatConstant,
+    IntConstant,
+    MathExpression,
+    CurveMapper,
+    XyParamSweep,
+    CompoundSubgraph,
+    CustomWgsl,
+    LtxDitLoader,
+    LtxI2vSampler,
+    LtxVaeDecode,
+    StageToLoraDataset,
+    McpToolNode,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl StudioNodeKind {
+    pub fn is_utility(self) -> bool {
+        matches!(
+            self,
+            StudioNodeKind::FloatConstant
+                | StudioNodeKind::IntConstant
+                | StudioNodeKind::MathExpression
+                | StudioNodeKind::CurveMapper
+                | StudioNodeKind::XyParamSweep
+        )
+    }
+
+    pub fn supports_inline_thumbnail(self) -> bool {
+        matches!(
+            self,
+            StudioNodeKind::VaeDecode
+                | StudioNodeKind::SavePreviewImage
+                | StudioNodeKind::VideoCombineSave
+                | StudioNodeKind::LoadI2vImage
+                | StudioNodeKind::KSampler
+                | StudioNodeKind::CustomWgsl
+                | StudioNodeKind::LtxVaeDecode
+                | StudioNodeKind::StageToLoraDataset
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphPort {
     pub name: String,
     pub port_type: PortType,
+    #[serde(default)]
+    pub param_key: Option<String>,
+}
+
+impl GraphPort {
+    pub fn static_port(name: impl Into<String>, port_type: PortType) -> Self {
+        Self {
+            name: name.into(),
+            port_type,
+            param_key: None,
+        }
+    }
+
+    pub fn promoted_param(key: impl Into<String>, port_type: PortType) -> Self {
+        let key_str = key.into();
+        Self {
+            name: key_str.clone(),
+            port_type,
+            param_key: Some(key_str),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2214,6 +2320,18 @@ pub struct StudioNode {
     pub inputs: Vec<GraphPort>,
     pub outputs: Vec<GraphPort>,
     pub last_ms: Option<f64>,
+    #[serde(default)]
+    pub exec_mode: crate::image_graph::NodeExecMode,
+    #[serde(default)]
+    pub custom_color: Option<[u8; 3]>,
+    #[serde(default)]
+    pub target_device: String,
+    #[serde(default)]
+    pub params: Vec<crate::image_graph::ParamSpec>,
+    #[serde(default)]
+    pub show_thumbnail: bool,
+    #[serde(default)]
+    pub subgraph: Option<crate::image_graph::CompoundSubgraphData>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2258,6 +2376,7 @@ pub struct ImageLoraTrainerState {
     pub preview_png_bytes: Option<Vec<u8>>,
     pub preview_step: Option<usize>,
     pub finished_lora_path: Option<String>,
+    pub auto_hot_reload_lora: bool,
 }
 
 impl Default for ImageLoraTrainerState {
@@ -2294,6 +2413,29 @@ impl Default for ImageLoraTrainerState {
             preview_png_bytes: None,
             preview_step: None,
             finished_lora_path: None,
+            auto_hot_reload_lora: true,
+        }
+    }
+}
+
+/// Colored regional bounding box for spatial prompt conditioning in Image Studio viewport.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RegionalConditioningBox {
+    pub label: String,
+    pub prompt: String,
+    /// Normalized `[x0, y0, x1, y1]` in `0.0..=1.0`.
+    pub rect_norm: [f32; 4],
+    pub color: [u8; 3],
+}
+
+impl Default for RegionalConditioningBox {
+    fn default() -> Self {
+        Self {
+            label: "Region 1".into(),
+            prompt: String::new(),
+            rect_norm: [0.15, 0.15, 0.65, 0.65],
+            color: [90, 210, 255],
         }
     }
 }
@@ -2459,13 +2601,41 @@ pub struct ImageStudioState {
     // --- Inpainting Mask Canvas State ---
     pub inpaint_mode: bool,
     pub inpaint_brush_radius: f32,
+    pub inpaint_brush_hardness: f32,
     pub inpaint_erase: bool,
     pub inpaint_mask_size: (u32, u32),
     pub inpaint_mask: Vec<u8>,
+    // --- Phase 5: Split Wipe, Outpaint & Regional Conditioning ---
+    pub previous_png_bytes: Option<Vec<u8>>,
+    pub viewport_split_compare: bool,
+    pub viewport_split_ratio: f32,
+    pub outpaint_pad: [u32; 4], // [left, right, top, bottom]
+    pub regional_boxes: Vec<RegionalConditioningBox>,
     // --- ControlNet / Reference Conditioning State ---
     pub control_image_path: String,
     pub control_mode: String, // "canny", "softedge", "depth", "reference"
     pub control_strength: String, // "0.65" default
+    // --- Phase 2: Dirty-Hash Cache, Per-Node Telemetry & Fast-Draft Preview ---
+    pub node_lifecycle: std::collections::HashMap<usize, crate::image_graph::NodeLifecycleState>,
+    pub node_vram_mib: std::collections::HashMap<usize, f64>,
+    pub total_estimated_vram_mib: f64,
+    pub vram_plan_warning: Option<String>,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_used_mb: f64,
+    pub cache_entries: usize,
+    pub vram_fits_local: bool,
+    pub draft_mode_on_drag: bool,
+    pub draft_pending_full_pass: bool,
+    pub draft_active_pass: bool,
+    pub last_draft_dispatch_ms: i64,
+    // --- Phase 3: Multi-Select, Compound Subgraph Drill-In & Form-Mode Workbench ---
+    pub selected_nodes: Vec<usize>,
+    pub subgraph_nav_stack: Vec<usize>,
+    pub simple_form_mode: bool,
+    // --- Phase 6: Natural-Language Agent Graph Co-Pilot ---
+    pub copilot_prompt: String,
+    pub copilot_last_summary: String,
 }
 
 impl Default for ImageStudioState {
@@ -2555,18 +2725,42 @@ impl Default for ImageStudioState {
             last_frame_tick_ms: 0,
             inpaint_mode: false,
             inpaint_brush_radius: 0.06,
+            inpaint_brush_hardness: 0.85,
             inpaint_erase: false,
             inpaint_mask_size: (128, 128),
             inpaint_mask: Vec::new(),
+            previous_png_bytes: None,
+            viewport_split_compare: false,
+            viewport_split_ratio: 0.5,
+            outpaint_pad: [0, 0, 0, 0],
+            regional_boxes: Vec::new(),
             control_image_path: String::new(),
             control_mode: "canny".into(),
             control_strength: "0.65".into(),
+            node_lifecycle: std::collections::HashMap::new(),
+            node_vram_mib: std::collections::HashMap::new(),
+            total_estimated_vram_mib: 0.0,
+            vram_plan_warning: None,
+            cache_hits: 0,
+            cache_misses: 0,
+            cache_used_mb: 0.0,
+            cache_entries: 0,
+            vram_fits_local: true,
+            draft_mode_on_drag: false,
+            draft_pending_full_pass: false,
+            draft_active_pass: false,
+            last_draft_dispatch_ms: 0,
+            selected_nodes: Vec::new(),
+            subgraph_nav_stack: Vec::new(),
+            simple_form_mode: false,
+            copilot_prompt: String::new(),
+            copilot_last_summary: String::new(),
         }
     }
 }
 
 pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
-    vec![
+    let mut nodes = vec![
         StudioNode {
             id: 0,
             title: "Load Safetensors Checkpoint".into(),
@@ -2576,20 +2770,17 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             placement_badge: "VRAM Tier 1 (Auto-Fit)".into(),
             inputs: vec![],
             outputs: vec![
-                GraphPort {
-                    name: "MODEL".into(),
-                    port_type: PortType::Model,
-                },
-                GraphPort {
-                    name: "CLIP".into(),
-                    port_type: PortType::Clip,
-                },
-                GraphPort {
-                    name: "VAE".into(),
-                    port_type: PortType::Vae,
-                },
+                GraphPort::static_port("MODEL", PortType::Model),
+                GraphPort::static_port("CLIP", PortType::Clip),
+                GraphPort::static_port("VAE", PortType::Vae),
             ],
             last_ms: None,
+            exec_mode: crate::image_graph::NodeExecMode::Active,
+            custom_color: None,
+            target_device: String::new(),
+            params: Vec::new(),
+            show_thumbnail: false,
+            subgraph: None,
         },
         StudioNode {
             id: 1,
@@ -2599,26 +2790,20 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             size: [215.0, 110.0],
             placement_badge: "Dynamic / Static".into(),
             inputs: vec![
-                GraphPort {
-                    name: "model".into(),
-                    port_type: PortType::Model,
-                },
-                GraphPort {
-                    name: "clip".into(),
-                    port_type: PortType::Clip,
-                },
+                GraphPort::static_port("model", PortType::Model),
+                GraphPort::static_port("clip", PortType::Clip),
             ],
             outputs: vec![
-                GraphPort {
-                    name: "MODEL".into(),
-                    port_type: PortType::Model,
-                },
-                GraphPort {
-                    name: "CLIP".into(),
-                    port_type: PortType::Clip,
-                },
+                GraphPort::static_port("MODEL", PortType::Model),
+                GraphPort::static_port("CLIP", PortType::Clip),
             ],
             last_ms: None,
+            exec_mode: crate::image_graph::NodeExecMode::Active,
+            custom_color: None,
+            target_device: String::new(),
+            params: Vec::new(),
+            show_thumbnail: false,
+            subgraph: None,
         },
         StudioNode {
             id: 2,
@@ -2628,11 +2813,14 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             size: [228.0, 108.0],
             placement_badge: "Prompt expansion (local or remote)".into(),
             inputs: vec![],
-            outputs: vec![GraphPort {
-                name: "STRING".into(),
-                port_type: PortType::PromptText,
-            }],
+            outputs: vec![GraphPort::static_port("STRING", PortType::PromptText)],
             last_ms: None,
+            exec_mode: crate::image_graph::NodeExecMode::Active,
+            custom_color: None,
+            target_device: String::new(),
+            params: Vec::new(),
+            show_thumbnail: false,
+            subgraph: None,
         },
         StudioNode {
             id: 3,
@@ -2642,20 +2830,20 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             size: [215.0, 105.0],
             placement_badge: "Conditioning stage (planned by target)".into(),
             inputs: vec![
-                GraphPort {
-                    name: "clip".into(),
-                    port_type: PortType::Clip,
-                },
-                GraphPort {
-                    name: "text".into(),
-                    port_type: PortType::PromptText,
-                },
+                GraphPort::static_port("clip", PortType::Clip),
+                GraphPort::static_port("text", PortType::PromptText),
             ],
-            outputs: vec![GraphPort {
-                name: "CONDITIONING".into(),
-                port_type: PortType::Conditioning,
-            }],
+            outputs: vec![GraphPort::static_port(
+                "CONDITIONING",
+                PortType::Conditioning,
+            )],
             last_ms: None,
+            exec_mode: crate::image_graph::NodeExecMode::Active,
+            custom_color: None,
+            target_device: String::new(),
+            params: Vec::new(),
+            show_thumbnail: false,
+            subgraph: None,
         },
         StudioNode {
             id: 4,
@@ -2664,15 +2852,18 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             pos: [285.0, 276.0],
             size: [215.0, 96.0],
             placement_badge: "Conditioning stage (planned by target)".into(),
-            inputs: vec![GraphPort {
-                name: "clip".into(),
-                port_type: PortType::Clip,
-            }],
-            outputs: vec![GraphPort {
-                name: "CONDITIONING".into(),
-                port_type: PortType::Conditioning,
-            }],
+            inputs: vec![GraphPort::static_port("clip", PortType::Clip)],
+            outputs: vec![GraphPort::static_port(
+                "CONDITIONING",
+                PortType::Conditioning,
+            )],
             last_ms: None,
+            exec_mode: crate::image_graph::NodeExecMode::Active,
+            custom_color: None,
+            target_device: String::new(),
+            params: Vec::new(),
+            show_thumbnail: false,
+            subgraph: None,
         },
         StudioNode {
             id: 5,
@@ -2682,11 +2873,14 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             size: [215.0, 92.0],
             placement_badge: "1024x1024 [4,128,128]".into(),
             inputs: vec![],
-            outputs: vec![GraphPort {
-                name: "LATENT".into(),
-                port_type: PortType::Latent,
-            }],
+            outputs: vec![GraphPort::static_port("LATENT", PortType::Latent)],
             last_ms: None,
+            exec_mode: crate::image_graph::NodeExecMode::Active,
+            custom_color: None,
+            target_device: String::new(),
+            params: Vec::new(),
+            show_thumbnail: false,
+            subgraph: None,
         },
         StudioNode {
             id: 6,
@@ -2696,28 +2890,19 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             size: [230.0, 175.0],
             placement_badge: "Auto-fit execution stage".into(),
             inputs: vec![
-                GraphPort {
-                    name: "model".into(),
-                    port_type: PortType::Model,
-                },
-                GraphPort {
-                    name: "positive".into(),
-                    port_type: PortType::Conditioning,
-                },
-                GraphPort {
-                    name: "negative".into(),
-                    port_type: PortType::Conditioning,
-                },
-                GraphPort {
-                    name: "latent_image".into(),
-                    port_type: PortType::Latent,
-                },
+                GraphPort::static_port("model", PortType::Model),
+                GraphPort::static_port("positive", PortType::Conditioning),
+                GraphPort::static_port("negative", PortType::Conditioning),
+                GraphPort::static_port("latent_image", PortType::Latent),
             ],
-            outputs: vec![GraphPort {
-                name: "LATENT".into(),
-                port_type: PortType::Latent,
-            }],
+            outputs: vec![GraphPort::static_port("LATENT", PortType::Latent)],
             last_ms: None,
+            exec_mode: crate::image_graph::NodeExecMode::Active,
+            custom_color: None,
+            target_device: String::new(),
+            params: Vec::new(),
+            show_thumbnail: false,
+            subgraph: None,
         },
         StudioNode {
             id: 7,
@@ -2727,20 +2912,17 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             size: [205.0, 105.0],
             placement_badge: "Tiled decode (planned by target)".into(),
             inputs: vec![
-                GraphPort {
-                    name: "samples".into(),
-                    port_type: PortType::Latent,
-                },
-                GraphPort {
-                    name: "vae".into(),
-                    port_type: PortType::Vae,
-                },
+                GraphPort::static_port("samples", PortType::Latent),
+                GraphPort::static_port("vae", PortType::Vae),
             ],
-            outputs: vec![GraphPort {
-                name: "IMAGE".into(),
-                port_type: PortType::Image,
-            }],
+            outputs: vec![GraphPort::static_port("IMAGE", PortType::Image)],
             last_ms: None,
+            exec_mode: crate::image_graph::NodeExecMode::Active,
+            custom_color: None,
+            target_device: String::new(),
+            params: Vec::new(),
+            show_thumbnail: false,
+            subgraph: None,
         },
         StudioNode {
             id: 8,
@@ -2749,14 +2931,21 @@ pub fn default_comfy_graph_nodes() -> Vec<StudioNode> {
             pos: [805.0, 275.0],
             size: [205.0, 96.0],
             placement_badge: ".zigma/outputs/*.png".into(),
-            inputs: vec![GraphPort {
-                name: "images".into(),
-                port_type: PortType::Image,
-            }],
+            inputs: vec![GraphPort::static_port("images", PortType::Image)],
             outputs: vec![],
             last_ms: None,
+            exec_mode: crate::image_graph::NodeExecMode::Active,
+            custom_color: None,
+            target_device: String::new(),
+            params: Vec::new(),
+            show_thumbnail: false,
+            subgraph: None,
         },
-    ]
+    ];
+    for node in &mut nodes {
+        crate::image_graph::ensure_default_params(node);
+    }
+    nodes
 }
 
 pub fn default_comfy_graph_edges() -> Vec<GraphEdge> {
@@ -2866,6 +3055,7 @@ pub fn default_comfy_video_graph_nodes(is_i2v: bool) -> Vec<StudioNode> {
         save_node.title = "2D Camera Motion Export (GIF / MP4)".into();
         save_node.kind = StudioNodeKind::VideoCombineSave;
         save_node.placement_badge = "Bilinear pan/zoom post-process".into();
+        save_node.params = crate::image_graph::default_params_for_kind(save_node.kind);
     }
 
     nodes
@@ -2883,6 +3073,7 @@ pub fn default_neural_video_graph_nodes(is_i2v: bool) -> Vec<StudioNode> {
             latent_node.title = "Load Source Image (Neural I2V)".into();
             latent_node.kind = StudioNodeKind::LoadI2vImage;
             latent_node.placement_badge = "Latent Frame-0 Anchor".into();
+            latent_node.params = crate::image_graph::default_params_for_kind(latent_node.kind);
         }
     } else if let Some(latent_node) = nodes.iter_mut().find(|n| n.id == 5) {
         latent_node.title = "Empty Video Latent (5D)".into();
@@ -2892,6 +3083,7 @@ pub fn default_neural_video_graph_nodes(is_i2v: bool) -> Vec<StudioNode> {
         save_node.title = "Neural Video Save (GIF / MP4)".into();
         save_node.kind = StudioNodeKind::VideoCombineSave;
         save_node.placement_badge = "3D UNet Spatiotemporal".into();
+        save_node.params = crate::image_graph::default_params_for_kind(save_node.kind);
     }
     nodes.push(StudioNode {
         id: 9,
@@ -2900,15 +3092,15 @@ pub fn default_neural_video_graph_nodes(is_i2v: bool) -> Vec<StudioNode> {
         pos: [520.0, 20.0],
         size: [210.0, 96.0],
         placement_badge: "1D Temporal Attention".into(),
-        inputs: vec![GraphPort {
-            name: "MODEL".into(),
-            port_type: PortType::Model,
-        }],
-        outputs: vec![GraphPort {
-            name: "MODEL".into(),
-            port_type: PortType::Model,
-        }],
+        inputs: vec![GraphPort::static_port("MODEL", PortType::Model)],
+        outputs: vec![GraphPort::static_port("MODEL", PortType::Model)],
         last_ms: None,
+        exec_mode: crate::image_graph::NodeExecMode::Active,
+        custom_color: None,
+        target_device: String::new(),
+        params: crate::image_graph::default_params_for_kind(StudioNodeKind::MotionModuleLoader),
+        show_thumbnail: false,
+        subgraph: None,
     });
     nodes
 }
@@ -3037,26 +3229,20 @@ pub fn load_lora_into_patcher(
             size: [215.0, 110.0],
             placement_badge: "Dynamic / Static".into(),
             inputs: vec![
-                GraphPort {
-                    name: "model".into(),
-                    port_type: PortType::Model,
-                },
-                GraphPort {
-                    name: "clip".into(),
-                    port_type: PortType::Clip,
-                },
+                GraphPort::static_port("model", PortType::Model),
+                GraphPort::static_port("clip", PortType::Clip),
             ],
             outputs: vec![
-                GraphPort {
-                    name: "MODEL".into(),
-                    port_type: PortType::Model,
-                },
-                GraphPort {
-                    name: "CLIP".into(),
-                    port_type: PortType::Clip,
-                },
+                GraphPort::static_port("MODEL", PortType::Model),
+                GraphPort::static_port("CLIP", PortType::Clip),
             ],
             last_ms: None,
+            exec_mode: crate::image_graph::NodeExecMode::Active,
+            custom_color: None,
+            target_device: String::new(),
+            params: crate::image_graph::default_params_for_kind(StudioNodeKind::LoraPatcher),
+            show_thumbnail: false,
+            subgraph: None,
         });
         if let Some(ckpt_id) = state
             .image_studio
