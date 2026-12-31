@@ -120,3 +120,19 @@ CREATE TABLE IF NOT EXISTS image_generations (
     created_at_ms   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_img_gen_created ON image_generations(created_at_ms DESC);
+
+-- 8. Recurring & Time-Windowed Scheduled Agent Tasks
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+    task_id          TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    preset_kind      TEXT NOT NULL,
+    cron_or_interval TEXT NOT NULL,
+    prompt_payload   TEXT NOT NULL DEFAULT '',
+    enabled          INTEGER NOT NULL DEFAULT 1,
+    last_run_at      INTEGER,
+    next_run_at      INTEGER NOT NULL,
+    last_status      TEXT,
+    budget_limit     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_due
+    ON scheduled_tasks(enabled, next_run_at);

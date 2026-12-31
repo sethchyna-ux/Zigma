@@ -354,6 +354,24 @@ pub enum BridgeCommand {
         positive: bool,
     },
     ExportAgentSftDataset,
+    LoadDbScheduledTasks,
+    SeedDefaultScheduledTasks,
+    ToggleDbScheduledTask {
+        task_id: String,
+        enabled: bool,
+    },
+    RunDbScheduledTaskNow {
+        task_id: String,
+    },
+    UpdateScheduledTaskWindow {
+        task_id: String,
+        start_hour: u8,
+        end_hour: u8,
+        poll_minutes: u16,
+    },
+    InspectLatestFlightRecord {
+        task_id: Option<String>,
+    },
     InspectCheckpointForExport(PathBuf),
     ExportCheckpointToModel(Box<zigma_core::inference::model_exporter::ModelExportRequest>),
     LoadLatestDbRun {
@@ -598,6 +616,20 @@ pub enum UiEvent {
         value: serde_json::Value,
     },
     AgentSchedulesUpdated,
+    DbScheduledTasksLoaded {
+        tasks: Vec<zigma_core::db::ScheduledTaskRow>,
+        flight_record: Option<crate::agent_state::FlightRecordOutcomeSummary>,
+        note: Option<String>,
+    },
+    DbScheduledTaskRunFinished {
+        summary: Box<zigma_core::scheduler::TaskExecutionSummary>,
+        tasks: Vec<zigma_core::db::ScheduledTaskRow>,
+        flight_record: Option<crate::agent_state::FlightRecordOutcomeSummary>,
+    },
+    DbFlightRecordInspected {
+        flight_record: Option<crate::agent_state::FlightRecordOutcomeSummary>,
+        note: Option<String>,
+    },
     AgentTurnFinished {
         turn_id: u64,
         final_text: String,
@@ -1152,6 +1184,35 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         }
         BridgeCommand::ExportAgentSftDataset => {
             agent::handle_export_agent_sft(tx);
+        }
+        BridgeCommand::LoadDbScheduledTasks => {
+            agent::handle_load_db_scheduled_tasks(tx);
+        }
+        BridgeCommand::SeedDefaultScheduledTasks => {
+            agent::handle_seed_default_scheduled_tasks(tx);
+        }
+        BridgeCommand::ToggleDbScheduledTask { task_id, enabled } => {
+            agent::handle_toggle_db_scheduled_task(task_id, enabled, tx);
+        }
+        BridgeCommand::RunDbScheduledTaskNow { task_id } => {
+            agent::handle_run_db_scheduled_task_now(task_id, tx);
+        }
+        BridgeCommand::UpdateScheduledTaskWindow {
+            task_id,
+            start_hour,
+            end_hour,
+            poll_minutes,
+        } => {
+            agent::handle_update_scheduled_task_window(
+                task_id,
+                start_hour,
+                end_hour,
+                poll_minutes,
+                tx,
+            );
+        }
+        BridgeCommand::InspectLatestFlightRecord { task_id } => {
+            agent::handle_inspect_latest_flight_record(task_id, tx);
         }
         BridgeCommand::InspectCheckpointForExport(path) => {
             match zigma_core::inference::model_exporter::inspect_checkpoint_for_export(&path) {

@@ -1,6 +1,108 @@
-use clap::Parser;
+use clap::{ArgGroup, Parser, Subcommand};
 use std::path::PathBuf;
 use zigma_core::compute::{LoraApplyMode, SplitMode};
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CliSubcommand {
+    /// Manage recurring and time-windowed scheduled agent tasks
+    Schedule(ScheduleArgs),
+    /// Zigma Agent subcommands (e.g. `agent schedule ...`)
+    Agent(AgentArgs),
+}
+
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentArgs {
+    #[command(subcommand)]
+    pub(crate) command: AgentSubcommand,
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AgentSubcommand {
+    /// Manage recurring and time-windowed scheduled agent tasks
+    Schedule(ScheduleArgs),
+}
+
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScheduleArgs {
+    #[command(subcommand)]
+    pub(crate) command: ScheduleCommand,
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScheduleCommand {
+    /// Add a built-in preset scheduled task
+    Add {
+        /// Built-in preset name (e.g. ClusterProbeAndPlan, GovernanceDriftAudit, NightShiftTrainingWindow, DatasetHygieneAndPiiScrub, GoldenTrajectoryEval)
+        #[arg(long, value_name = "PRESET")]
+        preset: String,
+        /// Recurrence cadence: interval (`every:15m`), 5-field UTC cron (`0 * * * *`), or window (`window:22:00-06:00@15m`)
+        #[arg(long, value_name = "CADENCE")]
+        cadence: String,
+        /// Optional daily UTC active window (`HH:MM-HH:MM`, e.g. `22:00-06:00`)
+        #[arg(long, value_name = "START-END")]
+        window: Option<String>,
+        /// Token/cost budget cap for Denial-of-Wallet circuit breaker gating (default: 50000)
+        #[arg(long, default_value_t = 50_000, value_name = "LIMIT")]
+        budget: u64,
+        /// Optional human-readable display name
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Optional explicit task_id (defaults to a slug derived from the preset)
+        #[arg(long, value_name = "ID")]
+        task_id: Option<String>,
+        /// Optional JSON configuration payload for the preset
+        #[arg(long, value_name = "JSON")]
+        payload: Option<String>,
+    },
+    /// Add a custom prompt-driven scheduled agent task
+    AddCustom {
+        /// Display title for the scheduled task
+        #[arg(long, value_name = "TITLE")]
+        name: String,
+        /// Recurrence cadence: interval (`every:30m`), 5-field UTC cron (`0 9 * * 1-5`), or window (`window:09:00-17:00@30m`)
+        #[arg(long, value_name = "CADENCE")]
+        cadence: String,
+        /// Prompt text executed on each scheduled trigger
+        #[arg(long, value_name = "TEXT")]
+        prompt: String,
+        /// Optional daily UTC active window (`HH:MM-HH:MM`)
+        #[arg(long, value_name = "START-END")]
+        window: Option<String>,
+        /// Token/cost budget cap (default: 50000)
+        #[arg(long, default_value_t = 50_000, value_name = "LIMIT")]
+        budget: u64,
+        /// Optional explicit task_id
+        #[arg(long, value_name = "ID")]
+        task_id: Option<String>,
+    },
+    /// Display a formatted status table of all scheduled tasks
+    List,
+    /// Immediately execute one scheduled task for manual verification / dry-run
+    RunNow {
+        /// Persisted scheduled task_id to execute immediately
+        #[arg(value_name = "TASK_ID")]
+        task_id: String,
+    },
+    /// Enable or disable a scheduled task
+    #[command(group(
+        ArgGroup::new("toggle_state")
+            .required(true)
+            .args(["enable", "disable"])
+    ))]
+    Toggle {
+        /// Persisted scheduled task_id to update
+        #[arg(value_name = "TASK_ID")]
+        task_id: String,
+        /// Enable the scheduled task
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Disable the scheduled task
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+    },
+    /// Seed the 5 recommended operational preset schedules idempotently
+    SeedDefaults,
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -9,6 +111,9 @@ use zigma_core::compute::{LoraApplyMode, SplitMode};
     about = "Zigma Native AI Execution Engine & Scheduler"
 )]
 pub(crate) struct Args {
+    /// Optional subcommand (e.g. `schedule ...` or `agent schedule ...`)
+    #[command(subcommand)]
+    pub(crate) command: Option<CliSubcommand>,
     /// Inference execution backend: unified custom WGSL IR (default) or CPU fallback.
     #[arg(long, default_value="custom", value_parser=["custom","wgsl","cpu","existing"])]
     pub(crate) kernel_backend: String,

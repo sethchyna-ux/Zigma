@@ -7,8 +7,8 @@ use crate::bridge::{AgentTurnLaunch, Bridge, BridgeCommand};
 use crate::file_dialog;
 use crate::state::UiState;
 use crate::theme::palette;
-use crate::ui_kit::CardTone;
-use eframe::egui::{self, Color32, RichText, TextEdit};
+use crate::ui_kit::{section_card, status_pill, surface_header, CardTone};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, TextEdit};
 use std::path::PathBuf;
 
 pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
@@ -581,6 +581,33 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     });
 
                     ui.add_space(6.0);
+                    if ui
+                        .button(
+                            RichText::new(format!(
+                                "🛡 Maintenance Windows ({})",
+                                state.agent.db_scheduled_tasks.len()
+                            ))
+                            .small()
+                            .strong()
+                            .color(if state.agent.show_maintenance_panel {
+                                palette::CYAN
+                            } else {
+                                palette::TEXT_PRIMARY
+                            }),
+                        )
+                        .on_hover_text(
+                            "Open SQLite-backed Scheduled Tasks & Maintenance Windows dashboard",
+                        )
+                        .clicked()
+                    {
+                        state.agent.show_maintenance_panel = !state.agent.show_maintenance_panel;
+                        if state.agent.show_maintenance_panel && !state.agent.db_schedules_loaded {
+                            state.agent.db_schedules_busy = true;
+                            bridge.send(BridgeCommand::LoadDbScheduledTasks);
+                        }
+                    }
+
+                    ui.add_space(4.0);
                     let active_scheds = state
                         .agent
                         .schedule_store
@@ -762,9 +789,18 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 });
         });
 
-    // Main Chat Area
+    // Main Chat / Maintenance Windows Area
     egui::CentralPanel::default().show(ui, |ui| {
         fill_available_width(ui);
+
+        if state.agent.show_maintenance_panel {
+            if !state.agent.db_schedules_loaded && !state.agent.db_schedules_busy {
+                state.agent.db_schedules_busy = true;
+                bridge.send(BridgeCommand::LoadDbScheduledTasks);
+            }
+            draw_scheduled_tasks_panel(ui, state, bridge);
+            return;
+        }
 
         // Auto-sized Bottom Composer Panel so wrapped quick chips never push the composer off-screen.
         egui::Panel::bottom("agent_chat_composer_pane")
@@ -927,6 +963,29 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 .map(|s| s.title.clone())
                 .unwrap_or_else(|| "Zigma Agent".into());
             ui.heading(title);
+            ui.add_space(6.0);
+            if ui
+                .selectable_label(!state.agent.show_maintenance_panel, "💬 Chat")
+                .clicked()
+            {
+                state.agent.show_maintenance_panel = false;
+            }
+            if ui
+                .selectable_label(
+                    state.agent.show_maintenance_panel,
+                    format!(
+                        "⏰ Scheduled Tasks ({})",
+                        state.agent.db_scheduled_tasks.len()
+                    ),
+                )
+                .clicked()
+            {
+                state.agent.show_maintenance_panel = true;
+                if !state.agent.db_schedules_loaded && !state.agent.db_schedules_busy {
+                    state.agent.db_schedules_busy = true;
+                    bridge.send(BridgeCommand::LoadDbScheduledTasks);
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("🧹 Clear Chat").clicked() && !state.agent.is_generating {
                     if let Some(sess) = state.agent.active_session_mut() {
@@ -1341,6 +1400,491 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 }
             });
     });
+}
+
+fn draw_scheduled_tasks_panel(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
+    let active_count = state
+        .agent
+        .db_scheduled_tasks
+        .iter()
+        .filter(|t| t.enabled)
+        .count();
+    let total_count = state.agent.db_scheduled_tasks.len();
+
+    // Top View Switcher Row
+    ui.horizontal(|ui| {
+        ui.heading(
+            RichText::new("⏰ Scheduled Tasks & Maintenance Windows").color(palette::TEXT_PRIMARY),
+        );
+        ui.add_space(6.0);
+        if ui
+            .selectable_label(!state.agent.show_maintenance_panel, "💬 Chat")
+            .clicked()
+        {
+            state.agent.show_maintenance_panel = false;
+        }
+        let _ = ui.selectable_label(
+            state.agent.show_maintenance_panel,
+            format!("⏰ Scheduled Tasks ({active_count}/{total_count})"),
+        );
+    });
+    ui.add_space(4.0);
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            fill_available_width(ui);
+
+            surface_header(
+                ui,
+                "GOVERNED AUTONOMOUS OPS · SQLITE + FLIGHT RECORDER",
+                "Scheduled Tasks & Maintenance Windows",
+                "Manage recurring health probes, governance drift audits, nightly GPU training windows, PII hygiene scrubs, and golden trajectory evaluations.",
+                CardTone::VioletProgram,
+                |ui| {
+                    let (pill_text, pill_tone) = if state.agent.db_schedules_busy {
+                        ("SYNCING…".to_string(), CardTone::CyanNode)
+                    } else if total_count == 0 {
+                        ("NO TASKS".to_string(), CardTone::AmberWarn)
+                    } else {
+                        (
+                            format!("ACTIVE {active_count}/{total_count}"),
+                            CardTone::EmeraldSecure,
+                        )
+                    };
+                    status_pill(ui, &pill_text, pill_tone);
+                },
+            );
+
+            ui.add_space(8.0);
+
+            // Action Toolbar
+            ui.horizontal_wrapped(|ui| {
+                let busy = state.agent.db_schedules_busy;
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(
+                            RichText::new("⚡ Seed Default Presets")
+                                .strong()
+                                .color(palette::CYAN),
+                        ),
+                    )
+                    .on_hover_text(
+                        "Idempotently seed all 5 recommended Zigma maintenance presets into zigma-db",
+                    )
+                    .clicked()
+                {
+                    state.agent.db_schedules_busy = true;
+                    bridge.send(BridgeCommand::SeedDefaultScheduledTasks);
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("↻ Refresh from DB"))
+                    .clicked()
+                {
+                    state.agent.db_schedules_busy = true;
+                    bridge.send(BridgeCommand::LoadDbScheduledTasks);
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("🔍 Inspect Latest FlightRecorder"))
+                    .clicked()
+                {
+                    state.agent.db_schedules_busy = true;
+                    bridge.send(BridgeCommand::InspectLatestFlightRecord { task_id: None });
+                }
+                if let Some(ref note) = state.agent.db_schedule_note {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(note).small().color(palette::TEXT_SECONDARY));
+                }
+            });
+
+            ui.add_space(8.0);
+
+            // Time Window Controls (Night-Shift GPU Training)
+            section_card(
+                ui,
+                "🌙 Night-Shift GPU Training Window (UTC)",
+                CardTone::VioletProgram,
+                |ui| {
+                    let start_h = state.agent.night_shift_start_hour.min(23);
+                    let end_h = state.agent.night_shift_end_hour.min(23);
+                    let poll_m = state.agent.night_shift_poll_mins.clamp(1, 240);
+                    let preview_win = zigma_core::scheduler::TimeWindow::new(
+                        u16::from(start_h) * 60,
+                        u16::from(end_h) * 60,
+                        i64::from(poll_m) * 60_000,
+                    );
+                    let now_ts = now_ms();
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Start (UTC):").small().color(palette::TEXT_SECONDARY));
+                        ui.add(
+                            egui::DragValue::new(&mut state.agent.night_shift_start_hour)
+                                .range(0..=23)
+                                .suffix(":00"),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Stop (UTC):").small().color(palette::TEXT_SECONDARY));
+                        ui.add(
+                            egui::DragValue::new(&mut state.agent.night_shift_end_hour)
+                                .range(0..=23)
+                                .suffix(":00"),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Poll every:").small().color(palette::TEXT_SECONDARY));
+                        ui.add(
+                            egui::DragValue::new(&mut state.agent.night_shift_poll_mins)
+                                .range(1..=240)
+                                .suffix(" min"),
+                        );
+                        ui.add_space(10.0);
+
+                        match preview_win {
+                            Ok(win) => {
+                                if win.is_active_at(now_ts) {
+                                    status_pill(ui, "WINDOW ACTIVE NOW", CardTone::EmeraldSecure);
+                                } else {
+                                    status_pill(ui, "OUTSIDE WINDOW (PAUSED)", CardTone::AmberWarn);
+                                }
+                            }
+                            Err(_) => {
+                                status_pill(ui, "START == STOP INVALID", CardTone::CoralDanger);
+                            }
+                        }
+
+                        let can_apply = !state.agent.db_schedules_busy && start_h != end_h;
+                        if ui
+                            .add_enabled(
+                                can_apply,
+                                egui::Button::new(
+                                    RichText::new("💾 Apply Night-Shift Window").strong(),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            state.agent.db_schedules_busy = true;
+                            bridge.send(BridgeCommand::UpdateScheduledTaskWindow {
+                                task_id: "default_night_shift_training".into(),
+                                start_hour: state.agent.night_shift_start_hour,
+                                end_hour: state.agent.night_shift_end_hour,
+                                poll_minutes: state.agent.night_shift_poll_mins,
+                            });
+                        }
+                    });
+                    ui.small(
+                        RichText::new(
+                            "Overnight wrap-around supported (e.g. 22:00 → 06:00 UTC). Inside window: verifies latest checkpoint & marks resume-ready; outside window: gracefully pauses active runs.",
+                        )
+                        .color(palette::TEXT_MUTED),
+                    );
+                },
+            );
+
+            ui.add_space(8.0);
+
+            // Scheduled Task Cards
+            if state.agent.db_scheduled_tasks.is_empty() {
+                section_card(ui, "Registered Maintenance Tasks", CardTone::Neutral, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "No scheduled tasks found in ZirconDb yet. Click '⚡ Seed Default Presets' above to populate the 5 recommended Zigma maintenance jobs.",
+                        )
+                        .color(palette::TEXT_SECONDARY),
+                    );
+                });
+            } else {
+                let tasks_snapshot = state.agent.db_scheduled_tasks.clone();
+                let busy = state.agent.db_schedules_busy;
+
+                for task in &tasks_snapshot {
+                    let status_raw = task.last_status.as_deref().unwrap_or("never_run");
+                    let (status_tone, breaker_label, breaker_tone) =
+                        classify_scheduled_task_status(status_raw);
+                    let border_accent = if !task.enabled {
+                        palette::BORDER_SUBTLE
+                    } else {
+                        match status_tone {
+                            CardTone::CoralDanger => palette::CORAL,
+                            CardTone::AmberWarn => palette::AMBER,
+                            CardTone::EmeraldSecure => palette::EMERALD,
+                            _ => palette::CYAN_DIM,
+                        }
+                    };
+
+                    egui::Frame::NONE
+                        .fill(palette::BG_CARD)
+                        .stroke(Stroke::new(1.0, border_accent))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+
+                            // Card Header: Name + Preset Pill + Active/Paused Toggle + Actions
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(&task.name)
+                                        .strong()
+                                        .size(14.0)
+                                        .color(palette::TEXT_PRIMARY),
+                                );
+                                status_pill(ui, &task.preset_kind, CardTone::VioletProgram);
+                                status_pill(ui, breaker_label, breaker_tone);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add_enabled(
+                                                !busy,
+                                                egui::Button::new("📋 Flight Log").small(),
+                                            )
+                                            .on_hover_text(
+                                                "Inspect latest FlightRecorder frame for this task",
+                                            )
+                                            .clicked()
+                                        {
+                                            state.agent.db_schedules_busy = true;
+                                            bridge.send(BridgeCommand::InspectLatestFlightRecord {
+                                                task_id: Some(task.task_id.clone()),
+                                            });
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !busy,
+                                                egui::Button::new(
+                                                    RichText::new("▶ Run Now")
+                                                        .small()
+                                                        .strong()
+                                                        .color(palette::CYAN),
+                                                ),
+                                            )
+                                            .on_hover_text(
+                                                "Execute immediately through budget, circuit-breaker, and FlightRecorder gates",
+                                            )
+                                            .clicked()
+                                        {
+                                            state.agent.db_schedules_busy = true;
+                                            bridge.send(BridgeCommand::RunDbScheduledTaskNow {
+                                                task_id: task.task_id.clone(),
+                                            });
+                                        }
+                                        let toggle_text = if task.enabled {
+                                            RichText::new("🟢 Active")
+                                                .small()
+                                                .color(palette::EMERALD)
+                                        } else {
+                                            RichText::new("⏸ Paused")
+                                                .small()
+                                                .color(palette::AMBER)
+                                        };
+                                        if ui
+                                            .add_enabled(!busy, egui::Button::new(toggle_text))
+                                            .on_hover_text("Toggle task enabled / paused in ZirconDb")
+                                            .clicked()
+                                        {
+                                            state.agent.db_schedules_busy = true;
+                                            bridge.send(BridgeCommand::ToggleDbScheduledTask {
+                                                task_id: task.task_id.clone(),
+                                                enabled: !task.enabled,
+                                            });
+                                        }
+                                    },
+                                );
+                            });
+
+                            ui.add_space(4.0);
+
+                            // Metadata Row: task_id, cadence, next run, last run
+                            let next_utc =
+                                zigma_core::scheduler::format_utc_timestamp_ms(task.next_run_at);
+                            let last_utc = task
+                                .last_run_at
+                                .map(zigma_core::scheduler::format_utc_timestamp_ms)
+                                .unwrap_or_else(|| "never".into());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.small(
+                                    RichText::new(format!("id: {}", task.task_id))
+                                        .monospace()
+                                        .color(palette::TEXT_MUTED),
+                                );
+                                ui.small(RichText::new("·").color(palette::TEXT_MUTED));
+                                ui.small(
+                                    RichText::new(format!("cadence: {}", task.cron_or_interval))
+                                        .monospace()
+                                        .color(palette::CYAN),
+                                );
+                                ui.small(RichText::new("·").color(palette::TEXT_MUTED));
+                                ui.small(
+                                    RichText::new(format!("next: {next_utc}"))
+                                        .color(palette::TEXT_SECONDARY),
+                                );
+                                ui.small(RichText::new("·").color(palette::TEXT_MUTED));
+                                ui.small(
+                                    RichText::new(format!("last: {last_utc}"))
+                                        .color(palette::TEXT_MUTED),
+                                );
+                            });
+
+                            ui.add_space(5.0);
+
+                            // Status Badge + Budget Progress
+                            let est_tokens = zigma_core::scheduler::estimate_payload_tokens(
+                                &task.prompt_payload,
+                            );
+                            let cap = if task.budget_limit == 0 {
+                                50_000u64
+                            } else {
+                                task.budget_limit
+                            };
+                            let frac = (est_tokens as f32 / cap.max(1) as f32).clamp(0.0, 1.0);
+                            ui.horizontal_wrapped(|ui| {
+                                status_pill(ui, status_raw, status_tone);
+                                ui.add_space(8.0);
+                                ui.small(
+                                    RichText::new(format!("Budget: {est_tokens}/{cap} tok"))
+                                        .monospace()
+                                        .color(palette::TEXT_SECONDARY),
+                                );
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_width(110.0)
+                                        .fill(if frac > 0.85 {
+                                            palette::CORAL
+                                        } else {
+                                            palette::CYAN_DIM
+                                        }),
+                                );
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+            }
+
+            ui.add_space(6.0);
+
+            // Latest FlightRecorder Outcome Inspector
+            section_card(
+                ui,
+                "🛫 Latest FlightRecorder Audit Outcome",
+                CardTone::CyanNode,
+                |ui| {
+                    if let Some(ref rec) = state.agent.latest_flight_record {
+                        ui.horizontal_wrapped(|ui| {
+                            if rec.chain_verified {
+                                status_pill(ui, "SHA-256 CHAIN VERIFIED", CardTone::EmeraldSecure);
+                            } else {
+                                status_pill(ui, "CHAIN INTEGRITY ALERT", CardTone::CoralDanger);
+                            }
+                            status_pill(
+                                ui,
+                                if rec.success { "SUCCESS" } else { "FAILED / GATED" },
+                                if rec.success {
+                                    CardTone::EmeraldSecure
+                                } else {
+                                    CardTone::CoralDanger
+                                },
+                            );
+                            ui.small(
+                                RichText::new(format!(
+                                    "frame #{}/{} · {} · {} ms",
+                                    rec.sequence_number,
+                                    rec.total_frames,
+                                    rec.timestamp_utc,
+                                    rec.duration_ms
+                                ))
+                                .monospace()
+                                .color(palette::TEXT_SECONDARY),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.small(
+                                RichText::new(format!("task: {}", rec.task_id))
+                                    .monospace()
+                                    .color(palette::CYAN),
+                            );
+                            ui.small(RichText::new("·").color(palette::TEXT_MUTED));
+                            ui.small(
+                                RichText::new(format!("phase: {}", rec.phase))
+                                    .color(palette::TEXT_SECONDARY),
+                            );
+                            ui.small(RichText::new("·").color(palette::TEXT_MUTED));
+                            ui.small(
+                                RichText::new(format!("tool: {}", rec.tool_name))
+                                    .monospace()
+                                    .color(palette::VIOLET),
+                            );
+                            ui.small(RichText::new("·").color(palette::TEXT_MUTED));
+                            ui.small(
+                                RichText::new(format!("record: {}", rec.record_id))
+                                    .monospace()
+                                    .color(palette::TEXT_MUTED),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(&rec.reasoning)
+                                .small()
+                                .color(palette::TEXT_PRIMARY),
+                        );
+                        if !rec.sanitized_result.is_empty() {
+                            ui.add_space(4.0);
+                            egui::Frame::NONE
+                                .fill(palette::BG_WELL)
+                                .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let preview: String =
+                                        rec.sanitized_result.chars().take(1_200).collect();
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(preview)
+                                                .small()
+                                                .monospace()
+                                                .color(palette::TEXT_SECONDARY),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+                        }
+                    } else {
+                        ui.small(
+                            RichText::new(
+                                "No FlightRecorder audit frames loaded yet. Trigger '▶ Run Now' on a task or click '🔍 Inspect Latest FlightRecorder'.",
+                            )
+                            .color(palette::TEXT_MUTED),
+                        );
+                    }
+                },
+            );
+        });
+}
+
+fn classify_scheduled_task_status(status: &str) -> (CardTone, &'static str, CardTone) {
+    let low = status.trim().to_ascii_lowercase();
+    if low.starts_with("circuit_tripped") || low.starts_with("gated_circuit_breaker") {
+        (
+            CardTone::CoralDanger,
+            "CIRCUIT TRIPPED",
+            CardTone::CoralDanger,
+        )
+    } else if low.starts_with("gated_budget") {
+        (CardTone::AmberWarn, "BUDGET GATED", CardTone::AmberWarn)
+    } else if low.starts_with("failed") || low.starts_with("eval_failed") {
+        (CardTone::CoralDanger, "BREAKER WATCH", CardTone::AmberWarn)
+    } else if low.starts_with("alert") {
+        (CardTone::AmberWarn, "DRIFT / ALERT", CardTone::AmberWarn)
+    } else if low.starts_with("ok") {
+        (
+            CardTone::EmeraldSecure,
+            "BREAKER CLOSED",
+            CardTone::EmeraldSecure,
+        )
+    } else {
+        (CardTone::Neutral, "BREAKER CLOSED", CardTone::CyanNode)
+    }
 }
 
 fn speak_agent_text(state: &UiState, bridge: &Bridge, text: String) {

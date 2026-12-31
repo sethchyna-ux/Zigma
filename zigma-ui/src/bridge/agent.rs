@@ -470,6 +470,312 @@ pub(super) fn handle_export_agent_sft(tx: mpsc::Sender<UiEvent>) {
         });
 }
 
+fn scheduler_workspace_root() -> PathBuf {
+    std::env::var_os("ZIGMA_WORKSPACE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+fn scheduler_flight_recorder_path(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(".zigma/audit/scheduler_flight_recorder.jsonl")
+}
+
+fn open_ui_scheduler_runner(workspace_root: &Path) -> zigma_core::scheduler::SchedulerRunner {
+    let cfg =
+        zigma_core::scheduler::SchedulerRunnerConfig::for_workspace(workspace_root.to_path_buf());
+    let audit_path = scheduler_flight_recorder_path(workspace_root);
+    if let Some(parent) = audit_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let recorder = zigma_core::governance::FlightRecorder::from_file(&audit_path)
+        .unwrap_or_else(|_| zigma_core::governance::FlightRecorder::in_memory());
+    zigma_core::scheduler::SchedulerRunner::new(cfg, Arc::new(recorder))
+}
+
+fn read_latest_flight_record(
+    workspace_root: &Path,
+    filter_task_id: Option<&str>,
+) -> Option<crate::agent_state::FlightRecordOutcomeSummary> {
+    let audit_path = scheduler_flight_recorder_path(workspace_root);
+    let recorder = zigma_core::governance::FlightRecorder::from_file(&audit_path).ok()?;
+    let chain_verified = recorder.verify_integrity().unwrap_or(false);
+    let total_frames = recorder.len();
+    if total_frames == 0 {
+        return None;
+    }
+    for seq in (0..total_frames).rev() {
+        let Some(frame) = recorder.get_frame(seq) else {
+            continue;
+        };
+        if let Some(tid) = filter_task_id {
+            if frame.task_id != tid {
+                continue;
+            }
+        }
+        let first_tool = frame.tool_executions.first();
+        return Some(crate::agent_state::FlightRecordOutcomeSummary {
+            sequence_number: frame.sequence_number,
+            record_id: frame.record_id,
+            timestamp_utc: frame.timestamp_utc,
+            task_id: frame.task_id,
+            phase: frame.phase,
+            reasoning: frame.reasoning,
+            tool_name: first_tool
+                .map(|t| t.tool_name.clone())
+                .unwrap_or_else(|| "scheduler".into()),
+            sanitized_result: first_tool
+                .map(|t| t.sanitized_result.clone())
+                .unwrap_or_default(),
+            duration_ms: first_tool.map(|t| t.execution_duration_ms).unwrap_or(0),
+            success: first_tool.map(|t| t.success).unwrap_or(true),
+            chain_verified,
+            total_frames,
+        });
+    }
+    None
+}
+
+pub(super) fn handle_load_db_scheduled_tasks(tx: mpsc::Sender<UiEvent>) {
+    let _ = thread::Builder::new()
+        .name("zigma-sched-load".into())
+        .spawn(move || {
+            let ws = scheduler_workspace_root();
+            let db_path = ws.join(".zigma/zircon.db");
+            let (tasks, note) = match zigma_core::db::ZirconDb::open(&db_path) {
+                Ok(db) => match db.list_scheduled_tasks() {
+                    Ok(rows) => (rows, None),
+                    Err(e) => (Vec::new(), Some(format!("Failed loading schedules: {e}"))),
+                },
+                Err(e) => (Vec::new(), Some(format!("Failed opening ZirconDb: {e}"))),
+            };
+            let flight_record = read_latest_flight_record(&ws, None);
+            let _ = tx.send(UiEvent::DbScheduledTasksLoaded {
+                tasks,
+                flight_record,
+                note,
+            });
+        });
+}
+
+pub(super) fn handle_seed_default_scheduled_tasks(tx: mpsc::Sender<UiEvent>) {
+    let _ = thread::Builder::new()
+        .name("zigma-sched-seed".into())
+        .spawn(move || {
+            let ws = scheduler_workspace_root();
+            let runner = open_ui_scheduler_runner(&ws);
+            let now = zigma_core::db::now_ms();
+            let note = match runner.seed_default_tasks(now) {
+                Ok(seeded) => Some(format!(
+                    "Seeded {} default Zigma maintenance preset(s).",
+                    seeded.len()
+                )),
+                Err(e) => Some(format!("Seed defaults failed: {e}")),
+            };
+            let db_path = ws.join(".zigma/zircon.db");
+            let tasks = zigma_core::db::ZirconDb::open(&db_path)
+                .and_then(|db| db.list_scheduled_tasks())
+                .unwrap_or_default();
+            let flight_record = read_latest_flight_record(&ws, None);
+            let _ = tx.send(UiEvent::DbScheduledTasksLoaded {
+                tasks,
+                flight_record,
+                note,
+            });
+        });
+}
+
+pub(super) fn handle_toggle_db_scheduled_task(
+    task_id: String,
+    enabled: bool,
+    tx: mpsc::Sender<UiEvent>,
+) {
+    let _ = thread::Builder::new()
+        .name("zigma-sched-toggle".into())
+        .spawn(move || {
+            let ws = scheduler_workspace_root();
+            let db_path = ws.join(".zigma/zircon.db");
+            let now = zigma_core::db::now_ms();
+            let note;
+            let tasks = match zigma_core::db::ZirconDb::open(&db_path) {
+                Ok(db) => {
+                    if let Ok(Some(existing)) = db.get_scheduled_task(&task_id) {
+                        let next_run = if enabled && existing.next_run_at <= now {
+                            zigma_core::scheduler::ScheduleSpec::parse(&existing.cron_or_interval)
+                                .ok()
+                                .and_then(|s| s.next_run_after(now).ok())
+                        } else {
+                            None
+                        };
+                        match db.set_scheduled_task_enabled(&task_id, enabled, next_run) {
+                            Ok(_) => {
+                                note = Some(format!(
+                                    "Task '{}' {}.",
+                                    existing.name,
+                                    if enabled { "enabled" } else { "paused" }
+                                ));
+                            }
+                            Err(e) => note = Some(format!("Toggle failed: {e}")),
+                        }
+                    } else {
+                        note = Some(format!("Scheduled task '{task_id}' not found."));
+                    }
+                    db.list_scheduled_tasks().unwrap_or_default()
+                }
+                Err(e) => {
+                    note = Some(format!("Failed opening ZirconDb: {e}"));
+                    Vec::new()
+                }
+            };
+            let flight_record = read_latest_flight_record(&ws, None);
+            let _ = tx.send(UiEvent::DbScheduledTasksLoaded {
+                tasks,
+                flight_record,
+                note,
+            });
+        });
+}
+
+pub(super) fn handle_run_db_scheduled_task_now(task_id: String, tx: mpsc::Sender<UiEvent>) {
+    let _ = thread::Builder::new()
+        .name("zigma-sched-run-now".into())
+        .spawn(move || {
+            let ws = scheduler_workspace_root();
+            let runner = open_ui_scheduler_runner(&ws);
+            let now = zigma_core::db::now_ms();
+            let db_path = ws.join(".zigma/zircon.db");
+            match runner.run_task_now(&task_id, now) {
+                Ok(summary) => {
+                    let tasks = zigma_core::db::ZirconDb::open(&db_path)
+                        .and_then(|db| db.list_scheduled_tasks())
+                        .unwrap_or_default();
+                    let flight_record = read_latest_flight_record(&ws, Some(&task_id))
+                        .or_else(|| read_latest_flight_record(&ws, None));
+                    let _ = tx.send(UiEvent::DbScheduledTaskRunFinished {
+                        summary: Box::new(summary),
+                        tasks,
+                        flight_record,
+                    });
+                    let stats = runner.learning_engine().stats();
+                    let _ = tx.send(UiEvent::AgentLearningUpdated { stats, note: None });
+                }
+                Err(e) => {
+                    let tasks = zigma_core::db::ZirconDb::open(&db_path)
+                        .and_then(|db| db.list_scheduled_tasks())
+                        .unwrap_or_default();
+                    let flight_record = read_latest_flight_record(&ws, None);
+                    let _ = tx.send(UiEvent::DbScheduledTasksLoaded {
+                        tasks,
+                        flight_record,
+                        note: Some(format!("Run Now failed for '{task_id}': {e}")),
+                    });
+                }
+            }
+        });
+}
+
+pub(super) fn handle_update_scheduled_task_window(
+    task_id: String,
+    start_hour: u8,
+    end_hour: u8,
+    poll_minutes: u16,
+    tx: mpsc::Sender<UiEvent>,
+) {
+    let _ = thread::Builder::new()
+        .name("zigma-sched-window".into())
+        .spawn(move || {
+            let ws = scheduler_workspace_root();
+            let db_path = ws.join(".zigma/zircon.db");
+            let now = zigma_core::db::now_ms();
+            let sh = start_hour.min(23);
+            let eh = end_hour.min(23);
+            let pm = poll_minutes.clamp(1, 240);
+            let expr = format!("window:{sh:02}:00-{eh:02}:00@{pm}m");
+
+            let note = match zigma_core::scheduler::ScheduleSpec::parse(&expr) {
+                Ok(spec) => {
+                    let next_run = spec.next_run_after(now).unwrap_or(now + 900_000);
+                    match zigma_core::db::ZirconDb::open(&db_path) {
+                        Ok(db) => match db.get_scheduled_task(&task_id) {
+                            Ok(Some(mut row)) => {
+                                row.cron_or_interval = expr.clone();
+                                row.next_run_at = next_run;
+                                row.last_status =
+                                    Some(format!("window updated ({sh:02}:00-{eh:02}:00 UTC)"));
+                                match db.upsert_scheduled_task(&row) {
+                                    Ok(()) => Some(format!(
+                                        "Updated '{}' maintenance window -> {expr}.",
+                                        row.name
+                                    )),
+                                    Err(e) => Some(format!("Failed saving window: {e}")),
+                                }
+                            }
+                            Ok(None) => {
+                                let runner = open_ui_scheduler_runner(&ws);
+                                match runner.register_task(
+                                    task_id,
+                                    "Nightly Pausable Training Window",
+                                    zigma_core::scheduler::ScheduledPresetKind::NightShiftTrainingWindow,
+                                    expr.clone(),
+                                    r#"{"checkpoint_dir":"checkpoints"}"#,
+                                    100_000,
+                                    now,
+                                ) {
+                                    Ok(_) => Some(format!(
+                                        "Created Night-Shift Training Window ({expr})."
+                                    )),
+                                    Err(e) => Some(format!("Failed creating window task: {e}")),
+                                }
+                            }
+                            Err(e) => Some(format!("DB error: {e}")),
+                        },
+                        Err(e) => Some(format!("Failed opening ZirconDb: {e}")),
+                    }
+                }
+                Err(e) => Some(format!("Invalid window ({sh:02}:00-{eh:02}:00): {e}")),
+            };
+
+            let tasks = zigma_core::db::ZirconDb::open(&db_path)
+                .and_then(|db| db.list_scheduled_tasks())
+                .unwrap_or_default();
+            let flight_record = read_latest_flight_record(&ws, None);
+            let _ = tx.send(UiEvent::DbScheduledTasksLoaded {
+                tasks,
+                flight_record,
+                note,
+            });
+        });
+}
+
+pub(super) fn handle_inspect_latest_flight_record(
+    task_id: Option<String>,
+    tx: mpsc::Sender<UiEvent>,
+) {
+    let _ = thread::Builder::new()
+        .name("zigma-sched-flight".into())
+        .spawn(move || {
+            let ws = scheduler_workspace_root();
+            let flight_record = read_latest_flight_record(&ws, task_id.as_deref());
+            let note = match (&flight_record, &task_id) {
+                (Some(rec), _) => Some(format!(
+                    "FlightRecorder frame #{} ({}) chain_verified={}",
+                    rec.sequence_number, rec.task_id, rec.chain_verified
+                )),
+                (None, Some(tid)) => Some(format!(
+                    "No FlightRecorder frames recorded yet for task '{tid}'."
+                )),
+                (None, None) => Some(
+                    "No scheduler FlightRecorder frames recorded yet. Click Run Now on any task."
+                        .into(),
+                ),
+            };
+            let _ = tx.send(UiEvent::DbFlightRecordInspected {
+                flight_record,
+                note,
+            });
+        });
+}
+
 /// Total number of Zigma MCP tools registered by `build_zigma_mcp_registry`.
 pub const ZIGMA_MCP_TOOL_COUNT: usize = 32;
 
@@ -1650,6 +1956,7 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                     user_prompt: format!("Remember lesson about {topic}"),
                     assistant_response: lesson.clone(),
                     tools_used: vec!["remember_lesson".into()],
+                    skills_used: Vec::new(),
                     tool_errors: 0,
                     explicit_lesson: Some(lesson),
                 })
@@ -2290,6 +2597,11 @@ async fn run_agent_turn(
                 user_prompt: last_user_prompt.clone(),
                 assistant_response: reply.clone(),
                 tools_used: tools_used.clone(),
+                skills_used: tools_used
+                    .iter()
+                    .filter(|t| t.contains("skill"))
+                    .cloned()
+                    .collect(),
                 tool_errors,
                 explicit_lesson: None,
             }) {

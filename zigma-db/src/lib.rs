@@ -137,6 +137,21 @@ pub struct AuditChainVerification {
     pub tampered_row_ids: Vec<i64>,
 }
 
+/// Persisted recurring or time-windowed scheduled agent task.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScheduledTaskRow {
+    pub task_id: String,
+    pub name: String,
+    pub preset_kind: String,
+    pub cron_or_interval: String,
+    pub prompt_payload: String,
+    pub enabled: bool,
+    pub last_run_at: Option<i64>,
+    pub next_run_at: i64,
+    pub last_status: Option<String>,
+    pub budget_limit: u64,
+}
+
 /// Embedded SQLite (WAL) store for training runs, step metrics, checkpoints, benchmarks, and security audits.
 pub struct ZirconDb {
     conn: Connection,
@@ -942,6 +957,152 @@ impl ZirconDb {
             row_to_dp_budget,
         )
     }
+
+    // =========================================================================
+    // 8. SCHEDULED AGENT TASKS
+    // =========================================================================
+
+    pub fn upsert_scheduled_task(&self, task: &ScheduledTaskRow) -> SqlResult<()> {
+        self.conn.execute(
+            "INSERT INTO scheduled_tasks (
+                task_id, name, preset_kind, cron_or_interval, prompt_payload,
+                enabled, last_run_at, next_run_at, last_status, budget_limit
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(task_id) DO UPDATE SET
+                name = excluded.name,
+                preset_kind = excluded.preset_kind,
+                cron_or_interval = excluded.cron_or_interval,
+                prompt_payload = excluded.prompt_payload,
+                enabled = excluded.enabled,
+                last_run_at = excluded.last_run_at,
+                next_run_at = excluded.next_run_at,
+                last_status = excluded.last_status,
+                budget_limit = excluded.budget_limit",
+            params![
+                task.task_id,
+                task.name,
+                task.preset_kind,
+                task.cron_or_interval,
+                task.prompt_payload,
+                if task.enabled { 1i64 } else { 0i64 },
+                task.last_run_at,
+                task.next_run_at,
+                task.last_status,
+                to_sql_i64(task.budget_limit),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_scheduled_task(&self, task_id: &str) -> SqlResult<Option<ScheduledTaskRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT task_id, name, preset_kind, cron_or_interval, prompt_payload,
+                    enabled, last_run_at, next_run_at, last_status, budget_limit
+             FROM scheduled_tasks
+             WHERE task_id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![task_id], row_to_scheduled_task)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_scheduled_tasks(&self) -> SqlResult<Vec<ScheduledTaskRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT task_id, name, preset_kind, cron_or_interval, prompt_payload,
+                    enabled, last_run_at, next_run_at, last_status, budget_limit
+             FROM scheduled_tasks
+             ORDER BY next_run_at ASC, task_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_scheduled_task)?;
+        rows.collect()
+    }
+
+    /// Returns all enabled scheduled tasks whose `next_run_at <= now_ms`, oldest due first.
+    pub fn list_due_scheduled_tasks(&self, now_ms: i64) -> SqlResult<Vec<ScheduledTaskRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT task_id, name, preset_kind, cron_or_interval, prompt_payload,
+                    enabled, last_run_at, next_run_at, last_status, budget_limit
+             FROM scheduled_tasks
+             WHERE enabled = 1 AND next_run_at <= ?1
+             ORDER BY next_run_at ASC, task_id ASC",
+        )?;
+        let rows = stmt.query_map(params![now_ms], row_to_scheduled_task)?;
+        rows.collect()
+    }
+
+    pub fn set_scheduled_task_enabled(
+        &self,
+        task_id: &str,
+        enabled: bool,
+        next_run_at: Option<i64>,
+    ) -> SqlResult<usize> {
+        let enabled_i64 = if enabled { 1i64 } else { 0i64 };
+        if let Some(next_ts) = next_run_at {
+            self.conn.execute(
+                "UPDATE scheduled_tasks
+                 SET enabled = ?2, next_run_at = ?3
+                 WHERE task_id = ?1",
+                params![task_id, enabled_i64, next_ts],
+            )
+        } else {
+            self.conn.execute(
+                "UPDATE scheduled_tasks
+                 SET enabled = ?2
+                 WHERE task_id = ?1",
+                params![task_id, enabled_i64],
+            )
+        }
+    }
+
+    /// Atomically persists the post-dispatch state transition for a scheduled task.
+    pub fn record_scheduled_task_transition(
+        &self,
+        task_id: &str,
+        last_run_at: i64,
+        next_run_at: i64,
+        last_status: &str,
+        enabled: bool,
+    ) -> SqlResult<usize> {
+        self.conn.execute(
+            "UPDATE scheduled_tasks
+             SET last_run_at = ?2,
+                 next_run_at = ?3,
+                 last_status = ?4,
+                 enabled = ?5
+             WHERE task_id = ?1",
+            params![
+                task_id,
+                last_run_at,
+                next_run_at,
+                last_status,
+                if enabled { 1i64 } else { 0i64 },
+            ],
+        )
+    }
+
+    pub fn delete_scheduled_task(&self, task_id: &str) -> SqlResult<usize> {
+        self.conn.execute(
+            "DELETE FROM scheduled_tasks WHERE task_id = ?1",
+            params![task_id],
+        )
+    }
+}
+
+fn row_to_scheduled_task(row: &rusqlite::Row<'_>) -> SqlResult<ScheduledTaskRow> {
+    Ok(ScheduledTaskRow {
+        task_id: row.get(0)?,
+        name: row.get(1)?,
+        preset_kind: row.get(2)?,
+        cron_or_interval: row.get(3)?,
+        prompt_payload: row.get(4)?,
+        enabled: row.get::<_, i64>(5)? != 0,
+        last_run_at: row.get(6)?,
+        next_run_at: row.get(7)?,
+        last_status: row.get(8)?,
+        budget_limit: from_sql_u64(row.get::<_, i64>(9)?),
+    })
 }
 
 fn row_to_security_audit(row: &rusqlite::Row<'_>) -> SqlResult<SecurityAuditRow> {
@@ -1465,6 +1626,98 @@ mod tests {
             .expect("fetch step 3");
         assert_eq!(rows_after.len(), 1);
         assert_eq!(rows_after[0].vram_gib, None);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn scheduled_tasks_crud_due_queries_and_state_transitions() {
+        use super::ScheduledTaskRow;
+
+        let ws = temp_workspace("scheduled-tasks");
+        let db = ZirconDb::open_workspace(&ws).expect("open db");
+
+        let due_task = ScheduledTaskRow {
+            task_id: "sched_cluster_1".into(),
+            name: "Cluster Probe".into(),
+            preset_kind: "cluster_probe_and_plan".into(),
+            cron_or_interval: "every:5m".into(),
+            prompt_payload: r#"{"split_mode":"layer"}"#.into(),
+            enabled: true,
+            last_run_at: None,
+            next_run_at: 1_000_000,
+            last_status: None,
+            budget_limit: 50_000,
+        };
+        let future_task = ScheduledTaskRow {
+            task_id: "sched_eval_2".into(),
+            name: "Golden Eval".into(),
+            preset_kind: "golden_trajectory_eval".into(),
+            cron_or_interval: "0 3 * * *".into(),
+            prompt_payload: "{}".into(),
+            enabled: true,
+            last_run_at: None,
+            next_run_at: 2_000_000,
+            last_status: None,
+            budget_limit: 25_000,
+        };
+        let disabled_task = ScheduledTaskRow {
+            task_id: "sched_disabled_3".into(),
+            name: "Paused Night Shift".into(),
+            preset_kind: "night_shift_training_window".into(),
+            cron_or_interval: "window:22:00-06:00".into(),
+            prompt_payload: "{}".into(),
+            enabled: false,
+            last_run_at: None,
+            next_run_at: 500_000,
+            last_status: Some("paused".into()),
+            budget_limit: 100_000,
+        };
+
+        db.upsert_scheduled_task(&due_task).expect("upsert 1");
+        db.upsert_scheduled_task(&future_task).expect("upsert 2");
+        db.upsert_scheduled_task(&disabled_task).expect("upsert 3");
+
+        let all = db.list_scheduled_tasks().expect("list all");
+        assert_eq!(all.len(), 3);
+
+        let due = db.list_due_scheduled_tasks(1_000_000).expect("list due");
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].task_id, "sched_cluster_1");
+
+        let updated = db
+            .record_scheduled_task_transition(
+                "sched_cluster_1",
+                1_000_000,
+                1_300_000,
+                "ok: placement=layer",
+                true,
+            )
+            .expect("record transition");
+        assert_eq!(updated, 1);
+
+        let reloaded = db
+            .get_scheduled_task("sched_cluster_1")
+            .expect("get")
+            .expect("exists");
+        assert_eq!(reloaded.last_run_at, Some(1_000_000));
+        assert_eq!(reloaded.next_run_at, 1_300_000);
+        assert_eq!(reloaded.last_status.as_deref(), Some("ok: placement=layer"));
+        assert!(reloaded.enabled);
+
+        assert!(db
+            .list_due_scheduled_tasks(1_200_000)
+            .expect("none due")
+            .is_empty());
+
+        db.set_scheduled_task_enabled("sched_disabled_3", true, Some(1_100_000))
+            .expect("enable");
+        let due_after_enable = db.list_due_scheduled_tasks(1_100_000).expect("due now");
+        assert_eq!(due_after_enable.len(), 1);
+        assert_eq!(due_after_enable[0].task_id, "sched_disabled_3");
+
+        assert_eq!(db.delete_scheduled_task("sched_eval_2").expect("delete"), 1);
+        assert_eq!(db.list_scheduled_tasks().expect("remaining").len(), 2);
 
         let _ = std::fs::remove_dir_all(&ws);
     }

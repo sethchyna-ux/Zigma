@@ -14,8 +14,8 @@ pub use context::{
     WorkerCapabilitySnapshot,
 };
 pub use learning::{
-    extract_keywords, ContinuousLearningEngine, ContinuousLearningStats, ExperienceEpisode,
-    RecordEpisodeInput, RetrievedLesson, SftExportSummary,
+    extract_keywords, CapabilityScorecard, ContinuousLearningEngine, ContinuousLearningStats,
+    ExperienceEpisode, RecordEpisodeInput, RetrievedLesson, SftExportSummary,
 };
 pub use permissions::{
     suggest_non_destructive_path, AgentAction, AutomationBudget, PermissionDecision,

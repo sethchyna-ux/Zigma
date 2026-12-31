@@ -1068,6 +1068,53 @@ impl ZigmaApp {
                     self.state.agent.schedule_store =
                         crate::agent_scheduler::AgentScheduleStore::load_default();
                 }
+                UiEvent::DbScheduledTasksLoaded {
+                    tasks,
+                    flight_record,
+                    note,
+                } => {
+                    sync_night_shift_controls(&mut self.state.agent, &tasks);
+                    self.state.agent.db_scheduled_tasks = tasks;
+                    self.state.agent.db_schedules_loaded = true;
+                    self.state.agent.db_schedules_busy = false;
+                    if flight_record.is_some() {
+                        self.state.agent.latest_flight_record = flight_record;
+                    }
+                    if let Some(msg) = note {
+                        self.state.agent.db_schedule_note = Some(msg.clone());
+                        self.state.agent.status_line = msg;
+                    }
+                }
+                UiEvent::DbScheduledTaskRunFinished {
+                    summary,
+                    tasks,
+                    flight_record,
+                } => {
+                    sync_night_shift_controls(&mut self.state.agent, &tasks);
+                    self.state.agent.db_scheduled_tasks = tasks;
+                    self.state.agent.db_schedules_loaded = true;
+                    self.state.agent.db_schedules_busy = false;
+                    if flight_record.is_some() {
+                        self.state.agent.latest_flight_record = flight_record;
+                    }
+                    let msg = format!(
+                        "Run Now '{}' -> {:?} ({}, {} ms)",
+                        summary.name, summary.outcome, summary.status_label, summary.duration_ms
+                    );
+                    self.state.agent.db_schedule_note = Some(msg.clone());
+                    self.state.agent.status_line = msg;
+                }
+                UiEvent::DbFlightRecordInspected {
+                    flight_record,
+                    note,
+                } => {
+                    self.state.agent.db_schedules_busy = false;
+                    self.state.agent.latest_flight_record = flight_record;
+                    if let Some(msg) = note {
+                        self.state.agent.db_schedule_note = Some(msg.clone());
+                        self.state.agent.status_line = msg;
+                    }
+                }
                 UiEvent::AgentLearningUpdated { stats, note } => {
                     self.state.agent.learning_stats = stats;
                     if let Some(msg) = note {
@@ -3429,6 +3476,24 @@ fn parse_pipeline_telemetry(line: &str) -> Option<(f64, f64)> {
         }
     }
     boundary.zip(rpc)
+}
+
+fn sync_night_shift_controls(
+    agent: &mut crate::agent_state::AgentChatState,
+    tasks: &[zigma_core::db::ScheduledTaskRow],
+) {
+    if let Some(night) = tasks
+        .iter()
+        .find(|t| t.preset_kind == "night_shift_training_window")
+    {
+        if let Ok(zigma_core::scheduler::ScheduleSpec::Window(win)) =
+            zigma_core::scheduler::ScheduleSpec::parse(&night.cron_or_interval)
+        {
+            agent.night_shift_start_hour = (win.start_minute / 60).min(23) as u8;
+            agent.night_shift_end_hour = (win.end_minute / 60).min(23) as u8;
+            agent.night_shift_poll_mins = ((win.poll_interval_ms / 60_000).clamp(1, 240)) as u16;
+        }
+    }
 }
 
 fn command_line(state: &UiState) -> String {

@@ -15,6 +15,7 @@ pub(crate) mod generate;
 pub(crate) mod growth;
 pub(crate) mod plan;
 pub(crate) mod probe;
+pub(crate) mod schedule;
 pub(crate) mod train;
 pub(crate) mod train_audio;
 pub(crate) mod train_distributed;

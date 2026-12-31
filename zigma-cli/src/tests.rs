@@ -1138,3 +1138,247 @@ fn byte_patch_tokenizer_streams_raw_text_bytes() {
     assert!(inputs.iter().all(|t| *t < 256));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn schedule_cli_subcommands_parse_under_agent_and_top_level() {
+    use crate::args::{AgentSubcommand, CliSubcommand, ScheduleCommand};
+    use crate::Args;
+    use clap::Parser;
+
+    // 1. `agent schedule add` with optional --window and --budget
+    let parsed_add = Args::try_parse_from([
+        "zigma-cli",
+        "agent",
+        "schedule",
+        "add",
+        "--preset",
+        "NightShiftTrainingWindow",
+        "--cadence",
+        "every:15m",
+        "--window",
+        "22:00-06:00",
+        "--budget",
+        "100000",
+    ])
+    .expect("agent schedule add");
+    match parsed_add.command {
+        Some(CliSubcommand::Agent(a)) => match a.command {
+            AgentSubcommand::Schedule(s) => match s.command {
+                ScheduleCommand::Add {
+                    preset,
+                    cadence,
+                    window,
+                    budget,
+                    ..
+                } => {
+                    assert_eq!(preset, "NightShiftTrainingWindow");
+                    assert_eq!(cadence, "every:15m");
+                    assert_eq!(window.as_deref(), Some("22:00-06:00"));
+                    assert_eq!(budget, 100_000);
+                }
+                other => panic!("expected Add, got {other:?}"),
+            },
+        },
+        other => panic!("expected Agent subcommand, got {other:?}"),
+    }
+
+    // 2. Top-level `schedule add-custom`
+    let parsed_custom = Args::try_parse_from([
+        "zigma-cli",
+        "schedule",
+        "add-custom",
+        "--name",
+        "Daily Status Digest",
+        "--cadence",
+        "0 9 * * 1-5",
+        "--prompt",
+        "Summarize recent training runs and watchdog alerts",
+    ])
+    .expect("schedule add-custom");
+    match parsed_custom.command {
+        Some(CliSubcommand::Schedule(s)) => match s.command {
+            ScheduleCommand::AddCustom {
+                name,
+                cadence,
+                prompt,
+                ..
+            } => {
+                assert_eq!(name, "Daily Status Digest");
+                assert_eq!(cadence, "0 9 * * 1-5");
+                assert_eq!(prompt, "Summarize recent training runs and watchdog alerts");
+            }
+            other => panic!("expected AddCustom, got {other:?}"),
+        },
+        other => panic!("expected Schedule subcommand, got {other:?}"),
+    }
+
+    // 3. `list`, `run-now`, `seed-defaults`
+    let parsed_list = Args::try_parse_from(["zigma-cli", "agent", "schedule", "list"])
+        .expect("agent schedule list");
+    assert!(matches!(
+        parsed_list.command,
+        Some(CliSubcommand::Agent(ref a))
+            if matches!(a.command, AgentSubcommand::Schedule(ref s) if matches!(s.command, ScheduleCommand::List))
+    ));
+
+    let parsed_run_now =
+        Args::try_parse_from(["zigma-cli", "schedule", "run-now", "default_cluster_probe"])
+            .expect("schedule run-now");
+    assert!(matches!(
+        parsed_run_now.command,
+        Some(CliSubcommand::Schedule(ref s))
+            if matches!(&s.command, ScheduleCommand::RunNow { task_id } if task_id == "default_cluster_probe")
+    ));
+
+    let parsed_seed = Args::try_parse_from(["zigma-cli", "agent", "schedule", "seed-defaults"])
+        .expect("agent schedule seed-defaults");
+    assert!(matches!(
+        parsed_seed.command,
+        Some(CliSubcommand::Agent(ref a))
+            if matches!(a.command, AgentSubcommand::Schedule(ref s) if matches!(s.command, ScheduleCommand::SeedDefaults))
+    ));
+
+    // 4. `toggle` enforces mutually exclusive --enable / --disable (at least one required)
+    let toggle_en = Args::try_parse_from([
+        "zigma-cli",
+        "agent",
+        "schedule",
+        "toggle",
+        "default_cluster_probe",
+        "--enable",
+    ])
+    .expect("toggle --enable");
+    assert!(matches!(
+        toggle_en.command,
+        Some(CliSubcommand::Agent(ref a))
+            if matches!(
+                a.command,
+                AgentSubcommand::Schedule(ref s)
+                    if matches!(&s.command, ScheduleCommand::Toggle { task_id, enable: true, disable: false } if task_id == "default_cluster_probe")
+            )
+    ));
+
+    let toggle_dis = Args::try_parse_from([
+        "zigma-cli",
+        "schedule",
+        "toggle",
+        "default_cluster_probe",
+        "--disable",
+    ])
+    .expect("toggle --disable");
+    assert!(matches!(
+        toggle_dis.command,
+        Some(CliSubcommand::Schedule(ref s))
+            if matches!(&s.command, ScheduleCommand::Toggle { task_id, enable: false, disable: true } if task_id == "default_cluster_probe")
+    ));
+
+    assert!(
+        Args::try_parse_from(["zigma-cli", "schedule", "toggle", "default_cluster_probe"]).is_err(),
+        "toggle without --enable or --disable must fail"
+    );
+    assert!(
+        Args::try_parse_from([
+            "zigma-cli",
+            "schedule",
+            "toggle",
+            "default_cluster_probe",
+            "--enable",
+            "--disable",
+        ])
+        .is_err(),
+        "toggle with both --enable and --disable must fail"
+    );
+}
+
+#[test]
+fn schedule_cli_commands_seed_list_toggle_run_now_and_add_custom_roundtrip() {
+    use crate::args::ScheduleCommand;
+    use crate::commands::schedule::execute_schedule_command_in;
+
+    let ws = std::env::temp_dir().join(format!(
+        "zigma_cli_sched_rt_{}_{}",
+        std::process::id(),
+        zigma_core::db::now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+    // 1. Seed all 5 default recommended presets
+    let seeded_out = execute_schedule_command_in(&ws, &ScheduleCommand::SeedDefaults, false)
+        .expect("seed-defaults");
+    assert!(seeded_out.contains("default_cluster_probe"));
+    assert!(seeded_out.contains("default_governance_audit"));
+    assert!(seeded_out.contains("default_night_shift_training"));
+    assert!(seeded_out.contains("default_dataset_hygiene"));
+    assert!(seeded_out.contains("default_golden_eval"));
+
+    // 2. Add a custom prompt task
+    let custom_out = execute_schedule_command_in(
+        &ws,
+        &ScheduleCommand::AddCustom {
+            name: "Custom Ops Check".into(),
+            cadence: "every:30m".into(),
+            prompt: "Inspect cluster telemetry and lessons".into(),
+            window: None,
+            budget: 25_000,
+            task_id: Some("custom_ops_check".into()),
+        },
+        false,
+    )
+    .expect("add-custom");
+    assert!(custom_out.contains("custom_ops_check"));
+
+    // 3. Toggle disable then re-enable
+    let dis_out = execute_schedule_command_in(
+        &ws,
+        &ScheduleCommand::Toggle {
+            task_id: "default_cluster_probe".into(),
+            enable: false,
+            disable: true,
+        },
+        false,
+    )
+    .expect("toggle disable");
+    assert!(dis_out.contains("DISABLED"));
+
+    let en_out = execute_schedule_command_in(
+        &ws,
+        &ScheduleCommand::Toggle {
+            task_id: "default_cluster_probe".into(),
+            enable: true,
+            disable: false,
+        },
+        false,
+    )
+    .expect("toggle enable");
+    assert!(en_out.contains("ENABLED"));
+
+    // 4. Run-now immediate verification on both a preset and custom prompt
+    let run_preset = execute_schedule_command_in(
+        &ws,
+        &ScheduleCommand::RunNow {
+            task_id: "default_cluster_probe".into(),
+        },
+        false,
+    )
+    .expect("run-now preset");
+    assert!(run_preset.contains("Executed"));
+
+    let run_custom = execute_schedule_command_in(
+        &ws,
+        &ScheduleCommand::RunNow {
+            task_id: "custom_ops_check".into(),
+        },
+        false,
+    )
+    .expect("run-now custom");
+    assert!(run_custom.contains("Executed"));
+
+    // 5. List prints formatted table containing updated last_status & budget
+    let table = execute_schedule_command_in(&ws, &ScheduleCommand::List, false).expect("list");
+    assert!(table.contains("TASK ID"));
+    assert!(table.contains("BUDGET"));
+    assert!(table.contains("custom_ops_check"));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

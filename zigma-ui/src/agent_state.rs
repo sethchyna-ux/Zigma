@@ -149,6 +149,23 @@ pub struct PendingAgentApproval {
     pub target_run_id: Option<String>,
 }
 
+/// Compact UI snapshot of the latest FlightRecorder audit frame for scheduled tasks.
+#[derive(Debug, Clone)]
+pub struct FlightRecordOutcomeSummary {
+    pub sequence_number: u64,
+    pub record_id: String,
+    pub timestamp_utc: String,
+    pub task_id: String,
+    pub phase: String,
+    pub reasoning: String,
+    pub tool_name: String,
+    pub sanitized_result: String,
+    pub duration_ms: u64,
+    pub success: bool,
+    pub chain_verified: bool,
+    pub total_frames: usize,
+}
+
 /// Lifecycle state for an interactive external MCP tool approval card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpApprovalStatus {
@@ -266,6 +283,16 @@ pub struct AgentChatState {
     pub new_sched_value: String,
     pub new_sched_prompt: String,
     pub sched_status: Option<String>,
+    /// SQLite-backed recurring & time-windowed maintenance tasks from `zigma-db`.
+    pub db_scheduled_tasks: Vec<zigma_core::db::ScheduledTaskRow>,
+    pub db_schedules_loaded: bool,
+    pub db_schedules_busy: bool,
+    pub db_schedule_note: Option<String>,
+    pub show_maintenance_panel: bool,
+    pub latest_flight_record: Option<FlightRecordOutcomeSummary>,
+    pub night_shift_start_hour: u8,
+    pub night_shift_end_hour: u8,
+    pub night_shift_poll_mins: u16,
 }
 
 impl Default for AgentChatState {
@@ -341,6 +368,15 @@ impl Default for AgentChatState {
             new_sched_value: "60".into(),
             new_sched_prompt: String::new(),
             sched_status: None,
+            db_scheduled_tasks: Vec::new(),
+            db_schedules_loaded: false,
+            db_schedules_busy: false,
+            db_schedule_note: None,
+            show_maintenance_panel: false,
+            latest_flight_record: None,
+            night_shift_start_hour: 22,
+            night_shift_end_hour: 6,
+            night_shift_poll_mins: 15,
             watchdog_alerts: Vec::new(),
             escalation_report: None,
             failure_detector: zigma_core::agent::RepeatedFailureDetector::new(2),

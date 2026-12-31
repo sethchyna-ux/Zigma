@@ -6,10 +6,11 @@
 //! SFT training corpora (`.zigma/continuous_learning/agent_sft.txt` + `.jsonl`)
 //! so Zigma can continuously fine-tune its own weights.
 
+use crate::mcp::skills::{parse_skill_document, sanitize_skill_id, DiagnosticSeverity};
 use crate::security::SecretGuardrail;
 use crate::training::write_file_atomic;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -35,6 +36,8 @@ pub struct ExperienceEpisode {
     #[serde(default)]
     pub tools_used: Vec<String>,
     #[serde(default)]
+    pub skills_used: Vec<String>,
+    #[serde(default)]
     pub tool_errors: usize,
     pub outcome_score: f32,
     #[serde(default)]
@@ -54,6 +57,20 @@ pub struct RetrievedLesson {
     pub is_caution: bool,
     pub lesson: String,
     pub tools_used: Vec<String>,
+    #[serde(default)]
+    pub skills_used: Vec<String>,
+}
+
+/// Aggregated reliability scorecard for a single tool or skill learned across past tasks & jobs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CapabilityScorecard {
+    pub name: String,
+    pub successes: usize,
+    pub failures: usize,
+    pub success_rate: f32,
+    pub avg_score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_caution: Option<String>,
 }
 
 /// Summary statistics for the Continuous Learning UI & MCP tools.
@@ -84,6 +101,7 @@ pub struct RecordEpisodeInput {
     pub user_prompt: String,
     pub assistant_response: String,
     pub tools_used: Vec<String>,
+    pub skills_used: Vec<String>,
     pub tool_errors: usize,
     pub explicit_lesson: Option<String>,
 }
@@ -172,13 +190,15 @@ impl ContinuousLearningEngine {
                 &clean_prompt,
                 &clean_response,
                 &input.tools_used,
+                &input.skills_used,
                 input.tool_errors,
             ),
         };
 
         let keywords = extract_keywords(&format!(
-            "{clean_prompt} {distilled_lesson} {}",
-            input.tools_used.join(" ")
+            "{clean_prompt} {distilled_lesson} {} {}",
+            input.tools_used.join(" "),
+            input.skills_used.join(" ")
         ));
 
         let episode = ExperienceEpisode {
@@ -188,6 +208,7 @@ impl ContinuousLearningEngine {
             user_prompt: clean_prompt,
             assistant_response: clean_response,
             tools_used: input.tools_used,
+            skills_used: input.skills_used,
             tool_errors: input.tool_errors,
             outcome_score,
             user_feedback: None,
@@ -284,6 +305,7 @@ impl ContinuousLearningEngine {
                     is_caution: false,
                     lesson: ep.distilled_lesson,
                     tools_used: ep.tools_used,
+                    skills_used: ep.skills_used,
                 });
             } else if overlap >= 2 {
                 let score = lexical * recency;
@@ -294,6 +316,7 @@ impl ContinuousLearningEngine {
                     is_caution: true,
                     lesson: ep.distilled_lesson,
                     tools_used: ep.tools_used,
+                    skills_used: ep.skills_used,
                 });
             }
         }
@@ -333,12 +356,181 @@ impl ContinuousLearningEngine {
             } else {
                 format!(" [tools: {}]", item.tools_used.join(", "))
             };
+            let skills = if item.skills_used.is_empty() {
+                String::new()
+            } else {
+                format!(" [skills: {}]", item.skills_used.join(", "))
+            };
             out.push_str(&format!(
-                "- [{tag} | {}]{tools} {}\n",
+                "- [{tag} | {}]{tools}{skills} {}\n",
                 item.task_kind, item.lesson
             ));
         }
         out
+    }
+
+    /// Computes per-tool and per-skill success/failure scorecards across all recorded episodes,
+    /// revealing which tools and skills work reliably and which ones fail or require caution.
+    pub fn compute_tool_and_skill_scorecards(
+        &self,
+    ) -> (Vec<CapabilityScorecard>, Vec<CapabilityScorecard>) {
+        let episodes = self.load_episodes();
+        let tool_cards = aggregate_scorecards(&episodes, |ep| ep.tools_used.as_slice());
+        let skill_cards = aggregate_scorecards(&episodes, |ep| ep.skills_used.as_slice());
+        (tool_cards, skill_cards)
+    }
+
+    /// Distills recorded task & job episodes (what worked vs. what didn't, ranked by tool & skill
+    /// reliability) into a validated `SKILL.md` under `<zigma_dir>/skills/<skill_id>/SKILL.md`.
+    pub fn distill_learned_skill(
+        &self,
+        skill_id: &str,
+        trigger: &str,
+        task_kind_filter: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        let clean_id = sanitize_skill_id(skill_id);
+        if clean_id.is_empty() {
+            return Err("skill_id must contain at least one ASCII alphanumeric character".into());
+        }
+        let episodes: Vec<ExperienceEpisode> = self
+            .load_episodes()
+            .into_iter()
+            .filter(|ep| task_kind_filter.is_none_or(|f| ep.task_kind.eq_ignore_ascii_case(f)))
+            .collect();
+        if episodes.is_empty() {
+            return Err("No matching episodes available to distill into a learned skill".into());
+        }
+
+        let tool_cards = aggregate_scorecards(&episodes, |ep| ep.tools_used.as_slice());
+        let skill_cards = aggregate_scorecards(&episodes, |ep| ep.skills_used.as_slice());
+        let mut allowed_tools: Vec<String> = tool_cards
+            .iter()
+            .filter(|c| c.successes > 0)
+            .map(|c| c.name.clone())
+            .take(12)
+            .collect();
+        allowed_tools.sort();
+        allowed_tools.dedup();
+
+        let mut worked: Vec<&ExperienceEpisode> = episodes
+            .iter()
+            .filter(|ep| ep.outcome_score >= 0.5 && ep.tool_errors == 0)
+            .collect();
+        worked.sort_by(|a, b| {
+            b.outcome_score
+                .total_cmp(&a.outcome_score)
+                .then_with(|| b.timestamp_ms.cmp(&a.timestamp_ms))
+        });
+
+        let mut failed: Vec<&ExperienceEpisode> = episodes
+            .iter()
+            .filter(|ep| ep.outcome_score < 0.0 || ep.tool_errors > 0)
+            .collect();
+        failed.sort_by_key(|a| std::cmp::Reverse(a.timestamp_ms));
+
+        let mut md = String::new();
+        md.push_str("---\n");
+        md.push_str(&format!("id: {clean_id}\n"));
+        md.push_str(&format!("name: Learned Playbook ({clean_id})\n"));
+        md.push_str("version: 1.0.0\n");
+        md.push_str("risk_tier: read_only\n");
+        md.push_str(&format!(
+            "description: Auto-distilled lessons from {} Zigma task/job episode(s).\n",
+            episodes.len()
+        ));
+        md.push_str(&format!("trigger: {}\n", trigger.replace('\n', " ").trim()));
+        if !allowed_tools.is_empty() {
+            md.push_str("allowed_tools:\n");
+            for tool in &allowed_tools {
+                md.push_str(&format!("  - {tool}\n"));
+            }
+        }
+        md.push_str(
+            "output_contract: Apply proven tool/skill recipes and avoid documented failure modes.\n",
+        );
+        md.push_str("---\n\n");
+        md.push_str(&format!("# Learned Playbook: `{clean_id}`\n\n"));
+
+        md.push_str("## What Worked (Proven Recipes)\n");
+        if worked.is_empty() {
+            md.push_str("- No verified successful episodes recorded yet.\n");
+        } else {
+            for ep in worked.into_iter().take(10) {
+                let tools = if ep.tools_used.is_empty() {
+                    "none".to_string()
+                } else {
+                    ep.tools_used.join(", ")
+                };
+                md.push_str(&format!(
+                    "- **{}** (score {:.2}, tools: `{}`): {}\n",
+                    ep.task_kind, ep.outcome_score, tools, ep.distilled_lesson
+                ));
+            }
+        }
+
+        md.push_str("\n## What Did Not Work (Avoid Repeating)\n");
+        if failed.is_empty() {
+            md.push_str("- No failure cautions recorded yet.\n");
+        } else {
+            for ep in failed.into_iter().take(10) {
+                let tools = if ep.tools_used.is_empty() {
+                    "none".to_string()
+                } else {
+                    ep.tools_used.join(", ")
+                };
+                md.push_str(&format!(
+                    "- **{}** ({} error(s), tools: `{}`): {}\n",
+                    ep.task_kind, ep.tool_errors, tools, ep.distilled_lesson
+                ));
+            }
+        }
+
+        if !tool_cards.is_empty() || !skill_cards.is_empty() {
+            md.push_str("\n## Tool & Skill Reliability Scorecard\n");
+            for card in tool_cards.iter().take(10) {
+                md.push_str(&format!(
+                    "- Tool `{}`: {}/{} succeeded ({:.0}%)\n",
+                    card.name,
+                    card.successes,
+                    card.successes + card.failures,
+                    card.success_rate * 100.0
+                ));
+            }
+            for card in skill_cards.iter().take(10) {
+                md.push_str(&format!(
+                    "- Skill `{}`: {}/{} succeeded ({:.0}%)\n",
+                    card.name,
+                    card.successes,
+                    card.successes + card.failures,
+                    card.success_rate * 100.0
+                ));
+            }
+        }
+
+        // Validate generated SKILL.md against zigma-governance SkillSchema before saving.
+        let parsed = parse_skill_document(&md, &clean_id);
+        let errors: Vec<String> = parsed
+            .schema
+            .validate()
+            .into_iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .map(|d| format!("{}: {}", d.field, d.message))
+            .collect();
+        if !errors.is_empty() {
+            return Err(format!(
+                "Distilled skill failed schema validation: {}",
+                errors.join("; ")
+            ));
+        }
+
+        let zigma_root = self
+            .memory_path
+            .parent()
+            .unwrap_or_else(|| Path::new(".zigma"));
+        let skill_path = zigma_root.join("skills").join(&clean_id).join("SKILL.md");
+        write_file_atomic(&skill_path, md.as_bytes())
+            .map_err(|e| format!("Failed writing {}: {e}", skill_path.display()))?;
+        Ok(skill_path)
     }
 
     /// Returns aggregate statistics about recorded episodes and SFT readiness.
@@ -459,11 +651,75 @@ fn scrub_text(guardrail: &SecretGuardrail, raw: &str, max_chars: usize) -> Strin
     scrubbed.chars().take(max_chars).collect()
 }
 
+fn aggregate_scorecards<F>(episodes: &[ExperienceEpisode], extract: F) -> Vec<CapabilityScorecard>
+where
+    F: Fn(&ExperienceEpisode) -> &[String],
+{
+    struct Acc {
+        successes: usize,
+        failures: usize,
+        score_sum: f32,
+        latest_caution: Option<(i64, String)>,
+    }
+    let mut map: HashMap<String, Acc> = HashMap::new();
+    for ep in episodes {
+        let is_failure = ep.outcome_score < 0.0 || ep.tool_errors > 0;
+        let mut seen = HashSet::new();
+        for raw_name in extract(ep) {
+            let name = raw_name.trim();
+            if name.is_empty() || !seen.insert(name.to_string()) {
+                continue;
+            }
+            let entry = map.entry(name.to_string()).or_insert(Acc {
+                successes: 0,
+                failures: 0,
+                score_sum: 0.0,
+                latest_caution: None,
+            });
+            if is_failure {
+                entry.failures += 1;
+                if entry
+                    .latest_caution
+                    .as_ref()
+                    .is_none_or(|(ts, _)| ep.timestamp_ms >= *ts)
+                {
+                    entry.latest_caution = Some((ep.timestamp_ms, ep.distilled_lesson.clone()));
+                }
+            } else {
+                entry.successes += 1;
+            }
+            entry.score_sum += ep.outcome_score;
+        }
+    }
+    let mut out: Vec<CapabilityScorecard> = map
+        .into_iter()
+        .map(|(name, acc)| {
+            let total = (acc.successes + acc.failures).max(1) as f32;
+            CapabilityScorecard {
+                name,
+                successes: acc.successes,
+                failures: acc.failures,
+                success_rate: acc.successes as f32 / total,
+                avg_score: acc.score_sum / total,
+                latest_caution: acc.latest_caution.map(|(_, s)| s),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.success_rate
+            .total_cmp(&a.success_rate)
+            .then_with(|| (b.successes + b.failures).cmp(&(a.successes + a.failures)))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
 fn distill_lesson(
     task_kind: &str,
     prompt: &str,
     response: &str,
     tools_used: &[String],
+    skills_used: &[String],
     tool_errors: usize,
 ) -> String {
     let p_short: String = prompt
@@ -480,15 +736,20 @@ fn distill_lesson(
         .collect::<String>()
         .trim()
         .to_string();
+    let skill_note = if skills_used.is_empty() {
+        String::new()
+    } else {
+        format!(" skills [{}]", skills_used.join(", "))
+    };
     if tool_errors > 0 {
-        format!("Task '{p_short}' hit {tool_errors} tool error(s) -> {r_short}")
+        format!("Task '{p_short}'{skill_note} hit {tool_errors} tool error(s) -> {r_short}")
     } else if !tools_used.is_empty() {
         format!(
-            "For '{p_short}' ({task_kind}), tools [{}] succeeded -> {r_short}",
+            "For '{p_short}' ({task_kind}), tools [{}]{skill_note} succeeded -> {r_short}",
             tools_used.join(", ")
         )
     } else {
-        format!("For '{p_short}' -> {r_short}")
+        format!("For '{p_short}'{skill_note} -> {r_short}")
     }
 }
 
@@ -536,6 +797,7 @@ mod tests {
                     "Rebalancing stage_split_layer to 5 balances Mac Metal and GTX 1070 VRAM."
                         .into(),
                 tools_used: vec!["query_training_runs".into()],
+                skills_used: vec!["cluster-tuning".into()],
                 tool_errors: 0,
                 explicit_lesson: None,
             })
@@ -548,11 +810,37 @@ mod tests {
                 user_prompt: "Run cargo check on zigma-ui".into(),
                 assistant_response: "Failed with missing import".into(),
                 tools_used: vec!["cargo_check".into()],
+                skills_used: vec!["build-check".into()],
                 tool_errors: 1,
                 explicit_lesson: None,
             })
             .expect("record ep2");
         assert!(ep2.outcome_score < 0.0);
+
+        // Scorecards separate what worked vs what failed across tools and skills
+        let (tool_cards, skill_cards) = engine.compute_tool_and_skill_scorecards();
+        assert_eq!(tool_cards.len(), 2);
+        assert_eq!(tool_cards[0].name, "query_training_runs");
+        assert!((tool_cards[0].success_rate - 1.0).abs() < 1e-6);
+        assert_eq!(skill_cards[0].name, "cluster-tuning");
+        assert!(skill_cards
+            .iter()
+            .any(|c| c.name == "build-check" && c.failures == 1));
+
+        // Distill validated SKILL.md capturing both proven recipes and failure cautions
+        let skill_md_path = engine
+            .distill_learned_skill(
+                "learned-ops",
+                "Use when planning cluster runs or checking builds.",
+                None,
+            )
+            .expect("distill skill");
+        assert!(skill_md_path.is_file());
+        let skill_md = std::fs::read_to_string(&skill_md_path).expect("read skill");
+        assert!(skill_md.contains("What Worked"));
+        assert!(skill_md.contains("What Did Not Work"));
+        assert!(skill_md.contains("query_training_runs"));
+        assert!(skill_md.contains("cargo_check"));
 
         // Positive recall retrieves relevant GTX 1070 split lesson
         let hits = engine.recall_relevant("How do I tune GTX 1070 stage split?", 3);

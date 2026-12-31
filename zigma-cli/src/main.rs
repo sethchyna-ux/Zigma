@@ -72,6 +72,9 @@ async fn async_main(mut args: Args, matches: clap::ArgMatches) -> anyhow::Result
         return Ok(());
     }
 
+    if commands::schedule::run(&args)? {
+        return Ok(());
+    }
     if commands::growth::run(&args, &matches)? {
         return Ok(());
     }

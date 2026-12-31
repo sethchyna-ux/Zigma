@@ -354,7 +354,7 @@ impl ParsedCron {
             let secs = unix_min.saturating_mul(60);
             let days = secs.div_euclid(86_400);
             let rem = secs.rem_euclid(86_400);
-            (days, (rem / 60) as u32, (rem / 3600) as u32)
+            (days, ((rem % 3_600) / 60) as u32, (rem / 3600) as u32)
         };
         let (_year, month, dom, dow) = civil_from_days(year_day_sec);
         let dow_match = self.dow.matches(dow) || (dow == 0 && self.dow.matches(7));
