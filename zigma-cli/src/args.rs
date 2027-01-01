@@ -1009,6 +1009,10 @@ pub(crate) fn validate_execution_modes(args: &Args) -> anyhow::Result<()> {
         (args.inspect_gguf.is_some(), "--inspect-gguf"),
         (args.generate, "--generate"),
         (args.cubecl_probe, "--cubecl-probe"),
+        (
+            args.dry_run_plan || args.example_plan || args.plan_input.is_some(),
+            "--dry-run-plan/--example-plan/--plan-input",
+        ),
     ]
     .into_iter()
     .filter_map(|(enabled, name)| enabled.then_some(name))

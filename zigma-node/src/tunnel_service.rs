@@ -8,15 +8,16 @@
 //!    socket (`--tunnel-json-listen`, disabled by default; defaults to `127.0.0.1:50052`
 //!    when passed without an address) with bounded frame reads and handshake token verification.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures::{stream, Stream};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tonic::{Request, Response, Status, Streaming};
 use zigma_core::tunnel::{
     constant_time_eq, hash_auth_token_for_handshake, packet_to_proto_frame, proto_frame_to_payload,
@@ -28,6 +29,49 @@ use zigma_core::zgeneration::TunnelFrame;
 
 /// Maximum JSON line size accepted on the opt-in JSON duplex socket (1 MiB).
 const MAX_JSON_LINE_BYTES: usize = 1024 * 1024;
+/// Maximum concurrent TCP connections on the JSON duplex socket.
+const MAX_JSON_DUPLEX_CONNECTIONS: usize = 32;
+/// Handshake deadline on new JSON duplex TCP connections.
+const JSON_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Idle read timeout on authenticated JSON duplex TCP connections.
+const JSON_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// RAII claim ensuring one active stream owns a `tunnel_id` and cleans up `TunnelHub` on disconnect.
+struct TunnelSessionLease {
+    hub: Arc<TunnelHub>,
+    claimed: Arc<Mutex<HashSet<String>>>,
+    tunnel_id: String,
+}
+
+impl TunnelSessionLease {
+    fn try_acquire(
+        hub: Arc<TunnelHub>,
+        claimed: Arc<Mutex<HashSet<String>>>,
+        tunnel_id: String,
+    ) -> Result<Self, &'static str> {
+        let mut guard = claimed
+            .lock()
+            .map_err(|_| "tunnel claim registry poisoned")?;
+        if !guard.insert(tunnel_id.clone()) {
+            return Err("tunnel_id is already claimed by another active duplex session");
+        }
+        drop(guard);
+        Ok(Self {
+            hub,
+            claimed,
+            tunnel_id,
+        })
+    }
+}
+
+impl Drop for TunnelSessionLease {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.claimed.lock() {
+            guard.remove(&self.tunnel_id);
+        }
+        self.hub.remove_connection(&self.tunnel_id);
+    }
+}
 
 /// Tonic gRPC service implementing `zgeneration.ZigmaTunnelService`.
 #[derive(Clone)]
@@ -38,6 +82,7 @@ pub struct ZigmaTunnelGrpcService {
     node_runtime: String,
     node_gpu_summary: String,
     auth_token: Option<String>,
+    claimed_tunnels: Arc<Mutex<HashSet<String>>>,
 }
 
 impl ZigmaTunnelGrpcService {
@@ -55,6 +100,7 @@ impl ZigmaTunnelGrpcService {
             node_runtime: node_runtime.into(),
             node_gpu_summary: node_gpu_summary.into(),
             auth_token: None,
+            claimed_tunnels: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -122,6 +168,7 @@ impl ZigmaTunnelService for ZigmaTunnelGrpcService {
             .unwrap_or_else(|| "unknown-grpc-peer".to_string());
         let mut inbound = request.into_inner();
         let hub = Arc::clone(&self.hub);
+        let claimed_tunnels = Arc::clone(&self.claimed_tunnels);
         let node_id = self.node_id.clone();
         let node_listen = self.node_listen.clone();
         let node_runtime = self.node_runtime.clone();
@@ -132,7 +179,7 @@ impl ZigmaTunnelService for ZigmaTunnelGrpcService {
         let mut broadcast_rx = hub.subscribe_packets();
 
         tokio::spawn(async move {
-            let mut active_tunnel_id: Option<String> = None;
+            let mut active_lease: Option<TunnelSessionLease> = None;
 
             loop {
                 tokio::select! {
@@ -146,9 +193,37 @@ impl ZigmaTunnelService for ZigmaTunnelGrpcService {
                                         break;
                                     }
                                 };
-                                let (tunnel_id, origin, payload) = decoded;
+                                let (tunnel_id, _claimed_origin, payload) = decoded;
 
-                                // Always require & verify frame HMAC when a signing key is configured.
+                                // Bind the stream immutably to its first `tunnel_id` and prevent
+                                // cross-client tunnel hijacking.
+                                if let Some(ref lease) = active_lease {
+                                    if lease.tunnel_id != tunnel_id {
+                                        let _ = out_tx
+                                            .send(Err(Status::permission_denied(
+                                                "Cannot switch tunnel_id mid-stream",
+                                            )))
+                                            .await;
+                                        break;
+                                    }
+                                } else {
+                                    match TunnelSessionLease::try_acquire(
+                                        Arc::clone(&hub),
+                                        Arc::clone(&claimed_tunnels),
+                                        tunnel_id.clone(),
+                                    ) {
+                                        Ok(lease) => active_lease = Some(lease),
+                                        Err(msg) => {
+                                            let _ = out_tx
+                                                .send(Err(Status::permission_denied(msg)))
+                                                .await;
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                // Verify HMAC strictly against the server's authoritative key_epoch
+                                // (never trust client-supplied metadata["key_epoch"] to downgrade).
                                 if let Some(ref key) = signing_key {
                                     if frame.hmac_signature.is_empty() {
                                         let _ = out_tx
@@ -158,13 +233,11 @@ impl ZigmaTunnelService for ZigmaTunnelGrpcService {
                                             .await;
                                         break;
                                     }
-                                    let epoch = frame
-                                        .metadata
-                                        .get("key_epoch")
-                                        .and_then(|v| v.parse::<u64>().ok())
-                                        .or_else(|| hub.get_connection(&tunnel_id).map(|c| c.key_epoch))
+                                    let authoritative_epoch = hub
+                                        .get_connection(&tunnel_id)
+                                        .map(|c| c.key_epoch)
                                         .unwrap_or(1);
-                                    if !verify_frame_hmac(&frame, key, epoch) {
+                                    if !verify_frame_hmac(&frame, key, authoritative_epoch) {
                                         let _ = out_tx
                                             .send(Err(Status::permission_denied(
                                                 "Tunnel frame HMAC verification failed",
@@ -174,7 +247,10 @@ impl ZigmaTunnelService for ZigmaTunnelGrpcService {
                                     }
                                 }
 
-                                active_tunnel_id = Some(tunnel_id.clone());
+                                // Enforce ProgramEnd origin on all inbound remote client frames so
+                                // clients cannot spoof NodeEnd privileges or bypass ControlPriority.
+                                let origin = TunnelEndpoint::ProgramEnd;
+
                                 hub.ensure_inbound_connection(
                                     &tunnel_id,
                                     &node_id,
@@ -188,20 +264,17 @@ impl ZigmaTunnelService for ZigmaTunnelGrpcService {
                                 match hub.dispatch(&tunnel_id, origin, payload) {
                                     Ok(dispatched) => {
                                         // Generate an immediate Node-side acknowledgement frame when the
-                                        // client sends a Handshake or StateSync request so the peer sees
-                                        // live bidirectional confirmation.
-                                        if origin == TunnelEndpoint::ProgramEnd {
-                                            if let TunnelPacketPayload::Handshake { .. } = dispatched.payload {
-                                                let (generation, kv_pairs) = hub.shared_kv().snapshot();
-                                                let _ = hub.dispatch(
-                                                    &tunnel_id,
-                                                    TunnelEndpoint::NodeEnd,
-                                                    TunnelPacketPayload::StateSyncSnapshot {
-                                                        generation,
-                                                        kv_pairs,
-                                                    },
-                                                );
-                                            }
+                                        // client sends a Handshake so the peer sees live confirmation.
+                                        if let TunnelPacketPayload::Handshake { .. } = dispatched.payload {
+                                            let (generation, kv_pairs) = hub.shared_kv().snapshot();
+                                            let _ = hub.dispatch(
+                                                &tunnel_id,
+                                                TunnelEndpoint::NodeEnd,
+                                                TunnelPacketPayload::StateSyncSnapshot {
+                                                    generation,
+                                                    kv_pairs,
+                                                },
+                                            );
                                         }
                                     }
                                     Err(err) => {
@@ -221,9 +294,9 @@ impl ZigmaTunnelService for ZigmaTunnelGrpcService {
                     pkt_res = broadcast_rx.recv() => {
                         match pkt_res {
                             Ok(pkt) => {
-                                let matches_session = active_tunnel_id
-                                    .as_deref()
-                                    .is_some_and(|tid| tid == pkt.tunnel_id);
+                                let matches_session = active_lease
+                                    .as_ref()
+                                    .is_some_and(|lease| lease.tunnel_id == pkt.tunnel_id);
                                 if matches_session && pkt.origin == TunnelEndpoint::NodeEnd {
                                     let epoch = hub
                                         .get_connection(&pkt.tunnel_id)
@@ -306,9 +379,18 @@ impl NodeTunnelDaemon {
     ///
     /// When `auth_token` is configured, the first frame MUST be a `Handshake` whose
     /// `auth_token_hash` equals SHA-256(`ZIGMA_RPC_TOKEN`) (verified in constant time).
+    #[allow(dead_code)]
     pub async fn serve_json_duplex_socket(&self, bind_addr: SocketAddr) -> std::io::Result<()> {
         let listener = TcpListener::bind(bind_addr).await?;
+        self.serve_json_duplex_listener(listener).await
+    }
+
+    /// Serves JSON duplex connections from a pre-bound `TcpListener` with bounded concurrency,
+    /// handshake/idle timeouts, immutable tunnel-ID binding, and disconnect cleanup.
+    pub async fn serve_json_duplex_listener(&self, listener: TcpListener) -> std::io::Result<()> {
         let hub = Arc::clone(&self.hub);
+        let claimed_tunnels = Arc::new(Mutex::new(HashSet::new()));
+        let conn_semaphore = Arc::new(Semaphore::new(MAX_JSON_DUPLEX_CONNECTIONS));
         let expected_hash = self
             .auth_token
             .as_deref()
@@ -320,7 +402,13 @@ impl NodeTunnelDaemon {
 
         loop {
             let (socket, peer_addr) = listener.accept().await?;
+            let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                let mut s = socket;
+                let _ = write_json_error(&mut s, "maximum concurrent tunnel connections reached").await;
+                continue;
+            };
             let hub_conn = Arc::clone(&hub);
+            let claimed_conn = Arc::clone(&claimed_tunnels);
             let expected_hash_conn = expected_hash.clone();
             let node_id_conn = node_id.clone();
             let node_listen_conn = node_listen.clone();
@@ -329,19 +417,32 @@ impl NodeTunnelDaemon {
             let mut broadcast_rx = hub_conn.subscribe_packets();
 
             tokio::spawn(async move {
+                let _permit = permit;
                 let (read_half, mut write_half) = socket.into_split();
                 let mut reader = BufReader::new(read_half);
                 let mut line_buf = Vec::with_capacity(4096);
                 let mut authenticated = expected_hash_conn.is_none();
-                let mut bound_tunnel_id: Option<String> = None;
+                let mut active_lease: Option<TunnelSessionLease> = None;
 
                 loop {
                     line_buf.clear();
+                    let read_timeout = if authenticated {
+                        JSON_IDLE_TIMEOUT
+                    } else {
+                        JSON_HANDSHAKE_TIMEOUT
+                    };
                     tokio::select! {
-                        read_res = read_bounded_line(&mut reader, &mut line_buf, MAX_JSON_LINE_BYTES) => {
+                        read_res = tokio::time::timeout(
+                            read_timeout,
+                            read_bounded_line(&mut reader, &mut line_buf, MAX_JSON_LINE_BYTES)
+                        ) => {
                             match read_res {
-                                Ok(0) => break, // EOF
-                                Ok(_) => {
+                                Err(_) => {
+                                    let _ = write_json_error(&mut write_half, "tunnel socket timed out").await;
+                                    break;
+                                }
+                                Ok(Ok(0)) => break, // EOF
+                                Ok(Ok(_)) => {
                                     let Ok(line_str) = std::str::from_utf8(&line_buf) else {
                                         let _ = write_json_error(&mut write_half, "invalid UTF-8 frame").await;
                                         break;
@@ -381,7 +482,28 @@ impl NodeTunnelDaemon {
                                         authenticated = true;
                                     }
 
-                                    bound_tunnel_id = Some(inbound.tunnel_id.clone());
+                                    if let Some(ref lease) = active_lease {
+                                        if lease.tunnel_id != inbound.tunnel_id {
+                                            let _ = write_json_error(
+                                                &mut write_half,
+                                                "cannot switch tunnel_id mid-connection",
+                                            ).await;
+                                            break;
+                                        }
+                                    } else {
+                                        match TunnelSessionLease::try_acquire(
+                                            Arc::clone(&hub_conn),
+                                            Arc::clone(&claimed_conn),
+                                            inbound.tunnel_id.clone(),
+                                        ) {
+                                            Ok(lease) => active_lease = Some(lease),
+                                            Err(msg) => {
+                                                let _ = write_json_error(&mut write_half, msg).await;
+                                                break;
+                                            }
+                                        }
+                                    }
+
                                     hub_conn.ensure_inbound_connection(
                                         &inbound.tunnel_id,
                                         &node_id_conn,
@@ -399,7 +521,7 @@ impl NodeTunnelDaemon {
                                         let _ = write_json_error(&mut write_half, &err.to_string()).await;
                                     }
                                 }
-                                Err(err) => {
+                                Ok(Err(err)) => {
                                     let _ = write_json_error(&mut write_half, &err.to_string()).await;
                                     break;
                                 }
@@ -407,9 +529,9 @@ impl NodeTunnelDaemon {
                         }
                         pkt_res = broadcast_rx.recv(), if authenticated => {
                             if let Ok(pkt) = pkt_res {
-                                let matches_session = bound_tunnel_id
-                                    .as_deref()
-                                    .is_some_and(|tid| tid == pkt.tunnel_id);
+                                let matches_session = active_lease
+                                    .as_ref()
+                                    .is_some_and(|lease| lease.tunnel_id == pkt.tunnel_id);
                                 if matches_session && pkt.origin == TunnelEndpoint::NodeEnd {
                                     if let Ok(mut serialized) = serde_json::to_vec(&pkt) {
                                         serialized.push(b'\n');

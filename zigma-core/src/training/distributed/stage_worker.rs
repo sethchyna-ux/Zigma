@@ -31,12 +31,19 @@ pub struct DistributedStageWorker {
     pub boundary_wire_dtype: TensorWireDtype,
     pub freeze_llm: bool,
     pub max_batch_size: usize,
+    /// True after Phase-1 chunked resume weights upload until Phase-2 optimizer chunks finish.
+    pub resume_pending: bool,
+    /// Session peak learning rate preserved so `learning_rate == 0.0` restores peak rate rather than stale decayed rate.
+    pub peak_learning_rate: f64,
     pub(super) resident: Option<crate::training::autodiff::DeviceResidentStage>,
     pub(super) native_resident: Option<crate::training::native_stage::NativeResidentStage>,
     force_resident: bool,
     pending_frozen: bool,
     pending_gradients_finite: Option<bool>,
     pending_grad_norm_sq: Option<f64>,
+    seen_micro_batch_ids: std::collections::HashSet<u64>,
+    last_micro_batch_id: Option<u64>,
+    last_micro_batch_result: Option<(f32, Vec<f32>)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -94,13 +101,52 @@ impl DistributedStageWorker {
             boundary_wire_dtype: TensorWireDtype::TensorWireF32Le,
             freeze_llm: false,
             max_batch_size: 1,
+            resume_pending: false,
+            peak_learning_rate: learning_rate,
             resident: None,
             native_resident: None,
             force_resident: false,
             pending_frozen: false,
             pending_gradients_finite: None,
             pending_grad_norm_sq: None,
+            seen_micro_batch_ids: std::collections::HashSet::new(),
+            last_micro_batch_id: None,
+            last_micro_batch_result: None,
         }
+    }
+
+    /// Checks whether a non-zero `micro_batch_id` was already processed in the current optimizer step.
+    /// Returns `Ok(Some((loss, grads)))` if the most recent micro-batch is being idempotently retried,
+    /// `Err(...)` if an older duplicate `micro_batch_id` arrived out of order, or `Ok(None)` for a fresh micro-batch.
+    pub fn check_micro_batch_idempotency(
+        &self,
+        micro_batch_id: u64,
+    ) -> Result<Option<(f32, Vec<f32>)>, DistributedError> {
+        if micro_batch_id == 0 {
+            return Ok(None);
+        }
+        if self.last_micro_batch_id == Some(micro_batch_id) {
+            if let Some(ref cached) = self.last_micro_batch_result {
+                return Ok(Some(cached.clone()));
+            }
+        }
+        if self.seen_micro_batch_ids.contains(&micro_batch_id) {
+            return Err(DistributedError::Session(format!(
+                "duplicate micro_batch_id {micro_batch_id} in step {}; discard and replay step",
+                self.step
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Records the result of a completed non-committed micro-batch for idempotent retry replay.
+    pub fn record_micro_batch_result(&mut self, micro_batch_id: u64, loss: f32, grads: &[f32]) {
+        if micro_batch_id == 0 {
+            return;
+        }
+        self.seen_micro_batch_ids.insert(micro_batch_id);
+        self.last_micro_batch_id = Some(micro_batch_id);
+        self.last_micro_batch_result = Some((loss, grads.to_vec()));
     }
 
     pub fn with_device_resident(mut self, enabled: bool) -> Self {
@@ -295,41 +341,46 @@ impl DistributedStageWorker {
     }
 
     fn apply_host_weights(&mut self, map: &HashMap<String, Vec<f32>>) {
+        fn copy_checked(dst: &mut [f32], src: &[f32]) {
+            if dst.len() == src.len() {
+                dst.copy_from_slice(src);
+            }
+        }
         if let Some(w) = map.get("final_norm.gamma") {
-            self.final_norm.gamma.data.copy_from_slice(w);
+            copy_checked(&mut self.final_norm.gamma.data, w);
         }
         if let Some(w) = map.get("lm_head") {
-            self.lm_head.data.copy_from_slice(w);
+            copy_checked(&mut self.lm_head.data, w);
         }
 
         for (idx, layer) in self.layers.iter_mut().enumerate() {
             let global_layer = self.stage_start_layer + idx;
             if let Some(w) = map.get(&format!("layer_{global_layer}.norm1.gamma")) {
-                layer.norm1.gamma.data.copy_from_slice(w);
+                copy_checked(&mut layer.norm1.gamma.data, w);
             }
             if let Some(w) = map.get(&format!("layer_{global_layer}.attn.w_q")) {
-                layer.attn.w_q.data.copy_from_slice(w);
+                copy_checked(&mut layer.attn.w_q.data, w);
             }
             if let Some(w) = map.get(&format!("layer_{global_layer}.attn.w_k")) {
-                layer.attn.w_k.data.copy_from_slice(w);
+                copy_checked(&mut layer.attn.w_k.data, w);
             }
             if let Some(w) = map.get(&format!("layer_{global_layer}.attn.w_v")) {
-                layer.attn.w_v.data.copy_from_slice(w);
+                copy_checked(&mut layer.attn.w_v.data, w);
             }
             if let Some(w) = map.get(&format!("layer_{global_layer}.attn.w_out")) {
-                layer.attn.w_out.data.copy_from_slice(w);
+                copy_checked(&mut layer.attn.w_out.data, w);
             }
             if let Some(w) = map.get(&format!("layer_{global_layer}.norm2.gamma")) {
-                layer.norm2.gamma.data.copy_from_slice(w);
+                copy_checked(&mut layer.norm2.gamma.data, w);
             }
             if let Some(w) = map.get(&format!("layer_{global_layer}.mlp.w_gate")) {
-                layer.mlp.w_gate.data.copy_from_slice(w);
+                copy_checked(&mut layer.mlp.w_gate.data, w);
             }
             if let Some(w) = map.get(&format!("layer_{global_layer}.mlp.w_up")) {
-                layer.mlp.w_up.data.copy_from_slice(w);
+                copy_checked(&mut layer.mlp.w_up.data, w);
             }
             if let Some(w) = map.get(&format!("layer_{global_layer}.mlp.w_down")) {
-                layer.mlp.w_down.data.copy_from_slice(w);
+                copy_checked(&mut layer.mlp.w_down.data, w);
             }
         }
     }
@@ -530,6 +581,12 @@ impl DistributedStageWorker {
         }
 
         let effective_freeze = self.freeze_llm || freeze_weights;
+        if self.pending_steps > 0 && self.pending_frozen != effective_freeze {
+            return Err(DistributedError::Worker(
+                "invalid training batch: cannot mix freeze_weights=true and false within one optimizer step"
+                    .into(),
+            ));
+        }
 
         if self.use_native_backend() {
             let (loss_value, grad_activations) = {
@@ -579,7 +636,13 @@ impl DistributedStageWorker {
                 let input = graph
                     .tensor(activations, total_tokens, self.config.d_model)
                     .require_grad();
-                let hidden = if batch_size == 1 && (prefix_len > 0 || vlm_grid.is_some()) {
+                let hidden = if prefix_len > 0 || vlm_grid.is_some() {
+                    if batch_size > 1 {
+                        return Err(DistributedError::Worker(
+                            "invalid training batch: Burn VLM prefix/2D-RoPE requires batch_size == 1 (use native GPU backend for batched VLM)"
+                                .into(),
+                        ));
+                    }
                     graph.layers_prefix_vlm(
                         input.clone(),
                         self.stage_start_layer,
@@ -702,7 +765,13 @@ impl DistributedStageWorker {
             let input = graph
                 .tensor(activations, total_tokens, self.config.d_model)
                 .require_grad();
-            let hidden = if batch_size == 1 && (prefix_len > 0 || vlm_grid.is_some()) {
+            let hidden = if prefix_len > 0 || vlm_grid.is_some() {
+                if batch_size > 1 {
+                    return Err(DistributedError::Worker(
+                        "invalid training batch: CPU VLM prefix/2D-RoPE requires batch_size == 1"
+                            .into(),
+                    ));
+                }
                 graph.layers_prefix_vlm(
                     input.clone(),
                     self.stage_start_layer,
@@ -895,7 +964,12 @@ impl DistributedStageWorker {
                 .map_err(DistributedError::Worker);
         }
         if let Some(ref resident) = self.resident {
-            let res = if batch_size == 1 && (prefix_len > 0 || vlm_grid.is_some()) {
+            let res = if prefix_len > 0 || vlm_grid.is_some() {
+                if batch_size > 1 {
+                    return Err(DistributedError::Worker(
+                        "Burn VLM evaluation with prefix/2D-RoPE requires batch_size == 1".into(),
+                    ));
+                }
                 resident
                     .evaluate_stage_loss_masked_prefix_vlm(
                         activations,
@@ -921,6 +995,49 @@ impl DistributedStageWorker {
             };
             resident.flush_memory();
             return res;
+        }
+        if prefix_len > 0 || vlm_grid.is_some() {
+            if batch_size > 1 {
+                return Err(DistributedError::Worker(
+                    "CPU VLM evaluation with prefix/2D-RoPE requires batch_size == 1".into(),
+                ));
+            }
+            // Use DifferentiableModel on CPU Flex so VLM evaluation honors bidirectional prefix
+            // attention and 2D spatial RoPE instead of silently falling back to causal 1D RoPE.
+            let graph = crate::training::autodiff::DifferentiableModel::new_for_stage(
+                &self.config,
+                &self.export_host_weights(),
+                burn::tensor::Device::flex(),
+                self.stage_start_layer..self.stage_end_layer,
+                false,
+                true,
+            )
+            .map_err(DistributedError::Worker)?;
+            let input = graph.tensor(activations, seq_len, self.config.d_model).detach();
+            let hidden = graph
+                .layers_prefix_vlm(
+                    input,
+                    self.stage_start_layer,
+                    self.stage_end_layer,
+                    prefix_len,
+                    vlm_grid,
+                )
+                .detach();
+            let logits = graph.head(hidden).detach();
+            let loss = graph
+                .loss_masked(logits, masked_targets)
+                .map_err(DistributedError::Worker)?;
+            let val = crate::training::autodiff::values(loss.detach())
+                .map_err(DistributedError::Worker)?
+                .first()
+                .copied()
+                .ok_or_else(|| DistributedError::Worker("Missing scalar eval loss".into()))?;
+            if !val.is_finite() {
+                return Err(DistributedError::NonFinite(format!(
+                    "worker evaluated non-finite VLM loss ({val})"
+                )));
+            }
+            return Ok(val);
         }
         let d_model = self.config.d_model;
         let vocab = self.config.vocab_size;
@@ -1101,6 +1218,9 @@ impl DistributedStageWorker {
         self.pending_frozen = false;
         self.pending_gradients_finite = None;
         self.pending_grad_norm_sq = None;
+        self.seen_micro_batch_ids.clear();
+        self.last_micro_batch_id = None;
+        self.last_micro_batch_result = None;
     }
 
     /// Commits all gradients accumulated by prior micro-batch RPCs as one
@@ -1119,6 +1239,13 @@ impl DistributedStageWorker {
             return Err(DistributedError::Worker(
                 "no pending micro-batch gradients to commit".into(),
             ));
+        }
+        if let Some(scale) = external_scale {
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(DistributedError::Worker(format!(
+                    "invalid global gradient clip scale {scale}"
+                )));
+            }
         }
         let divisor = self.pending_steps as f32;
         if self.freeze_llm || self.pending_frozen {
@@ -1258,14 +1385,34 @@ impl DistributedStageWorker {
                 }
             }
             self.pending_averaged = true;
+            self.pending_gradients_finite = None;
+            self.pending_grad_norm_sq = None;
+        }
+        let (gradients_finite, grad_norm_sq) =
+            match (self.pending_gradients_finite, self.pending_grad_norm_sq) {
+                (Some(finite), Some(norm_sq)) => (finite, norm_sq),
+                _ => match crate::training::autodiff::checked_grad_norm_sq(&self.pending_gradients)
+                {
+                    Some(norm_sq) if norm_sq.is_finite() => {
+                        self.pending_gradients_finite = Some(true);
+                        self.pending_grad_norm_sq = Some(norm_sq);
+                        (true, norm_sq)
+                    }
+                    _ => {
+                        self.pending_gradients_finite = Some(false);
+                        self.pending_grad_norm_sq = Some(f64::NAN);
+                        (false, f64::NAN)
+                    }
+                },
+            };
+        if !gradients_finite || !grad_norm_sq.is_finite() {
+            self.discard_pending_gradients();
+            return Err(DistributedError::NonFinite(
+                "worker computed non-finite parameter gradients".into(),
+            ));
         }
         match external_scale {
             Some(scale) => {
-                if !scale.is_finite() || scale <= 0.0 {
-                    return Err(DistributedError::Worker(format!(
-                        "invalid global gradient clip scale {scale}"
-                    )));
-                }
                 crate::training::autodiff::scale_gradients(&mut self.pending_gradients, scale);
             }
             None => {
@@ -1361,10 +1508,10 @@ impl Drop for DistributedStageWorker {
     fn drop(&mut self) {
         let had_native = self.native_resident.take().is_some();
         let had_resident = self.resident.take().is_some() || had_native;
-        if !had_resident && self.training_backend == "wgpu" {
-            let wgpu_dev = burn::tensor::Device::wgpu(Default::default());
-            let _ = wgpu_dev.sync();
-            wgpu_dev.memory_cleanup();
+        if !had_resident && matches!(self.training_backend.as_str(), "wgpu" | "cuda") {
+            let dev = self.effective_base_device();
+            let _ = dev.sync();
+            dev.memory_cleanup();
         }
         if let Some(ref gpu) = self.gpu {
             gpu.flush_and_reclaim();

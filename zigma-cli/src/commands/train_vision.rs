@@ -975,6 +975,9 @@ pub(crate) async fn execute_vlm_training_distributed(
     let mut worker_trainer_cfg = trainer.config.clone();
     if args.worker_backend != "auto" {
         worker_trainer_cfg.backend = args.worker_backend.clone();
+    } else if matches!(trainer.config.backend.as_str(), "metal" | "native-cuda") {
+        // Let remote Linux/CUDA workers pick their own optimal compiled backend instead of rejecting "metal".
+        worker_trainer_cfg.backend = "auto".into();
     }
     let init_resp = client
         .init_session_state_with_options(
@@ -1077,7 +1080,7 @@ pub(crate) async fn execute_vlm_training_distributed(
         .config
         .max_seq_len
         .saturating_sub(v_cfg.num_patches());
-    let prefetch_rx = spawn_vlm_prefetch_queue(
+    let mut prefetch_rx = Some(spawn_vlm_prefetch_queue(
         dataset,
         v_cfg.clone(),
         clip_tower.clone(),
@@ -1086,7 +1089,7 @@ pub(crate) async fn execute_vlm_training_distributed(
         micro_batches,
         Arc::clone(&cancel_flag),
         2,
-    );
+    ));
     let mut last_dataset_cursor;
 
     for step in start_step..total_steps {
@@ -1095,7 +1098,17 @@ pub(crate) async fn execute_vlm_training_distributed(
             break;
         }
         let t0 = Instant::now();
-        let (owned_samples, step_text_tokens, cursor) = match prefetch_rx.recv() {
+        let Some(rx) = prefetch_rx.take() else {
+            break;
+        };
+        let (rx, recv_res) = tokio::task::spawn_blocking(move || {
+            let item = rx.recv();
+            (rx, item)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("VLM prefetch recv task failed: {e}"))?;
+        prefetch_rx = Some(rx);
+        let (owned_samples, step_text_tokens, cursor) = match recv_res {
             Ok(Ok(data)) => data,
             Ok(Err(e)) => anyhow::bail!("VLM batch prefetch failed: {e}"),
             Err(_) => break,

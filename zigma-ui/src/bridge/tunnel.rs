@@ -18,14 +18,16 @@ use std::time::{Duration, Instant};
 
 use futures::stream;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc as tokio_mpsc;
 use tonic::metadata::MetadataValue;
-use tonic::transport::Endpoint;
+use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
 use tonic::Request;
 use zigma_core::tunnel::{
-    hash_auth_token_for_handshake, packet_to_proto_frame, proto_frame_to_payload, ControlPriority,
-    DuplexPermissions, LinkState, TunnelConnectionInfo, TunnelEndpoint, TunnelGuardrails,
-    TunnelHub, TunnelLogEntry, TunnelPacketPayload, TunnelProtocol,
+    hash_auth_token_for_handshake, packet_to_proto_frame, proto_frame_to_payload,
+    verify_frame_hmac, ControlPriority, DuplexPermissions, LinkState, TunnelConnectionInfo,
+    TunnelEndpoint, TunnelGuardrails, TunnelHub, TunnelLogEntry, TunnelPacketPayload,
+    TunnelProtocol,
 };
 use zigma_core::zgeneration::zigma_tunnel_service_client::ZigmaTunnelServiceClient;
 use zigma_core::zgeneration::TunnelFrame;
@@ -523,10 +525,11 @@ impl TunnelUiBridge {
 
         let ep_task = endpoint.clone();
         let tid_task = tunnel_id.clone();
+        let hub_task = Arc::clone(&self.hub);
         let out_tx_handshake = out_tx.clone();
         let task = rt.spawn(async move {
             let started = Instant::now();
-            let parsed_ep = match Endpoint::from_shared(ep_task.clone()) {
+            let mut parsed_ep = match Endpoint::from_shared(ep_task.clone()) {
                 Ok(ep) => ep.connect_timeout(Duration::from_secs(5)).tcp_nodelay(true),
                 Err(err) => {
                     let _ = ev_tx.send(RemoteTunnelEvent::Disconnected {
@@ -536,6 +539,44 @@ impl TunnelUiBridge {
                     return;
                 }
             };
+            if is_tls {
+                let mut tls = ClientTlsConfig::new().with_enabled_roots();
+                if let Ok(ca_path) = std::env::var("ZIGMA_TLS_CA_CERT") {
+                    let trimmed = ca_path.trim();
+                    if !trimmed.is_empty() {
+                        match std::fs::read_to_string(trimmed) {
+                            Ok(pem) => {
+                                tls = tls.ca_certificate(Certificate::from_pem(pem));
+                            }
+                            Err(err) => {
+                                let _ = ev_tx.send(RemoteTunnelEvent::Disconnected {
+                                    endpoint: ep_task,
+                                    reason: format!(
+                                        "Failed reading ZIGMA_TLS_CA_CERT '{trimmed}': {err}"
+                                    ),
+                                });
+                                return;
+                            }
+                        }
+                    }
+                }
+                if let Ok(domain) = std::env::var("ZIGMA_TLS_DOMAIN") {
+                    let trimmed = domain.trim();
+                    if !trimmed.is_empty() {
+                        tls = tls.domain_name(trimmed.to_string());
+                    }
+                }
+                parsed_ep = match parsed_ep.tls_config(tls) {
+                    Ok(ep) => ep,
+                    Err(err) => {
+                        let _ = ev_tx.send(RemoteTunnelEvent::Disconnected {
+                            endpoint: ep_task,
+                            reason: format!("Invalid TLS configuration: {err}"),
+                        });
+                        return;
+                    }
+                };
+            }
 
             let channel = match parsed_ep.connect().await {
                 Ok(ch) => ch,
@@ -603,20 +644,57 @@ impl TunnelUiBridge {
             if let Ok(frame) =
                 packet_to_proto_frame(&hs_pkt, token.as_deref().map(str::as_bytes), 1)
             {
-                if out_tx_handshake.send(frame).await.is_ok() {
-                    let _ = ev_tx.send(RemoteTunnelEvent::Inbound {
-                        tunnel_id: hs_pkt.tunnel_id.clone(),
-                        origin: TunnelEndpoint::ProgramEnd,
-                        payload: hs_pkt.payload,
-                    });
-                }
+                let _ = out_tx_handshake.send(frame).await;
             }
 
             let mut inbound = response.into_inner();
+            let mut min_accepted_epoch: u64 = hub_task
+                .get_connection(&hs_pkt.tunnel_id)
+                .map(|c| c.key_epoch)
+                .unwrap_or(1)
+                .max(1);
             loop {
                 match inbound.message().await {
                     Ok(Some(frame)) => {
+                        if let Some(ref tok) = token {
+                            let hub_epoch = hub_task
+                                .get_connection(&frame.tunnel_id)
+                                .or_else(|| hub_task.get_connection(&hs_pkt.tunnel_id))
+                                .map(|c| c.key_epoch)
+                                .unwrap_or(min_accepted_epoch)
+                                .max(min_accepted_epoch);
+                            let declared_epoch = frame
+                                .metadata
+                                .get("key_epoch")
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .filter(|&ep| ep >= hub_epoch);
+                            let verified_epoch = if verify_frame_hmac(
+                                &frame,
+                                tok.as_bytes(),
+                                hub_epoch,
+                            ) {
+                                Some(hub_epoch)
+                            } else if let Some(ep) = declared_epoch {
+                                verify_frame_hmac(&frame, tok.as_bytes(), ep).then_some(ep)
+                            } else {
+                                None
+                            };
+                            let Some(epoch) = verified_epoch else {
+                                let _ = ev_tx.send(RemoteTunnelEvent::Disconnected {
+                                    endpoint: ep_task,
+                                    reason: format!(
+                                        "Inbound tunnel frame failed HMAC verification (min_epoch={hub_epoch})"
+                                    ),
+                                });
+                                break;
+                            };
+                            min_accepted_epoch = epoch;
+                        }
                         if let Ok((tid, origin, payload)) = proto_frame_to_payload(&frame) {
+                            // Ignore echoed ProgramEnd frames; only ingest NodeEnd frames from remote server.
+                            if origin == TunnelEndpoint::ProgramEnd {
+                                continue;
+                            }
                             if ev_tx
                                 .send(RemoteTunnelEvent::Inbound {
                                     tunnel_id: tid,
@@ -1221,7 +1299,7 @@ impl TunnelUiBridge {
     }
 
     fn forward_packet_if_live(&mut self, pkt: &zigma_core::tunnel::TunnelPacket) {
-        if !self.transport_state.is_live() {
+        if !self.transport_state.is_live() || pkt.origin != TunnelEndpoint::ProgramEnd {
             return;
         }
         let outbound = self.live_handle.lock().ok().and_then(|guard| {
@@ -1295,7 +1373,9 @@ fn tunnel_id_for_node(label: &str, endpoint: &str) -> String {
         .next()
         .filter(|p| p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty())
         .unwrap_or("50051");
-    format!("zt-{}-{}", slug, port_hint)
+    let digest = Sha256::digest(endpoint.trim().as_bytes());
+    let suffix = format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2]);
+    format!("zt-{}-{}-{}", slug, port_hint, suffix)
 }
 
 fn extract_quoted(s: &str) -> Option<String> {
@@ -1405,5 +1485,12 @@ mod tests {
         assert!((updated.node_vram_used_gb - 6.0).abs() < 0.01);
         assert!((updated.node_vram_total_gb - 8.0).abs() < 0.01);
         assert_eq!(updated.live_node_task, "Training step 120/500");
+    }
+
+    #[test]
+    fn tunnel_id_for_node_avoids_truncation_collisions() {
+        let a = tunnel_id_for_node("Arch Linux CUDA Worker Node Alpha", "http://10.77.0.2:50051");
+        let b = tunnel_id_for_node("Arch Linux CUDA Worker Node Beta", "http://10.77.0.3:50051");
+        assert_ne!(a, b);
     }
 }

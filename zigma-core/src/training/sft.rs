@@ -93,6 +93,14 @@ impl SftDataset {
         self.examples.iter().map(|e| e.unmasked_tokens).sum()
     }
 
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn seek(&mut self, cursor: usize) {
+        self.cursor = cursor;
+    }
+
     /// Returns the next `(inputs, masked_targets)` pair, cycling through the dataset.
     pub fn next_example(&mut self) -> (&[u32], &[i64]) {
         let idx = self.cursor % self.examples.len();

@@ -121,6 +121,8 @@ message InitSessionRequest {
   TensorWireDtype requested_wire_dtype = 13;
   bool freeze_llm = 14;
   uint32 max_batch_size = 15;
+  // When true, Phase-1 weights were uploaded and Phase-2 optimizer chunks must complete before stepping.
+  bool resume_pending = 16;
 }
 
 message InitSessionResponse {
@@ -159,6 +161,8 @@ message PipelineStepRequest {
   uint32 batch_size = 13;
   uint32 prefix_len = 14;
   uint32 vlm_grid = 15;
+  // Monotonic non-zero idempotency key per micro-batch (0 = legacy untracked).
+  uint64 micro_batch_id = 16;
 }
 
 message PipelineStepResponse {

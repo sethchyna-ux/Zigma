@@ -431,12 +431,23 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
             .checkbox(&mut state.training.distributed, "Distributed pipeline")
             .on_hover_text("Split layers or tensor rows between this coordinator and a remote zigma-node gRPC worker")
             .changed();
-        if dist_changed
-            && state.training.distributed
-            && state.training.worker.trim().is_empty()
-            && !state.worker_endpoint.trim().is_empty()
-        {
-            state.training.worker = state.worker_endpoint.clone();
+        if dist_changed {
+            if state.training.distributed
+                && state.training.worker.trim().is_empty()
+                && !state.worker_endpoint.trim().is_empty()
+            {
+                state.training.worker = state.worker_endpoint.clone();
+            } else if !state.training.distributed
+                && !state.training.execution_plan.trim().is_empty()
+                && state
+                    .planner_plan
+                    .as_ref()
+                    .map(|p| p.memory_plan.devices.len() > 1)
+                    .unwrap_or(true)
+            {
+                // Avoid carrying a multi-device --from-plan into local single-node training.
+                state.training.execution_plan.clear();
+            }
         }
     });
 
@@ -1693,6 +1704,23 @@ fn draw_training_loss_plot(
 }
 
 fn discover_local_clip_vision_models() -> Vec<(String, String)> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    type ClipModelCache = (Instant, Vec<(String, String)>);
+    static CACHE: OnceLock<Mutex<ClipModelCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new((
+            Instant::now() - Duration::from_secs(60),
+            Vec::new(),
+        ))
+    });
+    if let Ok(guard) = cache.lock() {
+        if guard.0.elapsed() < Duration::from_secs(5) {
+            return guard.1.clone();
+        }
+    }
+
     let mut found: Vec<(String, String)> = Vec::new();
     let root = PathBuf::from("models/vision");
     if let Ok(entries) = std::fs::read_dir(&root) {
@@ -1736,6 +1764,9 @@ fn discover_local_clip_vision_models() -> Vec<(String, String)> {
         }
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = (Instant::now(), found.clone());
+    }
     found
 }
 
@@ -2012,8 +2043,13 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
             .then(|| PathBuf::from(state.training.tokenizer_path.trim())),
         data: (!state.training.data.trim().is_empty())
             .then(|| PathBuf::from(state.training.data.trim())),
-        execution_plan: (!state.training.execution_plan.trim().is_empty())
-            .then(|| PathBuf::from(state.training.execution_plan.trim())),
+        execution_plan: (!state.training.execution_plan.trim().is_empty()
+            && (state.training.distributed
+                || state
+                    .planner_plan
+                    .as_ref()
+                    .is_some_and(|p| p.memory_plan.devices.len() <= 1)))
+        .then(|| PathBuf::from(state.training.execution_plan.trim())),
         split_mode: state.training.split_mode.clone(),
         stage_split_layer: (state.training.split_mode == "layer" && state.training.distributed)
             .then(|| {

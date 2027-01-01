@@ -23,7 +23,7 @@ pub use auto_fit::{
 };
 pub use buffer_accounting::{
     DeviceMemoryAllocation, GpuDevice, MemoryAccountingEngine, MemoryAccountingError, ModelSpec,
-    MultiGpuMemoryPlan, MANDATORY_SAFETY_RESERVE_BYTES,
+    MultiGpuMemoryPlan, WorkloadProfile, MANDATORY_SAFETY_RESERVE_BYTES,
 };
 pub use interconnect::{InterconnectLink, InterconnectTopology, InterconnectType, TopologyWarning};
 pub use lora::{
@@ -58,18 +58,39 @@ pub fn query_process_vram_bytes(gpu_active: bool) -> Option<u64> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let output = std::process::Command::new("nvidia-smi")
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        // Cache process VRAM queries for 2 seconds so per-step telemetry loops do not fork
+        // `nvidia-smi` synchronously on every training step.
+        static LAST_SAMPLE: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
+        const CACHE_TTL: Duration = Duration::from_secs(2);
+
+        if let Ok(guard) = LAST_SAMPLE.lock() {
+            if let Some((ts, cached)) = *guard {
+                if ts.elapsed() < CACHE_TTL {
+                    return cached;
+                }
+            }
+        }
+
+        let measured = std::process::Command::new("nvidia-smi")
             .args([
                 "--query-compute-apps=pid,used_gpu_memory",
                 "--format=csv,noheader,nounits",
             ])
             .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                parse_nvidia_smi_pid_bytes(&stdout, std::process::id())
+            });
+
+        if let Ok(mut guard) = LAST_SAMPLE.lock() {
+            *guard = Some((Instant::now(), measured));
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_nvidia_smi_pid_bytes(&stdout, std::process::id())
+        measured
     }
 }
 
@@ -336,5 +357,121 @@ mod tests {
         );
         assert_eq!(parse_nvidia_smi_pid_bytes(sample, 9999), None);
         assert_eq!(parse_nvidia_smi_pid_bytes("4242, 0\n", 4242), None);
+    }
+
+    #[test]
+    fn training_workload_accounts_for_adamw_grads_activations_and_lora() {
+        let devices = vec![
+            GpuDevice::new(1, "Coord", 16 << 30, 14 << 30),
+            GpuDevice::new(2, "Worker", 16 << 30, 14 << 30),
+        ];
+        let topo = InterconnectTopology::homogeneous_mesh(&[1, 2], InterconnectType::HostBridge);
+        let base_model = ModelSpec::new_transformer(
+            "train-test",
+            12,
+            1024,
+            2816,
+            16,
+            8,
+            4.0,
+            512 * 1024 * 1024,
+        )
+        .with_vocab_size(32_000)
+        .with_lm_head_bytes(256 * 1024 * 1024);
+        let train_model = base_model
+            .clone()
+            .with_workload(WorkloadProfile::training_adamw_fp32(false, 2, false));
+
+        let inf_plan = MultiGpuPlanner::plan(
+            SplitMode::Layer,
+            &devices,
+            &topo,
+            &base_model,
+            4,
+            512,
+            None,
+            None,
+            None,
+        )
+        .expect("inference plan");
+        let train_plan = MultiGpuPlanner::plan(
+            SplitMode::Layer,
+            &devices,
+            &topo,
+            &train_model,
+            4,
+            512,
+            None,
+            None,
+            None,
+        )
+        .expect("training plan");
+
+        assert!(
+            train_plan.memory_plan.total_allocated_bytes
+                > inf_plan.memory_plan.total_allocated_bytes * 3,
+            "FP32 AdamW training plan must exceed 3x inference-only weights"
+        );
+        assert!(train_plan.memory_plan.devices.iter().all(|d| d.optimizer_state_bytes > 0 && d.gradient_bytes > 0));
+        // Non-zero device_id (1, 2) must still extract the exact pipeline split layer
+        assert!(train_plan.planned_layer_split().is_some_and(|s| s > 0 && s < 12));
+
+        // Q4 residual buffer must stay at FP16/FP32 activation precision, never 0.5 B/elem
+        let q4_model = ModelSpec::new_transformer("q4-test", 4, 1024, 2816, 16, 8, 0.5, 0);
+        assert_eq!(q4_model.residual_stream_buffer_bytes(2, 128), 2 * 128 * 1024 * 2);
+
+        // Invalid row splits (negative / NaN / mismatched length) must be rejected
+        assert!(MemoryAccountingEngine::calculate_row_split(
+            &devices,
+            &base_model,
+            1,
+            128,
+            Some(&[3.0, -1.0])
+        )
+        .is_err());
+        assert!(MemoryAccountingEngine::calculate_row_split(
+            &devices,
+            &base_model,
+            1,
+            128,
+            Some(&[f64::NAN, 1.0])
+        )
+        .is_err());
+        assert!(MemoryAccountingEngine::calculate_row_split(
+            &devices,
+            &base_model,
+            1,
+            128,
+            Some(&[0.5, 0.25, 0.25])
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn plan_with_auto_fit_succeeds_when_model_exceeds_vram() {
+        let devices = vec![GpuDevice::new(0, "Small-GPU", 6 << 30, 4 << 30)];
+        let topo = InterconnectTopology::default();
+        let host = HostRamSpec::new(32 << 30, 24 << 30);
+        let disk = DiskOffloadSpec::new("/tmp/zigma_autofit_exceeds", 100 << 30);
+        let pipeline = DiffusionPipelineSpec::sdxl_pipeline();
+        let huge_model =
+            ModelSpec::new_transformer("huge-7b", 32, 4096, 11008, 32, 32, 2.0, 1 << 30);
+        let plan = MultiGpuPlanner::plan_with_auto_fit(
+            SplitMode::Layer,
+            &devices,
+            &topo,
+            &huge_model,
+            1,
+            1024,
+            None,
+            None,
+            None,
+            &pipeline,
+            &host,
+            Some(&disk),
+        )
+        .expect("plan_with_auto_fit must not fail before AutoFit offload runs");
+        assert!(plan.auto_fit_plan.is_some());
+        assert!(plan.auto_fit_plan.as_ref().unwrap().requires_host_offload());
     }
 }

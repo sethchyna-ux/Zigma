@@ -7,10 +7,6 @@ use eframe::egui::{self, RichText, TextEdit};
 
 fn rpc_auth_is_configured() -> bool {
     crate::rpc_token::is_configured()
-        || std::env::var("ZIGMA_RPC_TOKEN")
-            .ok()
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
 }
 
 fn draw_rpc_auth_pill(ui: &mut egui::Ui, configured: bool) {
@@ -74,11 +70,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         .clicked()
                     {
                         bridge.send(BridgeCommand::ProbeHardware);
-                        for (index, node) in state.cluster_nodes.iter_mut().enumerate() {
+                        for node in state.cluster_nodes.iter_mut() {
                             node.probing = true;
                             node.status_detail = "Probing…".into();
                             bridge.send(BridgeCommand::ProbeClusterNode {
-                                index,
                                 endpoint: node.endpoint.clone(),
                             });
                         }
@@ -142,7 +137,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
             ui.add_space(10.0);
 
             // --- REMOTE NODES ROSTER ---
-            let mut probe_idx: Option<(usize, String)> = None;
+            let mut probe_endpoint: Option<String> = None;
             let mut activate_endpoint: Option<String> = None;
             let mut remove_idx: Option<usize> = None;
 
@@ -226,8 +221,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                                 if ui.small_button("🔍 Probe").clicked() {
                                                     node.probing = true;
                                                     node.status_detail = "Probing…".into();
-                                                    probe_idx =
-                                                        Some((idx, node.endpoint.clone()));
+                                                    probe_endpoint = Some(node.endpoint.clone());
                                                 }
                                                 if !is_active
                                                     && ui
@@ -297,6 +291,30 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                                         .monospace()
                                                         .small(),
                                                 );
+                                                if node.vram_bytes > 0 {
+                                                    ui.separator();
+                                                    let gib = 1024.0 * 1024.0 * 1024.0;
+                                                    let bf16 = if node.supports_native_bf16 {
+                                                        " bf16"
+                                                    } else {
+                                                        ""
+                                                    };
+                                                    let arch = if node.gpu_arch.is_empty() {
+                                                        String::new()
+                                                    } else {
+                                                        format!(" {}", node.gpu_arch)
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "VRAM: {:.1}/{:.1} GiB{arch}{bf16}",
+                                                            node.vram_used_bytes as f64 / gib,
+                                                            node.vram_bytes as f64 / gib,
+                                                        ))
+                                                        .monospace()
+                                                        .small()
+                                                        .color(palette::CYAN),
+                                                    );
+                                                }
                                             }
                                         });
                                         if !node.status_detail.is_empty()
@@ -320,12 +338,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                 },
             );
 
-            if let Some((index, endpoint)) = probe_idx {
-                bridge.send(BridgeCommand::ProbeClusterNode { index, endpoint });
+            if let Some(endpoint) = probe_endpoint {
+                bridge.send(BridgeCommand::ProbeClusterNode { endpoint });
             }
             if let Some(ep) = activate_endpoint {
                 state.worker_endpoint = ep.clone();
                 state.training.worker = ep.clone();
+                state.worker_status = "Probing…".into();
                 state.record_recent_worker_endpoint(&ep);
                 state.to_persisted().save();
                 bridge.send(BridgeCommand::ProbeNode(ep));
@@ -348,7 +367,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     |ui| {
                         ui.label(
                             RichText::new(
-                                "Expose this machine's GPU/Metal engine to a remote Zigma coordinator or external tunnel client.",
+                                "Expose this machine's GPU/Metal engine to a remote Zigma coordinator (Distributed Training gRPC; run zigma-node for Duplex Tunnel).",
                             )
                             .small()
                             .color(palette::TEXT_SECONDARY),
@@ -443,11 +462,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                     );
                                     entry.probing = true;
                                     entry.status_detail = "Probing…".into();
-                                    let new_idx = state.cluster_nodes.len();
                                     state.cluster_nodes.push(entry);
                                     state.to_persisted().save();
                                     bridge.send(BridgeCommand::ProbeClusterNode {
-                                        index: new_idx,
                                         endpoint: ep.to_string(),
                                     });
                                 }
@@ -487,15 +504,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                         ClusterNodeEntry::new(label, ep.clone(), role);
                                     entry.probing = true;
                                     entry.status_detail = "Probing…".into();
-                                    let new_idx = state.cluster_nodes.len();
                                     state.cluster_nodes.push(entry);
                                     state.new_node_label.clear();
                                     state.new_node_endpoint.clear();
                                     state.to_persisted().save();
-                                    bridge.send(BridgeCommand::ProbeClusterNode {
-                                        index: new_idx,
-                                        endpoint: ep,
-                                    });
+                                    bridge.send(BridgeCommand::ProbeClusterNode { endpoint: ep });
                                 }
                             }
                         });

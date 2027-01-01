@@ -73,11 +73,15 @@ impl RuntimeOffloadStore {
 
         // Keep host memory bounded to one page.  The buffer is reused by the eventual
         // prefetch/DMA executor instead of allocating the entire host allocation at once.
-        let staging_bytes = (plan.total_host_ram_allocated_bytes as usize).min(page_size);
+        let staging_bytes =
+            usize::try_from(plan.total_host_ram_allocated_bytes.min(page_size as u64))
+                .unwrap_or(page_size);
         let host_staging = vec![0_u8; staging_bytes];
         let mut pages = Vec::new();
         let mut root = None;
         let mut manifest_path = None;
+        let mut name_counts: std::collections::HashMap<(PipelineComponentType, usize), usize> =
+            std::collections::HashMap::new();
 
         if let Some(allocation) = plan.disk_offload_allocation.as_ref() {
             let dir = &allocation.offload_dir;
@@ -96,7 +100,18 @@ impl RuntimeOffloadStore {
                 else {
                     continue;
                 };
-                let filename = format!("page-{}-{}.bin", component_name(*component), layer_index);
+                let occ = name_counts.entry((*component, *layer_index)).or_insert(0);
+                let filename = if *occ == 0 {
+                    format!("page-{}-{}.bin", component_name(*component), layer_index)
+                } else {
+                    format!(
+                        "page-{}-{}-{}.bin",
+                        component_name(*component),
+                        layer_index,
+                        *occ
+                    )
+                };
+                *occ += 1;
                 let path = dir.join(filename);
                 let file = OpenOptions::new()
                     .create(true)

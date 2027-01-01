@@ -478,10 +478,7 @@ pub(super) fn scan_external_runs() -> Vec<DiscoveredRun> {
             if runs.iter().any(|r| r.pid == pid) {
                 continue;
             }
-            let is_alive = std::process::Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .output()
-                .is_ok_and(|o| o.status.success());
+            let is_alive = is_pid_alive(pid);
             let mut current_step = 0usize;
             let mut max_steps = 0usize;
             let mut started_at_unix_ms = 0u64;
@@ -607,21 +604,30 @@ pub(super) fn run_planner(req: PlanLaunch, tx: mpsc::Sender<UiEvent>) {
             return;
         }
         let mib = 1024 * 1024;
+        let coord_unified = cfg!(target_os = "macos")
+            || coordinator_name.to_ascii_lowercase().contains("apple");
+        let worker_unified = req.worker_adapter.to_ascii_lowercase().contains("apple")
+            || req.worker_adapter.to_ascii_lowercase().contains("unified");
         let devices = vec![
             GpuDevice::new(
                 0,
                 &coordinator_name,
                 req.coordinator_vram_mib.saturating_mul(mib),
                 req.coordinator_free_mib.saturating_mul(mib),
-            ),
+            )
+            .with_unified_memory(coord_unified),
             GpuDevice::new(
                 1,
                 req.worker_adapter,
                 req.worker_vram_mib.saturating_mul(mib),
                 req.worker_free_mib.saturating_mul(mib),
-            ),
+            )
+            .with_unified_memory(worker_unified),
         ];
         // Token embeddings + LM head + final RMSNorm (in FP32 = 4 bytes/param).
+        let lm_head_bytes = (req.vocab_size as u64)
+            .saturating_mul(req.hidden as u64)
+            .saturating_mul(4);
         let non_layer_weights_bytes = ((2u64
             .saturating_mul(req.vocab_size as u64)
             .saturating_mul(req.hidden as u64))
@@ -637,7 +643,13 @@ pub(super) fn run_planner(req: PlanLaunch, tx: mpsc::Sender<UiEvent>) {
             4.0,
             non_layer_weights_bytes,
         )
-        .with_vocab_size(req.vocab_size);
+        .with_vocab_size(req.vocab_size)
+        .with_lm_head_bytes(lm_head_bytes)
+        .with_workload(zigma_core::compute::WorkloadProfile::training_adamw_fp32(
+            false,
+            2,
+            req.lora_rank > 0,
+        ));
         let mut topology =
             InterconnectTopology::homogeneous_mesh(&[0, 1], InterconnectType::HostBridge);
         let link = InterconnectLink::new(0, 1, InterconnectType::HostBridge)
@@ -958,8 +970,8 @@ pub(super) fn run_cli(
     if let Some(worker) = launch.worker {
         let boundary_dtype = match launch.boundary_dtype.trim() {
             "f32" => "f32",
-            "fp16" => "fp16",
-            "int8" => "int8",
+            "fp16" | "f16" => "fp16",
+            "int8" | "q8" => "int8",
             _ => "bf16",
         };
         command

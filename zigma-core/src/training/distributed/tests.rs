@@ -785,3 +785,90 @@ async fn device_resident_stage_matches_cpu_multi_microbatch_clip_and_eval() {
         assert_close(act_v, ref_v, name);
     }
 }
+
+#[test]
+fn int8_block_codec_handles_tiny_subnormal_values_and_rejects_overflow_scales() {
+    use super::codec::{pack_f32_to_int8_block_bytes, unpack_int8_block_bytes_to_f32};
+
+    let tiny = vec![1e-37_f32, -5e-38_f32, 0.0, 1e-40_f32, 1e-44_f32];
+    let packed = pack_f32_to_int8_block_bytes(&tiny).expect("pack tiny values");
+    let unpacked = unpack_int8_block_bytes_to_f32(&packed).expect("unpack tiny values");
+    assert_eq!(unpacked.len(), tiny.len());
+    assert!(
+        unpacked.iter().all(|v| v.is_finite()),
+        "unpacked tiny gradients must remain finite, got {unpacked:?}"
+    );
+
+    // Craft a block with scale = 1e38 (where 127 * 1e38 overflows f32 to +Inf)
+    let mut bad = Vec::new();
+    bad.extend_from_slice(&1u32.to_le_bytes());
+    bad.extend_from_slice(&1e38_f32.to_le_bytes());
+    bad.push(127u8);
+    assert!(
+        unpack_int8_block_bytes_to_f32(&bad).is_err(),
+        "unpack must reject scales whose 127*scale overflows f32"
+    );
+}
+
+#[test]
+fn malformed_zgs2_huge_counts_fail_without_oom() {
+    use super::codec::{decode_snapshot, try_unpack_weights_bin};
+
+    // Claim 100M tensors in a 12-byte buffer
+    let mut bad_bin = Vec::new();
+    bad_bin.extend_from_slice(&100_000_000u32.to_le_bytes());
+    bad_bin.extend_from_slice(&[0u8; 8]);
+    assert!(try_unpack_weights_bin(&bad_bin).is_err());
+
+    // Claim a 3 GiB ZGS2 tensor section on a 32-byte truncated stream
+    let mut bad_zgs2 = Vec::from(*b"ZGS2");
+    bad_zgs2.extend_from_slice(&2u32.to_le_bytes()); // header len = 2 ("{}")
+    bad_zgs2.extend_from_slice(b"{}");
+    bad_zgs2.extend_from_slice(&(3u32 * 1024 * 1024 * 1024).to_le_bytes()); // bogus 3 GiB weights section
+    bad_zgs2.extend_from_slice(&1u32.to_le_bytes()); // 1 tensor
+    bad_zgs2.extend_from_slice(&1u16.to_le_bytes()); // name len 1
+    bad_zgs2.push(b'w');
+    bad_zgs2.extend_from_slice(&(500_000_000u32).to_le_bytes()); // 2 GiB float array on truncated stream
+    assert!(decode_snapshot(&bad_zgs2).is_err());
+}
+
+#[test]
+fn micro_batch_idempotency_and_cpu_commit_nonfinite_guard() {
+    let config = TransformerConfig {
+        vocab_size: 16,
+        d_model: 8,
+        num_layers: 2,
+        num_heads: 2,
+        num_kv_heads: 2,
+        d_ff: 16,
+        max_seq_len: 8,
+        rms_norm_eps: 1e-5,
+        rope_theta: 10_000.0,
+    };
+    let mut worker = DistributedStageWorker::new("idem-session", config, 1, 2, 1e-3, 0.01);
+    assert!(worker.check_micro_batch_idempotency(42).unwrap().is_none());
+    worker.record_micro_batch_result(42, 1.25, &[0.1, -0.2]);
+    let replayed = worker
+        .check_micro_batch_idempotency(42)
+        .expect("latest micro_batch_id should replay cleanly")
+        .expect("cached result present");
+    assert_eq!(replayed.0, 1.25);
+    assert_eq!(replayed.1, vec![0.1, -0.2]);
+
+    worker.record_micro_batch_result(43, 1.10, &[0.3, -0.4]);
+    assert!(
+        worker.check_micro_batch_idempotency(42).is_err(),
+        "older duplicate micro_batch_id must be rejected"
+    );
+
+    // CPU commit path must reject non-finite pending gradients and clear state
+    worker.pending_steps = 1;
+    worker.pending_loss = 1.0;
+    worker
+        .pending_gradients
+        .insert("lm_head".into(), vec![f32::INFINITY; 8 * 16]);
+    let commit_err = worker.commit_pending_gradients_with_scale(Some(1.0));
+    assert!(matches!(commit_err, Err(DistributedError::NonFinite(_))));
+    assert_eq!(worker.pending_steps, 0);
+    assert_eq!(worker.step, 0);
+}

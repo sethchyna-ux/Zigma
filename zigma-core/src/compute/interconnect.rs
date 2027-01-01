@@ -313,12 +313,20 @@ impl InterconnectTopology {
             .links
             .values()
             .map(|value| value.bandwidth_gbps)
+            .filter(|bw| bw.is_finite() && *bw > 0.0)
             .fold(f64::INFINITY, f64::min);
+        if !self.min_bandwidth_gbps.is_finite() {
+            self.min_bandwidth_gbps = 0.0;
+        }
         self.min_latency_us = self
             .links
             .values()
             .map(|value| value.latency_us)
+            .filter(|lat| lat.is_finite() && *lat >= 0.0)
             .fold(f64::INFINITY, f64::min);
+        if !self.min_latency_us.is_finite() {
+            self.min_latency_us = 0.0;
+        }
         self.all_pairs_p2p = self.links.values().all(|value| value.p2p_supported);
     }
 
@@ -330,6 +338,7 @@ impl InterconnectTopology {
             self.links
                 .values()
                 .map(|value| value.latency_us)
+                .filter(|lat| lat.is_finite() && *lat >= 0.0)
                 .fold(0.0_f64, f64::max)
         }
     }
@@ -339,41 +348,59 @@ impl InterconnectTopology {
     pub fn validate_split_mode(&self, mode: SplitMode) -> Vec<TopologyWarning> {
         let mut warnings = Vec::new();
         if self.links.is_empty() {
+            if mode == SplitMode::Row {
+                warnings.push(TopologyWarning::RowSplitSuboptimalBandwidth {
+                    min_detected_gbps: 0,
+                    recommended_gbps: InterconnectType::ROW_SPLIT_MIN_RECOMMENDED_GBPS as u32,
+                    message: "No explicit inter-GPU interconnect links were specified for row-split tensor parallelism; verify high-bandwidth NVLink/PCIe-Gen5 fabric before running."
+                        .to_string(),
+                });
+            }
             return warnings;
         }
 
         match mode {
             SplitMode::Layer => {
                 // Layer split transfers only residual activations between device boundaries.
-                // Standard PCIe (>= 8 GB/s) is fully adequate.
+                // Standard PCIe / LAN is adequate.
             }
             SplitMode::Row => {
                 // Row split requires tensor-parallel reductions on every single matmul.
                 if self.min_bandwidth_gbps < InterconnectType::ROW_SPLIT_MIN_RECOMMENDED_GBPS {
                     warnings.push(TopologyWarning::RowSplitSuboptimalBandwidth {
-                        min_detected_gbps: self.min_bandwidth_gbps as u32,
+                        min_detected_gbps: self.min_bandwidth_gbps.round() as u32,
                         recommended_gbps: InterconnectType::ROW_SPLIT_MIN_RECOMMENDED_GBPS as u32,
-                        message: "Interconnect bandwidth is below NVLink/PCIe-Gen5 thresholds. Row-split will incur severe GPU idle bubbles during per-matmul all-reduce operations. Consider using --split-mode layer instead.".to_string(),
+                        message: format!(
+                            "Interconnect bandwidth ({:.2} GB/s) is below NVLink/PCIe-Gen5 thresholds. Row-split will incur severe GPU idle bubbles during per-matmul all-reduce operations. Consider using --split-mode layer instead.",
+                            self.min_bandwidth_gbps
+                        ),
                     });
                 }
 
                 let worst_latency_us = self.max_latency_us();
                 if worst_latency_us > InterconnectType::ROW_SPLIT_MAX_RECOMMENDED_LATENCY_US {
                     warnings.push(TopologyWarning::RowSplitHighLatency {
-                        min_detected_us: worst_latency_us as u32,
+                        min_detected_us: worst_latency_us.round() as u32,
                         recommended_us: InterconnectType::ROW_SPLIT_MAX_RECOMMENDED_LATENCY_US
                             as u32,
-                        message: "Per-matmul synchronization will amplify transport latency; prefer layer split unless the link is a low-latency accelerator fabric.".to_string(),
+                        message: format!(
+                            "Worst-link latency ({:.2} µs) will amplify per-matmul synchronization overhead; prefer layer split unless the link is a low-latency accelerator fabric.",
+                            worst_latency_us
+                        ),
                     });
                 }
 
-                for (&(src, dst), link) in &self.links {
-                    if !link.p2p_supported {
-                        warnings.push(TopologyWarning::MissingPeerToPeer {
-                            pair: (src, dst),
-                            message: "Cross-device reduction will bounce through host system RAM, significantly degrading throughput.".to_string(),
-                        });
-                        break;
+                let mut sorted_pairs: Vec<(usize, usize)> = self.links.keys().copied().collect();
+                sorted_pairs.sort_unstable();
+                for (src, dst) in sorted_pairs {
+                    if let Some(link) = self.links.get(&(src, dst)) {
+                        if !link.p2p_supported {
+                            warnings.push(TopologyWarning::MissingPeerToPeer {
+                                pair: (src, dst),
+                                message: "Cross-device reduction will bounce through host system RAM, significantly degrading throughput.".to_string(),
+                            });
+                            break;
+                        }
                     }
                 }
             }

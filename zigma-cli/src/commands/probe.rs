@@ -1,6 +1,8 @@
 use crate::args::Args;
+use crate::commands::cli_provided;
+use clap::ArgMatches;
 
-pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
+pub(crate) async fn run(args: &Args, matches: &ArgMatches) -> anyhow::Result<bool> {
     if !args.cubecl_probe {
         return Ok(false);
     }
@@ -9,11 +11,12 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
         "{}",
         zigma_core::compute::zig_kernels::benchmark_zig_vs_scalar()
     );
-    let gpu = if args.main_gpu == 0 {
+    let gpu = if args.main_gpu == 0 && !cli_provided(matches, "main_gpu") {
         zigma_core::compute::WgpuEngine::new().await?
     } else {
         zigma_core::compute::WgpuEngine::new_with_adapter_index(args.main_gpu).await?
     };
+    let effective_gemm_tile = gpu.effective_gemm_tile(args.kernel_tile);
     println!(
         "Custom WGSL probe: {} ({})",
         gpu.adapter_info.name, gpu.adapter_info.backend
@@ -41,8 +44,8 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
         3,
         5,
         7,
-        args.kernel_tile,
-        args.kernel_tile,
+        effective_gemm_tile,
+        effective_gemm_tile,
     )
     .await?;
     let reference: Vec<_> = (0..21)
@@ -130,11 +133,12 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<bool> {
         }
         return Err(error);
     }
-    println!("FMA, rectangular GEMM ({}x{} workgroup), online causal FlashAttention, score parity ({}x{} workgroup), and partial sum reduction matched CPU references in {:?}", args.kernel_tile, args.kernel_tile, args.attention_tile, args.attention_tile, start.elapsed());
+    println!("FMA, rectangular GEMM ({}x{} workgroup), online causal FlashAttention, score parity ({}x{} workgroup), and partial sum reduction matched CPU references in {:?}", effective_gemm_tile, effective_gemm_tile, args.attention_tile, args.attention_tile, start.elapsed());
     let artifact = wgsl::compile(&portable_kernels::gemm_ir_tiled(
-        args.kernel_tile,
-        args.kernel_tile,
+        effective_gemm_tile,
+        effective_gemm_tile,
     ))?;
+    artifact.validate_limits(&gpu.device.limits())?;
     println!("WGSL artifact hash: {}", artifact.hash());
     println!(
         "WGSL validation: valid | workgroup {:?} | inputs {} | outputs {} | shared bytes {}",

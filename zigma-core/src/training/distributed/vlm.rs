@@ -549,6 +549,14 @@ pub async fn distributed_vision_train_step_resident(
         if !cfg.freeze_llm && !l_step_grads.is_empty() {
             llm_stage1.accumulate_gradients(l_step_grads);
         }
+        if llm_stage1
+            .model
+            .device
+            .gradient_checkpointing_strategy()
+            .is_some()
+        {
+            vision_stage.flush_memory();
+        }
     }
 
     let divisor = batches.len() as f32;
@@ -557,19 +565,32 @@ pub async fn distributed_vision_train_step_resident(
         llm_stage1.average_pending_gradients(divisor);
     }
 
-    // Overlap worker prepare_pipeline_commit RPC with local Metal GPU grad-norm reduction.
-    let (prep_res, (v_norm_res, l1_norm_res)) = tokio::join!(
-        client.prepare_pipeline_commit(cfg.session_id, rpc_step),
-        async {
-            let v_res = vision_stage.pending_grad_norm_sq_checked();
-            let l1_res = if !cfg.freeze_llm && !llm_stage1.pending_gradients.is_empty() {
-                llm_stage1.pending_grad_norm_sq_checked()
-            } else {
-                Ok((true, 0.0))
-            };
-            (v_res, l1_res)
+    // Spawn worker prepare_pipeline_commit RPC on its own task so network I/O truly overlaps
+    // synchronous local GPU grad-norm reduction.
+    let mut prep_client = client.clone();
+    let prep_session_id = cfg.session_id.to_string();
+    let prep_handle = tokio::spawn(async move {
+        prep_client
+            .prepare_pipeline_commit(&prep_session_id, rpc_step)
+            .await
+    });
+    let v_norm_res = vision_stage.pending_grad_norm_sq_checked();
+    let l1_norm_res = if !cfg.freeze_llm && !llm_stage1.pending_gradients.is_empty() {
+        llm_stage1.pending_grad_norm_sq_checked()
+    } else {
+        Ok((true, 0.0))
+    };
+    let prep_res = match prep_handle.await {
+        Ok(res) => res,
+        Err(err) => {
+            vision_stage.clear_pending_gradients();
+            llm_stage1.clear_pending_gradients();
+            let _ = client
+                .discard_pipeline_gradients(cfg.session_id, rpc_step)
+                .await;
+            return Err(format!("worker prepare VLM commit task failed: {err}"));
         }
-    );
+    };
 
     let (v_finite, v_norm_sq) = match v_norm_res {
         Ok(pair) => pair,
@@ -666,6 +687,24 @@ pub async fn distributed_vision_train_step_resident(
     } else {
         llm_cfg.learning_rate
     };
+    // Validate local optimizer parameters BEFORE committing the remote worker to avoid split-brain updates.
+    if !commit_lr.is_finite()
+        || commit_lr <= 0.0
+        || !vision_cfg.learning_rate.is_finite()
+        || vision_cfg.learning_rate <= 0.0
+        || !clip_scale.is_finite()
+        || clip_scale <= 0.0
+    {
+        vision_stage.clear_pending_gradients();
+        llm_stage1.clear_pending_gradients();
+        let _ = client
+            .discard_pipeline_gradients(cfg.session_id, rpc_step)
+            .await;
+        return Err(format!(
+            "Invalid VLM optimizer commit parameters (vision_lr={}, commit_lr={}, clip_scale={})",
+            vision_cfg.learning_rate, commit_lr, clip_scale
+        ));
+    }
     if let Err(err) = client
         .commit_pipeline_gradients_with_scale(cfg.session_id, rpc_step, commit_lr, clip_scale)
         .await
@@ -681,9 +720,8 @@ pub async fn distributed_vision_train_step_resident(
     vision_stage.adamw_step(&vision_cfg, cfg.step, clip_scale)?;
     if !cfg.freeze_llm && !llm_stage1.pending_gradients.is_empty() {
         llm_stage1.adamw_step(&llm_cfg, cfg.step, clip_scale)?;
-    } else {
-        vision_stage.flush_memory();
     }
+    vision_stage.flush_memory();
 
     Ok(DistributedVlmStepOutcome {
         loss: (loss_sum / batches.len() as f64) as f32,
@@ -721,12 +759,17 @@ pub async fn distributed_vision_eval_loss(
     let target_tokens = &caption_tokens[1..usable];
     let total_seq = n_patches + input_tokens.len();
 
-    let visual_embeds = vision_model.encode_patches(patches)?;
-    let text_embeds = llm_stage1.embeddings(input_tokens);
-    let combined = Tensor::cat(vec![visual_embeds, text_embeds], 0);
+    let visual_embeds = vision_model.encode_patches(patches)?.detach();
+    let text_embeds = llm_stage1.embeddings(input_tokens).detach();
+    let combined = Tensor::cat(vec![visual_embeds, text_embeds], 0).detach();
     let grid_size = vision_model.config.grid_size();
-    let hidden = llm_stage1.layers_prefix_vlm(combined, 0, split_layer, n_patches, Some(grid_size));
+    let hidden = llm_stage1
+        .layers_prefix_vlm(combined, 0, split_layer, n_patches, Some(grid_size))
+        .detach();
     let boundary = values(hidden)?;
+    // Explicitly release transient autodiff/WGPU eval buffers between validation samples.
+    let _ = llm_stage1.device.sync();
+    llm_stage1.device.memory_cleanup();
     let masked_targets = build_vlm_masked_targets(n_patches, target_tokens, prompt_mask_len);
 
     client

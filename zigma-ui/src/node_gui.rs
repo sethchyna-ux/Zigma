@@ -108,6 +108,26 @@ pub fn normalize_endpoint_url(raw: &str) -> String {
     }
 }
 
+fn is_loopback_endpoint(url: &str) -> bool {
+    let after_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url);
+    let host_port = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        host_port.rsplit_once(':').map(|(h, _)| h).unwrap_or(host_port)
+    };
+    let lower = host.trim().to_ascii_lowercase();
+    if lower == "localhost" || lower == "::1" || lower == "0.0.0.0" {
+        return true;
+    }
+    lower
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct NodeGpuMetrics {
     pub name: String,
@@ -152,6 +172,7 @@ struct NvidiaSmiSample {
 }
 
 struct PollMessage {
+    endpoint: String,
     probe: LiveProbeSnapshot,
     nvidia: Option<NvidiaSmiSample>,
 }
@@ -207,7 +228,10 @@ fn locate_zigma_node_binary() -> Option<PathBuf> {
 }
 
 pub struct ZigmaNodeGuiApp {
+    /// Editable `--node-id` used when launching a local managed `zigma-node`.
     pub node_id: String,
+    /// Live `node_id` reported by the probed worker (never clobbers the editable `node_id` input).
+    pub remote_node_id: String,
     pub endpoint: String,
     pub listen_addr: String,
     pub online: bool,
@@ -226,6 +250,7 @@ pub struct ZigmaNodeGuiApp {
     pub tunnel: TunnelUiBridge,
     pub managed_child: Option<Child>,
     pub managed_status: String,
+    theme_applied: bool,
     shared_endpoint: Arc<Mutex<String>>,
     stop_poller: Arc<AtomicBool>,
     poll_trigger_tx: mpsc::Sender<()>,
@@ -264,6 +289,9 @@ impl ZigmaNodeGuiApp {
                     Ok(rt) => rt,
                     Err(_) => return,
                 };
+                // Reuse the HTTP/2 gRPC channel across polls for the same (endpoint, token).
+                let mut cached_client: Option<(String, Option<String>, DistributedCoordinatorClient)> =
+                    None;
                 while !stop_bg.load(Ordering::SeqCst) {
                     let target_ep = ep_bg
                         .lock()
@@ -272,23 +300,21 @@ impl ZigmaNodeGuiApp {
                     let token = crate::rpc_token::get();
                     let started = Instant::now();
                     let probe = runtime.block_on(async {
-                        let connect_res = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            DistributedCoordinatorClient::connect_with_token(
-                                target_ep.clone(),
-                                token,
-                            ),
-                        )
-                        .await;
-                        match connect_res {
-                            Ok(Ok(mut client)) => {
-                                match tokio::time::timeout(
-                                    Duration::from_secs(2),
-                                    client.probe_worker(),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(resp)) => LiveProbeSnapshot {
+                        let can_reuse = cached_client
+                            .as_ref()
+                            .is_some_and(|(ep, tok, _)| ep == &target_ep && tok == &token);
+                        if !can_reuse {
+                            cached_client = None;
+                        }
+                        if let Some((_, _, ref mut client)) = cached_client {
+                            match tokio::time::timeout(
+                                Duration::from_secs(2),
+                                client.probe_worker(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(resp)) => {
+                                    return LiveProbeSnapshot {
                                         online: true,
                                         node_id: resp.node_id,
                                         backend: resp.backend,
@@ -306,7 +332,54 @@ impl ZigmaNodeGuiApp {
                                         vram_total_bytes: resp.vram_bytes,
                                         supported_image_routes: resp.supported_image_routes,
                                         error: None,
-                                    },
+                                    };
+                                }
+                                Ok(Err(_)) | Err(_) => {
+                                    // Drop stale/broken cached channel and retry once cleanly.
+                                    cached_client = None;
+                                }
+                            }
+                        }
+
+                        let connect_res = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            DistributedCoordinatorClient::connect_with_token(
+                                target_ep.clone(),
+                                token.clone(),
+                            ),
+                        )
+                        .await;
+                        match connect_res {
+                            Ok(Ok(mut client)) => {
+                                match tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    client.probe_worker(),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(resp)) => {
+                                        cached_client =
+                                            Some((target_ep.clone(), token.clone(), client));
+                                        LiveProbeSnapshot {
+                                            online: true,
+                                            node_id: resp.node_id,
+                                            backend: resp.backend,
+                                            gpu_arch: resp.gpu_arch,
+                                            supports_native_bf16: resp.supports_native_bf16,
+                                            session_active: resp.session_active,
+                                            step: resp.step,
+                                            rtt_ms: started.elapsed().as_secs_f64() * 1000.0,
+                                            cpu_percent: resp.cpu_percent,
+                                            ram_used_bytes: resp.ram_used_bytes,
+                                            ram_total_bytes: resp.ram_total_bytes,
+                                            has_gpu_stats: resp.has_gpu_stats,
+                                            gpu_util_percent: resp.gpu_util_percent,
+                                            vram_used_bytes: resp.vram_used_bytes,
+                                            vram_total_bytes: resp.vram_bytes,
+                                            supported_image_routes: resp.supported_image_routes,
+                                            error: None,
+                                        }
+                                    }
                                     Ok(Err(err)) => offline_probe(err.to_string()),
                                     Err(_) => offline_probe("ProbeWorker RPC timed out".into()),
                                 }
@@ -315,8 +388,21 @@ impl ZigmaNodeGuiApp {
                             Err(_) => offline_probe("gRPC connect timed out".into()),
                         }
                     });
-                    let nvidia = query_local_nvidia_smi();
-                    if poll_tx.send(PollMessage { probe, nvidia }).is_err() {
+                    // Only supplement with local nvidia-smi when monitoring a loopback worker;
+                    // never overwrite a remote worker's GPU stats with this host's GPU!
+                    let nvidia = if is_loopback_endpoint(&target_ep) {
+                        query_local_nvidia_smi()
+                    } else {
+                        None
+                    };
+                    if poll_tx
+                        .send(PollMessage {
+                            endpoint: target_ep,
+                            probe,
+                            nvidia,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                     let _ = poll_trigger_rx.recv_timeout(Duration::from_millis(1500));
@@ -335,7 +421,8 @@ impl ZigmaNodeGuiApp {
         ));
 
         Self {
-            node_id: config.node_id,
+            node_id: config.node_id.clone(),
+            remote_node_id: config.node_id,
             endpoint,
             listen_addr: config.listen_addr,
             online: false,
@@ -358,6 +445,7 @@ impl ZigmaNodeGuiApp {
             tunnel,
             managed_child: None,
             managed_status: "External / unmanaged".to_string(),
+            theme_applied: false,
             shared_endpoint,
             stop_poller,
             poll_trigger_tx,
@@ -374,9 +462,27 @@ impl ZigmaNodeGuiApp {
 
     fn apply_endpoint_change(&mut self) {
         let normalized = normalize_endpoint_url(&self.endpoint);
+        let endpoint_changed = self
+            .shared_endpoint
+            .lock()
+            .map(|g| *g != normalized)
+            .unwrap_or(true);
         self.endpoint = normalized.clone();
         if let Ok(mut guard) = self.shared_endpoint.lock() {
             *guard = normalized.clone();
+        }
+        if endpoint_changed {
+            // Disconnect any live tunnel bound to the previous endpoint and clear stale telemetry.
+            self.tunnel.disconnect_live_grpc();
+            self.online = false;
+            self.session_active = false;
+            self.rtt_ms = None;
+            self.rtt_history.clear();
+            self.gpu = NodeGpuMetrics {
+                name: "Probing GPU…".to_string(),
+                backend_type: "Awaiting ProbeWorker".to_string(),
+                ..NodeGpuMetrics::default()
+            };
         }
         let entry = ClusterNodeEntry::new(self.node_id.clone(), normalized.clone(), "worker");
         self.tunnel.sync_from_cluster_nodes(&[entry], &normalized);
@@ -424,9 +530,14 @@ impl ZigmaNodeGuiApp {
     fn stop_local_worker(&mut self) {
         if let Some(mut child) = self.managed_child.take() {
             let pid = child.id();
-            let _ = child.kill();
-            let _ = child.wait();
-            self.managed_status = format!("Stopped managed PID {pid}");
+            // Reap the stopped daemon on a background thread so the UI thread never blocks on wait().
+            let _ = std::thread::Builder::new()
+                .name("zigma-node-reap".into())
+                .spawn(move || {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                });
+            self.managed_status = format!("Stopping managed PID {pid}…");
             self.push_log(format!("[DAEMON] Stopped local zigma-node PID {pid}"));
             let _ = self.poll_trigger_tx.send(());
         }
@@ -447,12 +558,16 @@ impl ZigmaNodeGuiApp {
         }
 
         for msg in drained {
+            // Drop stale probe responses from an endpoint we already switched away from.
+            if msg.endpoint != self.endpoint {
+                continue;
+            }
             let was_online = self.online;
             let p = msg.probe;
             self.online = p.online;
             if p.online {
                 if !p.node_id.trim().is_empty() {
-                    self.node_id = p.node_id.clone();
+                    self.remote_node_id = p.node_id.clone();
                 }
                 self.session_active = p.session_active;
                 self.current_step = p.step;
@@ -484,7 +599,7 @@ impl ZigmaNodeGuiApp {
                 if !was_online {
                     self.push_log(format!(
                         "[GRPC] Connected to {} ({}) · RTT {:.1} ms",
-                        self.node_id, self.gpu.backend_type, p.rtt_ms
+                        self.remote_node_id, self.gpu.backend_type, p.rtt_ms
                     ));
                 }
             } else {
@@ -513,7 +628,9 @@ impl ZigmaNodeGuiApp {
                     self.gpu.memory_total_mb = tot;
                 }
                 self.gpu.power_w = nv.power_w;
-            } else if p.online && self.gpu.name == "Probing GPU…" {
+            } else if p.online {
+                self.gpu.temperature_c = None;
+                self.gpu.power_w = None;
                 self.gpu.name = if p.gpu_arch.trim().is_empty() {
                     p.backend
                 } else {
@@ -551,9 +668,25 @@ fn offline_probe(err: String) -> LiveProbeSnapshot {
 impl eframe::App for ZigmaNodeGuiApp {
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root_ui.ctx().clone();
-        theme::apply(&ctx);
+        if !self.theme_applied {
+            theme::apply(&ctx);
+            self.theme_applied = true;
+        }
         self.poll_updates();
-        ctx.request_repaint_after(Duration::from_millis(250));
+        let (focused, minimized) = ctx.input(|i| {
+            (
+                i.focused,
+                i.viewport().minimized.unwrap_or(false),
+            )
+        });
+        let repaint_ms = if minimized {
+            2_000
+        } else if focused {
+            500
+        } else {
+            1_500
+        };
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
 
         let rpc_auth = crate::rpc_token::is_configured();
 
@@ -588,9 +721,15 @@ impl eframe::App for ZigmaNodeGuiApp {
                         } else {
                             ui_kit::status_pill(ui, "WORKER: OFFLINE", CardTone::CoralDanger);
                         }
+                        let display_node = if self.online && !self.remote_node_id.trim().is_empty()
+                        {
+                            self.remote_node_id.as_str()
+                        } else {
+                            self.node_id.as_str()
+                        };
                         ui_kit::status_pill(
                             ui,
-                            &format!("NODE: {}", self.node_id),
+                            &format!("NODE: {display_node}"),
                             CardTone::CyanNode,
                         );
                     });
@@ -1088,5 +1227,14 @@ mod tests {
         assert_eq!(parsed.memory_used_mb, Some(2410));
         assert_eq!(parsed.memory_total_mb, Some(8192));
         assert_eq!(parsed.power_w, Some(91.42));
+    }
+
+    #[test]
+    fn distinguishes_loopback_from_remote_endpoints() {
+        assert!(is_loopback_endpoint("http://127.0.0.1:50051"));
+        assert!(is_loopback_endpoint("http://localhost:50052"));
+        assert!(is_loopback_endpoint("https://[::1]:50051"));
+        assert!(!is_loopback_endpoint("http://10.77.0.2:50051"));
+        assert!(!is_loopback_endpoint("https://gpu-worker.local:50051"));
     }
 }

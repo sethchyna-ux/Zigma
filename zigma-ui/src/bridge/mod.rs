@@ -201,7 +201,6 @@ pub enum BridgeCommand {
     ProbeNode(String),
     PollWorkerStats(String),
     ProbeClusterNode {
-        index: usize,
         endpoint: String,
     },
     StartWorkerHost {
@@ -519,7 +518,7 @@ pub enum UiEvent {
     SecurityAudits(Vec<SecurityAuditRow>),
     KernelReport(String),
     ClusterNodeProbed {
-        index: usize,
+        endpoint: String,
         online: bool,
         node_id: String,
         backend: String,
@@ -527,9 +526,17 @@ pub enum UiEvent {
         step: u64,
         rtt_ms: Option<f64>,
         detail: String,
+        vram_bytes: u64,
+        vram_used_bytes: u64,
+        gpu_arch: String,
+        supports_native_bf16: bool,
+        ram_total_bytes: u64,
     },
     WorkerHostStatus(String),
-    WorkerStats(Option<WorkerStatsSnapshot>),
+    WorkerStats {
+        endpoint: String,
+        snapshot: Option<WorkerStatsSnapshot>,
+    },
     ImageNodeProgress {
         node_id: Option<usize>,
         step: usize,
@@ -741,6 +748,11 @@ struct BridgeContext {
 pub struct Bridge {
     commands: mpsc::Sender<BridgeCommand>,
     events: mpsc::Receiver<UiEvent>,
+    child_slot: Arc<Mutex<Option<Child>>>,
+    terminal_slot: Arc<Mutex<Option<TerminalChildProcess>>>,
+    voice_record_slot: Arc<Mutex<Option<Child>>>,
+    voice_play_slot: Arc<Mutex<Option<Child>>>,
+    shutdown_flag: Arc<AtomicBool>,
     image_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     pending_image_cancels: Arc<Mutex<VecDeque<Arc<AtomicBool>>>>,
     lora_cancel: Arc<AtomicBool>,
@@ -757,6 +769,7 @@ impl Bridge {
         let terminal_proc: Arc<Mutex<Option<TerminalChildProcess>>> = Arc::new(Mutex::new(None));
         let attached: Arc<Mutex<Option<AttachedProcess>>> = Arc::new(Mutex::new(None));
         let checkpoint_watch = Arc::new(Mutex::new((PathBuf::from("./checkpoints"), true, 0u64)));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
         let image_cancel = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         let pending_image_cancels = Arc::new(Mutex::new(VecDeque::new()));
         let lora_cancel = Arc::new(AtomicBool::new(false));
@@ -769,9 +782,10 @@ impl Bridge {
         let watcher_tx = event_tx.clone();
         let watcher_attached = Arc::clone(&attached);
         let watcher_ckpt = Arc::clone(&checkpoint_watch);
+        let watcher_shutdown = Arc::clone(&shutdown_flag);
         if let Err(err) = thread::Builder::new()
             .name("zircon-watcher".into())
-            .spawn(move || watcher_loop(watcher_tx, watcher_attached, watcher_ckpt))
+            .spawn(move || watcher_loop(watcher_tx, watcher_attached, watcher_ckpt, watcher_shutdown))
         {
             let _ = event_tx.send(UiEvent::Error(format!("watcher thread failed: {err}")));
         }
@@ -818,6 +832,11 @@ impl Bridge {
         Self {
             commands,
             events,
+            child_slot: child,
+            terminal_slot: terminal_proc,
+            voice_record_slot,
+            voice_play_slot,
+            shutdown_flag,
             image_cancel,
             pending_image_cancels,
             lora_cancel,
@@ -825,6 +844,53 @@ impl Bridge {
             pending_scratch_cancels,
             agent_cancel,
         }
+    }
+
+    /// Gracefully terminates all background workers, child CLI/terminal/voice processes,
+    /// and the in-app worker host on application exit.
+    pub fn shutdown(&self) {
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        self.lora_cancel.store(true, Ordering::SeqCst);
+        self.agent_cancel.store(true, Ordering::SeqCst);
+        if let Ok(guard) = self.image_cancel.lock() {
+            guard.store(true, Ordering::SeqCst);
+        }
+        if let Ok(guard) = self.scratch_dit_cancel.lock() {
+            guard.store(true, Ordering::SeqCst);
+        }
+        if let Ok(mut slot) = self.child_slot.lock() {
+            if let Some(mut child) = slot.take() {
+                training::request_graceful_pause(&mut child);
+                let deadline = std::time::Instant::now() + Duration::from_millis(800);
+                let mut exited = false;
+                while std::time::Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        exited = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                if !exited {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        if let Ok(mut slot) = self.terminal_slot.lock() {
+            if let Some(mut proc) = slot.take() {
+                let _ = proc.child.kill();
+                let _ = proc.child.wait();
+            }
+        }
+        for child_slot in [&self.voice_record_slot, &self.voice_play_slot] {
+            if let Ok(mut slot) = child_slot.lock() {
+                if let Some(mut child) = slot.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        worker_host::stop_blocking();
     }
 
     pub fn send(&self, command: BridgeCommand) {
@@ -902,16 +968,23 @@ impl Bridge {
     }
 }
 
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 fn watcher_loop(
     tx: mpsc::Sender<UiEvent>,
     attached_slot: Arc<Mutex<Option<AttachedProcess>>>,
     checkpoint_watch: Arc<Mutex<(PathBuf, bool, u64)>>,
+    shutdown_flag: Arc<AtomicBool>,
 ) {
     let persistent_db = ZirconDb::open_default().ok();
     let mut tick = 0u64;
     let mut last_runs: Option<Vec<DiscoveredRun>> = None;
     let mut last_has_alive = false;
-    loop {
+    while !shutdown_flag.load(Ordering::SeqCst) {
         let has_attached = attached_slot
             .lock()
             .ok()
@@ -978,8 +1051,8 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
         BridgeCommand::ProbeHardware => probes::handle_probe_hardware(tx),
         BridgeCommand::ProbeNode(endpoint) => probes::handle_probe_node(endpoint, tx),
         BridgeCommand::PollWorkerStats(endpoint) => probes::handle_poll_worker_stats(endpoint, tx),
-        BridgeCommand::ProbeClusterNode { index, endpoint } => {
-            probes::handle_probe_cluster_node(index, endpoint, tx)
+        BridgeCommand::ProbeClusterNode { endpoint } => {
+            probes::handle_probe_cluster_node(endpoint, tx)
         }
         BridgeCommand::StartWorkerHost { listen } => worker_host::start(listen, tx),
         BridgeCommand::StopWorkerHost => worker_host::stop(tx),

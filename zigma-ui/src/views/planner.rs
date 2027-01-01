@@ -59,6 +59,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
     let default_left = (avail_w * 0.47).clamp(360.0, 540.0);
     let max_left = (avail_w * 0.60).max(380.0);
 
+    // Snapshot planner inputs so any edit invalidates a stale computed plan.
+    let planner_inputs_before = planner_input_fingerprint(state);
+
     // =========================================================================
     // LEFT PANE: Grouped Configuration Cards (Clipped & Vertically Scrollable)
     // =========================================================================
@@ -533,13 +536,38 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                         bridge.send(BridgeCommand::LoadPlan(candidate));
                                     }
                                 }
-                                if ui
-                                    .add_enabled(
-                                        state.planner_plan.is_some(),
-                                        egui::Button::new("⚡ Apply Plan to Training Studio"),
+                                let can_apply_to_training = state
+                                    .planner_plan
+                                    .as_ref()
+                                    .is_some_and(|p| {
+                                        p.split_mode == SplitMode::Layer
+                                            && p.memory_plan.fits_in_vram
+                                    });
+                                let apply_disabled_reason = state.planner_plan.as_ref().map(|p| {
+                                    if p.split_mode != SplitMode::Layer {
+                                        "Distributed training currently requires Layer split mode (row/tensor-parallel plans cannot be launched via --train --from-plan)"
+                                    } else if !p.memory_plan.fits_in_vram {
+                                        "Computed plan exceeds available VRAM; reduce model/batch/context or enable LoRA until fit = yes"
+                                    } else {
+                                        ""
+                                    }
+                                });
+                                let apply_btn = ui.add_enabled(
+                                    can_apply_to_training,
+                                    egui::Button::new("⚡ Apply Plan to Training Studio"),
+                                );
+                                let apply_btn = if let Some(reason) = apply_disabled_reason {
+                                    if !reason.is_empty() {
+                                        apply_btn.on_disabled_hover_text(reason)
+                                    } else {
+                                        apply_btn
+                                    }
+                                } else {
+                                    apply_btn.on_disabled_hover_text(
+                                        "Run the planner or load a valid plan JSON first",
                                     )
-                                    .clicked()
-                                {
+                                };
+                                if apply_btn.clicked() {
                                     apply_plan_to_training_studio(state);
                                 }
                             });
@@ -567,6 +595,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                         });
                 });
         });
+
+    if planner_input_fingerprint(state) != planner_inputs_before {
+        state.planner_plan = None;
+        state.planner_applied_status = None;
+    }
 
     // =========================================================================
     // RIGHT PANE: Visual VRAM Placement Bars, Telemetry & Execution Report
@@ -857,7 +890,7 @@ fn estimate_placement(state: &UiState) -> HeuristicEstimate {
         .planner_link_bandwidth
         .trim()
         .parse::<f64>()
-        .unwrap_or(1.0)
+        .unwrap_or(0.125)
         .max(0.01);
     let lat_us = state
         .planner_link_latency
@@ -920,31 +953,95 @@ fn estimate_placement(state: &UiState) -> HeuristicEstimate {
     }
 }
 
+fn planner_input_fingerprint(state: &UiState) -> Vec<String> {
+    vec![
+        state.planner_model.clone(),
+        state.planner_split_mode.clone(),
+        state.planner_split_layer.clone(),
+        state.planner_tensor_split.clone(),
+        state.planner_layers.clone(),
+        state.planner_heads.clone(),
+        state.planner_kv_heads.clone(),
+        state.planner_hidden.clone(),
+        state.planner_ff.clone(),
+        state.planner_vocab_size.clone(),
+        state.planner_batch.clone(),
+        state.planner_seq.clone(),
+        state.planner_coordinator_vram.clone(),
+        state.planner_coordinator_free.clone(),
+        state.planner_worker_vram.clone(),
+        state.planner_worker_free.clone(),
+        state.planner_worker_adapter.clone(),
+        state.planner_link_bandwidth.clone(),
+        state.planner_link_latency.clone(),
+        state.planner_link_p2p.to_string(),
+        state.planner_lora_rank.clone(),
+        state.planner_lora_alpha.clone(),
+        state.planner_lora_targets.clone(),
+        state.planner_lora_mode.clone(),
+    ]
+}
+
 fn pull_from_probed_hardware(state: &mut UiState) {
-    if let Some(gib) = extract_ram_gib(&state.hardware) {
-        let total_mib = (gib * 1024.0).round() as u64;
-        let free_factor = if state.hardware.contains("Metal (Unified GPU)") {
-            0.75
-        } else {
-            0.85
-        };
-        let free_mib = (gib * free_factor * 1024.0).round() as u64;
+    if let Some((total_mib, free_mib)) = extract_coordinator_vram_mib(&state.hardware) {
         state.planner_coordinator_vram = total_mib.to_string();
         state.planner_coordinator_free = free_mib.to_string();
+        state.planner_error = None;
+    } else {
+        state.planner_error = Some(
+            "Local hardware probe reported host RAM only (not discrete GPU VRAM); enter coordinator VRAM manually."
+                .into(),
+        );
     }
     if state.worker_status.contains("session=") {
         if let Some((adapter_label, _)) = state.worker_status.split_once('|') {
             state.planner_worker_adapter = adapter_label.trim().to_string();
         }
     }
+    if let Some(active_node) = state.cluster_nodes.iter().find(|n| {
+        n.endpoint
+            .trim()
+            .eq_ignore_ascii_case(state.worker_endpoint.trim())
+            && n.vram_bytes > 0
+    }) {
+        let mib = 1024 * 1024;
+        let total_mib = (active_node.vram_bytes / mib).max(256);
+        let free_mib = (active_node
+            .vram_bytes
+            .saturating_sub(active_node.vram_used_bytes)
+            / mib)
+            .clamp(128, total_mib);
+        state.planner_worker_vram = total_mib.to_string();
+        state.planner_worker_free = free_mib.to_string();
+        if !active_node.node_id.trim().is_empty() {
+            state.planner_worker_adapter = active_node.node_id.clone();
+        }
+    }
 }
 
-fn extract_ram_gib(summary: &str) -> Option<f64> {
-    for marker in ["Unified RAM: ", "System RAM: "] {
-        if let Some(rest) = summary.split(marker).nth(1) {
+fn extract_coordinator_vram_mib(summary: &str) -> Option<(u64, u64)> {
+    // Explicit discrete VRAM telemetry when present.
+    if let Some(rest) = summary.split("VRAM: ").nth(1) {
+        if let Some(num) = rest.split_whitespace().next() {
+            if let Ok(gib) = num.parse::<f64>() {
+                if gib.is_finite() && gib > 0.0 {
+                    let total_mib = (gib * 1024.0).round() as u64;
+                    let free_mib = (gib * 0.85 * 1024.0).round() as u64;
+                    return Some((total_mib, free_mib));
+                }
+            }
+        }
+    }
+    // Apple Silicon / unified memory shares physical RAM with the GPU.
+    if summary.contains("Unified") {
+        if let Some(rest) = summary.split("Unified RAM: ").nth(1) {
             if let Some(num) = rest.split_whitespace().next() {
-                if let Ok(val) = num.parse::<f64>() {
-                    return Some(val);
+                if let Ok(gib) = num.parse::<f64>() {
+                    if gib.is_finite() && gib > 0.0 {
+                        let total_mib = (gib * 1024.0).round() as u64;
+                        let free_mib = (gib * 0.75 * 1024.0).round() as u64;
+                        return Some((total_mib, free_mib));
+                    }
                 }
             }
         }
@@ -974,7 +1071,7 @@ fn build_plan_launch(state: &UiState, output: Option<std::path::PathBuf>) -> Pla
         worker_vram_mib: state.planner_worker_vram.parse().unwrap_or(8192),
         worker_free_mib: state.planner_worker_free.parse().unwrap_or(6144),
         worker_adapter: state.planner_worker_adapter.clone(),
-        link_bandwidth_gbps: state.planner_link_bandwidth.parse().unwrap_or(1.0),
+        link_bandwidth_gbps: state.planner_link_bandwidth.parse().unwrap_or(0.125),
         link_latency_us: state.planner_link_latency.parse().unwrap_or(1000.0),
         link_p2p: state.planner_link_p2p,
         lora_rank,
@@ -996,9 +1093,24 @@ fn build_plan_launch(state: &UiState, output: Option<std::path::PathBuf>) -> Pla
 }
 
 pub fn apply_plan_to_training_studio(state: &mut UiState) {
-    let Some(plan) = state.planner_plan.as_ref() else {
+    let Some(plan) = state.planner_plan.clone() else {
         return;
     };
+    if plan.split_mode != SplitMode::Layer {
+        state.planner_error = Some(
+            "Cannot apply a Row/Tensor-parallel plan to distributed training (zigma-cli --train --from-plan requires Layer split mode)."
+                .into(),
+        );
+        return;
+    }
+    if !plan.memory_plan.fits_in_vram {
+        state.planner_error = Some(
+            "Cannot apply an OOM execution plan to Training Studio; adjust geometry/batch/LoRA until fit = yes."
+                .into(),
+        );
+        return;
+    }
+    state.planner_error = None;
     state.training.execution_plan = state.planner_plan_path.clone();
     state.training.split_mode = match plan.split_mode {
         SplitMode::Layer => "layer".into(),
@@ -1010,18 +1122,36 @@ pub fn apply_plan_to_training_studio(state: &mut UiState) {
     if let Some(fractions) = plan.planned_tensor_split() {
         state.training.tensor_split = fractions
             .iter()
-            .map(|f| format!("{:.2}", f))
+            .map(|f| f.to_string())
             .collect::<Vec<_>>()
             .join(",");
     }
     state.training.model_size = "custom".into();
-    state.training.layers = state.planner_layers.clone();
-    state.training.heads = state.planner_heads.clone();
-    state.training.d_model = state.planner_hidden.clone();
-    state.training.d_ff = state.planner_ff.clone();
-    state.training.vocab_size = state.planner_vocab_size.clone();
-    state.training.batch_size = state.planner_batch.clone();
-    state.training.seq_len = state.planner_seq.clone();
+    if let Some(ref spec) = plan.model_spec {
+        state.training.layers = spec.num_layers.to_string();
+        state.training.heads = spec.num_attention_heads.to_string();
+        state.training.d_model = spec.hidden_dim.to_string();
+        state.training.d_ff = spec.intermediate_dim.to_string();
+        if let Some(vocab_size) = spec.vocab_size {
+            state.training.vocab_size = vocab_size.to_string();
+        } else {
+            state.training.vocab_size = state.planner_vocab_size.clone();
+        }
+    } else {
+        state.training.layers = state.planner_layers.clone();
+        state.training.heads = state.planner_heads.clone();
+        state.training.d_model = state.planner_hidden.clone();
+        state.training.d_ff = state.planner_ff.clone();
+        state.training.vocab_size = state.planner_vocab_size.clone();
+    }
+    state.training.batch_size = plan
+        .batch_size
+        .map(|b| b.to_string())
+        .unwrap_or_else(|| state.planner_batch.clone());
+    state.training.seq_len = plan
+        .seq_len
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| state.planner_seq.clone());
     if plan.memory_plan.devices.len() > 1 {
         state.training.distributed = true;
         if state.training.worker.trim().is_empty() {

@@ -388,6 +388,10 @@ pub struct SharedStateKv {
     entries: RwLock<HashMap<String, (String, TunnelEndpoint)>>,
 }
 
+const MAX_SHARED_KV_ENTRIES: usize = 256;
+const MAX_SHARED_KV_KEY_BYTES: usize = 128;
+const MAX_SHARED_KV_VAL_BYTES: usize = 4096;
+
 impl SharedStateKv {
     pub fn new() -> Self {
         let mut map = HashMap::new();
@@ -412,9 +416,27 @@ impl SharedStateKv {
         origin: TunnelEndpoint,
         priority: ControlPriority,
     ) -> u64 {
-        let key = key.into();
-        let value = value.into();
+        let mut key = key.into();
+        let mut value = value.into();
+        if key.len() > MAX_SHARED_KV_KEY_BYTES {
+            let mut end = MAX_SHARED_KV_KEY_BYTES;
+            while !key.is_char_boundary(end) {
+                end -= 1;
+            }
+            key.truncate(end);
+        }
+        if value.len() > MAX_SHARED_KV_VAL_BYTES {
+            let mut end = MAX_SHARED_KV_VAL_BYTES;
+            while !value.is_char_boundary(end) {
+                end -= 1;
+            }
+            value.truncate(end);
+        }
         if let Ok(mut guard) = self.entries.write() {
+            let exists = guard.contains_key(&key);
+            if !exists && guard.len() >= MAX_SHARED_KV_ENTRIES {
+                return self.generation.load(Ordering::SeqCst);
+            }
             let allow_overwrite = match guard.get(&key) {
                 None => true,
                 Some((_, prev_owner)) => match priority {
@@ -566,9 +588,47 @@ pub fn compute_frame_hmac(key: &[u8], key_epoch: u64, message: &[u8]) -> Vec<u8>
     outer.finalize().to_vec()
 }
 
-/// Verifies a `TunnelFrame`'s HMAC signature if a signing key is configured.
+/// Builds canonical length-prefixed HMAC input covering the full `TunnelFrame` envelope
+/// (`tunnel_id`, `frame_id`, `timestamp_unix_ms`, `origin`, `kind`, `action`, `payload`)
+/// so envelope metadata cannot be spoofed or replayed across tunnels/origins.
+fn canonical_frame_hmac_input(
+    tunnel_id: &str,
+    frame_id: &str,
+    timestamp_unix_ms: u64,
+    origin: i32,
+    kind: i32,
+    action: &str,
+    payload: &[u8],
+) -> Vec<u8> {
+    let cap = 32 + tunnel_id.len() + frame_id.len() + action.len() + payload.len();
+    let mut out = Vec::with_capacity(cap);
+    let push_bytes = |dst: &mut Vec<u8>, bytes: &[u8]| {
+        dst.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        dst.extend_from_slice(bytes);
+    };
+    out.extend_from_slice(b"ZIGMA-TUNNEL-V2");
+    push_bytes(&mut out, tunnel_id.as_bytes());
+    push_bytes(&mut out, frame_id.as_bytes());
+    out.extend_from_slice(&timestamp_unix_ms.to_le_bytes());
+    out.extend_from_slice(&origin.to_le_bytes());
+    out.extend_from_slice(&kind.to_le_bytes());
+    push_bytes(&mut out, action.as_bytes());
+    push_bytes(&mut out, payload);
+    out
+}
+
+/// Verifies a `TunnelFrame`'s HMAC signature over the full canonical frame envelope.
 pub fn verify_frame_hmac(frame: &TunnelFrame, key: &[u8], key_epoch: u64) -> bool {
-    let expected = compute_frame_hmac(key, key_epoch, &frame.payload);
+    let msg = canonical_frame_hmac_input(
+        &frame.tunnel_id,
+        &frame.frame_id,
+        frame.timestamp_unix_ms,
+        frame.origin,
+        frame.kind,
+        &frame.action,
+        &frame.payload,
+    );
+    let expected = compute_frame_hmac(key, key_epoch, &msg);
     constant_time_eq(&frame.hmac_signature, &expected)
 }
 
@@ -580,8 +640,23 @@ pub fn packet_to_proto_frame(
 ) -> Result<TunnelFrame, TunnelError> {
     let payload_bytes = serde_json::to_vec(&packet.payload)
         .map_err(|e| TunnelError::CodecError(format!("serialize payload: {e}")))?;
+    let frame_id = packet.packet_id.to_string();
+    let origin = packet.origin.to_proto() as i32;
+    let kind = packet.payload.proto_kind() as i32;
+    let action = packet.payload.action_name().to_string();
     let hmac_signature = signing_key
-        .map(|k| compute_frame_hmac(k, key_epoch, &payload_bytes))
+        .map(|k| {
+            let msg = canonical_frame_hmac_input(
+                &packet.tunnel_id,
+                &frame_id,
+                packet.unix_ms,
+                origin,
+                kind,
+                &action,
+                &payload_bytes,
+            );
+            compute_frame_hmac(k, key_epoch, &msg)
+        })
         .unwrap_or_default();
 
     let mut metadata = HashMap::new();
@@ -596,11 +671,11 @@ pub fn packet_to_proto_frame(
 
     Ok(TunnelFrame {
         tunnel_id: packet.tunnel_id.clone(),
-        frame_id: packet.packet_id.to_string(),
+        frame_id,
         timestamp_unix_ms: packet.unix_ms,
-        origin: packet.origin.to_proto() as i32,
-        kind: packet.payload.proto_kind() as i32,
-        action: packet.payload.action_name().to_string(),
+        origin,
+        kind,
+        action,
         metadata,
         payload: payload_bytes,
         hmac_signature,
@@ -900,10 +975,14 @@ impl TunnelHub {
 
     /// Inserts a new connection or updates an existing one with the same `tunnel_id` without logging.
     pub fn upsert_connection(&self, info: TunnelConnectionInfo) {
+        const MAX_TUNNEL_CONNECTIONS: usize = 128;
         if let Ok(mut guard) = self.connections.write() {
             if let Some(existing) = guard.iter_mut().find(|c| c.tunnel_id == info.tunnel_id) {
                 *existing = info;
             } else {
+                if guard.len() >= MAX_TUNNEL_CONNECTIONS {
+                    guard.remove(0);
+                }
                 guard.push(info);
             }
         }
@@ -1316,18 +1395,17 @@ impl TunnelHub {
                 token_scope,
                 quota_req_per_min,
             } => {
-                // Only allow tightening the rate-limit quota from peer frames; never let a
-                // client raise the server's configured max_requests_per_minute cap.
-                self.update_guardrails(|g| {
-                    let requested = (*quota_req_per_min).max(1);
-                    g.max_requests_per_minute = g.max_requests_per_minute.min(requested);
-                });
+                // Record scoped tenant capability without allowing a peer frame to globally
+                // throttle TunnelHub's shared rate-limit guardrails for all other tunnels.
+                let effective_quota = (*quota_req_per_min)
+                    .max(1)
+                    .min(self.guardrails().max_requests_per_minute);
                 self.push_program_log(
                     hms,
                     "CLIENT -> NODE",
                     &format!(
-                        "Pushed scoped RPC capability envelope '{}' ({} req/m)",
-                        token_scope, quota_req_per_min
+                        "Pushed scoped RPC capability envelope '{}' ({} req/m effective)",
+                        token_scope, effective_quota
                     ),
                 );
                 self.push_node_log(
@@ -1500,11 +1578,13 @@ impl TunnelHub {
         let (hms, _) = current_hms_and_ms();
         let gen = self.shared_kv.clear_transient_buffers();
         self.circuit_tripped.store(false, Ordering::SeqCst);
+        // Read guardrails BEFORE locking `connections` to preserve consistent lock ordering.
+        let max_throughput_mb_per_sec = self.guardrails().max_throughput_mb_per_sec;
         self.update_connection(tunnel_id, |c| {
             if c.state == LinkState::CircuitTripped || c.state == LinkState::Halted {
                 c.state = LinkState::Active;
             }
-            if (c.throughput_mb_s as f64) > self.guardrails().max_throughput_mb_per_sec {
+            if (c.throughput_mb_s as f64) > max_throughput_mb_per_sec {
                 c.throughput_mb_s = 0.0;
             }
         })?;
@@ -1692,6 +1772,19 @@ mod tests {
         assert!(verify_frame_hmac(&frame, key, 3));
         assert!(!verify_frame_hmac(&frame, key, 4));
         assert!(!verify_frame_hmac(&frame, b"wrong-key", 3));
+
+        // Tampering with envelope metadata must invalidate the V2 HMAC.
+        let mut tampered_tid = frame.clone();
+        tampered_tid.tunnel_id = "zt-other-tunnel".into();
+        assert!(!verify_frame_hmac(&tampered_tid, key, 3));
+
+        let mut tampered_origin = frame.clone();
+        tampered_origin.origin = tampered_origin.origin.wrapping_add(1);
+        assert!(!verify_frame_hmac(&tampered_origin, key, 3));
+
+        let mut tampered_ts = frame.clone();
+        tampered_ts.timestamp_unix_ms += 1;
+        assert!(!verify_frame_hmac(&tampered_ts, key, 3));
 
         let (tid, origin, decoded) = proto_frame_to_payload(&frame).expect("decode");
         assert_eq!(tid, "zt-local-loopback-01");

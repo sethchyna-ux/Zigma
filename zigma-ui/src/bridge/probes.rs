@@ -4,6 +4,7 @@ use super::UiEvent;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use zigma_core::compute::{GpuAdapterSummary, WgpuEngine};
@@ -75,16 +76,20 @@ pub(super) fn handle_probe_node(endpoint: String, tx: mpsc::Sender<UiEvent>) {
             .map_err(|error| error.to_string())
             .and_then(|runtime| {
                 runtime.block_on(async {
-                    let mut client = DistributedCoordinatorClient::connect_with_token(
-                        normalized_url.clone(),
-                        crate::rpc_token::get(),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                    client
-                        .probe_worker()
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        let mut client = DistributedCoordinatorClient::connect_with_token(
+                            normalized_url.clone(),
+                            crate::rpc_token::get(),
+                        )
                         .await
-                        .map_err(|error| error.to_string())
+                        .map_err(|error| error.to_string())?;
+                        client
+                            .probe_worker()
+                            .await
+                            .map_err(|error| error.to_string())
+                    })
+                    .await
+                    .map_err(|_| "gRPC probe timed out after 5s".to_string())?
                 })
             }) {
             Ok(info) => format!(
@@ -134,7 +139,7 @@ pub(super) fn handle_probe_node(endpoint: String, tx: mpsc::Sender<UiEvent>) {
     let _ = tx.send(UiEvent::ProbeFinished);
 }
 
-pub(super) fn handle_probe_cluster_node(index: usize, endpoint: String, tx: mpsc::Sender<UiEvent>) {
+pub(super) fn handle_probe_cluster_node(endpoint: String, tx: mpsc::Sender<UiEvent>) {
     let (normalized_url, target) = normalize_worker_endpoint(&endpoint);
     let started = Instant::now();
     let link_class = endpoint_link_class(&target);
@@ -154,22 +159,26 @@ pub(super) fn handle_probe_cluster_node(index: usize, endpoint: String, tx: mpsc
             .map_err(|error| error.to_string())
             .and_then(|runtime| {
                 runtime.block_on(async {
-                    let mut client = DistributedCoordinatorClient::connect_with_token(
-                        normalized_url.clone(),
-                        crate::rpc_token::get(),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                    client
-                        .probe_worker()
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        let mut client = DistributedCoordinatorClient::connect_with_token(
+                            normalized_url.clone(),
+                            crate::rpc_token::get(),
+                        )
                         .await
-                        .map_err(|error| error.to_string())
+                        .map_err(|error| error.to_string())?;
+                        client
+                            .probe_worker()
+                            .await
+                            .map_err(|error| error.to_string())
+                    })
+                    .await
+                    .map_err(|_| "gRPC probe timed out after 5s".to_string())?
                 })
             }) {
             Ok(info) => {
                 let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
                 let _ = tx.send(UiEvent::ClusterNodeProbed {
-                    index,
+                    endpoint,
                     online: true,
                     node_id: info.node_id,
                     backend: info.backend,
@@ -177,12 +186,17 @@ pub(super) fn handle_probe_cluster_node(index: usize, endpoint: String, tx: mpsc
                     step: info.step,
                     rtt_ms: Some(rtt_ms),
                     detail: format!("Connected ({link_class})"),
+                    vram_bytes: info.vram_bytes,
+                    vram_used_bytes: info.vram_used_bytes,
+                    gpu_arch: info.gpu_arch,
+                    supports_native_bf16: info.supports_native_bf16,
+                    ram_total_bytes: info.ram_total_bytes,
                 });
             }
             Err(error) => {
                 let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
                 let _ = tx.send(UiEvent::ClusterNodeProbed {
-                    index,
+                    endpoint,
                     online: false,
                     node_id: String::new(),
                     backend: String::new(),
@@ -190,12 +204,17 @@ pub(super) fn handle_probe_cluster_node(index: usize, endpoint: String, tx: mpsc
                     step: 0,
                     rtt_ms: Some(rtt_ms),
                     detail: format!("gRPC error: {error}"),
+                    vram_bytes: 0,
+                    vram_used_bytes: 0,
+                    gpu_arch: String::new(),
+                    supports_native_bf16: false,
+                    ram_total_bytes: 0,
                 });
             }
         },
         Err(err) => {
             let _ = tx.send(UiEvent::ClusterNodeProbed {
-                index,
+                endpoint,
                 online: false,
                 node_id: String::new(),
                 backend: String::new(),
@@ -203,6 +222,11 @@ pub(super) fn handle_probe_cluster_node(index: usize, endpoint: String, tx: mpsc
                 step: 0,
                 rtt_ms: None,
                 detail: format!("Unreachable ({err})"),
+                vram_bytes: 0,
+                vram_used_bytes: 0,
+                gpu_arch: String::new(),
+                supports_native_bf16: false,
+                ram_total_bytes: 0,
             });
         }
     }
@@ -404,17 +428,39 @@ fn worker_poll_client_slot() -> &'static Mutex<Option<CachedWorkerPoller>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
+static WORKER_STATS_POLL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct PollInFlightGuard;
+impl Drop for PollInFlightGuard {
+    fn drop(&mut self) {
+        WORKER_STATS_POLL_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
 pub(super) fn handle_poll_worker_stats(endpoint: String, tx: mpsc::Sender<UiEvent>) {
+    // Prevent thread pileup if a slow/hanging worker takes longer than the UI poll interval.
+    if WORKER_STATS_POLL_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _in_flight = PollInFlightGuard;
+
     let (normalized_url, target) = normalize_worker_endpoint(&endpoint);
     let token = crate::rpc_token::get();
 
     let snapshot = worker_poll_runtime().and_then(|runtime| {
         let mut slot = worker_poll_client_slot().lock().ok()?;
 
-        // Fast path: reuse the existing HTTP/2 gRPC channel if endpoint & token match.
+        // Fast path: reuse the existing HTTP/2 gRPC channel if endpoint & token match,
+        // with a strict 4s timeout (never inherit the 300s training RPC timeout).
         let reused_probe = match slot.as_mut() {
             Some(cached) if cached.endpoint == normalized_url && cached.token == token => {
-                runtime.block_on(cached.client.probe_worker()).ok()
+                runtime
+                    .block_on(tokio::time::timeout(
+                        Duration::from_secs(4),
+                        cached.client.probe_worker(),
+                    ))
+                    .ok()
+                    .and_then(Result::ok)
             }
             _ => None,
         };
@@ -432,21 +478,24 @@ pub(super) fn handle_poll_worker_stats(endpoint: String, tx: mpsc::Sender<UiEven
             if !reachable {
                 None
             } else {
-                runtime.block_on(async {
-                    let mut client = DistributedCoordinatorClient::connect_with_token(
-                        normalized_url.clone(),
-                        token.clone(),
-                    )
-                    .await
-                    .ok()?;
-                    let info = client.probe_worker().await.ok()?;
-                    *slot = Some(CachedWorkerPoller {
-                        endpoint: normalized_url,
-                        token,
-                        client,
-                    });
-                    Some(info)
-                })
+                runtime
+                    .block_on(tokio::time::timeout(Duration::from_secs(4), async {
+                        let mut client = DistributedCoordinatorClient::connect_with_token(
+                            normalized_url.clone(),
+                            token.clone(),
+                        )
+                        .await
+                        .ok()?;
+                        let info = client.probe_worker().await.ok()?;
+                        *slot = Some(CachedWorkerPoller {
+                            endpoint: normalized_url.clone(),
+                            token,
+                            client,
+                        });
+                        Some(info)
+                    }))
+                    .ok()
+                    .flatten()
             }
         };
 
@@ -463,5 +512,5 @@ pub(super) fn handle_poll_worker_stats(endpoint: String, tx: mpsc::Sender<UiEven
                 )),
             })
     });
-    let _ = tx.send(UiEvent::WorkerStats(snapshot));
+    let _ = tx.send(UiEvent::WorkerStats { endpoint, snapshot });
 }

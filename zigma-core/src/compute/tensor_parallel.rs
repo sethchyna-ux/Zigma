@@ -42,20 +42,29 @@ pub fn row_parallel_matmul(
     if m == 0 || k == 0 || n == 0 {
         return Err(TensorParallelError::InvalidDimensions);
     }
-    if input.len() != m * k {
+    let mk = m
+        .checked_mul(k)
+        .ok_or(TensorParallelError::InvalidDimensions)?;
+    let kn = k
+        .checked_mul(n)
+        .ok_or(TensorParallelError::InvalidDimensions)?;
+    let mn = m
+        .checked_mul(n)
+        .ok_or(TensorParallelError::InvalidDimensions)?;
+    if input.len() != mk {
         return Err(TensorParallelError::InputLength {
             actual: input.len(),
-            expected: m * k,
+            expected: mk,
         });
     }
-    if weight.len() != k * n {
+    if weight.len() != kn {
         return Err(TensorParallelError::WeightLength {
             actual: weight.len(),
-            expected: k * n,
+            expected: kn,
         });
     }
     let ranges = shard_ranges(k, shard_fractions)?;
-    let mut output = vec![0.0f32; m * n];
+    let mut output = vec![0.0f32; mn];
 
     // Each iteration is the local GEMM on one device. Adding into `output` is
     // the all-reduce sum; the sequential reference keeps the operation

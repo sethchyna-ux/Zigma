@@ -52,6 +52,7 @@ pub struct ZigmaApp {
     lora_preview_loaded_key: Option<(usize, u64)>,
     pub sysmon: crate::sysmon::SysMonitor,
     pub worker_stats: Option<crate::bridge::WorkerStatsSnapshot>,
+    pub worker_stats_endpoint: String,
     pub worker_stats_last_poll: Option<std::time::Instant>,
 }
 
@@ -96,6 +97,7 @@ impl ZigmaApp {
             lora_preview_loaded_key: None,
             sysmon: crate::sysmon::SysMonitor::spawn(),
             worker_stats: None,
+            worker_stats_endpoint: String::new(),
             worker_stats_last_poll: None,
         }
     }
@@ -127,6 +129,8 @@ impl ZigmaApp {
     }
 
     fn apply_events(&mut self) {
+        // Always drain inbound live tunnel events regardless of active tab so the channel stays bounded.
+        self.state.tunnel_bridge.poll_remote_events();
         for event in self.bridge.drain() {
             match event {
                 UiEvent::Hardware(value) => self.state.hardware = value,
@@ -404,15 +408,19 @@ impl ZigmaApp {
                 }
                 UiEvent::ArenaReport(report) => self.state.arena_report = Some(*report),
                 UiEvent::KernelReport(value) => self.state.inference_kernel_report = value,
-                UiEvent::WorkerStats(snapshot) => {
-                    if snapshot.is_some() {
-                        let ep = self.state.worker_endpoint.clone();
-                        self.state.tunnel_bridge.record_rpc_traffic(&ep, 64, 256);
+                UiEvent::WorkerStats { endpoint, snapshot } => {
+                    if endpoint
+                        .trim()
+                        .eq_ignore_ascii_case(self.state.worker_endpoint.trim())
+                    {
+                        if snapshot.is_some() {
+                            self.state.tunnel_bridge.record_rpc_traffic(&endpoint, 64, 256);
+                        }
+                        self.worker_stats = snapshot;
                     }
-                    self.worker_stats = snapshot;
                 }
                 UiEvent::ClusterNodeProbed {
-                    index,
+                    endpoint,
                     online,
                     node_id,
                     backend,
@@ -420,22 +428,37 @@ impl ZigmaApp {
                     step,
                     rtt_ms,
                     detail,
+                    vram_bytes,
+                    vram_used_bytes,
+                    gpu_arch,
+                    supports_native_bf16,
+                    ram_total_bytes,
                 } => {
-                    if let Some(node) = self.state.cluster_nodes.get_mut(index) {
-                        let ep = node.endpoint.clone();
+                    let mut matched = false;
+                    for node in self.state.cluster_nodes.iter_mut() {
+                        if node.endpoint.trim().eq_ignore_ascii_case(endpoint.trim()) {
+                            matched = true;
+                            node.probing = false;
+                            node.online = Some(online);
+                            node.node_id = node_id.clone();
+                            node.backend = backend.clone();
+                            node.session_active = session_active;
+                            node.step = step;
+                            node.rtt_ms = rtt_ms;
+                            node.status_detail = detail.clone();
+                            node.vram_bytes = vram_bytes;
+                            node.vram_used_bytes = vram_used_bytes;
+                            node.gpu_arch = gpu_arch.clone();
+                            node.supports_native_bf16 = supports_native_bf16;
+                            node.ram_total_bytes = ram_total_bytes;
+                        }
+                    }
+                    if matched {
                         self.state.tunnel_bridge.record_rpc_traffic(
-                            &ep,
+                            &endpoint,
                             128,
                             if online { 256 } else { 0 },
                         );
-                        node.probing = false;
-                        node.online = Some(online);
-                        node.node_id = node_id;
-                        node.backend = backend;
-                        node.session_active = session_active;
-                        node.step = step;
-                        node.rtt_ms = rtt_ms;
-                        node.status_detail = detail;
                     }
                 }
                 UiEvent::Planner {
@@ -1969,7 +1992,12 @@ impl ZigmaApp {
                         self.state.notification_config.sound_name.trim()
                     };
                     let sound = format!("/System/Library/Sounds/{sound_name}.aiff");
-                    let _ = std::process::Command::new("afplay").arg(sound).spawn();
+                    // Run `status()` on a detached thread so the child is reaped and never leaks zombies.
+                    let _ = std::thread::Builder::new()
+                        .name("zigma-afplay".into())
+                        .spawn(move || {
+                            let _ = std::process::Command::new("afplay").arg(sound).status();
+                        });
                 }
             }
             #[cfg(not(target_os = "macos"))]
@@ -2415,6 +2443,8 @@ impl Drop for ZigmaApp {
     fn drop(&mut self) {
         self.state.to_persisted().save();
         self.profile_store.save_last_used(&self.state);
+        self.state.tunnel_bridge.disconnect_live_grpc();
+        self.bridge.shutdown();
     }
 }
 
@@ -2682,6 +2712,14 @@ impl eframe::App for ZigmaApp {
         ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
 
         let endpoint = self.state.worker_endpoint.trim().to_string();
+        // Clear stale stats immediately if the user switched or cleared the active worker.
+        if endpoint.is_empty()
+            || self.worker_stats_endpoint != endpoint
+        {
+            self.worker_stats = None;
+            self.worker_stats_endpoint = endpoint.clone();
+            self.worker_stats_last_poll = None;
+        }
         let poll_interval = if is_active {
             std::time::Duration::from_secs(3)
         } else if focused {
@@ -3776,6 +3814,15 @@ fn command_line(state: &UiState) -> String {
         t.eval_steps,
         t.checkpoint_dir
     );
+    if t.model_size == "custom" {
+        command.push_str(&format!(
+            " --d-model {} --num-layers {} --num-heads {} --d-ff {}",
+            t.d_model.trim(),
+            t.layers.trim(),
+            t.heads.trim(),
+            t.d_ff.trim()
+        ));
+    }
     if !t.tokenizer_path.trim().is_empty() {
         command.push_str(&format!(" --tokenizer-path {}", t.tokenizer_path));
     }
@@ -3921,6 +3968,17 @@ mod tests {
         state.training.split_mode = "layer".into();
         state.training.stage_split_layer = "3".into();
         assert!(command_line(&state).contains("--stage-split-layer 3"));
+
+        state.training.model_size = "custom".into();
+        state.training.d_model = "512".into();
+        state.training.layers = "12".into();
+        state.training.heads = "8".into();
+        state.training.d_ff = "2048".into();
+        let custom_cmd = command_line(&state);
+        assert!(custom_cmd.contains("--d-model 512"));
+        assert!(custom_cmd.contains("--num-layers 12"));
+        assert!(custom_cmd.contains("--num-heads 8"));
+        assert!(custom_cmd.contains("--d-ff 2048"));
     }
 
     #[test]

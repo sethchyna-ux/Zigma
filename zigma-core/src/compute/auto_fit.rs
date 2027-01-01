@@ -552,9 +552,15 @@ impl fmt::Display for AutoFitPlan {
         // 4. Component Placement Summary
         writeln!(f, "\nCOMPONENT PLACEMENT BREAKDOWN:")?;
         for c in &self.components {
-            let vram_pct = (c.total_vram_bytes() as f64 / c.total_bytes as f64) * 100.0;
-            let host_pct = (c.host_ram_allocated_bytes as f64 / c.total_bytes as f64) * 100.0;
-            let disk_pct = (c.disk_offload_allocated_bytes as f64 / c.total_bytes as f64) * 100.0;
+            let (vram_pct, host_pct, disk_pct) = if c.total_bytes > 0 {
+                (
+                    (c.total_vram_bytes() as f64 / c.total_bytes as f64) * 100.0,
+                    (c.host_ram_allocated_bytes as f64 / c.total_bytes as f64) * 100.0,
+                    (c.disk_offload_allocated_bytes as f64 / c.total_bytes as f64) * 100.0,
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            };
             writeln!(
                 f,
                 "  * [{:<3}] {:<24} ({:.2} GiB) -> VRAM: {:.1}% | Host RAM: {:.1}% | Disk: {:.1}%",
@@ -726,10 +732,19 @@ impl AutoFitEngine {
         }
 
         let mut warnings = Vec::new();
+        let primary_device_id = devices[0].device_id;
+        let has_unified_memory = devices.iter().any(|d| d.unified_memory);
+
+        // Enforce mandatory host RAM safety reserve even if deserialized JSON zeroed it.
+        let effective_host_reserve = host_ram
+            .safety_reserve_bytes
+            .max(HostRamSpec::calculate_reserve(host_ram.total_ram_bytes));
+        let raw_host_usable_headroom = host_ram
+            .free_ram_bytes
+            .saturating_sub(effective_host_reserve);
 
         // 1. Calculate usable VRAM headroom per GPU device
-        // Formula: free_vram - 512 MiB safety reserve - max_component_scratch
-        // Note: Peak scratch workspace is required during active layer execution.
+        // Formula: free_vram - safety_reserve - max_component_scratch (- staging reserve when offloading)
         let max_scratch_bytes = pipeline
             .components
             .iter()
@@ -741,25 +756,80 @@ impl AutoFitEngine {
         let mut gpu_usable_headrooms: Vec<u64> = devices
             .iter()
             .map(|d| {
-                let headroom = d.usable_headroom_bytes();
-                // Subtract scratch buffer workspace needed for execution
+                let mut headroom = d.usable_headroom_bytes();
+                if d.unified_memory {
+                    // On unified-memory hosts (Apple Silicon), GPU allocations share physical RAM with the OS.
+                    headroom = headroom.min(raw_host_usable_headroom);
+                }
                 headroom.saturating_sub(max_scratch_bytes)
             })
             .collect();
 
+        // Determine if the pipeline exceeds pure GPU VRAM and will need a DMA staging window on the primary GPU.
+        let total_pipeline_weights = pipeline.total_weights_bytes();
+        let pure_vram_capacity: u64 = gpu_usable_headrooms
+            .iter()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        let max_block_bytes = pipeline
+            .components
+            .iter()
+            .map(|c| c.bytes_per_layer.max(c.non_layer_bytes))
+            .max()
+            .unwrap_or(0);
+        let staging_reserve_bytes = if total_pipeline_weights > pure_vram_capacity {
+            let desired = max_block_bytes;
+            let reserved = desired.min(gpu_usable_headrooms[0]);
+            if reserved < desired {
+                warnings.push(format!(
+                    "Primary GPU {} has only {:.1} MiB free after scratch for {:.1} MiB offloaded block staging; runtime streaming may require sub-block chunking.",
+                    primary_device_id,
+                    gpu_usable_headrooms[0] as f64 / (1024.0 * 1024.0),
+                    desired as f64 / (1024.0 * 1024.0),
+                ));
+            }
+            gpu_usable_headrooms[0] = gpu_usable_headrooms[0].saturating_sub(reserved);
+            reserved
+        } else {
+            0
+        };
+
         let mut gpu_allocated_weights = vec![0u64; num_gpus];
 
-        // 2. Calculate usable Host RAM headroom
-        // Formula: free_ram - max(2 GiB, 10% total_ram)
-        let mut host_usable_headroom = host_ram.usable_headroom_bytes();
+        // 2. Calculate usable Host RAM headroom.
+        // On unified-memory hosts, GPU VRAM and Host RAM are the SAME physical pool, so do NOT
+        // double-count Host RAM as a separate spill tier; spill directly to DiskOffload instead.
+        let mut host_usable_headroom = if has_unified_memory {
+            warnings.push(
+                "Unified memory device detected: binding GPU and Host RAM to a single physical pool (no additive Host RAM spill tier)."
+                    .to_string(),
+            );
+            0
+        } else {
+            raw_host_usable_headroom
+        };
         let mut host_allocated_weights = 0u64;
 
         // 3. Calculate usable Disk Offload headroom
         let mut disk_usable_headroom = disk_offload.map(|d| d.available_disk_bytes).unwrap_or(0);
         let mut disk_allocated_weights = 0u64;
         let page_size_bytes = disk_offload
-            .map(|d| d.page_size_bytes)
+            .map(|d| {
+                if d.page_size_bytes > 0 {
+                    d.page_size_bytes
+                } else {
+                    DEFAULT_PAGE_SIZE_BYTES
+                }
+            })
             .unwrap_or(DEFAULT_PAGE_SIZE_BYTES);
+
+        // Snapshot initial total capacity for accurate exhaustion diagnostics.
+        let initial_total_available_bytes = gpu_usable_headrooms
+            .iter()
+            .copied()
+            .fold(0u64, u64::saturating_add)
+            .saturating_add(host_usable_headroom)
+            .saturating_add(disk_usable_headroom);
 
         // 4. Sort components strictly by allocation priority:
         // Diffusion (1) -> TextEncoder (2) -> Vae (3)
@@ -774,18 +844,20 @@ impl AutoFitEngine {
             let mut comp_disk_alloc = 0u64;
             let mut layer_placements = Vec::new();
 
-            // A. Allocate non-layer weights (e.g. embeddings, projections, in/out convs)
+            // A. Allocate non-layer weights (e.g. embeddings, projections, in/out convs, entire VAE)
             let non_layer_bytes = comp.non_layer_bytes;
             let non_layer_tier = if non_layer_bytes > 0 {
-                // Try GPU 0 first, then other GPUs, then Host RAM, then Disk
+                // Try primary GPU first, then other GPUs, then Host RAM, then Disk
                 let mut placed_tier = None;
                 for (dev_idx, headroom) in gpu_usable_headrooms.iter_mut().enumerate() {
                     if *headroom >= non_layer_bytes {
+                        let dev_id = devices[dev_idx].device_id;
                         *headroom -= non_layer_bytes;
-                        gpu_allocated_weights[dev_idx] += non_layer_bytes;
-                        *comp_vram_allocs.entry(dev_idx).or_insert(0) += non_layer_bytes;
+                        gpu_allocated_weights[dev_idx] =
+                            gpu_allocated_weights[dev_idx].saturating_add(non_layer_bytes);
+                        *comp_vram_allocs.entry(dev_id).or_insert(0) += non_layer_bytes;
                         placed_tier = Some(AllocationTier::GpuVram {
-                            device_id: dev_idx,
+                            device_id: dev_id,
                             device_name: devices[dev_idx].name.clone(),
                         });
                         break;
@@ -793,21 +865,51 @@ impl AutoFitEngine {
                 }
 
                 if placed_tier.is_none() {
-                    // Try Host RAM
+                    // Try Host RAM (zero on unified-memory hosts)
                     if host_usable_headroom >= non_layer_bytes {
                         host_usable_headroom -= non_layer_bytes;
-                        host_allocated_weights += non_layer_bytes;
-                        comp_host_alloc += non_layer_bytes;
+                        host_allocated_weights =
+                            host_allocated_weights.saturating_add(non_layer_bytes);
+                        comp_host_alloc = comp_host_alloc.saturating_add(non_layer_bytes);
                         placed_tier = Some(AllocationTier::HostRam);
                     } else if let Some(disk) = disk_offload {
                         // Disk Offload
                         if disk_usable_headroom >= non_layer_bytes {
                             disk_usable_headroom -= non_layer_bytes;
-                            disk_allocated_weights += non_layer_bytes;
-                            comp_disk_alloc += non_layer_bytes;
+                            disk_allocated_weights =
+                                disk_allocated_weights.saturating_add(non_layer_bytes);
+                            comp_disk_alloc = comp_disk_alloc.saturating_add(non_layer_bytes);
                             placed_tier = Some(AllocationTier::DiskOffload {
                                 path: disk.offload_dir.clone(),
                                 page_size_bytes,
+                            });
+                            // Schedule disk paging for non-layer blocks (including VAEs with num_layers == 0).
+                            paging_schedule.push(PagingOp::PrefetchDiskToHost {
+                                component: comp.component_type,
+                                layer_index: 0,
+                                byte_size: non_layer_bytes,
+                            });
+                            paging_schedule.push(PagingOp::DmaHostToDevice {
+                                component: comp.component_type,
+                                layer_index: 0,
+                                target_device_id: primary_device_id,
+                                byte_size: non_layer_bytes,
+                            });
+                            paging_schedule.push(PagingOp::ExecuteLayerBlock {
+                                component: comp.component_type,
+                                layer_index: 0,
+                                target_device_id: primary_device_id,
+                            });
+                            paging_schedule.push(PagingOp::EvictFromDevice {
+                                component: comp.component_type,
+                                layer_index: 0,
+                                target_device_id: primary_device_id,
+                                reclaimed_bytes: non_layer_bytes,
+                            });
+                        } else {
+                            return Err(AutoFitError::InsufficientDiskSpace {
+                                required_bytes: non_layer_bytes,
+                                available_bytes: disk_usable_headroom,
                             });
                         }
                     }
@@ -816,19 +918,15 @@ impl AutoFitEngine {
                 match placed_tier {
                     Some(t) => t,
                     None => {
-                        let total_weights = pipeline.total_weights_bytes();
-                        let total_avail = gpu_usable_headrooms.iter().sum::<u64>()
-                            + host_usable_headroom
-                            + disk_usable_headroom;
                         return Err(AutoFitError::AllTiersExhausted {
-                            required_bytes: total_weights,
-                            available_bytes: total_avail,
+                            required_bytes: total_pipeline_weights,
+                            available_bytes: initial_total_available_bytes,
                         });
                     }
                 }
             } else {
                 AllocationTier::GpuVram {
-                    device_id: 0,
+                    device_id: primary_device_id,
                     device_name: devices[0].name.clone(),
                 }
             };
@@ -839,14 +937,16 @@ impl AutoFitEngine {
                     let layer_bytes = comp.bytes_per_layer;
                     let mut allocated_tier = None;
 
-                    // 1. Try GPU VRAM (Primary GPU 0 -> Secondary GPUs)
+                    // 1. Try GPU VRAM (Primary GPU -> Secondary GPUs)
                     for (dev_idx, headroom) in gpu_usable_headrooms.iter_mut().enumerate() {
                         if *headroom >= layer_bytes {
+                            let dev_id = devices[dev_idx].device_id;
                             *headroom -= layer_bytes;
-                            gpu_allocated_weights[dev_idx] += layer_bytes;
-                            *comp_vram_allocs.entry(dev_idx).or_insert(0) += layer_bytes;
+                            gpu_allocated_weights[dev_idx] =
+                                gpu_allocated_weights[dev_idx].saturating_add(layer_bytes);
+                            *comp_vram_allocs.entry(dev_id).or_insert(0) += layer_bytes;
                             allocated_tier = Some(AllocationTier::GpuVram {
-                                device_id: dev_idx,
+                                device_id: dev_id,
                                 device_name: devices[dev_idx].name.clone(),
                             });
                             break;
@@ -856,8 +956,9 @@ impl AutoFitEngine {
                     // 2. Try Protected Host System RAM
                     if allocated_tier.is_none() && host_usable_headroom >= layer_bytes {
                         host_usable_headroom -= layer_bytes;
-                        host_allocated_weights += layer_bytes;
-                        comp_host_alloc += layer_bytes;
+                        host_allocated_weights =
+                            host_allocated_weights.saturating_add(layer_bytes);
+                        comp_host_alloc = comp_host_alloc.saturating_add(layer_bytes);
                         allocated_tier = Some(AllocationTier::HostRam);
                     }
 
@@ -866,8 +967,9 @@ impl AutoFitEngine {
                         if let Some(disk) = disk_offload {
                             if disk_usable_headroom >= layer_bytes {
                                 disk_usable_headroom -= layer_bytes;
-                                disk_allocated_weights += layer_bytes;
-                                comp_disk_alloc += layer_bytes;
+                                disk_allocated_weights =
+                                    disk_allocated_weights.saturating_add(layer_bytes);
+                                comp_disk_alloc = comp_disk_alloc.saturating_add(layer_bytes);
                                 allocated_tier = Some(AllocationTier::DiskOffload {
                                     path: disk.offload_dir.clone(),
                                     page_size_bytes,
@@ -882,18 +984,18 @@ impl AutoFitEngine {
                                 paging_schedule.push(PagingOp::DmaHostToDevice {
                                     component: comp.component_type,
                                     layer_index: layer_idx,
-                                    target_device_id: 0, // DMA into primary execution workspace
+                                    target_device_id: primary_device_id,
                                     byte_size: layer_bytes,
                                 });
                                 paging_schedule.push(PagingOp::ExecuteLayerBlock {
                                     component: comp.component_type,
                                     layer_index: layer_idx,
-                                    target_device_id: 0,
+                                    target_device_id: primary_device_id,
                                 });
                                 paging_schedule.push(PagingOp::EvictFromDevice {
                                     component: comp.component_type,
                                     layer_index: layer_idx,
-                                    target_device_id: 0,
+                                    target_device_id: primary_device_id,
                                     reclaimed_bytes: layer_bytes,
                                 });
                             } else {
@@ -903,22 +1005,16 @@ impl AutoFitEngine {
                                 });
                             }
                         } else {
-                            let total_weights = pipeline.total_weights_bytes();
-                            let total_avail = gpu_usable_headrooms.iter().sum::<u64>()
-                                + host_usable_headroom
-                                + disk_usable_headroom;
                             return Err(AutoFitError::AllTiersExhausted {
-                                required_bytes: total_weights,
-                                available_bytes: total_avail,
+                                required_bytes: total_pipeline_weights,
+                                available_bytes: initial_total_available_bytes,
                             });
                         }
                     }
 
-                    let tier = allocated_tier.ok_or_else(|| AutoFitError::AllTiersExhausted {
-                        required_bytes: pipeline.total_weights_bytes(),
-                        available_bytes: gpu_usable_headrooms.iter().sum::<u64>()
-                            + host_usable_headroom
-                            + disk_usable_headroom,
+                    let tier = allocated_tier.ok_or(AutoFitError::AllTiersExhausted {
+                        required_bytes: total_pipeline_weights,
+                        available_bytes: initial_total_available_bytes,
                     })?;
                     layer_placements.push(LayerPlacement {
                         layer_index: layer_idx,
@@ -945,17 +1041,30 @@ impl AutoFitEngine {
         let mut gpu_allocations = Vec::with_capacity(num_gpus);
         for (i, dev) in devices.iter().enumerate() {
             let weight_bytes = gpu_allocated_weights[i];
-            let scratch_buffer_bytes = if weight_bytes > 0 {
-                max_scratch_bytes
+            let device_staging = if i == 0 && (host_allocated_weights > 0 || disk_allocated_weights > 0) {
+                staging_reserve_bytes
             } else {
                 0
             };
-            let safety_reserve_bytes = dev.safety_reserve_bytes; // Exactly MANDATORY_SAFETY_RESERVE_BYTES
+            let scratch_buffer_bytes = if weight_bytes > 0 || device_staging > 0 {
+                max_scratch_bytes.saturating_add(device_staging)
+            } else {
+                0
+            };
+            let safety_reserve_bytes = dev.safety_reserve_bytes;
             let comm_buffer_bytes = 0u64;
 
-            let total_accounted =
-                weight_bytes + scratch_buffer_bytes + comm_buffer_bytes + safety_reserve_bytes;
-            let remaining_headroom = dev.free_vram_bytes as i64 - total_accounted as i64;
+            let total_accounted = weight_bytes
+                .saturating_add(scratch_buffer_bytes)
+                .saturating_add(comm_buffer_bytes)
+                .saturating_add(safety_reserve_bytes);
+            let effective_free = if dev.unified_memory {
+                dev.free_vram_bytes.min(host_ram.free_ram_bytes)
+            } else {
+                dev.free_vram_bytes
+            };
+            let remaining_headroom = (effective_free as i128 - total_accounted as i128)
+                .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
             let is_oom = remaining_headroom < 0;
 
             if is_oom {
@@ -963,7 +1072,7 @@ impl AutoFitEngine {
                     "GPU {} ({}) exceeded safe headroom by {} bytes",
                     dev.device_id,
                     dev.name,
-                    remaining_headroom.abs()
+                    remaining_headroom.unsigned_abs()
                 ));
             }
 
@@ -971,11 +1080,15 @@ impl AutoFitEngine {
                 device_id: dev.device_id,
                 device_name: dev.name.clone(),
                 weight_bytes,
+                optimizer_state_bytes: 0,
+                gradient_bytes: 0,
+                kv_cache_bytes: 0,
+                lora_bytes: 0,
                 scratch_buffer_bytes,
                 communication_buffer_bytes: comm_buffer_bytes,
                 safety_reserve_bytes,
                 total_accounted_bytes: total_accounted,
-                available_free_bytes: dev.free_vram_bytes,
+                available_free_bytes: effective_free,
                 remaining_headroom_bytes: remaining_headroom,
                 is_oom,
                 assigned_layer_range: None,
@@ -984,12 +1097,25 @@ impl AutoFitEngine {
         }
 
         // 6. Construct Host RAM allocation record
-        let host_remaining = host_ram.free_ram_bytes as i64
-            - (host_allocated_weights + host_ram.safety_reserve_bytes) as i64;
+        let unified_gpu_usage = if has_unified_memory {
+            gpu_allocations
+                .iter()
+                .zip(devices.iter())
+                .filter(|(_, d)| d.unified_memory)
+                .map(|(alloc, _)| alloc.weight_bytes.saturating_add(alloc.scratch_buffer_bytes))
+                .fold(0u64, u64::saturating_add)
+        } else {
+            0
+        };
+        let host_committed = host_allocated_weights
+            .saturating_add(unified_gpu_usage)
+            .saturating_add(effective_host_reserve);
+        let host_remaining = (host_ram.free_ram_bytes as i128 - host_committed as i128)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
         let host_ram_allocation = HostRamAllocation {
             total_ram_bytes: host_ram.total_ram_bytes,
             free_ram_bytes: host_ram.free_ram_bytes,
-            safety_reserve_bytes: host_ram.safety_reserve_bytes,
+            safety_reserve_bytes: effective_host_reserve,
             allocated_bytes: host_allocated_weights,
             remaining_headroom_bytes: host_remaining,
             is_exhausted: host_remaining <= 0,
@@ -998,11 +1124,12 @@ impl AutoFitEngine {
         // 7. Construct Disk Offload allocation record
         let disk_offload_allocation = if let Some(disk) = disk_offload {
             let pages_count = if page_size_bytes > 0 {
-                (disk_allocated_weights as f64 / page_size_bytes as f64).ceil() as usize
+                (disk_allocated_weights as usize).div_ceil(page_size_bytes)
             } else {
                 0
             };
-            let remaining_disk = disk.available_disk_bytes as i64 - disk_allocated_weights as i64;
+            let remaining_disk = (disk.available_disk_bytes as i128 - disk_allocated_weights as i128)
+                .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
             Some(DiskOffloadAllocation {
                 offload_dir: disk.offload_dir.clone(),
                 available_disk_bytes: disk.available_disk_bytes,
@@ -1182,19 +1309,23 @@ mod tests {
             "Excess Diffusion layers spill to Host RAM"
         );
 
-        // TextEncoder gets allocated AFTER Diffusion. Because Diffusion took 2950 MiB of the 3072 MiB usable,
-        // only 122 MiB remained. One 80 MiB TE layer fits in the residual gap; remaining 23 layers spill to Host RAM.
+        // TextEncoder gets allocated AFTER Diffusion (plus GPU DMA staging workspace reserve).
+        // Almost all (or all) TE layers must spill to Host RAM rather than displacing Diffusion.
         let te_comp = plan
             .components
             .iter()
             .find(|c| c.component_type == PipelineComponentType::TextEncoder)
             .unwrap();
-        assert_eq!(
-            te_comp.total_vram_bytes(),
-            80 * 1024 * 1024,
-            "TextEncoder only fits into leftover residual gap"
+        assert!(
+            te_comp.total_vram_bytes() <= 80 * 1024 * 1024,
+            "TextEncoder must not claim VRAM ahead of Diffusion + staging workspace"
         );
         assert!(te_comp.host_ram_allocated_bytes > 0);
+        // Verify GPU 0 reserved DMA staging workspace on top of max component scratch (512 MiB)
+        assert!(
+            plan.gpu_vram_allocations[0].scratch_buffer_bytes > 512 * 1024 * 1024,
+            "Primary GPU must reserve DMA staging VRAM when offloading"
+        );
 
         // VAE gets allocated LAST (Priority 3). With only 42 MiB leftover, all 335 MiB spill to Host RAM!
         let vae_comp = plan
@@ -1277,6 +1408,61 @@ mod tests {
         for d in &plan.gpu_vram_allocations {
             assert_eq!(d.safety_reserve_bytes, MANDATORY_SAFETY_RESERVE_BYTES);
             assert!(!d.is_oom);
+        }
+    }
+
+    #[test]
+    fn test_auto_fit_unified_memory_does_not_double_count_host_ram() {
+        // 32 GiB Apple Silicon unified memory: 24 GiB Metal free + 24 GiB OS free share ONE pool.
+        // FLUX.1 (~33 GiB weights) MUST NOT fit in VRAM + Host RAM; without disk offload it must error,
+        // and with disk offload it must spill directly to Disk with 0 Host RAM allocation.
+        let devices = vec![
+            GpuDevice::new(0, "Apple M4 Max", 32 << 30, 24 << 30).with_unified_memory(true),
+        ];
+        let host = HostRamSpec::new(32 << 30, 24 << 30);
+        let pipeline = DiffusionPipelineSpec::flux_pipeline();
+
+        let err = AutoFitEngine::plan_auto_fit(&pipeline, &devices, &host, None);
+        assert!(
+            matches!(err, Err(AutoFitError::AllTiersExhausted { .. })),
+            "Unified-memory host must not double-count VRAM + Host RAM to fit 33 GiB on a 32 GiB Mac"
+        );
+
+        let disk = DiskOffloadSpec::new("/tmp/zigma_unified_offload", 100 << 30);
+        let plan = AutoFitEngine::plan_auto_fit(&pipeline, &devices, &host, Some(&disk))
+            .expect("Unified-memory host with disk offload should succeed");
+        assert_eq!(plan.total_host_ram_allocated_bytes, 0);
+        assert!(plan.requires_disk_paging());
+        // Disk-offloaded VAE (num_layers == 0, non_layer_bytes > 0) must be included in paging_schedule
+        assert!(
+            plan.paging_schedule.iter().any(|op| matches!(
+                op,
+                PagingOp::PrefetchDiskToHost {
+                    component: PipelineComponentType::Vae,
+                    ..
+                }
+            )),
+            "Disk-offloaded VAE must emit paging ops"
+        );
+    }
+
+    #[test]
+    fn test_auto_fit_preserves_nonzero_device_ids() {
+        let devices = vec![
+            GpuDevice::new(2, "Secondary-GPU-A", 8 << 30, 6 << 30),
+            GpuDevice::new(5, "Secondary-GPU-B", 10 << 30, 8 << 30),
+        ];
+        let host = HostRamSpec::new(32 << 30, 20 << 30);
+        let pipeline = DiffusionPipelineSpec::sdxl_pipeline();
+        let plan = AutoFitEngine::plan_auto_fit(&pipeline, &devices, &host, None)
+            .expect("non-zero device IDs should plan cleanly");
+        for comp in &plan.components {
+            for &dev_id in comp.vram_allocated_bytes.keys() {
+                assert!(
+                    dev_id == 2 || dev_id == 5,
+                    "expected real device_id (2 or 5), got {dev_id}"
+                );
+            }
         }
     }
 }

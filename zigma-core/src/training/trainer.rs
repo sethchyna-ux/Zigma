@@ -47,6 +47,13 @@ pub struct TrainerConfig {
     pub loss_spike_multiplier: f64,
     #[serde(default)]
     pub amp_fp16: bool,
+    /// Persisted learning-rate schedule (`"constant"` or `"cosine"`), warmup steps, and floor LR.
+    #[serde(default = "default_lr_schedule", skip_serializing_if = "is_default_lr_schedule")]
+    pub lr_schedule: String,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub warmup_steps: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_lr: Option<f64>,
     /// Opt-in tokenizer-free byte-patch codec, layout, patcher and denoising settings.
     /// The default (legacy BPE path) is omitted from serialized checkpoints.
     #[serde(default, skip_serializing_if = "ByteModeConfig::is_default")]
@@ -76,6 +83,18 @@ fn default_auto_snapshot_on_failure() -> bool {
     true
 }
 
+fn default_lr_schedule() -> String {
+    "constant".into()
+}
+
+fn is_default_lr_schedule(s: &str) -> bool {
+    s.is_empty() || s == "constant"
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 impl Default for TrainerConfig {
     fn default() -> Self {
         Self {
@@ -97,6 +116,9 @@ impl Default for TrainerConfig {
             auto_snapshot_on_failure: default_auto_snapshot_on_failure(),
             loss_spike_multiplier: 0.0,
             amp_fp16: false,
+            lr_schedule: default_lr_schedule(),
+            warmup_steps: 0,
+            min_lr: None,
             byte_patch: ByteModeConfig::default(),
             build_lineage: None,
         }

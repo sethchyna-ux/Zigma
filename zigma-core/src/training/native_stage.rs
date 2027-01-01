@@ -1174,6 +1174,12 @@ impl NativeResidentStage {
                 .state
                 .lock()
                 .map_err(|_| "Native stage mutex poisoned".to_string())?;
+            if guard.slot_in_use.first().copied().unwrap_or(false) {
+                return Err(
+                    "Cannot evaluate Stage-1 boundary while native pipeline slot 0 is in use"
+                        .to_string(),
+                );
+            }
             let mut err_buf = [0 as std::ffi::c_char; 512];
             let rc = unsafe {
                 ffi::zigma_native_stage_eval_stage1_tokens(

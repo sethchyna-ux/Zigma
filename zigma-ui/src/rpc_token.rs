@@ -63,37 +63,34 @@ fn resolve_initial_token() -> Option<String> {
         }
     }
 
-    // 1. Workspace metadata directory: .zigma/rpc_token or .zigma/token
-    // Checked before ~/.zigma/rpc_token so tokens saved via the Studio UI take precedence.
+    // Match zigma-cli / coordinator precedence:
+    // 1. Primary user token file: ~/.zigma/rpc_token
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let primary = PathBuf::from(&home).join(".zigma/rpc_token");
+        if let Some(tok) = read_trimmed_token_file(&primary) {
+            return Some(tok);
+        }
+        // 2. User configuration directory: ~/.config/zigma/rpc_token
+        let user_token = PathBuf::from(&home).join(".config/zigma/rpc_token");
+        if let Some(tok) = read_trimmed_token_file(&user_token) {
+            return Some(tok);
+        }
+    }
+
+    // 3. Workspace metadata directory: .zigma/rpc_token or .zigma/token
     for candidate in [".zigma/rpc_token", ".zigma/token"] {
         if let Some(tok) = read_trimmed_token_file(Path::new(candidate)) {
             return Some(tok);
         }
     }
 
-    // 2. Primary user token file: ~/.zigma/rpc_token
-    if let Some(home) = std::env::var_os("HOME") {
-        let primary = PathBuf::from(&home).join(".zigma/rpc_token");
-        if let Some(tok) = read_trimmed_token_file(&primary) {
-            return Some(tok);
-        }
-    }
-
-    // 3. App bundle Resources: <exe>/../Resources/rpc_token
+    // 4. App bundle Resources: <exe>/../Resources/rpc_token
     if let Ok(exe) = std::env::current_exe() {
         if let Some(macos_dir) = exe.parent() {
             let bundle_token = macos_dir.join("../Resources/rpc_token");
             if let Some(tok) = read_trimmed_token_file(&bundle_token) {
                 return Some(tok);
             }
-        }
-    }
-
-    // 4. User configuration directory: ~/.config/zigma/rpc_token
-    if let Some(home) = std::env::var_os("HOME") {
-        let user_token = PathBuf::from(home).join(".config/zigma/rpc_token");
-        if let Some(tok) = read_trimmed_token_file(&user_token) {
-            return Some(tok);
         }
     }
 
@@ -185,10 +182,14 @@ pub fn persist_to_file(path: &Path, token: Option<&str>) -> Result<(), String> {
     }
 }
 
-/// Updates the in-memory RPC token store and persists (or removes) `.zigma/rpc_token`
-/// with `0o600` permissions on Unix.
+/// Updates the in-memory RPC token store and persists (or removes) `~/.zigma/rpc_token`
+/// (when `HOME` is available) and `.zigma/rpc_token` with `0o600` permissions on Unix.
 pub fn save_workspace_token(token: Option<&str>) -> Result<(), String> {
     let normalized = normalize_token(token);
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let primary = PathBuf::from(home).join(".zigma/rpc_token");
+        persist_to_file(&primary, normalized.as_deref())?;
+    }
     persist_to_file(Path::new(".zigma/rpc_token"), normalized.as_deref())?;
     match normalized {
         Some(tok) => set(&tok),

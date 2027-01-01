@@ -553,6 +553,26 @@ pub(crate) async fn run(
         auto_snapshot_on_failure: effective_auto_snapshot,
         loss_spike_multiplier: effective_loss_spike_multiplier,
         amp_fp16: args.amp == "fp16",
+        lr_schedule: if cli_provided(matches, "lr_schedule") {
+            args.lr_schedule.clone()
+        } else {
+            saved_trainer
+                .map(|t| t.lr_schedule.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| args.lr_schedule.clone())
+        },
+        warmup_steps: if cli_provided(matches, "warmup_steps") {
+            args.warmup_steps
+        } else {
+            saved_trainer
+                .map(|t| t.warmup_steps)
+                .unwrap_or(args.warmup_steps)
+        },
+        min_lr: if cli_provided(matches, "min_lr") {
+            args.min_lr
+        } else {
+            saved_trainer.and_then(|t| t.min_lr).or(args.min_lr)
+        },
         byte_patch,
         build_lineage,
     };
@@ -814,14 +834,44 @@ pub(crate) async fn run(
     }
     trainer.execution_plan_hash = plan_ctx.loaded_plan_hash.clone();
 
-    // Trap SIGINT (Ctrl+C) to trigger graceful pause and commit state snapshot
+    // Trap SIGINT (Ctrl+C) and SIGTERM (Unix) to trigger graceful pause and commit state snapshot
     let pause_flag = trainer.pause_flag.clone();
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            println!(
-                "\n[ZIGMA] Caught SIGINT (Ctrl+C). Initiating graceful pause & state snapshot..."
-            );
-            pause_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(unix)]
+        {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                res = tokio::signal::ctrl_c() => {
+                    if res.is_ok() {
+                        println!(
+                            "\n[ZIGMA] Caught SIGINT (Ctrl+C). Initiating graceful pause & state snapshot..."
+                        );
+                        pause_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    println!(
+                        "\n[ZIGMA] Caught SIGTERM. Initiating graceful pause & state snapshot..."
+                    );
+                    pause_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                println!(
+                    "\n[ZIGMA] Caught SIGINT (Ctrl+C). Initiating graceful pause & state snapshot..."
+                );
+                pause_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         }
     });
 

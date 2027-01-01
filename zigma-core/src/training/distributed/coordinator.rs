@@ -25,9 +25,11 @@ use crate::zgeneration::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tonic::transport::{Channel, Endpoint};
 use tonic::Request;
 
@@ -39,6 +41,7 @@ const CHECKPOINT_STREAM_IO_BUF_BYTES: usize = 4 * 1024 * 1024;
 pub struct DistributedCoordinatorClient {
     client: DistributedTrainingServiceClient<Channel>,
     auth_token: Option<String>,
+    micro_batch_seq: Arc<AtomicU64>,
 }
 
 impl DistributedCoordinatorClient {
@@ -118,7 +121,12 @@ impl DistributedCoordinatorClient {
             auth_token: auth_token
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            micro_batch_seq: Arc::new(AtomicU64::new(1)),
         })
+    }
+
+    fn next_micro_batch_id(&self) -> u64 {
+        self.micro_batch_seq.fetch_add(1, Ordering::Relaxed).max(1)
     }
 
     pub fn with_auth_token(mut self, token: Option<String>) -> Self {
@@ -311,6 +319,7 @@ impl DistributedCoordinatorClient {
             const CHUNK_THRESHOLD_FLOATS: usize = 16 * 1024 * 1024; // ~64 MiB
             if total_floats > CHUNK_THRESHOLD_FLOATS {
                 // Phase 1: Initialize stage worker with model weights only (~345 MiB instead of >1 GiB)
+                // and mark `resume_pending = true` so no training steps can execute before Phase 2 finishes.
                 let req_weights = self.authorized_request(InitSessionRequest {
                     session_id: session_id.to_string(),
                     config_json: config_json.clone(),
@@ -327,6 +336,7 @@ impl DistributedCoordinatorClient {
                     requested_wire_dtype: requested_wire_dtype as i32,
                     freeze_llm,
                     max_batch_size: max_batch_u32,
+                    resume_pending: true,
                 })?;
                 let mut last_resp = self
                     .client
@@ -334,54 +344,55 @@ impl DistributedCoordinatorClient {
                     .await?
                     .into_inner();
 
-                // Phase 2: Stream optimizer_m and optimizer_v in <= 32 MiB chunks
+                // Phase 2: Stream optimizer_m and optimizer_v one <= 32 MiB chunk at a time
+                // without cloning all optimizer moments into an upfront Vec.
                 const MAX_CHUNK_FLOATS: usize = 8 * 1024 * 1024; // ~32 MiB per RPC
                 let mut m_keys: Vec<&String> = snap.optimizer_m.keys().collect();
                 m_keys.sort();
                 let mut v_keys: Vec<&String> = snap.optimizer_v.keys().collect();
                 v_keys.sort();
 
-                type TensorMap = HashMap<String, Vec<f32>>;
-                let mut chunks: Vec<(TensorMap, TensorMap)> = Vec::new();
-                let mut cur_m = HashMap::new();
-                let mut cur_floats = 0usize;
-                for k in m_keys {
-                    if let Some(vec) = snap.optimizer_m.get(k) {
-                        if !cur_m.is_empty() && cur_floats + vec.len() > MAX_CHUNK_FLOATS {
-                            chunks.push((std::mem::take(&mut cur_m), HashMap::new()));
-                            cur_floats = 0;
+                fn plan_key_ranges(
+                    keys: &[&String],
+                    map: &HashMap<String, Vec<f32>>,
+                ) -> Vec<(usize, usize)> {
+                    let mut ranges = Vec::new();
+                    let mut start = 0usize;
+                    let mut cur_floats = 0usize;
+                    for (idx, k) in keys.iter().enumerate() {
+                        if let Some(vec) = map.get(*k) {
+                            if idx > start && cur_floats + vec.len() > MAX_CHUNK_FLOATS {
+                                ranges.push((start, idx));
+                                start = idx;
+                                cur_floats = 0;
+                            }
+                            cur_floats += vec.len();
                         }
-                        cur_floats += vec.len();
-                        cur_m.insert(k.clone(), vec.clone());
                     }
-                }
-                if !cur_m.is_empty() {
-                    chunks.push((cur_m, HashMap::new()));
+                    if start < keys.len() {
+                        ranges.push((start, keys.len()));
+                    }
+                    ranges
                 }
 
-                let mut cur_v = HashMap::new();
-                cur_floats = 0;
-                for k in v_keys {
-                    if let Some(vec) = snap.optimizer_v.get(k) {
-                        if !cur_v.is_empty() && cur_floats + vec.len() > MAX_CHUNK_FLOATS {
-                            chunks.push((HashMap::new(), std::mem::take(&mut cur_v)));
-                            cur_floats = 0;
+                let m_ranges = plan_key_ranges(&m_keys, &snap.optimizer_m);
+                let v_ranges = plan_key_ranges(&v_keys, &snap.optimizer_v);
+                let mut total_chunks = m_ranges.len() + v_ranges.len();
+                let needs_empty_final = total_chunks == 0 && snap.step > 0;
+                if needs_empty_final {
+                    total_chunks = 1;
+                }
+
+                let mut chunk_idx = 0usize;
+                for (start, end) in m_ranges {
+                    chunk_idx += 1;
+                    let is_final = chunk_idx == total_chunks;
+                    let mut m_part = HashMap::with_capacity(end - start);
+                    for k in &m_keys[start..end] {
+                        if let Some(vec) = snap.optimizer_m.get(*k) {
+                            m_part.insert((*k).clone(), vec.clone());
                         }
-                        cur_floats += vec.len();
-                        cur_v.insert(k.clone(), vec.clone());
                     }
-                }
-                if !cur_v.is_empty() {
-                    chunks.push((HashMap::new(), cur_v));
-                }
-
-                if chunks.is_empty() && snap.step > 0 {
-                    chunks.push((HashMap::new(), HashMap::new()));
-                }
-
-                let total_chunks = chunks.len();
-                for (idx, (m_part, v_part)) in chunks.into_iter().enumerate() {
-                    let is_final = idx + 1 == total_chunks;
                     let part_snap = crate::training::checkpoint::WorkerSnapshot {
                         version: snap.version,
                         step: if is_final { snap.step } else { 0 },
@@ -390,6 +401,52 @@ impl DistributedCoordinatorClient {
                         config: snap.config.clone(),
                         weights: HashMap::new(),
                         optimizer_m: m_part,
+                        optimizer_v: HashMap::new(),
+                        trainer: snap.trainer.clone(),
+                    };
+                    let req_chunk = self.authorized_request(InitSessionRequest {
+                        session_id: session_id.to_string(),
+                        config_json: config_json.clone(),
+                        stage_start_layer: stage_start_layer as u32,
+                        stage_end_layer: stage_end_layer as u32,
+                        learning_rate,
+                        weight_decay,
+                        initial_weights_json: String::new(),
+                        initial_weights_bin: Vec::new(),
+                        resume_snapshot_json: encode_snapshot(&part_snap)
+                            .map_err(DistributedError::Session)?,
+                        optimizer_config_json: optimizer_config_json.clone(),
+                        training_backend: optimizer.backend.clone(),
+                        use_bf16_boundary,
+                        requested_wire_dtype: requested_wire_dtype as i32,
+                        freeze_llm,
+                        max_batch_size: max_batch_u32,
+                        resume_pending: !is_final,
+                    })?;
+                    last_resp = self
+                        .client
+                        .init_training_session(req_chunk)
+                        .await?
+                        .into_inner();
+                }
+
+                for (start, end) in v_ranges {
+                    chunk_idx += 1;
+                    let is_final = chunk_idx == total_chunks;
+                    let mut v_part = HashMap::with_capacity(end - start);
+                    for k in &v_keys[start..end] {
+                        if let Some(vec) = snap.optimizer_v.get(*k) {
+                            v_part.insert((*k).clone(), vec.clone());
+                        }
+                    }
+                    let part_snap = crate::training::checkpoint::WorkerSnapshot {
+                        version: snap.version,
+                        step: if is_final { snap.step } else { 0 },
+                        start_layer: snap.start_layer,
+                        end_layer: snap.end_layer,
+                        config: snap.config.clone(),
+                        weights: HashMap::new(),
+                        optimizer_m: HashMap::new(),
                         optimizer_v: v_part,
                         trainer: snap.trainer.clone(),
                     };
@@ -410,6 +467,45 @@ impl DistributedCoordinatorClient {
                         requested_wire_dtype: requested_wire_dtype as i32,
                         freeze_llm,
                         max_batch_size: max_batch_u32,
+                        resume_pending: !is_final,
+                    })?;
+                    last_resp = self
+                        .client
+                        .init_training_session(req_chunk)
+                        .await?
+                        .into_inner();
+                }
+
+                if needs_empty_final {
+                    let part_snap = crate::training::checkpoint::WorkerSnapshot {
+                        version: snap.version,
+                        step: snap.step,
+                        start_layer: snap.start_layer,
+                        end_layer: snap.end_layer,
+                        config: snap.config.clone(),
+                        weights: HashMap::new(),
+                        optimizer_m: HashMap::new(),
+                        optimizer_v: HashMap::new(),
+                        trainer: snap.trainer.clone(),
+                    };
+                    let req_chunk = self.authorized_request(InitSessionRequest {
+                        session_id: session_id.to_string(),
+                        config_json: config_json.clone(),
+                        stage_start_layer: stage_start_layer as u32,
+                        stage_end_layer: stage_end_layer as u32,
+                        learning_rate,
+                        weight_decay,
+                        initial_weights_json: String::new(),
+                        initial_weights_bin: Vec::new(),
+                        resume_snapshot_json: encode_snapshot(&part_snap)
+                            .map_err(DistributedError::Session)?,
+                        optimizer_config_json: optimizer_config_json.clone(),
+                        training_backend: optimizer.backend.clone(),
+                        use_bf16_boundary,
+                        requested_wire_dtype: requested_wire_dtype as i32,
+                        freeze_llm,
+                        max_batch_size: max_batch_u32,
+                        resume_pending: false,
                     })?;
                     last_resp = self
                         .client
@@ -447,6 +543,7 @@ impl DistributedCoordinatorClient {
             requested_wire_dtype: requested_wire_dtype as i32,
             freeze_llm,
             max_batch_size: max_batch_u32,
+            resume_pending: false,
         })?;
         let resp = self.client.init_training_session(req).await?.into_inner();
         Ok(resp)
@@ -553,22 +650,26 @@ impl DistributedCoordinatorClient {
         payload: PipelineStepRequest,
     ) -> Result<PipelineStepResponse, DistributedError> {
         const BACKOFF_SECS: [u64; 3] = [2, 5, 10];
+        let allow_retry = !payload.commit_update && payload.micro_batch_id > 0;
         let mut attempt = 0usize;
         loop {
             let req = self.authorized_request(payload.clone())?;
             match self.client.step_pipeline(req).await {
                 Ok(resp) => return Ok(resp.into_inner()),
                 Err(status)
-                    if attempt < BACKOFF_SECS.len() && Self::is_transient_rpc_error(&status) =>
+                    if allow_retry
+                        && attempt < BACKOFF_SECS.len()
+                        && Self::is_transient_rpc_error(&status) =>
                 {
                     let wait = BACKOFF_SECS[attempt];
                     attempt += 1;
                     tracing::warn!(
                         attempt,
                         wait_secs = wait,
+                        micro_batch_id = payload.micro_batch_id,
                         code = ?status.code(),
                         message = status.message(),
-                        "Transient gRPC error on StepPipeline; retrying"
+                        "Transient gRPC error on StepPipeline; retrying with idempotency key"
                     );
                     tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
                 }
@@ -593,6 +694,7 @@ impl DistributedCoordinatorClient {
         let activations_bin =
             encode_wire_tensor(&activations, wire_dtype).map_err(DistributedError::NonFinite)?;
         let sent_wire_bytes = activations_bin.len();
+        let micro_batch_id = self.next_micro_batch_id();
         let resp = self
             .send_step_pipeline_with_retry(PipelineStepRequest {
                 session_id: session_id.to_string(),
@@ -610,6 +712,7 @@ impl DistributedCoordinatorClient {
                 batch_size: batch_size.max(1) as u32,
                 prefix_len: 0,
                 vlm_grid: 0,
+                micro_batch_id,
             })
             .await?;
         let (grad_activations, recv_wire_bytes) = decode_wire_tensor_response(
@@ -740,6 +843,7 @@ impl DistributedCoordinatorClient {
         let activations_bin =
             encode_wire_tensor(&activations, wire_dtype).map_err(DistributedError::NonFinite)?;
         let sent_wire_bytes = activations_bin.len();
+        let micro_batch_id = self.next_micro_batch_id();
         let resp = self
             .send_step_pipeline_with_retry(PipelineStepRequest {
                 session_id: session_id.to_string(),
@@ -757,6 +861,7 @@ impl DistributedCoordinatorClient {
                 batch_size: batch_size.max(1) as u32,
                 prefix_len: prefix_len as u32,
                 vlm_grid: vlm_grid.unwrap_or(0) as u32,
+                micro_batch_id,
             })
             .await?;
         let (grad_activations, recv_wire_bytes) = decode_wire_tensor_response(
@@ -838,7 +943,16 @@ impl DistributedCoordinatorClient {
                 "tensor-parallel dimensions must be positive".into(),
             ));
         }
-        if input.len() != m * k || weight.len() != k * n {
+        let mk = m
+            .checked_mul(k)
+            .ok_or_else(|| DistributedError::Worker("tensor-parallel M*K overflow".into()))?;
+        let kn = k
+            .checked_mul(n)
+            .ok_or_else(|| DistributedError::Worker("tensor-parallel K*N overflow".into()))?;
+        let mn = m
+            .checked_mul(n)
+            .ok_or_else(|| DistributedError::Worker("tensor-parallel M*N overflow".into()))?;
+        if input.len() != mk || weight.len() != kn {
             return Err(DistributedError::Worker(
                 "tensor-parallel input or weight length does not match dimensions".into(),
             ));
@@ -853,7 +967,7 @@ impl DistributedCoordinatorClient {
                 "worker shard range is empty for the requested matrix width".into(),
             ));
         }
-        let mut output = vec![0.0f32; m * n];
+        let mut output = vec![0.0f32; mn];
         for (index, &(start, end)) in ranges.iter().enumerate() {
             if index == worker_shard_index {
                 continue;
@@ -1186,7 +1300,13 @@ impl DistributedCoordinatorClient {
         let mut snapshot = Vec::new();
         let mut expected_offset = 0_u64;
         let mut total_size = None;
+        let mut saw_eof = false;
         while let Some(chunk) = stream.message().await? {
+            if saw_eof {
+                return Err(DistributedError::Session(
+                    "checkpoint stream emitted trailing chunk after EOF".into(),
+                ));
+            }
             if chunk.total_size > MAX_CHECKPOINT_STREAM_BYTES {
                 return Err(DistributedError::Session(format!(
                     "checkpoint stream size {} exceeds limit {}",
@@ -1209,20 +1329,24 @@ impl DistributedCoordinatorClient {
                 total_size = Some(chunk.total_size);
                 snapshot.reserve(chunk.total_size.min(256 * 1024 * 1024) as usize);
             }
+            let declared_total = total_size.unwrap_or(chunk.total_size);
             expected_offset = expected_offset
                 .checked_add(chunk.data.len() as u64)
-                .filter(|&off| off <= MAX_CHECKPOINT_STREAM_BYTES)
+                .filter(|&off| off <= declared_total && off <= MAX_CHECKPOINT_STREAM_BYTES)
                 .ok_or_else(|| {
-                    DistributedError::Session("checkpoint stream exceeded size limit".into())
+                    DistributedError::Session("checkpoint stream exceeded declared size limit".into())
                 })?;
             snapshot.extend_from_slice(&chunk.data);
-            if chunk.eof && expected_offset != chunk.total_size {
-                return Err(DistributedError::Session(
-                    "truncated checkpoint stream".into(),
-                ));
+            if chunk.eof {
+                if expected_offset != declared_total {
+                    return Err(DistributedError::Session(
+                        "truncated checkpoint stream".into(),
+                    ));
+                }
+                saw_eof = true;
             }
         }
-        if total_size != Some(snapshot.len() as u64) {
+        if !saw_eof || total_size != Some(snapshot.len() as u64) {
             return Err(DistributedError::Session(
                 "checkpoint stream ended before EOF".into(),
             ));
@@ -1231,7 +1355,8 @@ impl DistributedCoordinatorClient {
     }
 
     /// Streams the worker's compact snapshot directly to `dest_path` while hashing it on the fly,
-    /// keeping coordinator memory usage bounded regardless of snapshot size.
+    /// keeping coordinator memory usage bounded regardless of snapshot size and avoiding blocking
+    /// Tokio executor threads on multi-GB disk writes.
     pub async fn stream_checkpoint_snapshot_to_file(
         &mut self,
         session_id: &str,
@@ -1247,16 +1372,22 @@ impl DistributedCoordinatorClient {
             .stream_checkpoint_chunk(request)
             .await?
             .into_inner();
-        let file = std::fs::File::create(dest_path).map_err(|e| {
+        let file = tokio::fs::File::create(dest_path).await.map_err(|e| {
             DistributedError::Session(format!("failed creating snapshot temp file: {e}"))
         })?;
-        let mut writer = BufWriter::with_capacity(CHECKPOINT_STREAM_IO_BUF_BYTES, file);
+        let mut writer = tokio::io::BufWriter::with_capacity(CHECKPOINT_STREAM_IO_BUF_BYTES, file);
         let mut hasher = Sha256::new();
         let mut expected_offset = 0_u64;
         let mut total_size = None;
+        let mut saw_eof = false;
 
         let stream_result: Result<u64, DistributedError> = async {
             while let Some(chunk) = stream.message().await? {
+                if saw_eof {
+                    return Err(DistributedError::Session(
+                        "checkpoint stream emitted trailing chunk after EOF".into(),
+                    ));
+                }
                 if chunk.total_size > MAX_CHECKPOINT_STREAM_BYTES {
                     return Err(DistributedError::Session(format!(
                         "checkpoint stream size {} exceeds limit {}",
@@ -1278,28 +1409,34 @@ impl DistributedCoordinatorClient {
                 } else {
                     total_size = Some(chunk.total_size);
                 }
+                let declared_total = total_size.unwrap_or(chunk.total_size);
                 expected_offset = expected_offset
                     .checked_add(chunk.data.len() as u64)
-                    .filter(|&off| off <= MAX_CHECKPOINT_STREAM_BYTES)
+                    .filter(|&off| off <= declared_total && off <= MAX_CHECKPOINT_STREAM_BYTES)
                     .ok_or_else(|| {
-                        DistributedError::Session("checkpoint stream exceeded size limit".into())
+                        DistributedError::Session(
+                            "checkpoint stream exceeded declared size limit".into(),
+                        )
                     })?;
                 hasher.update(&chunk.data);
-                writer.write_all(&chunk.data).map_err(|e| {
+                writer.write_all(&chunk.data).await.map_err(|e| {
                     DistributedError::Session(format!("failed writing snapshot chunk: {e}"))
                 })?;
-                if chunk.eof && expected_offset != chunk.total_size {
-                    return Err(DistributedError::Session(
-                        "truncated checkpoint stream".into(),
-                    ));
+                if chunk.eof {
+                    if expected_offset != declared_total {
+                        return Err(DistributedError::Session(
+                            "truncated checkpoint stream".into(),
+                        ));
+                    }
+                    saw_eof = true;
                 }
             }
-            if total_size != Some(expected_offset) {
+            if !saw_eof || total_size != Some(expected_offset) {
                 return Err(DistributedError::Session(
                     "checkpoint stream ended before EOF".into(),
                 ));
             }
-            writer.flush().map_err(|e| {
+            writer.flush().await.map_err(|e| {
                 DistributedError::Session(format!("failed flushing snapshot temp file: {e}"))
             })?;
             Ok(expected_offset)
@@ -1310,7 +1447,7 @@ impl DistributedCoordinatorClient {
         match stream_result {
             Ok(bytes_written) => Ok((bytes_written, format!("sha256:{:x}", hasher.finalize()))),
             Err(err) => {
-                let _ = std::fs::remove_file(dest_path);
+                let _ = tokio::fs::remove_file(dest_path).await;
                 Err(err)
             }
         }

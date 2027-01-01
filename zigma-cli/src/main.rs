@@ -84,14 +84,14 @@ async fn async_main(mut args: Args, matches: clap::ArgMatches) -> anyhow::Result
     if commands::agent::run(&args).await? {
         return Ok(());
     }
+    let plan_ctx = commands::plan::load_plan_context(&mut args, &matches)?;
     if commands::train_image_scratch::run(&args).await? {
         return Ok(());
     }
-    let plan_ctx = commands::plan::load_plan_context(&mut args)?;
     if commands::generate::run(&args, &matches, &plan_ctx).await? {
         return Ok(());
     }
-    if commands::probe::run(&args).await? {
+    if commands::probe::run(&args, &matches).await? {
         return Ok(());
     }
     if commands::train_vision::run(&args, &matches).await? {
@@ -109,7 +109,7 @@ async fn async_main(mut args: Args, matches: clap::ArgMatches) -> anyhow::Result
     if commands::train::run(&mut args, &matches, &plan_ctx).await? {
         return Ok(());
     }
-    if commands::plan::run_plan_command(&args).await? {
+    if commands::plan::run_plan_command(&args, &matches).await? {
         return Ok(());
     }
     if args.from_plan.is_some() && plan_ctx.loaded_plan.is_none() {

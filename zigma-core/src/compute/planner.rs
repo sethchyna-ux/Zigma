@@ -71,8 +71,14 @@ pub struct MultiGpuExecutionPlan {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdapterBudget {
     pub adapter_index: usize,
+    /// Optional explicit device name (used for remote/heterogeneous cluster nodes not local to the host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_name: Option<String>,
     pub total_bytes: u64,
     pub free_bytes: u64,
+    /// True when this adapter shares physical memory with host RAM (e.g., Apple Silicon unified memory).
+    #[serde(default)]
+    pub unified_memory: bool,
 }
 
 /// Declarative specification describing hardware budgets, model topology, and interconnects
@@ -86,6 +92,20 @@ pub struct PlanningInput {
     #[serde(default)]
     pub split_mode: Option<SplitMode>,
     #[serde(default)]
+    pub batch_size: Option<usize>,
+    #[serde(default)]
+    pub seq_len: Option<usize>,
+    #[serde(default)]
+    pub stage_split_layer: Option<usize>,
+    #[serde(default)]
+    pub tensor_split: Option<Vec<f64>>,
+    #[serde(default)]
+    pub host: Option<HostRamSpec>,
+    #[serde(default)]
+    pub pipeline: Option<DiffusionPipelineSpec>,
+    #[serde(default)]
+    pub disk: Option<DiskOffloadSpec>,
+    #[serde(default)]
     pub lora: Option<LoraAdapter>,
 }
 
@@ -95,32 +115,75 @@ impl PlanningInput {
         if self.adapters.is_empty() {
             return Err(ExecutionPlannerError::ZeroDevices);
         }
+        self.model.validate()?;
+        let mut seen = std::collections::HashSet::with_capacity(self.adapters.len());
         let mut devices = Vec::with_capacity(self.adapters.len());
         for (i, b) in self.adapters.iter().enumerate() {
-            let name = format!("GPU-{} (Adapter {})", i, b.adapter_index);
-            devices.push(GpuDevice::new(
-                b.adapter_index,
-                name,
-                b.total_bytes,
-                b.free_bytes,
-            ));
+            if !seen.insert(b.adapter_index) || b.total_bytes == 0 || b.free_bytes > b.total_bytes {
+                return Err(ExecutionPlannerError::InvalidInput(format!(
+                    "adapter budget at index {i} (adapter_index={}) is duplicate or invalid (free={} > total={})",
+                    b.adapter_index, b.free_bytes, b.total_bytes
+                )));
+            }
+            let name = b
+                .adapter_name
+                .clone()
+                .unwrap_or_else(|| format!("GPU-{} (Adapter {})", i, b.adapter_index));
+            devices.push(
+                GpuDevice::new(b.adapter_index, name, b.total_bytes, b.free_bytes)
+                    .with_unified_memory(b.unified_memory),
+            );
         }
         let mut topology = InterconnectTopology::default();
         for link in &self.links {
+            if link.source_gpu_id == link.target_gpu_id
+                || !seen.contains(&link.source_gpu_id)
+                || !seen.contains(&link.target_gpu_id)
+                || !link.bandwidth_gbps.is_finite()
+                || link.bandwidth_gbps <= 0.0
+                || !link.latency_us.is_finite()
+                || link.latency_us < 0.0
+            {
+                return Err(ExecutionPlannerError::InvalidInput(format!(
+                    "invalid interconnect link {}->{} (bw={}, latency_us={})",
+                    link.source_gpu_id, link.target_gpu_id, link.bandwidth_gbps, link.latency_us
+                )));
+            }
             topology.insert_link(link.clone());
         }
         let split_mode = self.split_mode.unwrap_or(SplitMode::Layer);
-        MultiGpuPlanner::plan(
-            split_mode,
-            &devices,
-            &topology,
-            &self.model,
-            4,
-            64,
-            None,
-            self.lora.as_ref(),
-            None,
-        )
+        let batch_size = self.batch_size.unwrap_or(4).max(1);
+        let seq_len = self.seq_len.unwrap_or(64).max(1);
+        if let (Some(pipeline), Some(host)) = (self.pipeline.as_ref(), self.host.as_ref()) {
+            let safe_host = HostRamSpec::new(host.total_ram_bytes, host.free_ram_bytes);
+            MultiGpuPlanner::plan_with_auto_fit(
+                split_mode,
+                &devices,
+                &topology,
+                &self.model,
+                batch_size,
+                seq_len,
+                self.tensor_split.as_deref(),
+                self.lora.as_ref(),
+                None,
+                pipeline,
+                &safe_host,
+                self.disk.as_ref(),
+            )
+        } else {
+            MultiGpuPlanner::plan_with_layer_split(
+                split_mode,
+                &devices,
+                &topology,
+                &self.model,
+                batch_size,
+                seq_len,
+                self.tensor_split.as_deref(),
+                self.lora.as_ref(),
+                None,
+                self.stage_split_layer,
+            )
+        }
     }
 }
 
@@ -281,6 +344,15 @@ impl fmt::Display for MultiGpuExecutionPlan {
 impl MultiGpuExecutionPlan {
     /// Extracts the coordinator/worker boundary layer index for pipeline parallelism, if defined.
     pub fn planned_layer_split(&self) -> Option<usize> {
+        let primary_device_id = self
+            .execution_stages
+            .iter()
+            .find_map(|operation| match operation {
+                ExecutionOp::SequentialLayerBlock { device_id, .. } => Some(*device_id),
+                _ => None,
+            })
+            .or_else(|| self.memory_plan.devices.first().map(|d| d.device_id))?;
+
         self.execution_stages.iter().find_map(|operation| {
             if let ExecutionOp::SequentialLayerBlock {
                 device_id,
@@ -288,7 +360,7 @@ impl MultiGpuExecutionPlan {
                 ..
             } = operation
             {
-                (*device_id != 0).then_some(*start_layer)
+                (*device_id != primary_device_id && *start_layer > 0).then_some(*start_layer)
             } else {
                 None
             }
@@ -324,6 +396,8 @@ pub enum ExecutionPlannerError {
     ZeroDevices,
     #[error("Stage split layer override is only valid for --split-mode layer")]
     InvalidLayerSplitForRowMode,
+    #[error("Invalid planning input: {0}")]
+    InvalidInput(String),
 }
 
 /// Orchestrator for formulating execution plans.
@@ -372,7 +446,7 @@ impl MultiGpuPlanner {
         }
 
         // 1. Calculate memory allocation plan
-        let memory_plan = match split_mode {
+        let mut memory_plan = match split_mode {
             SplitMode::Layer => MemoryAccountingEngine::calculate_layer_split_with_override(
                 devices,
                 model,
@@ -456,10 +530,23 @@ impl MultiGpuPlanner {
             false,
             vec![vocab_size, model.hidden_dim],
         ));
+        model_tensors.push(TensorMetadata::new(
+            "lm_head.weight",
+            None,
+            false,
+            vec![vocab_size, model.hidden_dim],
+        ));
 
-        // 4. Formulate LoRA application plan if adapter provided
+        // 4. Formulate LoRA application plan if adapter provided and include its memory footprint
         let lora_plan = lora_adapter.map(|adapter| {
-            LoraApplicationPlan::build(adapter, &model_tensors, split_mode, requested_lora_mode)
+            let plan = LoraApplicationPlan::build(
+                adapter,
+                &model_tensors,
+                split_mode,
+                requested_lora_mode,
+            );
+            MemoryAccountingEngine::apply_lora_memory(&mut memory_plan, &plan, adapter.rank, model);
+            plan
         });
 
         // 5. Build sequence of execution operations
@@ -546,6 +633,9 @@ impl MultiGpuPlanner {
     }
 
     /// Formulate execution plan with full `--auto-fit` multi-tier parameter placement strategy.
+    ///
+    /// Runs `AutoFitEngine` first so models larger than combined GPU VRAM can spill to Host RAM /
+    /// Disk offload rather than failing upfront with `TotalVramInsufficient`.
     pub fn plan_with_auto_fit(
         split_mode: SplitMode,
         devices: &[GpuDevice],
@@ -560,7 +650,9 @@ impl MultiGpuPlanner {
         host_ram: &HostRamSpec,
         disk_offload: Option<&DiskOffloadSpec>,
     ) -> Result<MultiGpuExecutionPlan, ExecutionPlannerError> {
-        let mut base_plan = Self::plan(
+        let auto_fit = AutoFitEngine::plan_auto_fit(pipeline, devices, host_ram, disk_offload)?;
+
+        match Self::plan(
             split_mode,
             devices,
             topology,
@@ -570,12 +662,49 @@ impl MultiGpuPlanner {
             tensor_split_proportions,
             lora_adapter,
             requested_lora_mode,
-        )?;
-
-        let auto_fit = AutoFitEngine::plan_auto_fit(pipeline, devices, host_ram, disk_offload)?;
-        base_plan.auto_fit_plan = Some(auto_fit);
-
-        Ok(base_plan)
+        ) {
+            Ok(mut base_plan) => {
+                base_plan.auto_fit_plan = Some(auto_fit);
+                Ok(base_plan)
+            }
+            Err(ExecutionPlannerError::Memory(
+                crate::compute::buffer_accounting::MemoryAccountingError::TotalVramInsufficient {
+                    ..
+                },
+            )) => {
+                // Model exceeds combined VRAM headroom — derive memory_plan directly from the
+                // verified multi-tier AutoFit GPU allocations so offload plans succeed cleanly.
+                let total_allocated_bytes = auto_fit
+                    .gpu_vram_allocations
+                    .iter()
+                    .map(|d| d.total_accounted_bytes)
+                    .fold(0u64, u64::saturating_add);
+                let gpus_fit = auto_fit.gpu_vram_allocations.iter().all(|d| !d.is_oom);
+                let memory_plan = MultiGpuMemoryPlan {
+                    split_mode,
+                    devices: auto_fit.gpu_vram_allocations.clone(),
+                    total_weights_bytes: auto_fit.total_weights_bytes,
+                    total_allocated_bytes,
+                    fits_in_vram: gpus_fit && auto_fit.is_pure_vram(),
+                    conservative_accounting_applied: split_mode == SplitMode::Row,
+                };
+                let topology_warnings = topology.validate_split_mode(split_mode);
+                Ok(MultiGpuExecutionPlan {
+                    split_mode,
+                    model_name: pipeline.pipeline_name.clone(),
+                    memory_plan,
+                    topology: topology.clone(),
+                    topology_warnings,
+                    lora_plan: None,
+                    auto_fit_plan: Some(auto_fit),
+                    execution_stages: Vec::new(),
+                    model_spec: Some(model.clone()),
+                    batch_size: Some(batch_size),
+                    seq_len: Some(seq_len),
+                })
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 

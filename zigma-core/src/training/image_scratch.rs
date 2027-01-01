@@ -2044,43 +2044,77 @@ fn decode_grad_map(
             .map_err(|_| "Truncated grad count".to_string())?,
     ) as usize;
     pos += 4;
-    let mut out = HashMap::with_capacity(count);
+    // Each entry needs at least 8 bytes (4B name len + 4B vec len).
+    let max_possible_entries = bytes.len().saturating_sub(pos) / 8;
+    if count > max_possible_entries {
+        return Err(format!(
+            "Invalid grad map count {count} for {} byte buffer",
+            bytes.len()
+        ));
+    }
+    let mut out = HashMap::with_capacity(count.min(4096));
     for _ in 0..count {
-        if pos + 4 > bytes.len() {
-            return Err("Truncated grad name len".into());
-        }
+        let name_len_end = pos
+            .checked_add(4)
+            .filter(|&e| e <= bytes.len())
+            .ok_or_else(|| "Truncated grad name len".to_string())?;
         let nlen = u32::from_le_bytes(
-            bytes[pos..pos + 4]
+            bytes[pos..name_len_end]
                 .try_into()
                 .map_err(|_| "Truncated grad name len".to_string())?,
         ) as usize;
-        pos += 4;
-        if pos + nlen + 4 > bytes.len() {
-            return Err("Truncated grad header".into());
-        }
-        let name = std::str::from_utf8(&bytes[pos..pos + nlen])
+        pos = name_len_end;
+        let name_end = pos
+            .checked_add(nlen)
+            .filter(|&e| e <= bytes.len())
+            .ok_or_else(|| "Truncated grad name".to_string())?;
+        let name = std::str::from_utf8(&bytes[pos..name_end])
             .map_err(|e| format!("Invalid grad UTF-8: {e}"))?
             .to_string();
-        pos += nlen;
+        pos = name_end;
+        let vlen_end = pos
+            .checked_add(4)
+            .filter(|&e| e <= bytes.len())
+            .ok_or_else(|| "Truncated grad vec len".to_string())?;
         let vlen = u32::from_le_bytes(
-            bytes[pos..pos + 4]
+            bytes[pos..vlen_end]
                 .try_into()
                 .map_err(|_| "Truncated grad vec len".to_string())?,
         ) as usize;
-        pos += 4;
-        let byte_len = vlen.saturating_mul(4);
-        if pos + byte_len > bytes.len() {
-            return Err("Truncated grad payload".into());
-        }
+        pos = vlen_end;
+        let byte_len = vlen
+            .checked_mul(4)
+            .ok_or_else(|| "Grad vec byte length overflow".to_string())?;
+        let payload_end = pos
+            .checked_add(byte_len)
+            .filter(|&e| e <= bytes.len())
+            .ok_or_else(|| "Truncated grad payload".to_string())?;
         let mut vals = Vec::with_capacity(vlen);
-        for chunk in bytes[pos..pos + byte_len].as_chunks::<4>().0 {
-            vals.push(f32::from_le_bytes(*chunk));
+        for chunk in bytes[pos..payload_end].as_chunks::<4>().0 {
+            let v = f32::from_le_bytes(*chunk);
+            if !v.is_finite() {
+                return Err(format!("Non-finite gradient value in parameter '{name}'"));
+            }
+            vals.push(v);
         }
-        pos += byte_len;
+        pos = payload_end;
         if let Some(shape) = shape_map.get(name.as_str()) {
+            if vals.len() != shape.elem_count() {
+                return Err(format!(
+                    "Grad length mismatch for '{name}': got {}, expected {}",
+                    vals.len(),
+                    shape.elem_count()
+                ));
+            }
             let t = Tensor::from_vec(vals, shape.clone(), dev).map_err(|e| e.to_string())?;
             out.insert(name, t);
         }
+    }
+    if pos != bytes.len() {
+        return Err(format!(
+            "Trailing bytes in grad buffer ({} unexpected)",
+            bytes.len() - pos
+        ));
     }
     Ok(out)
 }
@@ -2209,6 +2243,7 @@ pub struct WorkerScratchDitSession {
     device: Device,
     pending_grads: HashMap<String, Tensor>,
     accum_count: usize,
+    accum_samples: usize,
 }
 
 impl WorkerScratchDitSession {
@@ -2250,10 +2285,24 @@ impl WorkerScratchDitSession {
                 device: dev,
                 pending_grads: HashMap::new(),
                 accum_count: 0,
+                accum_samples: 0,
             },
             dev_label,
             param_count,
         ))
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending_grads.clear();
+        self.accum_count = 0;
+        self.accum_samples = 0;
+    }
+
+    fn sync_metal_if_needed(&self) {
+        #[cfg(target_os = "macos")]
+        if matches!(self.device, Device::Metal(_)) {
+            let _ = self.device.synchronize();
+        }
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -2270,6 +2319,19 @@ impl WorkerScratchDitSession {
         grad_clip: f64,
         accumulate_only: bool,
     ) -> Result<(f32, f32, Vec<f32>, Vec<f32>, Vec<f32>), String> {
+        if bs == 0 || !lr.is_finite() || lr <= 0.0 || !grad_clip.is_finite() || grad_clip < 0.0 {
+            self.clear_pending();
+            return Err("Invalid Scratch DiT pipeline step parameters".into());
+        }
+        if !crate::compute::zig_kernels::check_finite_f32(&hidden_f32)
+            || !crate::compute::zig_kernels::check_finite_f32(&t_cond_f32)
+            || !crate::compute::zig_kernels::check_finite_f32(&text_ctx_f32)
+            || !crate::compute::zig_kernels::check_finite_f32(&v_target_f32)
+        {
+            self.clear_pending();
+            return Err("Non-finite input tensors passed to Scratch DiT pipeline worker".into());
+        }
+
         let dim = self.cfg.dim;
         let feat_sz = self.cfg.feature_size();
         let c_in = self.cfg.model_channels();
@@ -2290,13 +2352,30 @@ impl WorkerScratchDitSession {
                 txt_var.as_tensor(),
                 self.split_layer,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                self.clear_pending();
+                e.to_string()
+            })?;
         let loss = (v_pred - v_target)
             .and_then(|d| d.sqr())
             .and_then(|s| s.mean_all())
-            .map_err(|e| e.to_string())?;
-        let loss_val = loss.to_scalar::<f32>().map_err(|e| e.to_string())?;
-        let grads = loss.backward().map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                self.clear_pending();
+                e.to_string()
+            })?;
+        let loss_val = loss.to_scalar::<f32>().map_err(|e| {
+            self.clear_pending();
+            e.to_string()
+        })?;
+        if !loss_val.is_finite() {
+            self.clear_pending();
+            self.sync_metal_if_needed();
+            return Err(format!("Non-finite Scratch DiT pipeline loss ({loss_val})"));
+        }
+        let grads = loss.backward().map_err(|e| {
+            self.clear_pending();
+            e.to_string()
+        })?;
 
         let g_h = grads
             .get(&h_var)
@@ -2316,34 +2395,55 @@ impl WorkerScratchDitSession {
             .flatten_all()
             .and_then(|t| t.to_vec1::<f32>())
             .map_err(|e| e.to_string())?;
+        if !crate::compute::zig_kernels::check_finite_f32(&g_h)
+            || !crate::compute::zig_kernels::check_finite_f32(&g_t)
+            || !crate::compute::zig_kernels::check_finite_f32(&g_txt)
+        {
+            self.clear_pending();
+            self.sync_metal_if_needed();
+            return Err("Non-finite Scratch DiT boundary gradients".into());
+        }
 
+        // Accumulate sample-weighted detached gradients so odd batch splits (`bs0 != bs1`)
+        // preserve exact per-sample weighting and do not retain Candle autograd graphs.
+        let sample_weight = bs as f64;
         for (name, var) in &self.vars {
             if let Some(g) = grads.get(var) {
+                let weighted = (g.detach() * sample_weight)
+                    .map_err(|e| e.to_string())?
+                    .detach();
                 if let Some(prev) = self.pending_grads.get_mut(name) {
-                    *prev = (&*prev + g).map_err(|e| e.to_string())?;
+                    *prev = (&*prev + &weighted)
+                        .map_err(|e| e.to_string())?
+                        .detach();
                 } else {
-                    self.pending_grads.insert(name.clone(), g.clone());
+                    self.pending_grads.insert(name.clone(), weighted);
                 }
             }
         }
         self.accum_count += 1;
+        self.accum_samples += bs;
 
         if accumulate_only {
+            self.sync_metal_if_needed();
             return Ok((loss_val, 0.0, g_h, g_t, g_txt));
         }
 
-        let count = self.accum_count.max(1) as f64;
+        let total_samples = self.accum_samples.max(1) as f64;
         let mut gmap = std::mem::take(&mut self.pending_grads);
         self.accum_count = 0;
-        if count > 1.0 {
-            let scale = 1.0 / count;
-            for g in gmap.values_mut() {
-                *g = (&*g * scale).map_err(|e| e.to_string())?;
-            }
+        self.accum_samples = 0;
+        let scale = 1.0 / total_samples;
+        for g in gmap.values_mut() {
+            *g = (&*g * scale).map_err(|e| e.to_string())?.detach();
         }
         let gnorm = self
             .optimizer
             .step_with_accumulated_grads(&gmap, lr, grad_clip)?;
+        self.sync_metal_if_needed();
+        if !gnorm.is_finite() {
+            return Err(format!("Non-finite Scratch DiT grad norm ({gnorm})"));
+        }
         Ok((loss_val, gnorm as f32, g_h, g_t, g_txt))
     }
 
@@ -2693,7 +2793,15 @@ where
                         .await
                         .map_err(|e| format!("StepScratchDitPipeline mb1 join failed: {e}"))?
                         .map_err(|e| format!("StepScratchDitPipeline mb1 failed: {e}"))?;
-                    final_loss = 0.5 * (resp0.loss + resp1.loss);
+                    if !resp0.loss.is_finite() || !resp1.loss.is_finite() {
+                        return Err(format!(
+                            "Non-finite Scratch DiT pipeline loss (mb0={}, mb1={})",
+                            resp0.loss, resp1.loss
+                        ));
+                    }
+                    let w0 = bs0 as f64 / bs as f64;
+                    let w1 = bs1 as f64 / bs as f64;
+                    final_loss = (w0 * f64::from(resp0.loss) + w1 * f64::from(resp1.loss)) as f32;
 
                     let (gh1, gt1, gtxt1) = decode_pipe_grads(bs1, &resp1)?;
                     let surr1 = ((h1 * gh1)
@@ -2712,17 +2820,28 @@ where
                     for (name, var) in &local_vars {
                         match (grads0.get(var), grads1.get(var)) {
                             (Some(g0), Some(g1)) => {
-                                let avg = ((g0 + g1).map_err(|e| e.to_string())? * 0.5)
-                                    .map_err(|e| e.to_string())?;
+                                let g0w = (g0.detach() * w0).map_err(|e| e.to_string())?;
+                                let g1w = (g1.detach() * w1).map_err(|e| e.to_string())?;
+                                let avg = (&g0w + &g1w).map_err(|e| e.to_string())?.detach();
                                 gmap.insert(name.clone(), avg);
                             }
-                            (Some(g), None) | (None, Some(g)) => {
-                                gmap.insert(name.clone(), g.clone());
+                            (Some(g0), None) => {
+                                let g0w = (g0.detach() * w0).map_err(|e| e.to_string())?.detach();
+                                gmap.insert(name.clone(), g0w);
+                            }
+                            (None, Some(g1)) => {
+                                let g1w = (g1.detach() * w1).map_err(|e| e.to_string())?.detach();
+                                gmap.insert(name.clone(), g1w);
                             }
                             (None, None) => {}
                         }
                     }
-                    optimizer.step_with_accumulated_grads(&gmap, lr, params.grad_clip)?
+                    let gn = optimizer.step_with_accumulated_grads(&gmap, lr, params.grad_clip)?;
+                    #[cfg(target_os = "macos")]
+                    if matches!(dev, Device::Metal(_)) {
+                        let _ = dev.synchronize();
+                    }
+                    gn
                 } else {
                     let (x_t_v, tok_buf, t_vals, v_tgt_v) = sample_batch(&mut rng, bs)?;
                     let (text_ctx, h_split, t_cond) = run_stage1(bs, x_t_v, tok_buf, t_vals)?;
@@ -2797,6 +2916,12 @@ where
                     .map_err(|e| format!("DataParallel worker join failed: {e}"))?
                     .map_err(|e| format!("DataParallel worker step failed: {e}"))?;
 
+                if !loss_mac_val.is_finite() || !worker_resp.loss.is_finite() {
+                    return Err(format!(
+                        "Non-finite Scratch DiT DataParallel loss (mac={loss_mac_val}, worker={})",
+                        worker_resp.loss
+                    ));
+                }
                 final_loss = 0.5 * (loss_mac_val + worker_resp.loss);
                 let worker_grads =
                     decode_grad_map(&worker_resp.worker_grads_bin, &local_vars, &dev)?;
@@ -2804,15 +2929,20 @@ where
                 for (name, var) in &local_vars {
                     match (grads_mac.get(var), worker_grads.get(name)) {
                         (Some(gm), Some(gw)) => {
-                            let avg = ((gm + gw).map_err(|e| e.to_string())? * 0.5)
-                                .map_err(|e| e.to_string())?;
+                            let avg = ((gm.detach() + gw.detach()).map_err(|e| e.to_string())?
+                                * 0.5)
+                                .map_err(|e| e.to_string())?
+                                .detach();
                             avg_grads.insert(name.clone(), avg);
                         }
                         (Some(gm), None) => {
-                            avg_grads.insert(name.clone(), gm.clone());
+                            // Scale single-sided gradients by 0.5 so missing rank grads do not double-weight.
+                            let half = (gm.detach() * 0.5).map_err(|e| e.to_string())?.detach();
+                            avg_grads.insert(name.clone(), half);
                         }
                         (None, Some(gw)) => {
-                            avg_grads.insert(name.clone(), gw.clone());
+                            let half = (gw.detach() * 0.5).map_err(|e| e.to_string())?.detach();
+                            avg_grads.insert(name.clone(), half);
                         }
                         (None, None) => {}
                     }

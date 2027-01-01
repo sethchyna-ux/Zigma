@@ -289,6 +289,12 @@ pub struct LoraApplicationPlan {
     #[serde(default)]
     pub split_mode: SplitMode,
     pub adapter_name: String,
+    #[serde(default)]
+    pub rank: usize,
+    #[serde(default)]
+    pub alpha: f32,
+    #[serde(default)]
+    pub target_modules: Vec<String>,
     pub scaling_factor: f32,
     pub resolutions: Vec<LoraTensorResolution>,
     pub warnings: Vec<LoraDiagnosticWarning>,
@@ -398,6 +404,9 @@ impl LoraApplicationPlan {
             requested_mode: mode,
             split_mode,
             adapter_name: adapter.name.clone(),
+            rank: adapter.rank,
+            alpha: adapter.alpha,
+            target_modules: adapter.target_modules.clone(),
             scaling_factor: adapter.scaling_factor(),
             resolutions,
             warnings,

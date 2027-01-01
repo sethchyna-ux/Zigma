@@ -105,7 +105,6 @@ fn execute_tunnel_action(action: TunnelUiAction, state: &mut UiState, app_bridge
                     state.cluster_nodes[idx].probing = true;
                 }
                 app_bridge.send(BridgeCommand::ProbeClusterNode {
-                    index: idx,
                     endpoint: ep.clone(),
                 });
                 app_bridge.send(BridgeCommand::PollWorkerStats(ep.clone()));
@@ -192,7 +191,7 @@ fn dispatch_tunnel_inference(state: &mut UiState, app_bridge: &Bridge) {
     let endpoint = state
         .tunnel_bridge
         .selected_node_endpoint()
-        .filter(|ep| !ep.contains("127.0.0.1") && !ep.contains("localhost"))
+        .filter(|ep| !ep.trim().is_empty())
         .or_else(|| {
             let trimmed = state.inference_worker_endpoint.trim();
             if trimmed.is_empty() {
@@ -264,14 +263,22 @@ fn render_tunnel_linker_view(
     persist_needed: &mut bool,
     actions: &mut Vec<TunnelUiAction>,
 ) {
-    // Only request 30 FPS repaints while an active link animation or live connect is in progress.
-    if bridge.is_selected_link_animating()
-        || matches!(
-            bridge.transport_state,
-            RemoteTransportState::Connecting { .. }
+    // Only request animation repaints while focused and not minimized (10 FPS cap to avoid lock churn).
+    let (focused, minimized) = ui.ctx().input(|i| {
+        (
+            i.focused,
+            i.viewport().minimized.unwrap_or(false),
         )
+    });
+    if focused
+        && !minimized
+        && (bridge.is_selected_link_animating()
+            || matches!(
+                bridge.transport_state,
+                RemoteTransportState::Connecting { .. }
+            ))
     {
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
 
     crate::views::fill_available_width(ui);

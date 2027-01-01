@@ -72,6 +72,38 @@ pub(crate) async fn run(args: &Args) -> Result<bool> {
             vae_path: args.scratch_vae.clone(),
         };
         let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_sig = Arc::clone(&cancel);
+        tokio::spawn(async move {
+            #[cfg(unix)]
+            {
+                let mut sigterm =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                tokio::select! {
+                    res = tokio::signal::ctrl_c() => {
+                        if res.is_ok() {
+                            eprintln!("\n[ZIGMA] Caught SIGINT; stopping Scratch DiT training cleanly...");
+                            cancel_sig.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                    _ = async {
+                        if let Some(ref mut s) = sigterm {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        eprintln!("\n[ZIGMA] Caught SIGTERM; stopping Scratch DiT training cleanly...");
+                        cancel_sig.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    cancel_sig.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
         let report = if let Some(ref worker_ep) = args.arch_worker {
             let mode = match args.split_mode {
                 zigma_core::compute::SplitMode::Row => DistributedScratchDitMode::DataParallel,

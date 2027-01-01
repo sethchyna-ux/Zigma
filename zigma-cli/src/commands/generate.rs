@@ -230,9 +230,31 @@ pub(crate) async fn run(
         println!(
             "--------------------------------------------------------------------------------"
         );
+        let page_size_bytes = plan_ctx
+            .loaded_plan
+            .as_ref()
+            .and_then(|p| p.auto_fit_plan.as_ref())
+            .and_then(|af| af.disk_offload_allocation.as_ref())
+            .map(|d| d.page_size_bytes)
+            .filter(|&sz| sz > 0 && sz.is_multiple_of(4))
+            .unwrap_or(64 * 1024 * 1024);
+        let ckpt_source_digest = zigma_core::training::try_file_identity(&ckpt_path)
+            .ok()
+            .or_else(|| Some(ckpt_path.display().to_string()));
         let manifest = dir.join("manifest.json");
-        let store = if manifest.is_file() && static_lora.is_empty() {
-            PagedTensorStore::open(dir)?
+        let existing_store = if manifest.is_file() && static_lora.is_empty() {
+            PagedTensorStore::open(dir)
+                .ok()
+                .filter(|s| {
+                    s.page_size_bytes() == page_size_bytes
+                        && s.source_digest().is_some()
+                        && s.source_digest() == ckpt_source_digest.as_deref()
+                })
+        } else {
+            None
+        };
+        let store = if let Some(valid_store) = existing_store {
+            valid_store
         } else {
             println!(
                 "Materializing checkpoint weights into verified pages at {}",
@@ -240,7 +262,12 @@ pub(crate) async fn run(
             );
             let ckpt = CheckpointManager::load(&ckpt_path)?;
             if static_lora.is_empty() {
-                let s = PagedTensorStore::materialize(&ckpt.weights, dir, 64 * 1024 * 1024)?;
+                let s = PagedTensorStore::materialize_with_source_digest(
+                    &ckpt.weights,
+                    dir,
+                    page_size_bytes,
+                    ckpt_source_digest,
+                )?;
                 drop(ckpt);
                 s
             } else {
@@ -249,7 +276,12 @@ pub(crate) async fn run(
                 drop(ckpt);
                 tmp.apply_lora_patches(&static_lora)
                     .map_err(anyhow::Error::msg)?;
-                tmp.materialize_paged_weights(dir, 64 * 1024 * 1024)?
+                PagedTensorStore::materialize_with_source_digest(
+                    &tmp.export_weights(),
+                    dir,
+                    page_size_bytes,
+                    None,
+                )?
             }
         };
         let prompt_tokens = tokenizer

@@ -88,6 +88,17 @@ pub(super) fn read_worker_frame<R: std::io::Read>(r: &mut R) -> std::io::Result<
     Ok(buf)
 }
 
+struct ChildKillGuard(Option<std::process::Child>);
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 fn try_spawn_cuda_unet_helper(
     model_path: &std::path::Path,
     lora_path: Option<&std::path::Path>,
@@ -110,7 +121,7 @@ fn try_spawn_cuda_unet_helper(
         .into_iter()
         .find(|p| p.as_os_str() == "python3" || p.is_file())?;
 
-    let mut child = std::process::Command::new(python)
+    let child = std::process::Command::new(python)
         .arg("-u")
         .arg(script)
         .stdin(std::process::Stdio::piped())
@@ -118,9 +129,11 @@ fn try_spawn_cuda_unet_helper(
         .stderr(std::process::Stdio::inherit())
         .spawn()
         .ok()?;
+    // RAII guard kills + reaps the Python subprocess on ANY early `?` / error return.
+    let mut child_guard = ChildKillGuard(Some(child));
 
-    let mut stdin = child.stdin.take()?;
-    let mut stdout = child.stdout.take()?;
+    let mut stdin = child_guard.0.as_mut()?.stdin.take()?;
+    let mut stdout = child_guard.0.as_mut()?.stdout.take()?;
     let lora_str = lora_path
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
@@ -131,7 +144,6 @@ fn try_spawn_cuda_unet_helper(
         || write_worker_frame(&mut stdin, &lora_scale.to_le_bytes()).is_err()
         || write_worker_frame(&mut stdin, neg_emb_f32).is_err()
     {
-        let _ = child.kill();
         return None;
     }
 
@@ -140,10 +152,10 @@ fn try_spawn_cuda_unet_helper(
     let dev_name = reply_str.strip_prefix("OK:")?;
     if dev_name == "CPU" {
         let _ = write_worker_frame(&mut stdin, b"QUIT");
-        let _ = child.kill();
         return None;
     }
 
+    let child = child_guard.0.take()?;
     Some((
         DiffusionBackend::CudaPythonHelper {
             child,
@@ -294,7 +306,8 @@ pub(super) fn init_diffusion_worker_session(
     };
     let is_sdxl_req = emb_dim > 1024 || !req.neg_pooled_emb_f32.is_empty();
 
-    let (backend, device_label) = if !is_sdxl_req && seq_len == 77 {
+    // SD 1.5 Python CUDA helper expects exactly [1, 77, 768]; SD 2.x (emb_dim == 1024) and SDXL use Candle.
+    let (backend, device_label) = if !is_sdxl_req && seq_len == 77 && emb_dim == 768 {
         if let Some((cuda_backend, cuda_label)) = try_spawn_cuda_unet_helper(
             &resolved_model,
             resolved_lora.as_deref(),
@@ -416,6 +429,44 @@ pub(super) fn step_diffusion_unet_session(
             "diffusion session mismatch",
         ));
     }
+    if !req.timestep.is_finite()
+        || req.batch == 0
+        || req.channels == 0
+        || req.height == 0
+        || req.width == 0
+        || req.batch > 16
+        || req.channels > 32
+        || req.height > MAX_VAE_DECODE_LATENT_SIDE
+        || req.width > MAX_VAE_DECODE_LATENT_SIDE
+    {
+        return Err(tonic::Status::invalid_argument(format!(
+            "invalid diffusion UNet step parameters (timestep={}, shape={}x{}x{}x{})",
+            req.timestep, req.batch, req.channels, req.height, req.width
+        )));
+    }
+    let expected_bytes = (req.batch as usize)
+        .checked_mul(req.channels as usize)
+        .and_then(|v| v.checked_mul(req.height as usize))
+        .and_then(|v| v.checked_mul(req.width as usize))
+        .and_then(|v| v.checked_mul(std::mem::size_of::<f32>()))
+        .ok_or_else(|| tonic::Status::invalid_argument("diffusion latent size overflow"))?;
+    if req.latent_f32.len() != expected_bytes {
+        return Err(tonic::Status::invalid_argument(format!(
+            "diffusion latent_f32 has {} bytes, expected {expected_bytes}",
+            req.latent_f32.len()
+        )));
+    }
+    if req
+        .latent_f32
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|c| !f32::from_le_bytes(*c).is_finite())
+    {
+        return Err(tonic::Status::invalid_argument(
+            "diffusion latent_f32 contains non-finite values",
+        ));
+    }
 
     let noise_pred_f32 = match &mut session.backend {
         DiffusionBackend::CudaPythonHelper { stdin, stdout, .. } => {
@@ -457,10 +508,27 @@ pub(super) fn step_diffusion_unet_session(
             let pred = unet
                 .forward(&latent, req.timestep, neg_emb, added_cond)
                 .map_err(|e| tonic::Status::internal(format!("Worker UNet forward failed: {e}")))?;
-            crate::inference::sd_pipeline::tensor_to_f32_le_bytes(&pred)
-                .map_err(tonic::Status::internal)?
+            let bytes = crate::inference::sd_pipeline::tensor_to_f32_le_bytes(&pred)
+                .map_err(tonic::Status::internal)?;
+            #[cfg(target_os = "macos")]
+            if matches!(device, candle::Device::Metal(_)) {
+                let _ = device.synchronize();
+            }
+            bytes
         }
     };
+
+    if noise_pred_f32.len() != expected_bytes
+        || noise_pred_f32
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|c| !f32::from_le_bytes(*c).is_finite())
+    {
+        return Err(tonic::Status::failed_precondition(
+            "NON_FINITE: diffusion worker produced non-finite or malformed noise prediction",
+        ));
+    }
 
     Ok(crate::zgeneration::StepDiffusionUnetResponse {
         noise_pred_f32,

@@ -84,50 +84,26 @@ fn write_weights_bin<W: Write>(w: &mut W, map: &HashMap<String, Vec<f32>>) -> st
 /// Packs a dictionary of named tensor arrays into a compact, zero-overhead binary buffer.
 /// Layout: [num_tensors: u32] { [name_len: u16][name_bytes][num_floats: u32][floats: 4 * num_floats] }
 pub fn pack_weights_bin(map: &HashMap<String, Vec<f32>>) -> Vec<u8> {
-    let cap = checked_packed_weights_bin_len(map).unwrap_or(0);
+    let Ok(cap) = checked_packed_weights_bin_len(map) else {
+        return Vec::new();
+    };
     let mut bytes = Vec::with_capacity(cap);
-    let _ = write_weights_bin(&mut bytes, map);
+    if write_weights_bin(&mut bytes, map).is_err() {
+        return Vec::new();
+    }
     bytes
+}
+
+/// Strictly unpacks a compact binary buffer into a dictionary of named tensor arrays,
+/// returning an error on truncation, overflow, duplicate keys, or trailing garbage.
+pub fn try_unpack_weights_bin(data: &[u8]) -> Result<HashMap<String, Vec<f32>>, String> {
+    let mut cursor = std::io::Cursor::new(data);
+    read_weights_bin_exact(&mut cursor, data.len())
 }
 
 /// Unpacks a compact binary buffer into a dictionary of named tensor arrays.
 pub fn unpack_weights_bin(data: &[u8]) -> HashMap<String, Vec<f32>> {
-    let mut map = HashMap::new();
-    if data.len() < 4 {
-        return map;
-    }
-    let num_tensors = u32::from_le_bytes(data[0..4].try_into().unwrap_or([0; 4])) as usize;
-    let mut offset = 4;
-    for _ in 0..num_tensors {
-        if offset + 2 > data.len() {
-            break;
-        }
-        let name_len =
-            u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap_or([0; 2])) as usize;
-        offset += 2;
-        if offset + name_len > data.len() {
-            break;
-        }
-        let name = String::from_utf8_lossy(&data[offset..offset + name_len]).to_string();
-        offset += name_len;
-        if offset + 4 > data.len() {
-            break;
-        }
-        let num_floats =
-            u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap_or([0; 4])) as usize;
-        offset += 4;
-        let byte_len = num_floats * 4;
-        if offset + byte_len > data.len() {
-            break;
-        }
-        let slice = &data[offset..offset + byte_len];
-        let mut floats = vec![0.0f32; num_floats];
-        let float_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut floats);
-        float_bytes.copy_from_slice(slice);
-        offset += byte_len;
-        map.insert(name, floats);
-    }
-    map
+    try_unpack_weights_bin(data).unwrap_or_default()
 }
 
 pub(super) fn validate_weights(
@@ -280,6 +256,10 @@ fn read_exact_u32<R: Read>(r: &mut R, err_msg: &str) -> Result<u32, String> {
     Ok(u32::from_le_bytes(buf))
 }
 
+const MAX_PREALLOC_MAP_ENTRIES: usize = 4096;
+const MAX_LEGACY_JSON_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
+const STREAM_READ_CHUNK_FLOATS: usize = 16 * 1024; // 64 KiB
+
 fn read_weights_bin_exact<R: Read>(
     r: &mut R,
     section_len: usize,
@@ -292,7 +272,9 @@ fn read_weights_bin_exact<R: Read>(
     if num_tensors > (section_len - consumed) / 6 {
         return Err("malformed snapshot tensor map".into());
     }
-    let mut map = HashMap::with_capacity(num_tensors);
+    // Cap upfront map preallocation so untrusted headers cannot trigger multi-GiB OOM aborts.
+    let mut map = HashMap::with_capacity(num_tensors.min(MAX_PREALLOC_MAP_ENTRIES));
+    let mut chunk_buf = [0u8; STREAM_READ_CHUNK_FLOATS * 4];
     for _ in 0..num_tensors {
         if section_len.saturating_sub(consumed) < 2 {
             return Err("malformed snapshot tensor map".into());
@@ -318,24 +300,32 @@ fn read_weights_bin_exact<R: Read>(
         if section_len.saturating_sub(consumed) < byte_len {
             return Err("malformed snapshot tensor map".into());
         }
-        let mut floats = vec![0.0f32; num_floats];
-        #[cfg(target_endian = "little")]
-        {
-            let float_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut floats);
-            r.read_exact(float_bytes)
+        // Stream tensor floats in bounded 64 KiB chunks so a bogus `num_floats` on a truncated
+        // stream fails quickly instead of attempting a multi-GiB upfront allocation.
+        let mut floats = Vec::with_capacity(num_floats.min(STREAM_READ_CHUNK_FLOATS * 16));
+        let mut remaining_floats = num_floats;
+        while remaining_floats > 0 {
+            let take_floats = remaining_floats.min(STREAM_READ_CHUNK_FLOATS);
+            let take_bytes = take_floats * 4;
+            r.read_exact(&mut chunk_buf[..take_bytes])
                 .map_err(|_| "truncated snapshot data".to_string())?;
-        }
-        #[cfg(not(target_endian = "little"))]
-        {
-            let mut raw = vec![0u8; byte_len];
-            r.read_exact(&mut raw)
-                .map_err(|_| "truncated snapshot data".to_string())?;
-            for (dst, chunk) in floats.iter_mut().zip(raw.chunks_exact(4)) {
-                *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            #[cfg(target_endian = "little")]
+            {
+                let src: &[f32] = bytemuck::cast_slice(&chunk_buf[..take_bytes]);
+                floats.extend_from_slice(src);
             }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for chunk in chunk_buf[..take_bytes].chunks_exact(4) {
+                    floats.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+            }
+            remaining_floats -= take_floats;
         }
         consumed += byte_len;
-        map.insert(name, floats);
+        if map.insert(name, floats).is_some() {
+            return Err("malformed snapshot tensor map".into());
+        }
     }
     if consumed != section_len || map.len() != num_tensors {
         return Err("malformed snapshot tensor map".into());
@@ -355,7 +345,8 @@ fn skip_and_validate_weights_bin_exact<R: Read + Seek>(
     if num_tensors > (section_len - consumed) / 6 {
         return Err("malformed snapshot tensor map".into());
     }
-    let mut seen_names: HashSet<Vec<u8>> = HashSet::with_capacity(num_tensors);
+    let mut seen_names: HashSet<Vec<u8>> =
+        HashSet::with_capacity(num_tensors.min(MAX_PREALLOC_MAP_ENTRIES));
     for _ in 0..num_tensors {
         if section_len.saturating_sub(consumed) < 2 {
             return Err("malformed snapshot tensor map".into());
@@ -414,7 +405,12 @@ pub fn decode_snapshot_from_reader<R: Read>(
     if magic_read < 4 || &magic != b"ZGS2" {
         let mut legacy = Vec::new();
         legacy.extend_from_slice(&magic[..magic_read]);
-        r.read_to_end(&mut legacy).map_err(|e| e.to_string())?;
+        r.take(MAX_LEGACY_JSON_SNAPSHOT_BYTES + 1)
+            .read_to_end(&mut legacy)
+            .map_err(|e| e.to_string())?;
+        if legacy.len() as u64 > MAX_LEGACY_JSON_SNAPSHOT_BYTES {
+            return Err("legacy JSON snapshot exceeds maximum allowed size".into());
+        }
         return serde_json::from_slice(&legacy).map_err(|e| e.to_string());
     }
     let header_len = read_exact_u32(r, "truncated snapshot section")? as usize;
@@ -627,15 +623,21 @@ pub fn pack_f32_to_int8_block_bytes(src: &[f32]) -> Result<Vec<u8>, String> {
         if !scale.is_finite() {
             return Err("non-finite block scale in int8 wire tensor".into());
         }
-        out.extend_from_slice(&scale.to_le_bytes());
-        let inv_scale = if scale > 0.0f32 {
-            1.0f32 / scale
+        if scale == 0.0f32 {
+            // Subnormal/underflowed block scale cannot represent non-zero values cleanly; emit zero scale & zeros.
+            out.extend_from_slice(&0.0f32.to_le_bytes());
+            out.resize(out.len() + block.len(), 0u8);
         } else {
-            0.0f32
-        };
-        for &v in block {
-            let q = (v * inv_scale).round().clamp(-127.0f32, 127.0f32) as i8;
-            out.push(q as u8);
+            out.extend_from_slice(&scale.to_le_bytes());
+            // Compute inv_scale in f64 so tiny subnormal scales (0 < scale < f32::MIN_POSITIVE)
+            // never overflow `1.0f32 / scale` to +Inf.
+            let inv_scale = 1.0f64 / f64::from(scale);
+            for &v in block {
+                let q = (f64::from(v) * inv_scale)
+                    .round()
+                    .clamp(-127.0f64, 127.0f64) as i8;
+                out.push(q as u8);
+            }
         }
     }
     Ok(out)
@@ -657,6 +659,7 @@ pub fn unpack_int8_block_bytes_to_f32(bytes: &[u8]) -> Result<Vec<f32>, String> 
         ));
     }
 
+    const MAX_VALID_INT8_SCALE: f32 = f32::MAX / 127.0f32;
     let mut out = Vec::with_capacity(num_elems);
     let mut offset = 4usize;
     let mut remaining = num_elems;
@@ -666,7 +669,7 @@ pub fn unpack_int8_block_bytes_to_f32(bytes: &[u8]) -> Result<Vec<f32>, String> 
             .try_into()
             .map_err(|_| "truncated int8 wire block scale".to_string())?;
         let scale = f32::from_le_bytes(scale_bytes);
-        if !scale.is_finite() || scale < 0.0f32 {
+        if !scale.is_finite() || scale < 0.0f32 || scale > MAX_VALID_INT8_SCALE {
             return Err(format!("invalid int8 wire block scale {scale}"));
         }
         offset += 4;
@@ -754,6 +757,9 @@ impl ChunkedBlobAssembler {
 }
 
 pub(super) fn encode_wire_tensor(src: &[f32], dtype: TensorWireDtype) -> Result<Vec<u8>, String> {
+    if !crate::compute::zig_kernels::check_finite_f32(src) {
+        return Err("non-finite value in wire tensor".into());
+    }
     match dtype {
         TensorWireDtype::TensorWireF32Le => Ok(pack_f32_le_bytes(src)),
         TensorWireDtype::TensorWireBf16Le => Ok(pack_f32_to_bf16_bytes(src)),
@@ -881,16 +887,16 @@ pub(super) fn decode_wire_tensor_response(
             "worker returned conflicting binary and legacy {label} buffers"
         )));
     }
-    if !bin.is_empty() {
+    let (values, wire_bytes) = if !bin.is_empty() {
         let dtype = TensorWireDtype::try_from(wire_dtype).map_err(|_| {
             DistributedError::Session(format!(
                 "worker returned unsupported {label} wire_dtype: {wire_dtype}"
             ))
         })?;
-        return match dtype {
+        match dtype {
             TensorWireDtype::TensorWireF32Le => {
                 let values = unpack_f32_le_bytes(bin).map_err(DistributedError::Session)?;
-                Ok((values, bin.len()))
+                (values, bin.len())
             }
             TensorWireDtype::TensorWireBf16Le => {
                 if !bin.len().is_multiple_of(2) {
@@ -898,26 +904,32 @@ pub(super) fn decode_wire_tensor_response(
                         "worker returned odd-length bf16 {label} buffer"
                     )));
                 }
-                Ok((unpack_bf16_bytes_to_f32(bin), bin.len()))
+                (unpack_bf16_bytes_to_f32(bin), bin.len())
             }
             TensorWireDtype::TensorWireFp16Le => {
                 let values = unpack_fp16_bytes_to_f32(bin).map_err(DistributedError::Session)?;
-                Ok((values, bin.len()))
+                (values, bin.len())
             }
             TensorWireDtype::TensorWireInt8BlockLe => {
                 let values =
                     unpack_int8_block_bytes_to_f32(bin).map_err(DistributedError::Session)?;
-                Ok((values, bin.len()))
+                (values, bin.len())
             }
-        };
-    }
-    if !legacy_bf16.is_empty() {
+        }
+    } else if !legacy_bf16.is_empty() {
         if !legacy_bf16.len().is_multiple_of(2) {
             return Err(DistributedError::Session(format!(
                 "worker returned odd-length bf16 {label} buffer"
             )));
         }
-        return Ok((unpack_bf16_bytes_to_f32(legacy_bf16), legacy_bf16.len()));
+        (unpack_bf16_bytes_to_f32(legacy_bf16), legacy_bf16.len())
+    } else {
+        (legacy_f32.to_vec(), std::mem::size_of_val(legacy_f32))
+    };
+    if !crate::compute::zig_kernels::check_finite_f32(&values) {
+        return Err(DistributedError::NonFinite(format!(
+            "worker returned non-finite {label}"
+        )));
     }
-    Ok((legacy_f32.to_vec(), std::mem::size_of_val(legacy_f32)))
+    Ok((values, wire_bytes))
 }

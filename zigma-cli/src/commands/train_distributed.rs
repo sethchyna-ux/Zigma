@@ -346,32 +346,47 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         ctx.args.boundary_dtype, ctx.args.pipeline_depth
     );
 
+    if let Some(plan) = ctx.loaded_plan {
+        if let Some(spec) = plan.model_spec.as_ref() {
+            let cfg = &ctx.trainer.model.config;
+            anyhow::ensure!(
+                spec.num_layers == cfg.num_layers && spec.hidden_dim == cfg.d_model,
+                "Loaded execution plan model geometry (layers={}, hidden={}) does not match training model (layers={}, d_model={})",
+                spec.num_layers,
+                spec.hidden_dim,
+                cfg.num_layers,
+                cfg.d_model
+            );
+        }
+    }
     println!("Connecting to Arch Linux NVIDIA worker at {}...", arch_addr);
     let mut client = DistributedCoordinatorClient::connect(arch_addr.to_string()).await?;
-    let probe_payload = if ctx.loaded_plan.is_some() {
-        vec![0x5a_u8; 64 * 1024]
-    } else {
-        Vec::new()
-    };
-    let probe_started = std::time::Instant::now();
-    let probe = client.probe_worker_payload(&probe_payload).await?;
-    let probe_elapsed = probe_started.elapsed();
-    anyhow::ensure!(
-        probe.payload.len() == probe_payload.len(),
-        "worker pre-flight payload echo mismatch: sent {}, received {} bytes",
-        probe_payload.len(),
-        probe.payload.len()
-    );
-    let probe_ms = probe_elapsed.as_secs_f64() * 1_000.0;
+    // Measure pure small-packet RTT separately from bulk throughput so RTT does not distort bandwidth.
+    let rtt_started = std::time::Instant::now();
+    let probe = client.probe_worker_payload(&[]).await?;
+    let rtt_elapsed = rtt_started.elapsed();
+    let probe_ms = rtt_elapsed.as_secs_f64() * 1_000.0;
     let mut measured_throughput_mbps = None;
-    if probe_payload.is_empty() {
+    if ctx.loaded_plan.is_none() {
         println!(
             "[ZIGMA PREFLIGHT] Worker {} reachable (backend {}, round trip {:.2} ms)",
             probe.node_id, probe.backend, probe_ms
         );
     } else {
-        let throughput_mbps = (probe_payload.len() as f64 * 8.0)
-            / probe_elapsed.as_secs_f64().max(f64::MIN_POSITIVE)
+        // Use a 1 MiB echo payload (2 MiB round-trip transfer) to amortize per-RPC latency.
+        let bulk_payload = vec![0x5a_u8; 1024 * 1024];
+        let bulk_started = std::time::Instant::now();
+        let bulk_probe = client.probe_worker_payload(&bulk_payload).await?;
+        let bulk_elapsed = bulk_started.elapsed();
+        anyhow::ensure!(
+            bulk_probe.payload.len() == bulk_payload.len(),
+            "worker pre-flight payload echo mismatch: sent {}, received {} bytes",
+            bulk_payload.len(),
+            bulk_probe.payload.len()
+        );
+        // Count both directions (send + echo receive) over elapsed wall time.
+        let throughput_mbps = (bulk_payload.len() as f64 * 2.0 * 8.0)
+            / bulk_elapsed.as_secs_f64().max(f64::MIN_POSITIVE)
             / 1_000_000.0;
         println!(
             "[ZIGMA PREFLIGHT] Worker {} reachable (backend {}, round trip {:.2} ms, gRPC echo {:.1} Mb/s)",
@@ -532,32 +547,49 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
     };
     drop(initial_weights);
 
-    let effective_min_lr = match ctx.args.min_lr {
+    // Persist and restore LR schedule settings through TrainerConfig across exact resumes.
+    let effective_lr_schedule = if ctx.args.lr_schedule != "constant" {
+        ctx.args.lr_schedule.clone()
+    } else if !ctx.trainer.config.lr_schedule.is_empty() {
+        ctx.trainer.config.lr_schedule.clone()
+    } else {
+        "constant".to_string()
+    };
+    let effective_warmup_steps = if ctx.args.warmup_steps > 0 {
+        ctx.args.warmup_steps
+    } else {
+        ctx.trainer.config.warmup_steps
+    };
+    let effective_min_lr = match ctx.args.min_lr.or(ctx.trainer.config.min_lr) {
         Some(min_lr) => {
             anyhow::ensure!(
-                min_lr.is_finite() && min_lr >= 0.0 && min_lr <= ctx.trainer.config.learning_rate,
-                "--min-lr ({min_lr}) must be finite and within [0.0, learning_rate ({})]",
+                min_lr.is_finite() && min_lr > 0.0 && min_lr <= ctx.trainer.config.learning_rate,
+                "--min-lr ({min_lr}) must be finite and strictly positive within (0.0, learning_rate ({})]",
                 ctx.trainer.config.learning_rate
             );
             Some(min_lr)
         }
         None => None,
     };
+    ctx.trainer.config.lr_schedule = effective_lr_schedule.clone();
+    ctx.trainer.config.warmup_steps = effective_warmup_steps;
+    ctx.trainer.config.min_lr = effective_min_lr;
+
     let initial_step_lr = scheduled_learning_rate(
         ctx.trainer.config.learning_rate,
         effective_min_lr,
-        ctx.args.lr_schedule.as_str(),
-        ctx.args.warmup_steps,
+        effective_lr_schedule.as_str(),
+        effective_warmup_steps,
         ctx.trainer.step,
         ctx.trainer.config.max_steps,
     );
-    if ctx.args.lr_schedule == "cosine" {
+    if effective_lr_schedule == "cosine" {
         let floor_lr = effective_min_lr.unwrap_or(ctx.trainer.config.learning_rate * 0.1);
         println!(
             "  LR Schedule:          cosine (peak={:.3e}, min={:.3e}, warmup={} steps, lr@step{}={:.3e})",
             ctx.trainer.config.learning_rate,
             floor_lr,
-            ctx.args.warmup_steps,
+            effective_warmup_steps,
             ctx.trainer.step,
             initial_step_lr
         );
@@ -596,17 +628,21 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                 "--sft-jsonl requires a resolved tokenizer (--tokenizer / --tokenizer-path)"
             )
         })?;
-        let ds = zigma_core::training::sft::SftDataset::from_jsonl_file(
+        let mut ds = zigma_core::training::sft::SftDataset::from_jsonl_file(
             sft_path,
             tok,
             ctx.trainer.config.seq_len,
             0,
         )
         .map_err(anyhow::Error::msg)?;
+        if ctx.trainer.initial_dataset_cursor > 0 {
+            ds.seek(ctx.trainer.initial_dataset_cursor as usize);
+        }
         println!(
-            "  SFT Masked Mode:      {} examples ({} unmasked assistant tokens) from {}",
+            "  SFT Masked Mode:      {} examples ({} unmasked assistant tokens, cursor={}) from {}",
             ds.len(),
             ds.total_unmasked_tokens(),
+            ds.cursor(),
             sft_path.display()
         );
         Some(ds)
@@ -616,13 +652,21 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
 
     while ctx.trainer.step < ctx.trainer.config.max_steps {
         let step_started = std::time::Instant::now();
-        let step_start_cursor = ctx.dataset.cursor();
+        let step_start_cursor = sft_dataset
+            .as_ref()
+            .map(|s| s.cursor() as u64)
+            .unwrap_or_else(|| ctx.dataset.cursor());
         if ctx
             .trainer
             .pause_flag
             .load(std::sync::atomic::Ordering::SeqCst)
         {
-            let _ = sync_coordinator_resident_to_trainer(&resident, ctx.trainer);
+            if let Err(err) = sync_coordinator_resident_to_trainer(&resident, ctx.trainer) {
+                let _ = client.terminate_session("zigma-training-session").await;
+                ctx.telemetry_sink
+                    .finish("Aborted", "failed", ctx.trainer.step);
+                return Err(err);
+            }
             let ckpt_path = save_distributed(
                 ctx.trainer,
                 &mut client,
@@ -679,6 +723,13 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                     (sft_dataset.as_mut(), batch_masked_targets.as_mut())
                 {
                     let (inputs, masked) = sft.next_example();
+                    let vocab = ctx.trainer.model.config.vocab_size;
+                    if inputs.iter().any(|&t| (t as usize) >= vocab) {
+                        loop_error = Some(anyhow::anyhow!(
+                            "SFT example contains token ID >= vocab_size ({vocab})"
+                        ));
+                        break;
+                    }
                     batch_inputs.extend_from_slice(inputs);
                     masked_buf.extend_from_slice(masked);
                 } else {
@@ -799,6 +850,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                         }
                     },
                     Err(err) => {
+                        resident.release_handle(hidden);
                         loop_error = Some(anyhow::anyhow!("worker RPC task failed: {err}"));
                         break;
                     }
@@ -1012,9 +1064,14 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             let _ = client
                 .discard_pipeline_gradients("zigma-training-session", ctx.trainer.step as u64)
                 .await;
-            let _ = sync_coordinator_resident_to_trainer(&resident, ctx.trainer);
+            let sync_ok = sync_coordinator_resident_to_trainer(&resident, ctx.trainer);
             let recovery_path = if !ctx.trainer.config.auto_snapshot_on_failure {
                 None
+            } else if let Err(sync_err) = sync_ok {
+                ctx.telemetry_sink
+                    .finish("Aborted", "failed", ctx.trainer.step);
+                let _ = client.terminate_session("zigma-training-session").await;
+                anyhow::bail!("{reason}; failed syncing coordinator state before recovery snapshot: {sync_err}");
             } else if !ctx.trainer.is_state_finite() {
                 ctx.telemetry_sink
                     .finish("Aborted", "failed", ctx.trainer.step);
@@ -1069,16 +1126,32 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
             anyhow::bail!("missing prepared distributed clip state");
         };
 
-        let mut commit_client = client.clone();
-        let commit_step = ctx.trainer.step as u64;
         let step_lr = scheduled_learning_rate(
             ctx.trainer.config.learning_rate,
             effective_min_lr,
-            ctx.args.lr_schedule.as_str(),
-            ctx.args.warmup_steps,
+            effective_lr_schedule.as_str(),
+            effective_warmup_steps,
             ctx.trainer.step,
             ctx.trainer.config.max_steps,
         );
+        if !step_lr.is_finite() || step_lr <= 0.0 || !clip_scale.is_finite() || clip_scale <= 0.0 {
+            resident.clear_pending_gradients();
+            resident.flush_memory();
+            let _ = client
+                .discard_pipeline_gradients("zigma-training-session", ctx.trainer.step as u64)
+                .await;
+            ctx.telemetry_sink
+                .finish("Aborted", "failed", ctx.trainer.step);
+            let _ = client.terminate_session("zigma-training-session").await;
+            anyhow::bail!(
+                "invalid commit parameters before optimizer step (step_lr={step_lr}, clip_scale={clip_scale})"
+            );
+        }
+
+        let mut step_trainer_config = ctx.trainer.config.clone();
+        step_trainer_config.learning_rate = step_lr;
+        let mut commit_client = client.clone();
+        let commit_step = ctx.trainer.step as u64;
         let commit_lr = step_lr;
         let commit_handle = tokio::spawn(async move {
             commit_client
@@ -1091,23 +1164,42 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                 .await
         });
 
-        let mut step_trainer_config = ctx.trainer.config.clone();
-        step_trainer_config.learning_rate = step_lr;
-        resident
+        let local_step_res = resident
             .adamw_step(&step_trainer_config, ctx.trainer.step, clip_scale)
-            .map_err(anyhow::Error::msg)?;
+            .map_err(anyhow::Error::msg);
         if !matches!(resident, CoordinatorStage::Native(_)) {
             resident.clear_pending_gradients();
         }
 
-        let commit = commit_handle
+        let commit_res = commit_handle
             .await
-            .map_err(|e| anyhow::anyhow!("worker commit task failed: {e}"))?
-            .inspect_err(|_| {
+            .map_err(|e| anyhow::anyhow!("worker commit task failed: {e}"))
+            .and_then(|r| r.map_err(anyhow::Error::from));
+
+        if let Err(local_err) = local_step_res {
+            // Await/drain commit_res and terminate session so Stage 1 / Stage 2 cannot continue split-brained.
+            let _ = commit_res;
+            ctx.telemetry_sink
+                .finish("Aborted", "failed", ctx.trainer.step);
+            let _ = client.terminate_session("zigma-training-session").await;
+            return Err(local_err);
+        }
+        let commit = match commit_res {
+            Ok(commit) if commit.success => commit,
+            Ok(_) => {
                 ctx.telemetry_sink
-                    .finish("Aborted", "failed", ctx.trainer.step)
-            })?;
-        anyhow::ensure!(commit.success, "worker refused accumulated gradient commit");
+                    .finish("Aborted", "failed", ctx.trainer.step);
+                let _ = client.terminate_session("zigma-training-session").await;
+                anyhow::bail!("worker refused accumulated gradient commit");
+            }
+            Err(err) => {
+                ctx.telemetry_sink
+                    .finish("Aborted", "failed", ctx.trainer.step);
+                let _ = client.terminate_session("zigma-training-session").await;
+                return Err(err);
+            }
+        };
+        let _ = commit;
         resident.set_host_synced(false);
         last_loss = candidate_loss;
         ctx.trainer.last_loss = last_loss;
@@ -1126,8 +1218,6 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         let rpc_ms = rpc_elapsed_ms / micro_batches.max(1) as f64;
         let mut step_val_loss = None;
         if ctx.args.eval_interval > 0 && ctx.trainer.step.is_multiple_of(ctx.args.eval_interval) {
-            sync_coordinator_resident_to_trainer(&resident, ctx.trainer)?;
-            resident.set_host_synced(true);
             if let Some(eval_batches) = cached_eval_batches.as_deref() {
                 println!(
                     "[EVAL] Running distributed strided evaluation at step {} ({} batches)...",
@@ -1135,7 +1225,7 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                     eval_batches.len()
                 );
                 let t_eval = std::time::Instant::now();
-                let validation_loss = evaluate_distributed_batches(
+                let validation_loss = match evaluate_distributed_batches(
                     DistributedEvalSpec {
                         resident: &resident,
                         model_config: &ctx.trainer.model.config,
@@ -1148,10 +1238,15 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
                     &mut client,
                 )
                 .await
-                .inspect_err(|_| {
-                    ctx.telemetry_sink
-                        .finish("Aborted", "failed", ctx.trainer.step);
-                })?;
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        ctx.telemetry_sink
+                            .finish("Aborted", "failed", ctx.trainer.step);
+                        let _ = client.terminate_session("zigma-training-session").await;
+                        return Err(err);
+                    }
+                };
                 ctx.trainer.validation_loss = Some(validation_loss);
                 step_val_loss = Some(validation_loss);
                 let eval_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
@@ -1202,14 +1297,27 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         {
             sync_coordinator_resident_to_trainer(&resident, ctx.trainer)?;
             resident.set_host_synced(true);
-            let path = save_distributed(
+            let save_cursor = sft_dataset
+                .as_ref()
+                .map(|s| s.cursor() as u64)
+                .unwrap_or_else(|| ctx.dataset.cursor());
+            let path = match save_distributed(
                 ctx.trainer,
                 &mut client,
-                ctx.dataset.cursor(),
+                save_cursor,
                 last_loss,
                 dist_keep_checkpoints,
             )
-            .await?;
+            .await
+            {
+                Ok(path) => path,
+                Err(err) => {
+                    ctx.telemetry_sink
+                        .finish("Aborted", "failed", ctx.trainer.step);
+                    let _ = client.terminate_session("zigma-training-session").await;
+                    return Err(err);
+                }
+            };
             println!("Checkpoint persisted: {}", path.display());
             last_saved = Some((ctx.trainer.step, path));
         }
@@ -1219,14 +1327,22 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
         *saved_step == ctx.trainer.step && saved_path.is_file()
     }) {
         sync_coordinator_resident_to_trainer(&resident, ctx.trainer)?;
-        save_distributed(
+        let final_cursor = sft_dataset
+            .as_ref()
+            .map(|s| s.cursor() as u64)
+            .unwrap_or_else(|| ctx.dataset.cursor());
+        if let Err(err) = save_distributed(
             ctx.trainer,
             &mut client,
-            ctx.dataset.cursor(),
+            final_cursor,
             last_loss,
             dist_keep_checkpoints,
         )
-        .await?;
+        .await
+        {
+            let _ = client.terminate_session("zigma-training-session").await;
+            return Err(err);
+        }
     }
     client.terminate_session("zigma-training-session").await?;
     ctx.telemetry_sink

@@ -42,13 +42,17 @@ struct Args {
     #[arg(long = "allowed-model-dir", value_delimiter = ':')]
     allowed_model_dirs: Vec<PathBuf>,
 
-    /// Maximum gRPC message size in MiB (1..=1024; or ZIGMA_RPC_MAX_MESSAGE_MIB env var).
+    /// Maximum gRPC message size in MiB (1..=2000; or ZIGMA_RPC_MAX_MESSAGE_MIB env var).
     #[arg(long)]
     max_message_mib: Option<usize>,
 
     /// Bearer authentication token for worker RPC (or ZIGMA_RPC_TOKEN env var).
     #[arg(long = "auth-token")]
     auth_token: Option<String>,
+
+    /// Explicitly allow binding a non-loopback address without ZIGMA_RPC_TOKEN authentication.
+    #[arg(long = "allow-unauthenticated-non-loopback")]
+    allow_unauthenticated_non_loopback: bool,
 
     /// Optional opt-in JSON-framed duplex tunnel TCP socket (disabled by default;
     /// defaults to 127.0.0.1:50052 when flag is passed without an address).
@@ -105,13 +109,6 @@ async fn main() -> anyhow::Result<()> {
         .filter(|p| !p.as_os_str().is_empty());
     validate_worker_bind_policy(tls_cert.as_deref(), tls_key.as_deref())
         .map_err(anyhow::Error::msg)?;
-    let tls_configured = tls_cert.is_some() && tls_key.is_some();
-    if !addr.ip().is_loopback() && !tls_configured {
-        eprintln!(
-            "[SECURITY WARNING] zigma-node is binding unauthenticated non-loopback address {addr} without TLS (--tls-cert / --tls-key)."
-        );
-    }
-
     let max_bytes = args
         .max_message_mib
         .map(|mib| {
@@ -124,6 +121,19 @@ async fn main() -> anyhow::Result<()> {
         .or_else(|| std::env::var("ZIGMA_RPC_TOKEN").ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+
+    let tls_configured = tls_cert.is_some() && tls_key.is_some();
+    if !addr.ip().is_loopback() && auth_token.is_none() && !args.allow_unauthenticated_non_loopback
+    {
+        anyhow::bail!(
+            "Refusing to bind non-loopback address {addr} without authentication. Set ZIGMA_RPC_TOKEN (recommended) or pass --allow-unauthenticated-non-loopback for isolated test networks."
+        );
+    }
+    if !addr.ip().is_loopback() && !tls_configured {
+        eprintln!(
+            "[SECURITY WARNING] zigma-node is binding non-loopback address {addr} without TLS (--tls-cert / --tls-key); traffic is plaintext."
+        );
+    }
 
     println!("================================================================================");
     println!("          ZIGMA DISTRIBUTED TRAINING COMPUTE WORKER          ");
@@ -213,6 +223,9 @@ async fn main() -> anyhow::Result<()> {
                 "[SECURITY WARNING] --tunnel-json-listen is binding non-loopback address {json_addr} without ZIGMA_RPC_TOKEN."
             );
         }
+        // Bind the JSON duplex socket upfront so port/permission errors fail fast instead of
+        // being swallowed in a detached task.
+        let json_listener = tokio::net::TcpListener::bind(json_addr).await?;
         let mut tunnel_daemon = tunnel_service::NodeTunnelDaemon::new(
             std::sync::Arc::clone(&tunnel_hub),
             &args.node_id,
@@ -233,7 +246,10 @@ async fn main() -> anyhow::Result<()> {
             }
         );
         tokio::spawn(async move {
-            if let Err(err) = tunnel_daemon.serve_json_duplex_socket(json_addr).await {
+            if let Err(err) = tunnel_daemon
+                .serve_json_duplex_listener(json_listener)
+                .await
+            {
                 tracing::error!("Tunnel JSON duplex socket terminated: {}", err);
             }
         });
@@ -253,10 +269,36 @@ async fn main() -> anyhow::Result<()> {
         let identity = Identity::from_pem(cert_pem, key_pem);
         server = server.tls_config(ServerTlsConfig::new().identity(identity))?;
     }
+    let shutdown = async {
+        #[cfg(unix)]
+        {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    tracing::info!("zigma-node received SIGINT; shutting down gracefully");
+                }
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    tracing::info!("zigma-node received SIGTERM; shutting down gracefully");
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("zigma-node received Ctrl+C; shutting down gracefully");
+        }
+    };
     server
         .add_service(svc)
         .add_service(tunnel_svc)
-        .serve(addr)
+        .serve_with_shutdown(addr, shutdown)
         .await?;
     Ok(())
 }

@@ -279,6 +279,16 @@ pub struct ClusterNodeEntry {
     pub status_detail: String,
     #[serde(skip)]
     pub probing: bool,
+    #[serde(skip)]
+    pub vram_bytes: u64,
+    #[serde(skip)]
+    pub vram_used_bytes: u64,
+    #[serde(skip)]
+    pub gpu_arch: String,
+    #[serde(skip)]
+    pub supports_native_bf16: bool,
+    #[serde(skip)]
+    pub ram_total_bytes: u64,
 }
 
 impl ClusterNodeEntry {
@@ -299,6 +309,11 @@ impl ClusterNodeEntry {
             rtt_ms: None,
             status_detail: "Not checked".into(),
             probing: false,
+            vram_bytes: 0,
+            vram_used_bytes: 0,
+            gpu_arch: String::new(),
+            supports_native_bf16: false,
+            ram_total_bytes: 0,
         }
     }
 }
@@ -1182,7 +1197,7 @@ impl Default for UiState {
             planner_worker_vram: "8192".into(),
             planner_worker_free: "6144".into(),
             planner_worker_adapter: "remote worker adapter".into(),
-            planner_link_bandwidth: "1.0".into(),
+            planner_link_bandwidth: "0.125".into(),
             planner_link_latency: "1000".into(),
             planner_link_p2p: false,
             planner_lora_rank: "0".into(),
@@ -1509,7 +1524,7 @@ impl UiState {
         if let Some(fractions) = plan.planned_tensor_split() {
             self.planner_tensor_split = fractions
                 .iter()
-                .map(|f| format!("{:.2}", f))
+                .map(|f| f.to_string())
                 .collect::<Vec<_>>()
                 .join(",");
         }
@@ -1522,16 +1537,14 @@ impl UiState {
             if let Some(vocab_size) = spec.vocab_size {
                 self.planner_vocab_size = vocab_size.to_string();
             }
-        } else if let Some(total_layers) = plan
+        } else if let Some(max_end) = plan
             .memory_plan
             .devices
             .iter()
             .filter_map(|d| d.assigned_layer_range.map(|(_, end)| end))
             .max()
         {
-            if total_layers > 0 {
-                self.planner_layers = total_layers.to_string();
-            }
+            self.planner_layers = max_end.saturating_add(1).to_string();
         }
         if let Some(batch) = plan.batch_size {
             self.planner_batch = batch.to_string();
@@ -1581,6 +1594,15 @@ impl UiState {
                 zigma_core::compute::LoraApplyMode::Immediately => "immediately".into(),
                 zigma_core::compute::LoraApplyMode::Runtime => "runtime".into(),
             };
+            if lp.rank > 0 {
+                self.planner_lora_rank = lp.rank.to_string();
+            }
+            if lp.alpha.is_finite() && lp.alpha > 0.0 {
+                self.planner_lora_alpha = format!("{}", lp.alpha);
+            }
+            if !lp.target_modules.is_empty() {
+                self.planner_lora_targets = lp.target_modules.join(",");
+            }
         } else {
             self.planner_lora_rank = "0".into();
         }
@@ -3411,6 +3433,12 @@ mod tests {
         );
         let spec = ModelSpec::new_transformer("50m-test", 12, 512, 2048, 8, 8, 4.0, 1024)
             .with_vocab_size(8192);
+        let lora = zigma_core::compute::LoraAdapter::new(
+            "test-lora",
+            16,
+            32.0,
+            vec!["q_proj".into(), "v_proj".into()],
+        );
         let plan = MultiGpuPlanner::plan_with_layer_split(
             SplitMode::Layer,
             &devices,
@@ -3419,7 +3447,7 @@ mod tests {
             4,
             256,
             None,
-            None,
+            Some(&lora),
             None,
             Some(5),
         )
@@ -3440,6 +3468,16 @@ mod tests {
         assert_eq!(state.planner_vocab_size, "8192");
         assert_eq!(state.planner_batch, "4");
         assert_eq!(state.planner_seq, "256");
+        assert_eq!(state.planner_lora_rank, "16");
+        assert_eq!(state.planner_lora_alpha, "32");
+        assert_eq!(state.planner_lora_targets, "q_proj,v_proj");
+
+        // Legacy plan without `model_spec` derives layer count from inclusive `assigned_layer_range` end + 1.
+        let mut legacy_plan = plan.clone();
+        legacy_plan.model_spec = None;
+        let mut legacy_state = UiState::default();
+        legacy_state.hydrate_planner_from_plan(&legacy_plan, None);
+        assert_eq!(legacy_state.planner_layers, "12");
     }
 
     #[test]

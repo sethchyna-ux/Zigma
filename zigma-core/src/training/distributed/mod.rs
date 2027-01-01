@@ -173,10 +173,17 @@ impl DistributedTrainingSpec {
         total_layers: usize,
         grpc_addr: impl Into<String>,
     ) -> Self {
-        // Distribute layers proportionally based on estimated TFLOPS
+        // Distribute layers proportionally based on estimated TFLOPS, always leaving at least
+        // 1 layer on each stage when total_layers >= 2.
         let total_flops = mac_node.estimated_tflops + arch_node.estimated_tflops;
-        let mac_fraction = mac_node.estimated_tflops / total_flops;
-        let split_layer = ((total_layers as f32) * mac_fraction).round().max(1.0) as usize;
+        let mac_fraction = if total_flops.is_finite() && total_flops > 0.0 {
+            (mac_node.estimated_tflops / total_flops).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let max_split = total_layers.saturating_sub(1).max(1);
+        let split_layer = (((total_layers as f32) * mac_fraction).round() as usize)
+            .clamp(1, max_split);
 
         Self {
             coordinator: mac_node,
@@ -323,10 +330,14 @@ pub fn detect_local_worker_capability() -> WorkerHardwareCapability {
 
     #[cfg(target_os = "macos")]
     {
+        use objc2_metal::MTLDevice as _;
+        let metal_vram = objc2_metal::MTLCreateSystemDefaultDevice()
+            .map(|dev| dev.recommendedMaxWorkingSetSize())
+            .unwrap_or(0);
         return WorkerHardwareCapability {
             gpu_arch: "metal".into(),
             supports_native_bf16: true,
-            vram_bytes: env_vram.unwrap_or(0),
+            vram_bytes: env_vram.unwrap_or(metal_vram),
         };
     }
 

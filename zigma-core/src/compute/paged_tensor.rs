@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -16,6 +16,14 @@ pub enum PagedTensorError {
     InvalidByteLength(String, usize),
     #[error("tensor '{0}' is not present in the page manifest")]
     MissingTensor(String),
+    #[error("tensor '{name}' manifest has invalid page count {actual}, expected {expected}")]
+    InvalidPageCount {
+        name: String,
+        actual: usize,
+        expected: usize,
+    },
+    #[error("tensor '{name}' references unsafe page path '{path}'")]
+    UnsafePagePath { name: String, path: String },
     #[error("tensor '{name}' page {page} has invalid length {actual}, expected {expected}")]
     PageLength {
         name: String,
@@ -43,7 +51,39 @@ struct TensorManifest {
 struct StoreManifest {
     format_version: u32,
     page_size_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_digest: Option<String>,
     tensors: HashMap<String, TensorManifest>,
+}
+
+/// Validates that a manifest page path is strictly a single safe filename inside the store root.
+fn validate_relative_page_path(name: &str, relative: &Path) -> Result<(), PagedTensorError> {
+    let mut comps = relative.components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(PagedTensorError::UnsafePagePath {
+            name: name.into(),
+            path: relative.display().to_string(),
+        }),
+    }
+}
+
+/// Best-effort directory fsync (macOS exFAT and some FUSE volumes return EINVAL/EPERM on dir sync).
+fn sync_dir_best_effort(dir: &Path) -> Result<(), std::io::Error> {
+    match File::open(dir).and_then(|f| f.sync_all()) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::Unsupported
+            ) || matches!(err.raw_os_error(), Some(22 | 1 | 45 | 95)) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// A read/write page-backed store for serialized FP32 tensors.
@@ -51,6 +91,7 @@ struct StoreManifest {
 pub struct PagedTensorStore {
     root: PathBuf,
     page_size_bytes: usize,
+    source_digest: Option<String>,
     tensors: HashMap<String, TensorManifest>,
 }
 
@@ -59,6 +100,15 @@ impl PagedTensorStore {
         weights: &HashMap<String, Vec<f32>>,
         root: P,
         page_size_bytes: usize,
+    ) -> Result<Self, PagedTensorError> {
+        Self::materialize_with_source_digest(weights, root, page_size_bytes, None)
+    }
+
+    pub fn materialize_with_source_digest<P: AsRef<Path>>(
+        weights: &HashMap<String, Vec<f32>>,
+        root: P,
+        page_size_bytes: usize,
+        source_digest: Option<String>,
     ) -> Result<Self, PagedTensorError> {
         if page_size_bytes == 0 || !page_size_bytes.is_multiple_of(4) {
             return Err(PagedTensorError::InvalidPageSize);
@@ -70,9 +120,9 @@ impl PagedTensorStore {
         names.sort();
         for name in names {
             let values = &weights[&name];
-            let bytes = bytemuck::cast_slice::<f32, u8>(values).to_vec();
+            let bytes = bytemuck::cast_slice::<f32, u8>(values);
             let mut hasher = Sha256::new();
-            hasher.update(&bytes);
+            hasher.update(bytes);
             let sha256 = format!("sha256:{:x}", hasher.finalize());
             let safe_name = format!("tensor-{:x}", Sha256::digest(name.as_bytes()));
             let mut pages = Vec::new();
@@ -99,6 +149,7 @@ impl PagedTensorStore {
         let manifest = StoreManifest {
             format_version: 1,
             page_size_bytes,
+            source_digest: source_digest.clone(),
             tensors: tensors.clone(),
         };
         let manifest_path = root.join("manifest.json");
@@ -106,10 +157,11 @@ impl PagedTensorStore {
         fs::write(&temp, serde_json::to_vec_pretty(&manifest)?)?;
         OpenOptions::new().read(true).open(&temp)?.sync_all()?;
         fs::rename(temp, &manifest_path)?;
-        File::open(&root)?.sync_all()?;
+        sync_dir_best_effort(&root)?;
         Ok(Self {
             root,
             page_size_bytes,
+            source_digest,
             tensors,
         })
     }
@@ -121,15 +173,39 @@ impl PagedTensorStore {
         if manifest.page_size_bytes == 0 || !manifest.page_size_bytes.is_multiple_of(4) {
             return Err(PagedTensorError::InvalidPageSize);
         }
+        for (name, entry) in &manifest.tensors {
+            if !entry.byte_len.is_multiple_of(4) {
+                return Err(PagedTensorError::InvalidByteLength(
+                    name.clone(),
+                    entry.byte_len,
+                ));
+            }
+            let expected_pages = entry.byte_len.div_ceil(manifest.page_size_bytes);
+            if entry.pages.len() != expected_pages {
+                return Err(PagedTensorError::InvalidPageCount {
+                    name: name.clone(),
+                    actual: entry.pages.len(),
+                    expected: expected_pages,
+                });
+            }
+            for relative in &entry.pages {
+                validate_relative_page_path(name, relative)?;
+            }
+        }
         Ok(Self {
             root,
             page_size_bytes: manifest.page_size_bytes,
+            source_digest: manifest.source_digest,
             tensors: manifest.tensors,
         })
     }
 
     pub fn page_size_bytes(&self) -> usize {
         self.page_size_bytes
+    }
+
+    pub fn source_digest(&self) -> Option<&str> {
+        self.source_digest.as_deref()
     }
 
     pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
@@ -141,12 +217,42 @@ impl PagedTensorStore {
             .tensors
             .get(name)
             .ok_or_else(|| PagedTensorError::MissingTensor(name.into()))?;
+        if !manifest.byte_len.is_multiple_of(4) {
+            return Err(PagedTensorError::InvalidByteLength(
+                name.into(),
+                manifest.byte_len,
+            ));
+        }
+        let expected_pages = manifest.byte_len.div_ceil(self.page_size_bytes);
+        if manifest.pages.len() != expected_pages {
+            return Err(PagedTensorError::InvalidPageCount {
+                name: name.into(),
+                actual: manifest.pages.len(),
+                expected: expected_pages,
+            });
+        }
         let mut bytes = Vec::with_capacity(manifest.byte_len);
         for (index, relative) in manifest.pages.iter().enumerate() {
-            let mut page = Vec::new();
-            File::open(self.root.join(relative))?.read_to_end(&mut page)?;
-            let expected =
-                (manifest.byte_len - index * self.page_size_bytes).min(self.page_size_bytes);
+            validate_relative_page_path(name, relative)?;
+            let offset = index.checked_mul(self.page_size_bytes).ok_or_else(|| {
+                PagedTensorError::InvalidPageCount {
+                    name: name.into(),
+                    actual: manifest.pages.len(),
+                    expected: expected_pages,
+                }
+            })?;
+            let remaining = manifest.byte_len.checked_sub(offset).ok_or_else(|| {
+                PagedTensorError::InvalidPageCount {
+                    name: name.into(),
+                    actual: manifest.pages.len(),
+                    expected: expected_pages,
+                }
+            })?;
+            let expected = remaining.min(self.page_size_bytes);
+            let mut page = Vec::with_capacity(expected);
+            File::open(self.root.join(relative))?
+                .take((expected as u64).saturating_add(1))
+                .read_to_end(&mut page)?;
             if page.len() != expected {
                 return Err(PagedTensorError::PageLength {
                     name: name.into(),
@@ -161,12 +267,6 @@ impl PagedTensorStore {
         hasher.update(&bytes);
         if format!("sha256:{:x}", hasher.finalize()) != manifest.sha256 {
             return Err(PagedTensorError::HashMismatch(name.into()));
-        }
-        if !bytes.len().is_multiple_of(4) {
-            return Err(PagedTensorError::InvalidByteLength(
-                name.into(),
-                bytes.len(),
-            ));
         }
         Ok(bytes
             .as_chunks::<4>()
@@ -225,6 +325,64 @@ mod tests {
         assert!(matches!(
             store.read_tensor("w"),
             Err(PagedTensorError::HashMismatch(_))
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_unsafe_manifest_paths_and_extra_pages() {
+        let root = std::env::temp_dir().join(format!(
+            "zigma-paged-tensor-unsafe-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        // Path traversal attempt in manifest
+        let bad_path_manifest = serde_json::json!({
+            "format_version": 1,
+            "page_size_bytes": 16,
+            "tensors": {
+                "w": {
+                    "elements": 4,
+                    "byte_len": 16,
+                    "sha256": "sha256:00",
+                    "pages": ["../escape.bin"]
+                }
+            }
+        });
+        fs::write(
+            root.join("manifest.json"),
+            serde_json::to_vec(&bad_path_manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            PagedTensorStore::open(&root),
+            Err(PagedTensorError::UnsafePagePath { .. })
+        ));
+
+        // Extra pages in manifest (would previously underflow `byte_len - index * page_size`)
+        let bad_count_manifest = serde_json::json!({
+            "format_version": 1,
+            "page_size_bytes": 16,
+            "tensors": {
+                "w": {
+                    "elements": 4,
+                    "byte_len": 16,
+                    "sha256": "sha256:00",
+                    "pages": ["p0.bin", "p1.bin"]
+                }
+            }
+        });
+        fs::write(
+            root.join("manifest.json"),
+            serde_json::to_vec(&bad_count_manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            PagedTensorStore::open(&root),
+            Err(PagedTensorError::InvalidPageCount { .. })
         ));
         fs::remove_dir_all(root).unwrap();
     }
