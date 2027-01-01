@@ -890,13 +890,13 @@ fn estimate_placement(state: &UiState) -> HeuristicEstimate {
         .planner_link_bandwidth
         .trim()
         .parse::<f64>()
-        .unwrap_or(0.125)
+        .unwrap_or(0.06)
         .max(0.01);
     let lat_us = state
         .planner_link_latency
         .trim()
         .parse::<f64>()
-        .unwrap_or(1000.0);
+        .unwrap_or(5000.0);
 
     // FP32 training footprint per layer: weights + gradients + AdamW m + AdamW v (16 bytes/param)
     // plus an approximate activation checkpointing / attention scratch allowance per layer.
@@ -1071,8 +1071,8 @@ fn build_plan_launch(state: &UiState, output: Option<std::path::PathBuf>) -> Pla
         worker_vram_mib: state.planner_worker_vram.parse().unwrap_or(8192),
         worker_free_mib: state.planner_worker_free.parse().unwrap_or(6144),
         worker_adapter: state.planner_worker_adapter.clone(),
-        link_bandwidth_gbps: state.planner_link_bandwidth.parse().unwrap_or(0.125),
-        link_latency_us: state.planner_link_latency.parse().unwrap_or(1000.0),
+        link_bandwidth_gbps: state.planner_link_bandwidth.parse().unwrap_or(0.06),
+        link_latency_us: state.planner_link_latency.parse().unwrap_or(5000.0),
         link_p2p: state.planner_link_p2p,
         lora_rank,
         lora_alpha: state.planner_lora_alpha.parse().unwrap_or(16.0),

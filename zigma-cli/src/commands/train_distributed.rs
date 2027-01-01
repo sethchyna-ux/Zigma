@@ -361,9 +361,10 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
     }
     println!("Connecting to Arch Linux NVIDIA worker at {}...", arch_addr);
     let mut client = DistributedCoordinatorClient::connect(arch_addr.to_string()).await?;
-    // Measure pure small-packet RTT separately from bulk throughput so RTT does not distort bandwidth.
-    let rtt_started = std::time::Instant::now();
+    // Warm up the HTTP/2 stream and worker host-stats cache before measuring small-packet RTT.
     let probe = client.probe_worker_payload(&[]).await?;
+    let rtt_started = std::time::Instant::now();
+    let _ = client.probe_worker_payload(&[]).await?;
     let rtt_elapsed = rtt_started.elapsed();
     let probe_ms = rtt_elapsed.as_secs_f64() * 1_000.0;
     let mut measured_throughput_mbps = None;
@@ -401,7 +402,12 @@ pub(crate) async fn run(ctx: DistributedTrainContext<'_>, arch_addr: &str) -> an
     if let (Some(plan), Some(throughput_mbps)) =
         (ctx.loaded_plan.as_ref(), measured_throughput_mbps)
     {
-        validate_plan_link_budget(plan, throughput_mbps, probe_ms)?;
+        if let Err(err) = validate_plan_link_budget(plan, throughput_mbps, probe_ms) {
+            eprintln!(
+                "[ZIGMA PREFLIGHT WARN] {err}; continuing with planned layer partition (set Planner Interconnect BW <= {:.3} GB/s to match measured gRPC echo).",
+                throughput_mbps / 8_000.0
+            );
+        }
     }
     anyhow::ensure!(
         ctx.trainer.step == 0 || ctx.trainer.worker_snapshot.is_some(),

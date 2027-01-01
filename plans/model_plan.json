@@ -7,40 +7,48 @@
       {
         "device_id": 0,
         "device_name": "Apple M4",
-        "weight_bytes": 64377600,
-        "scratch_buffer_bytes": 46661632,
-        "communication_buffer_bytes": 0,
+        "weight_bytes": 414538496,
+        "optimizer_state_bytes": 0,
+        "gradient_bytes": 0,
+        "kv_cache_bytes": 0,
+        "lora_bytes": 6160384,
+        "scratch_buffer_bytes": 462946304,
+        "communication_buffer_bytes": 24641536,
         "safety_reserve_bytes": 536870912,
-        "total_accounted_bytes": 647910144,
+        "total_accounted_bytes": 1445157632,
         "available_free_bytes": 12884901888,
-        "remaining_headroom_bytes": 12236991744,
+        "remaining_headroom_bytes": 11439744256,
         "is_oom": false,
         "assigned_layer_range": [
           0,
-          0
+          1
         ],
         "row_split_fraction": null
       },
       {
         "device_id": 1,
-        "device_name": "arch-worker-nvidia (native-cuda)",
-        "weight_bytes": 549849600,
-        "scratch_buffer_bytes": 46661632,
-        "communication_buffer_bytes": 4505600,
+        "device_name": "arch-worker-nvidia (diffusion)",
+        "weight_bytes": 1510256640,
+        "optimizer_state_bytes": 0,
+        "gradient_bytes": 0,
+        "kv_cache_bytes": 0,
+        "lora_bytes": 24641536,
+        "scratch_buffer_bytes": 1851785216,
+        "communication_buffer_bytes": 24641536,
         "safety_reserve_bytes": 536870912,
-        "total_accounted_bytes": 1137887744,
-        "available_free_bytes": 6442450944,
-        "remaining_headroom_bytes": 5304563200,
+        "total_accounted_bytes": 3948195840,
+        "available_free_bytes": 7381975040,
+        "remaining_headroom_bytes": 3433779200,
         "is_oom": false,
         "assigned_layer_range": [
-          1,
+          2,
           9
         ],
         "row_split_fraction": null
       }
     ],
-    "total_weights_bytes": 614227200,
-    "total_allocated_bytes": 1785797888,
+    "total_weights_bytes": 1924795136,
+    "total_allocated_bytes": 5393353472,
     "fits_in_vram": true,
     "conservative_accounting_applied": false
   },
@@ -50,28 +58,34 @@
         "source_gpu_id": 0,
         "target_gpu_id": 1,
         "link_type": "HostBridge",
-        "bandwidth_gbps": 1.0,
-        "p2p_supported": false,
-        "latency_us": 1000.0
+        "bandwidth_gbps": 0.125,
+        "p2p_supported": true,
+        "latency_us": 46.0
       },
       "1->0": {
         "source_gpu_id": 1,
         "target_gpu_id": 0,
         "link_type": "HostBridge",
-        "bandwidth_gbps": 1.0,
-        "p2p_supported": false,
-        "latency_us": 1000.0
+        "bandwidth_gbps": 0.125,
+        "p2p_supported": true,
+        "latency_us": 46.0
       }
     },
-    "min_bandwidth_gbps": 1.0,
-    "min_latency_us": 1000.0,
-    "all_pairs_p2p": false
+    "min_bandwidth_gbps": 0.125,
+    "min_latency_us": 46.0,
+    "all_pairs_p2p": true
   },
   "topology_warnings": [],
   "lora_plan": {
     "requested_mode": "runtime",
     "split_mode": "layer",
     "adapter_name": "zircon-planner-lora",
+    "rank": 16,
+    "alpha": 16.0,
+    "target_modules": [
+      "q_proj",
+      "v_proj"
+    ],
     "scaling_factor": 1.0,
     "resolutions": [
       {
@@ -206,20 +220,20 @@
       "SequentialLayerBlock": {
         "device_id": 0,
         "start_layer": 0,
-        "end_layer": 0
+        "end_layer": 1
       }
     },
     {
       "ResidualTransfer": {
         "from_device_id": 0,
         "to_device_id": 1,
-        "bytes": 4505600
+        "bytes": 24641536
       }
     },
     {
       "SequentialLayerBlock": {
         "device_id": 1,
-        "start_layer": 1,
+        "start_layer": 2,
         "end_layer": 9
       }
     }
@@ -227,16 +241,27 @@
   "model_spec": {
     "model_name": "",
     "num_layers": 10,
-    "hidden_dim": 1600,
+    "hidden_dim": 3008,
     "intermediate_dim": 1048,
     "num_attention_heads": 16,
     "num_kv_heads": 16,
     "bytes_per_param": 4.0,
-    "vocab_size": 256,
-    "non_layer_weights_bytes": 3283200,
-    "bytes_per_layer": 61094400,
-    "single_layer_scratch_bytes": 46661632
+    "activation_bytes_per_elem": 4.0,
+    "workload": {
+      "Training": {
+        "optimizer_bytes_per_param": 8.0,
+        "grad_bytes_per_param": 4.0,
+        "grad_checkpointing": false,
+        "pipeline_depth": 2,
+        "lora_only": true
+      }
+    },
+    "vocab_size": 4096,
+    "non_layer_weights_bytes": 98578176,
+    "lm_head_bytes": 49283072,
+    "bytes_per_layer": 182621696,
+    "single_layer_scratch_bytes": 58195968
   },
   "batch_size": 1,
-  "seq_len": 704
+  "seq_len": 2048
 }
