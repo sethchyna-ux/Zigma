@@ -129,6 +129,7 @@ struct CachedQwen2 {
     model: Qwen2Model,
     tokenizer: tokenizers::Tokenizer,
     device: Device,
+    dtype: DType,
     device_label: String,
     eos_token_ids: Vec<u32>,
     max_position_embeddings: usize,
@@ -631,6 +632,7 @@ where
             model,
             tokenizer,
             device,
+            dtype,
             device_label,
             eos_token_ids,
             max_position_embeddings: cfg.max_position_embeddings,
@@ -674,13 +676,24 @@ where
     let mut stop_reason = None;
 
     let t_prefill = Instant::now();
-    // Chunked prefill (256 tokens/chunk) bounds peak attention scratch memory on 16 GiB Metal
-    // from O(N^2) to O(256 * N), preventing OOM/hangs on long multi-turn Agent Studio chats.
-    const PREFILL_CHUNK: usize = 256;
+    // Upstream `candle-transformers` Qwen2 `prepare_causal_attention_mask` allocates the causal
+    // triangle in F32 while `mask0` uses `self.dtype`, causing a `cat` dtype mismatch whenever
+    // `seqlen_offset > 0 && tgt_len > 1 && dtype != F32` (Metal F16/BF16).
+    // For F32, chunk at 256 tokens; for F16/BF16, prefill up to 2048 tokens at offset 0 (no `cat`)
+    // and feed any remaining tail tokens one at a time (`tgt_len == 1` skips causal mask creation).
+    const PREFILL_CHUNK_F32: usize = 256;
+    const FIRST_CHUNK_HALF: usize = 2048;
     let mut last_logits_tensor: Option<Tensor> = None;
     let mut offset = 0usize;
     while offset < prompt_ids.len() {
-        let end = (offset + PREFILL_CHUNK).min(prompt_ids.len());
+        let chunk_len = if cached.dtype == DType::F32 {
+            PREFILL_CHUNK_F32
+        } else if offset == 0 {
+            FIRST_CHUNK_HALF
+        } else {
+            1
+        };
+        let end = (offset + chunk_len).min(prompt_ids.len());
         let chunk = &prompt_ids[offset..end];
         let input_tensor = Tensor::new(chunk, &cached.device)
             .and_then(|t| t.unsqueeze(0))
@@ -688,7 +701,9 @@ where
         let out = cached.model.forward(&input_tensor, offset).map_err(|e| {
             format_candle_err(&format!("Qwen2 prefill chunk [{offset}..{end}] failed"), e)
         })?;
-        let _ = cached.device.synchronize();
+        if end == prompt_ids.len() || chunk_len > 1 || offset.is_multiple_of(32) {
+            let _ = cached.device.synchronize();
+        }
         last_logits_tensor = Some(out);
         offset = end;
     }

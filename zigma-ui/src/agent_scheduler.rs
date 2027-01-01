@@ -84,7 +84,7 @@ pub struct AgentScheduleStore {
 
 impl AgentScheduleStore {
     pub fn default_path() -> PathBuf {
-        PathBuf::from(".zigma/agent_schedules.json")
+        crate::bridge::workspace_root().join(".zigma/agent_schedules.json")
     }
 
     pub fn load_default() -> Self {

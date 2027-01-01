@@ -30,7 +30,7 @@ pub(super) fn fingerprint(path: &Path) -> Result<String, Box<dyn std::error::Err
     Ok(format!("sha256:{:x}", hasher.finalize()))
 }
 
-pub(super) fn workspace_root() -> PathBuf {
+pub(crate) fn workspace_root() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             for rel in ["../../..", "../../../.."] {

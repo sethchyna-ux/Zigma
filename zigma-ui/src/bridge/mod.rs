@@ -7,6 +7,7 @@ mod image_workflow;
 pub(crate) use image_workflow::{build_draft_launch, stage_image_to_lora_dataset};
 mod inference;
 mod paths;
+pub(crate) use paths::workspace_root;
 mod probes;
 mod security_probes;
 mod terminal;
@@ -1039,6 +1040,12 @@ fn watcher_loop(
                     }
                 }
             }
+        }
+
+        // Tick the SQLite SchedulerRunner automatically every 15s (plus shortly after startup)
+        // so Maintenance Windows and recurring governance/eval jobs fire without manual clicks.
+        if tick == 3 || (tick > 3 && tick.is_multiple_of(15)) {
+            agent::tick_db_scheduler_if_due(&tx);
         }
 
         tick = tick.wrapping_add(1);

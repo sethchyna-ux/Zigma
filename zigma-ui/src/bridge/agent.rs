@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use zigma_core::db::ZirconDb;
 use zigma_core::mcp::protocol::{
@@ -471,26 +471,81 @@ pub(super) fn handle_export_agent_sft(tx: mpsc::Sender<UiEvent>) {
 }
 
 fn scheduler_workspace_root() -> PathBuf {
-    std::env::var_os("ZIGMA_WORKSPACE_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    crate::bridge::workspace_root()
 }
 
 fn scheduler_flight_recorder_path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".zigma/audit/scheduler_flight_recorder.jsonl")
 }
 
-fn open_ui_scheduler_runner(workspace_root: &Path) -> zigma_core::scheduler::SchedulerRunner {
-    let cfg =
-        zigma_core::scheduler::SchedulerRunnerConfig::for_workspace(workspace_root.to_path_buf());
-    let audit_path = scheduler_flight_recorder_path(workspace_root);
-    if let Some(parent) = audit_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let recorder = zigma_core::governance::FlightRecorder::from_file(&audit_path)
-        .unwrap_or_else(|_| zigma_core::governance::FlightRecorder::in_memory());
-    zigma_core::scheduler::SchedulerRunner::new(cfg, Arc::new(recorder))
+/// Shared process-wide `SchedulerRunner` & dispatch mutex so background ticks, manual Run Now,
+/// and Cora MCP tools all share one FlightRecorder hash-chain and persistent circuit breakers.
+fn shared_ui_scheduler_runner() -> (
+    PathBuf,
+    Arc<zigma_core::scheduler::SchedulerRunner>,
+    &'static Mutex<()>,
+) {
+    static RUNNER: OnceLock<(PathBuf, Arc<zigma_core::scheduler::SchedulerRunner>)> =
+        OnceLock::new();
+    static DISPATCH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    let (ws, runner) = RUNNER.get_or_init(|| {
+        let ws = scheduler_workspace_root();
+        let cfg = zigma_core::scheduler::SchedulerRunnerConfig::for_workspace(ws.clone());
+        let audit_path = scheduler_flight_recorder_path(&ws);
+        if let Some(parent) = audit_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let recorder = zigma_core::governance::FlightRecorder::from_file(&audit_path)
+            .unwrap_or_else(|_| zigma_core::governance::FlightRecorder::in_memory());
+        let runner = Arc::new(zigma_core::scheduler::SchedulerRunner::new(
+            cfg,
+            Arc::new(recorder),
+        ));
+        (ws, runner)
+    });
+    let lock = DISPATCH_LOCK.get_or_init(|| Mutex::new(()));
+    (ws.clone(), Arc::clone(runner), lock)
+}
+
+fn open_ui_scheduler_runner(_workspace_root: &Path) -> Arc<zigma_core::scheduler::SchedulerRunner> {
+    shared_ui_scheduler_runner().1
+}
+
+/// Polls SQLite for any due scheduled tasks and executes them on a non-blocking background thread.
+/// Uses `try_lock` so overlapping ticks or manual `Run Now` executions never stack up.
+pub(super) fn tick_db_scheduler_if_due(tx: &mpsc::Sender<UiEvent>) {
+    let tx = tx.clone();
+    let _ = thread::Builder::new()
+        .name("zigma-sched-tick".into())
+        .spawn(move || {
+            let (ws, runner, lock) = shared_ui_scheduler_runner();
+            let Ok(_guard) = lock.try_lock() else {
+                return;
+            };
+            let now = zigma_core::db::now_ms();
+            let Ok(summaries) = runner.tick_once(now) else {
+                return;
+            };
+            if summaries.is_empty() {
+                return;
+            }
+            let db_path = ws.join(".zigma/zircon.db");
+            let tasks = zigma_core::db::ZirconDb::open(&db_path)
+                .and_then(|db| db.list_scheduled_tasks())
+                .unwrap_or_default();
+            if let Some(last) = summaries.into_iter().last() {
+                let flight_record = read_latest_flight_record(&ws, Some(&last.task_id))
+                    .or_else(|| read_latest_flight_record(&ws, None));
+                let _ = tx.send(UiEvent::DbScheduledTaskRunFinished {
+                    summary: Box::new(last),
+                    tasks,
+                    flight_record,
+                });
+                let stats = runner.learning_engine().stats();
+                let _ = tx.send(UiEvent::AgentLearningUpdated { stats, note: None });
+            }
+        });
 }
 
 fn read_latest_flight_record(
@@ -640,8 +695,8 @@ pub(super) fn handle_run_db_scheduled_task_now(task_id: String, tx: mpsc::Sender
     let _ = thread::Builder::new()
         .name("zigma-sched-run-now".into())
         .spawn(move || {
-            let ws = scheduler_workspace_root();
-            let runner = open_ui_scheduler_runner(&ws);
+            let (ws, runner, lock) = shared_ui_scheduler_runner();
+            let _guard = lock.lock();
             let now = zigma_core::db::now_ms();
             let db_path = ws.join(".zigma/zircon.db");
             match runner.run_task_now(&task_id, now) {
@@ -777,7 +832,7 @@ pub(super) fn handle_inspect_latest_flight_record(
 }
 
 /// Total number of Zigma MCP tools registered by `build_zigma_mcp_registry`.
-pub const ZIGMA_MCP_TOOL_COUNT: usize = 32;
+pub const ZIGMA_MCP_TOOL_COUNT: usize = 33;
 
 async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegistry {
     let reg = InMemoryMcpRegistry::new();
@@ -2028,11 +2083,16 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
     reg.register_tool(
         McpToolDefinition {
             name: "schedule_task".into(),
-            description: Some("Schedule a one-shot timer (delay_seconds), recurring interval (every_seconds), or 5-field UTC cron job (cron) that runs an agent prompt or a Zigma Studio UI action.".into()),
+            description: Some("Schedule a one-shot timer (delay_seconds), recurring interval (every_seconds), 5-field UTC cron job (cron), or SQLite maintenance preset (preset + cadence, e.g. cluster_probe_and_plan, governance_drift_audit, night_shift_training_window, dataset_hygiene_and_pii_scrub, golden_trajectory_eval).".into()),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Short task name" },
+                    "preset": { "type": "string", "description": "Optional SQLite SchedulerRunner preset (cluster_probe_and_plan, governance_drift_audit, night_shift_training_window, dataset_hygiene_and_pii_scrub, golden_trajectory_eval, custom_prompt)" },
+                    "cadence": { "type": "string", "description": "Schedule expression for SQLite preset (e.g. 'every:15m', '0 * * * *', 'window:22:00-06:00@15m')" },
+                    "task_id": { "type": "string", "description": "Optional stable task_id for SQLite preset upsert" },
+                    "payload": { "type": "object", "description": "Optional JSON payload for SQLite preset" },
+                    "budget_limit": { "type": "integer", "description": "Optional token budget cap for SQLite preset (default 50000)" },
                     "delay_seconds": { "type": "integer", "description": "One-shot delay in seconds from now" },
                     "every_seconds": { "type": "integer", "description": "Recurring interval in seconds" },
                     "cron": { "type": "string", "description": "5-field UTC cron expression (e.g. '*/5 * * * *')" },
@@ -2057,6 +2117,88 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
                     .unwrap_or("")
                     .to_string();
                 let now = crate::agent_state::now_ms();
+
+                // If `preset` is provided, register directly into SQLite `SchedulerRunner`.
+                if let Some(preset_raw) = args
+                    .get("preset")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let preset = match zigma_core::scheduler::ScheduledPresetKind::parse(preset_raw)
+                    {
+                        Ok(p) => p,
+                        Err(e) => return Ok(McpToolResult::error(e.to_string())),
+                    };
+                    let cadence = args
+                        .get("cadence")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| args.get("cron").and_then(|v| v.as_str()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| {
+                            args.get("every_seconds")
+                                .and_then(|v| v.as_u64())
+                                .map(|s| format!("every:{s}s"))
+                        })
+                        .unwrap_or_else(|| "every:15m".to_string());
+                    let task_id = args
+                        .get("task_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| format!("sched_{}_{}", preset.as_str(), now % 100_000));
+                    let payload_str = if let Some(p) = args.get("payload") {
+                        p.to_string()
+                    } else if let Some(prompt) = args.get("prompt").and_then(|v| v.as_str()) {
+                        serde_json::json!({ "prompt": prompt }).to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let budget = args
+                        .get("budget_limit")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(50_000);
+                    let (ws, runner, _lock) = shared_ui_scheduler_runner();
+                    return match runner.register_task(
+                        task_id,
+                        if name.is_empty() {
+                            preset.as_str().replace('_', " ")
+                        } else {
+                            name
+                        },
+                        preset,
+                        cadence,
+                        payload_str,
+                        budget,
+                        now,
+                    ) {
+                        Ok(row) => {
+                            let db_path = ws.join(".zigma/zircon.db");
+                            let tasks = zigma_core::db::ZirconDb::open(&db_path)
+                                .and_then(|db| db.list_scheduled_tasks())
+                                .unwrap_or_default();
+                            let flight_record = read_latest_flight_record(&ws, None);
+                            let _ = tx_inner.send(UiEvent::DbScheduledTasksLoaded {
+                                tasks,
+                                flight_record,
+                                note: Some(format!("Scheduled '{}' ({}).", row.name, row.task_id)),
+                            });
+                            Ok(McpToolResult::success(vec![McpContent::text(format!(
+                                "Registered SQLite scheduled task '{}' (id={}, preset={}, cadence={}, next_run={}).",
+                                row.name,
+                                row.task_id,
+                                row.preset_kind,
+                                row.cron_or_interval,
+                                zigma_core::scheduler::format_utc_timestamp_ms(row.next_run_at)
+                            ))]))
+                        }
+                        Err(e) => Ok(McpToolResult::error(e.to_string())),
+                    };
+                }
+
                 let kind = if let Some(delay) = args.get("delay_seconds").and_then(|v| v.as_u64()) {
                     if delay == 0 {
                         return Ok(McpToolResult::error("delay_seconds must be >= 1."));
@@ -2138,39 +2280,121 @@ async fn build_zigma_mcp_registry(tx: mpsc::Sender<UiEvent>) -> InMemoryMcpRegis
     reg.register_tool(
         McpToolDefinition {
             name: "list_scheduled_tasks".into(),
-            description: Some("List all persisted agent scheduled tasks, their status, run counts, and next fire times.".into()),
+            description: Some("List all persisted SQLite maintenance schedules AND agent prompt schedules, including status, next run times, and last outcomes.".into()),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
             annotations: None,
         },
         |_| async move {
+            let mut sections = Vec::new();
+            let ws = scheduler_workspace_root();
+            let db_path = ws.join(".zigma/zircon.db");
+            if let Ok(db) = zigma_core::db::ZirconDb::open(&db_path) {
+                if let Ok(rows) = db.list_scheduled_tasks() {
+                    if !rows.is_empty() {
+                        let mut db_lines = vec!["SQLite Maintenance Schedules (auto-ticked every 15s):".to_string()];
+                        for r in &rows {
+                            let state = if r.enabled { "enabled" } else { "paused" };
+                            let next = zigma_core::scheduler::format_utc_timestamp_ms(r.next_run_at);
+                            let last = r.last_status.as_deref().unwrap_or("never_run");
+                            db_lines.push(format!(
+                                "- [{}] '{}' | preset={} | {} | {} | next={} | last={}",
+                                r.task_id, r.name, r.preset_kind, r.cron_or_interval, state, next, last
+                            ));
+                        }
+                        sections.push(db_lines.join("\n"));
+                    }
+                }
+            }
+
             let store = crate::agent_scheduler::AgentScheduleStore::load_default();
-            if store.tasks.is_empty() {
+            if !store.tasks.is_empty() {
+                let now = crate::agent_state::now_ms();
+                let mut lines = vec!["Agent Prompt Schedules:".to_string()];
+                for t in &store.tasks {
+                    let state_str = if !t.enabled {
+                        "paused/done".to_string()
+                    } else {
+                        let rem = (t.next_fire_ms - now).max(0) / 1_000;
+                        format!("active (next in {rem}s)")
+                    };
+                    lines.push(format!(
+                        "- [{}] '{}' | {} | {} | runs={} | {}",
+                        t.id,
+                        t.name,
+                        t.kind_summary(),
+                        state_str,
+                        t.run_count,
+                        t.action_summary()
+                    ));
+                }
+                sections.push(lines.join("\n"));
+            }
+
+            if sections.is_empty() {
                 return Ok(McpToolResult::success(vec![McpContent::text(
                     "No scheduled tasks.",
                 )]));
             }
-            let now = crate::agent_state::now_ms();
-            let mut lines = Vec::with_capacity(store.tasks.len());
-            for t in &store.tasks {
-                let state_str = if !t.enabled {
-                    "paused/done".to_string()
-                } else {
-                    let rem = (t.next_fire_ms - now).max(0) / 1_000;
-                    format!("active (next in {rem}s)")
-                };
-                lines.push(format!(
-                    "- [{}] '{}' | {} | {} | runs={} | {}",
-                    t.id,
-                    t.name,
-                    t.kind_summary(),
-                    state_str,
-                    t.run_count,
-                    t.action_summary()
-                ));
-            }
             Ok(McpToolResult::success(vec![McpContent::text(
-                lines.join("\n"),
+                sections.join("\n\n"),
             )]))
+        },
+    )
+    .await;
+
+    let tx_sched_run = tx.clone();
+    reg.register_tool(
+        McpToolDefinition {
+            name: "run_scheduled_task_now".into(),
+            description: Some("Immediately execute a SQLite scheduled maintenance task by `task_id` through governance budget, circuit-breaker, and FlightRecorder gates.".into()),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string", "description": "Task id from list_scheduled_tasks (e.g. default_cluster_probe, default_governance_audit, default_night_shift_training, default_dataset_hygiene, default_golden_eval)" }
+                },
+                "required": ["task_id"]
+            }),
+            annotations: None,
+        },
+        move |args| {
+            let tx_inner = tx_sched_run.clone();
+            async move {
+                let task_id = args
+                    .get("task_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                if task_id.is_empty() {
+                    return Ok(McpToolResult::error("Missing required argument `task_id`."));
+                }
+                let (ws, runner, lock) = shared_ui_scheduler_runner();
+                let res = tokio::task::spawn_blocking(move || {
+                    let _guard = lock.lock();
+                    let now = zigma_core::db::now_ms();
+                    runner.run_task_now(&task_id, now).map_err(|e| e.to_string())
+                })
+                .await;
+                match res {
+                    Ok(Ok(summary)) => {
+                        let db_path = ws.join(".zigma/zircon.db");
+                        let tasks = zigma_core::db::ZirconDb::open(&db_path)
+                            .and_then(|db| db.list_scheduled_tasks())
+                            .unwrap_or_default();
+                        let flight_record = read_latest_flight_record(&ws, Some(&summary.task_id))
+                            .or_else(|| read_latest_flight_record(&ws, None));
+                        let json = serde_json::to_string_pretty(&summary).unwrap_or_default();
+                        let _ = tx_inner.send(UiEvent::DbScheduledTaskRunFinished {
+                            summary: Box::new(summary),
+                            tasks,
+                            flight_record,
+                        });
+                        Ok(McpToolResult::success(vec![McpContent::text(json)]))
+                    }
+                    Ok(Err(e)) => Ok(McpToolResult::error(e)),
+                    Err(e) => Ok(McpToolResult::error(format!("Scheduler task join failed: {e}"))),
+                }
+            }
         },
     )
     .await;

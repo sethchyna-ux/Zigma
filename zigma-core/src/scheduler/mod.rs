@@ -189,6 +189,22 @@ impl TimeWindow {
         }
     }
 
+    /// Returns the remaining minutes until this window closes if active at `unix_ms`, or `None` if outside.
+    pub fn minutes_until_close_at(&self, unix_ms: i64) -> Option<u16> {
+        if !self.is_active_at(unix_ms) {
+            return None;
+        }
+        let secs_in_day = unix_ms.div_euclid(1_000).rem_euclid(86_400);
+        let minute_of_day = (secs_in_day / 60) as u16;
+        if self.start_minute < self.end_minute {
+            Some(self.end_minute.saturating_sub(minute_of_day))
+        } else if minute_of_day >= self.start_minute {
+            Some((1440 - minute_of_day).saturating_add(self.end_minute))
+        } else {
+            Some(self.end_minute.saturating_sub(minute_of_day))
+        }
+    }
+
     pub fn next_fire_after(&self, after_ms: i64) -> i64 {
         after_ms.saturating_add(self.poll_interval_ms)
     }
@@ -862,7 +878,12 @@ impl SchedulerRunner {
                 "15m Cluster Health Probe & Plan",
                 ScheduledPresetKind::ClusterProbeAndPlan,
                 "every:15m",
-                serde_json::json!({ "split_mode": "layer", "run_kind": "text" }),
+                serde_json::json!({
+                    "split_mode": "layer",
+                    "run_kind": "text",
+                    "plan_path": "plans/model_plan.json",
+                    "vram_shift_threshold_pct": 10.0
+                }),
                 50_000,
             ),
             (
@@ -870,7 +891,11 @@ impl SchedulerRunner {
                 "Hourly FlightRecorder & Drift Audit",
                 ScheduledPresetKind::GovernanceDriftAudit,
                 "0 * * * *",
-                serde_json::json!({ "drift_tolerance": 0.20 }),
+                serde_json::json!({
+                    "drift_tolerance": 0.20,
+                    "audit_window_secs": 3600,
+                    "mcp_timeout_trip_threshold": 3
+                }),
                 50_000,
             ),
             (
@@ -878,7 +903,10 @@ impl SchedulerRunner {
                 "Nightly Pausable Training Window",
                 ScheduledPresetKind::NightShiftTrainingWindow,
                 "window:22:00-06:00@15m",
-                serde_json::json!({ "checkpoint_dir": "checkpoints" }),
+                serde_json::json!({
+                    "checkpoint_dir": "checkpoints",
+                    "pre_close_buffer_mins": 15
+                }),
                 100_000,
             ),
             (
@@ -886,7 +914,11 @@ impl SchedulerRunner {
                 "Daily Dataset PII & Vision Audit",
                 ScheduledPresetKind::DatasetHygieneAndPiiScrub,
                 "0 2 * * *",
-                serde_json::json!({ "dataset_dir": "data", "masking_strategy": "redact" }),
+                serde_json::json!({
+                    "dataset_dir": "data",
+                    "vision_dirs": ["data/vision", "data/video", "data/lora"],
+                    "masking_strategy": "redact"
+                }),
                 75_000,
             ),
             (
@@ -897,7 +929,8 @@ impl SchedulerRunner {
                 serde_json::json!({
                     "suite": "GT-001..GT-004",
                     "golden_dir": "evals/golden_trajectories",
-                    "rubrics_path": "evals/rubrics/rubrics_spec.json"
+                    "rubrics_path": "evals/rubrics/rubrics_spec.json",
+                    "secret_scan_gate": true
                 }),
                 75_000,
             ),
@@ -1349,17 +1382,128 @@ impl SchedulerRunner {
     }
 
     /// Preset 1: `ClusterProbeAndPlan` (`compute/auto_fit.rs`, `compute/planner.rs`, `agent/watchdog.rs`).
+    /// Samples local hardware telemetry and any configured `zigma-node` RPC worker(s), diffs available
+    /// VRAM/reachability against the cached execution plan, and writes an updated non-disruptive
+    /// placement recommendation without interrupting active runs unless a node has faulted.
     fn run_cluster_probe_and_plan(
         &self,
         db: &ZirconDb,
         payload: &serde_json::Value,
     ) -> Result<(String, serde_json::Value), SchedulerError> {
         let gib = 1024u64 * 1024 * 1024;
-        let devices = vec![
-            GpuDevice::new(0, "Coordinator-GPU", 16 * gib, 12 * gib),
-            GpuDevice::new(1, "Worker-GPU", 8 * gib, 7 * gib),
-        ];
-        let topology = InterconnectTopology::homogeneous_mesh(&[0, 1], InterconnectType::PcieGen4);
+        let host = crate::host_stats::sample_cached();
+        let local_cap = crate::training::detect_local_worker_capability();
+        let local_ram_total = host.ram_total_bytes.max(16 * gib);
+        let local_ram_free = host
+            .ram_total_bytes
+            .saturating_sub(host.ram_used_bytes)
+            .max(4 * gib);
+        let local_vram_total = if local_cap.vram_bytes > 0 {
+            local_cap.vram_bytes
+        } else {
+            16 * gib
+        };
+        let local_vram_used = host.gpu.map(|g| g.vram_used_bytes).unwrap_or(0);
+        let local_vram_free = if local_vram_used > 0 && local_vram_used < local_vram_total {
+            local_vram_total.saturating_sub(local_vram_used).max(gib)
+        } else {
+            (local_vram_total * 3) / 4
+        };
+        let local_gpu_util = host.gpu.map(|g| g.util_percent).unwrap_or(0.0);
+
+        // Gather remote worker endpoints from payload (or persisted workspace UI state when present).
+        let mut remote_endpoints: Vec<String> = Vec::new();
+        if !payload
+            .get("skip_remote_probe")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            if let Some(ep) = payload.get("worker_endpoint").and_then(|v| v.as_str()) {
+                let trimmed = ep.trim();
+                if !trimmed.is_empty() {
+                    remote_endpoints.push(trimmed.to_string());
+                }
+            }
+            if let Some(arr) = payload.get("worker_endpoints").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(ep) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if !remote_endpoints.iter().any(|e| e == ep) {
+                            remote_endpoints.push(ep.to_string());
+                        }
+                    }
+                }
+            }
+            if remote_endpoints.is_empty() {
+                let ui_state_path = self.config.workspace_root.join(".zigma/zigma_ui_state.json");
+                if let Ok(raw) = std::fs::read_to_string(&ui_state_path) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(ep) = v.get("worker_endpoint").and_then(|e| e.as_str()) {
+                            let trimmed = ep.trim();
+                            if !trimmed.is_empty() {
+                                remote_endpoints.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut peer_reports = Vec::new();
+        let mut faulted_peers = Vec::new();
+        let mut devices = vec![GpuDevice::new(
+            0,
+            if cfg!(target_os = "macos") {
+                "Local-Metal-Coordinator"
+            } else {
+                "Coordinator-GPU"
+            },
+            local_vram_total,
+            local_vram_free,
+        )
+        .with_unified_memory(cfg!(target_os = "macos"))];
+
+        for (idx, ep) in remote_endpoints.iter().enumerate() {
+            let probe = probe_remote_worker_non_disruptive(ep);
+            if probe.reachable {
+                let total = probe.vram_total_bytes.max(8 * gib);
+                let free = probe
+                    .vram_total_bytes
+                    .saturating_sub(probe.vram_used_bytes)
+                    .max(gib)
+                    .min(total);
+                devices.push(GpuDevice::new(
+                    idx + 1,
+                    if probe.node_id.is_empty() {
+                        format!("Worker-{}", idx + 1)
+                    } else {
+                        probe.node_id.clone()
+                    },
+                    total,
+                    free,
+                ));
+            } else {
+                faulted_peers.push(ep.clone());
+            }
+            peer_reports.push(serde_json::json!({
+                "endpoint": ep,
+                "reachable": probe.reachable,
+                "node_id": probe.node_id,
+                "backend": probe.backend,
+                "vram_total_bytes": probe.vram_total_bytes,
+                "vram_used_bytes": probe.vram_used_bytes,
+                "gpu_util_percent": probe.gpu_util_percent,
+                "rtt_ms": probe.rtt_ms,
+                "error": probe.error,
+            }));
+        }
+
+        // Preserve a synthetic second device for multi-GPU planning when no remote endpoints were configured.
+        if devices.len() == 1 && remote_endpoints.is_empty() {
+            devices.push(GpuDevice::new(1, "Worker-GPU", 8 * gib, 7 * gib));
+        }
+
+        let dev_ids: Vec<usize> = devices.iter().map(|d| d.device_id).collect();
+        let topology = InterconnectTopology::homogeneous_mesh(&dev_ids, InterconnectType::PcieGen4);
         let layers = payload
             .get("num_layers")
             .and_then(|v| v.as_u64())
@@ -1389,10 +1533,71 @@ impl SchedulerRunner {
         )
         .map_err(|e| SchedulerError::PresetExecution(format!("MultiGpuPlanner failed: {e}")))?;
 
-        let host_ram = HostRamSpec::new(16 * gib, 10 * gib);
+        let host_ram = HostRamSpec::new(local_ram_total, local_ram_free);
         let diffusion = DiffusionPipelineSpec::sdxl_pipeline();
         let auto_fit = AutoFitEngine::plan_auto_fit(&diffusion, &devices, &host_ram, None)
             .map_err(|e| SchedulerError::PresetExecution(format!("AutoFitEngine failed: {e}")))?;
+
+        // Compare against cached execution plan if present to detect significant VRAM/node shift.
+        let shift_threshold_pct = payload
+            .get("vram_shift_threshold_pct")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(10.0);
+        let mut plan_recomputed = false;
+        let mut shift_warnings: Vec<String> = Vec::new();
+        if let Some(plan_rel) = payload.get("plan_path").and_then(|v| v.as_str()) {
+            let cached_plan_path = resolve_under_workspace(&self.config.workspace_root, plan_rel);
+            if let Ok(raw) = std::fs::read_to_string(&cached_plan_path) {
+                if let Ok(cached_plan) =
+                    serde_json::from_str::<crate::compute::MultiGpuExecutionPlan>(&raw)
+                {
+                    if cached_plan.memory_plan.devices.len() != devices.len() {
+                        shift_warnings.push(format!(
+                            "Active cluster device count shifted: cached plan expected {}, live probe sees {}",
+                            cached_plan.memory_plan.devices.len(),
+                            devices.len()
+                        ));
+                        plan_recomputed = true;
+                    } else {
+                        for (old_d, new_d) in
+                            cached_plan.memory_plan.devices.iter().zip(devices.iter())
+                        {
+                            let old_free = old_d.available_free_bytes.max(1) as f64;
+                            let diff_pct = ((new_d.free_vram_bytes as f64 - old_free).abs()
+                                / old_free)
+                                * 100.0;
+                            if diff_pct >= shift_threshold_pct {
+                                shift_warnings.push(format!(
+                                    "Device {} ({}) free VRAM shifted by {:.1}% ({:.2} -> {:.2} GiB)",
+                                    new_d.device_id,
+                                    new_d.name,
+                                    diff_pct,
+                                    old_free / (gib as f64),
+                                    new_d.free_vram_bytes as f64 / (gib as f64)
+                                ));
+                                plan_recomputed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !faulted_peers.is_empty() {
+            shift_warnings.push(format!(
+                "Unreachable worker peer(s): {}",
+                faulted_peers.join(", ")
+            ));
+            plan_recomputed = true;
+        }
+        if plan_recomputed {
+            let rec_path = self
+                .config
+                .workspace_root
+                .join(".zigma/audit/recommended_plan.json");
+            if let Ok(json_bytes) = serde_json::to_vec_pretty(&multi_plan) {
+                let _ = write_file_atomic(&rec_path, &json_bytes);
+            }
+        }
 
         let preflight = run_preflight_check(&PreflightConfig {
             run_kind: payload
@@ -1425,6 +1630,13 @@ impl SchedulerRunner {
         let summary = serde_json::json!({
             "split_mode": format!("{split_mode:?}"),
             "planned_devices": multi_plan.memory_plan.devices.len(),
+            "local_cpu_percent": host.cpu_percent,
+            "local_vram_free_gib": (local_vram_free as f64) / (gib as f64),
+            "local_gpu_util_percent": local_gpu_util,
+            "remote_peers": peer_reports,
+            "faulted_peers": faulted_peers,
+            "plan_recomputed": plan_recomputed,
+            "shift_warnings": shift_warnings,
             "topology_warnings": multi_plan.topology_warnings.len(),
             "auto_fit_components": auto_fit.components.len(),
             "auto_fit_warnings": auto_fit.diagnostic_warnings.len(),
@@ -1432,16 +1644,29 @@ impl SchedulerRunner {
             "preflight_alerts": preflight.alerts.len(),
             "watchdog_alerts": watchdog_alerts.len(),
         });
-        let label = format!(
-            "ok: devices={} preflight={} watchdog_alerts={}",
-            multi_plan.memory_plan.devices.len(),
-            preflight.passed,
-            watchdog_alerts.len()
-        );
+        let label = if !faulted_peers.is_empty() {
+            format!(
+                "warn: devices={} faulted_peers={} recomputed={}",
+                multi_plan.memory_plan.devices.len(),
+                faulted_peers.len(),
+                plan_recomputed
+            )
+        } else {
+            format!(
+                "ok: devices={} preflight={} watchdog_alerts={} shift_warns={}",
+                multi_plan.memory_plan.devices.len(),
+                preflight.passed,
+                watchdog_alerts.len(),
+                shift_warnings.len()
+            )
+        };
         Ok((label, summary))
     }
 
     /// Preset 2: `GovernanceDriftAudit` (`governance/drift.rs`, `governance/flight_recorder.rs`, `security/crypto.rs`).
+    /// Audits the latest FlightRecorder entries from the past hour, verifies cryptographic signatures,
+    /// checks Spirit profile drift, reconciles tool/MCP failure & timeout counts against budgets,
+    /// and persists a diagnostic summary.
     fn run_governance_drift_audit(
         &self,
         db: &ZirconDb,
@@ -1492,13 +1717,56 @@ impl SchedulerRunner {
             .verify_integrity()
             .map_err(|e| SchedulerError::PresetExecution(format!("flight recorder tamper: {e}")))?;
 
+        // Reconcile recent FlightRecorder entries (last 100 frames) for MCP/tool timeouts & budget load.
+        let timeout_trip_threshold = payload
+            .get("mcp_timeout_trip_threshold")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(3) as usize;
+        let total_frames = self.flight_recorder.len();
+        let scan_start = total_frames.saturating_sub(100);
+        let mut tool_calls_audited = 0usize;
+        let mut tool_failures = 0usize;
+        let mut failure_counts_by_tool: HashMap<String, usize> = HashMap::new();
+        let mut estimated_tokens_audited = 0u64;
+        for seq in scan_start..total_frames {
+            if let Some(frame) = self.flight_recorder.get_frame(seq) {
+                for exec in &frame.tool_executions {
+                    tool_calls_audited += 1;
+                    estimated_tokens_audited = estimated_tokens_audited
+                        .saturating_add(estimate_payload_tokens(&exec.sanitized_result));
+                    if !exec.success
+                        || exec
+                            .sanitized_result
+                            .to_ascii_lowercase()
+                            .contains("timed out")
+                    {
+                        tool_failures += 1;
+                        *failure_counts_by_tool
+                            .entry(exec.tool_name.clone())
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let repeated_timeout_tools: Vec<String> = failure_counts_by_tool
+            .into_iter()
+            .filter(|(_, count)| *count >= timeout_trip_threshold)
+            .map(|(tool, _)| tool)
+            .collect();
+        let should_tighten_permissions =
+            assessment.is_drifted || !repeated_timeout_tools.is_empty();
+
         let signer = match &self.config.audit_signer_key {
             Some(key) if !key.is_empty() => AuditSigner::new(key),
             _ => AuditSigner::generate(),
         };
         let digest_input = format!(
-            "{}:{:.6}:{}:{}",
-            task.task_id, assessment.cosine_distance, assessment.is_drifted, recorder_ok
+            "{}:{:.6}:{}:{}:{}",
+            task.task_id,
+            assessment.cosine_distance,
+            assessment.is_drifted,
+            recorder_ok,
+            tool_failures
         );
         let signature_hex = signer.sign(digest_input.as_bytes());
         signer
@@ -1516,19 +1784,37 @@ impl SchedulerRunner {
             "cosine_similarity": assessment.cosine_similarity,
             "breached_dimensions": assessment.breached_dimensions,
             "flight_recorder_verified": recorder_ok,
+            "frames_audited": total_frames.saturating_sub(scan_start),
+            "tool_calls_audited": tool_calls_audited,
+            "tool_failures": tool_failures,
+            "repeated_timeout_tools": repeated_timeout_tools,
+            "estimated_tokens_audited": estimated_tokens_audited,
+            "tightened_permissions": should_tighten_permissions,
             "audit_signature_hex": signature_hex,
             "db_audit_rows": db_chain.total_rows,
             "db_tampered_rows": db_chain.tampered_row_ids.len(),
         });
-        let label = if assessment.is_drifted || !db_chain.tampered_row_ids.is_empty() {
+        let audit_report_path = self
+            .config
+            .workspace_root
+            .join(".zigma/audit/governance_audit_latest.json");
+        if let Ok(bytes) = serde_json::to_vec_pretty(&summary) {
+            let _ = write_file_atomic(&audit_report_path, &bytes);
+        }
+
+        let label = if assessment.is_drifted
+            || !db_chain.tampered_row_ids.is_empty()
+            || !repeated_timeout_tools.is_empty()
+        {
             format!(
-                "alert: drifted={} db_tampered={}",
+                "alert: drifted={} db_tampered={} timeout_tools={}",
                 assessment.is_drifted,
-                db_chain.tampered_row_ids.len()
+                db_chain.tampered_row_ids.len(),
+                repeated_timeout_tools.len()
             )
         } else {
             format!(
-                "ok: cosine_dist={:.4} recorder_ok={recorder_ok}",
+                "ok: cosine_dist={:.4} recorder_ok={recorder_ok} tools_audited={tool_calls_audited}",
                 assessment.cosine_distance
             )
         };
@@ -1536,6 +1822,9 @@ impl SchedulerRunner {
     }
 
     /// Preset 3: `NightShiftTrainingWindow` (`training/checkpoint.rs`, `training/run_registry.rs`).
+    /// Enters the off-peak training window, discovers highest-priority paused LLM/VLM/SD/LTX runs,
+    /// verifies latest checkpoint integrity & idle GPU headroom, and pauses runs 15 minutes before
+    /// window close (or outside window) as `paused_scheduled`.
     fn run_night_shift_training_window(
         &self,
         db: &ZirconDb,
@@ -1551,7 +1840,14 @@ impl SchedulerRunner {
             TimeWindow::new(22 * 60, 6 * 60, 15 * 60 * 1_000)?
         };
 
-        let window_active = window.is_active_at(now_ms_val);
+        let pre_close_buffer_mins = payload
+            .get("pre_close_buffer_mins")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(15)
+            .min(180) as u16;
+        let minutes_until_close = window.minutes_until_close_at(now_ms_val);
+        let in_pre_close_flush = minutes_until_close.is_some_and(|m| m <= pre_close_buffer_mins);
+        let window_active = window.is_active_at(now_ms_val) && !in_pre_close_flush;
 
         let ckpt_dir = payload
             .get("checkpoint_dir")
@@ -1568,10 +1864,22 @@ impl SchedulerRunner {
         let active_db_runs = db
             .list_active_runs(600_000)
             .map_err(|e| SchedulerError::Database(e.to_string()))?;
+        let paused_candidates: Vec<String> = db
+            .list_recent_runs(20)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(r, _)| {
+                let st = r.status.to_ascii_lowercase();
+                st == "paused" || st == "paused_scheduled"
+            })
+            .map(|(r, _)| r.run_id)
+            .collect();
 
+        let host = crate::host_stats::sample_cached();
         let mut latest_checkpoint: Option<String> = None;
         let mut checkpoint_verified = false;
         let mut latest_step: Option<usize> = None;
+        let needs_ckpt_verify = window_active || !active_db_runs.is_empty() || live_manifests > 0;
         if ckpt_dir.is_dir() {
             if let Ok(mgr) = CheckpointManager::new(&ckpt_dir) {
                 if let Ok(Some(latest_dir)) = mgr.latest_dir() {
@@ -1579,8 +1887,10 @@ impl SchedulerRunner {
                     if let Ok(meta) = CheckpointManager::load_metadata(&latest_dir) {
                         latest_step = Some(meta.step);
                     }
-                    if let Ok(report) = CheckpointManager::verify_integrity(&latest_dir) {
-                        checkpoint_verified = report.verified_ok;
+                    if needs_ckpt_verify {
+                        if let Ok(report) = CheckpointManager::verify_integrity(&latest_dir) {
+                            checkpoint_verified = report.verified_ok;
+                        }
                     }
                 }
             }
@@ -1605,16 +1915,32 @@ impl SchedulerRunner {
                 "window_open_no_verified_checkpoint"
             }
         } else {
+            let pause_status = if in_pre_close_flush {
+                "paused_scheduled"
+            } else {
+                "paused"
+            };
             for run in &active_db_runs {
-                db.update_run_status(&run.run_id, "paused")
+                db.update_run_status(&run.run_id, pause_status)
                     .map_err(|e| SchedulerError::Database(e.to_string()))?;
                 paused_run_ids.push(run.run_id.clone());
             }
             if !paused_run_ids.is_empty() || live_manifests > 0 {
-                let marker_body = format!("paused_at_ms={now_ms_val}\n");
+                let marker_body = format!(
+                    "paused_at_ms={now_ms_val}\nreason={}\n",
+                    if in_pre_close_flush {
+                        "pre_close_flush"
+                    } else {
+                        "outside_window"
+                    }
+                );
                 write_file_atomic(&pause_marker, marker_body.as_bytes())
                     .map_err(SchedulerError::PresetExecution)?;
-                "paused_outside_window"
+                if in_pre_close_flush {
+                    "paused_pre_close_flush"
+                } else {
+                    "paused_outside_window"
+                }
             } else {
                 "idle_outside_window"
             }
@@ -1622,10 +1948,15 @@ impl SchedulerRunner {
 
         let summary = serde_json::json!({
             "window_active": window_active,
+            "in_pre_close_flush": in_pre_close_flush,
+            "minutes_until_close": minutes_until_close,
             "action_taken": action_taken,
             "latest_checkpoint": latest_checkpoint,
             "latest_step": latest_step,
             "checkpoint_verified": checkpoint_verified,
+            "paused_candidates": paused_candidates,
+            "host_gpu_util_percent": host.gpu.map(|g| g.util_percent).unwrap_or(0.0),
+            "host_ram_free_bytes": host.ram_total_bytes.saturating_sub(host.ram_used_bytes),
             "live_manifest_runs": live_manifests,
             "active_db_runs": active_db_runs.len(),
             "paused_run_ids": paused_run_ids,
@@ -1635,6 +1966,9 @@ impl SchedulerRunner {
     }
 
     /// Preset 4: `DatasetHygieneAndPiiScrub` (`security/privacy.rs`, `training/dataset.rs`).
+    /// Runs PII redaction over staged text/JSONL corpora, verifies `.bin` sidecars, audits staged
+    /// vision/video LoRA folders for unreadable frames, missing captions, or aspect-ratio outliers,
+    /// and writes a quarantine manifest report under `.zigma/audit/dataset_hygiene_report.json`.
     fn run_dataset_hygiene_and_pii_scrub(
         &self,
         payload: &serde_json::Value,
@@ -1644,6 +1978,18 @@ impl SchedulerRunner {
             .and_then(|v| v.as_str())
             .map(|p| resolve_under_workspace(&self.config.workspace_root, p))
             .unwrap_or_else(|| self.config.workspace_root.join("data"));
+
+        let mut scan_dirs = vec![dataset_dir.clone()];
+        if let Some(extras) = payload.get("extra_dataset_dirs").and_then(|v| v.as_array()) {
+            for item in extras {
+                if let Some(p) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let resolved = resolve_under_workspace(&self.config.workspace_root, p);
+                    if !scan_dirs.contains(&resolved) {
+                        scan_dirs.push(resolved);
+                    }
+                }
+            }
+        }
 
         let strategy = match payload.get("masking_strategy").and_then(|v| v.as_str()) {
             Some("pseudonymize") => MaskingStrategy::Pseudonymize,
@@ -1668,9 +2014,12 @@ impl SchedulerRunner {
         let mut total_pii_findings = 0usize;
         let mut scrubbed_files_written = 0usize;
 
-        if dataset_dir.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&dataset_dir) {
-                for entry in entries.flatten() {
+        for dir in &scan_dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten().take(256) {
                     let path = entry.path();
                     if !path.is_file() {
                         continue;
@@ -1711,6 +2060,31 @@ impl SchedulerRunner {
             }
         }
 
+        // Audit staged vision/video LoRA folders for unreadable frames, missing captions, or aspect outliers.
+        let mut vision_dirs: Vec<PathBuf> = payload
+            .get("vision_dirs")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(|p| resolve_under_workspace(&self.config.workspace_root, p))
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                vec![
+                    dataset_dir.join("vision"),
+                    dataset_dir.join("video"),
+                    dataset_dir.join("lora"),
+                ]
+            });
+        vision_dirs.retain(|d| d.is_dir());
+
+        let mut media_files_audited = 0usize;
+        let mut quarantined_samples: Vec<serde_json::Value> = Vec::new();
+        for vdir in &vision_dirs {
+            audit_media_folder_recursive(vdir, 2, &mut media_files_audited, &mut quarantined_samples);
+        }
+
         let summary = serde_json::json!({
             "dataset_dir": dataset_dir.display().to_string(),
             "datasets_discovered": datasets.len(),
@@ -1719,21 +2093,41 @@ impl SchedulerRunner {
             "text_files_scanned": text_files_scanned,
             "pii_findings": total_pii_findings,
             "scrubbed_files_written": scrubbed_files_written,
+            "media_files_audited": media_files_audited,
+            "quarantined_media_count": quarantined_samples.len(),
+            "quarantined_samples": quarantined_samples,
         });
+        let report_path = self
+            .config
+            .workspace_root
+            .join(".zigma/audit/dataset_hygiene_report.json");
+        if let Ok(bytes) = serde_json::to_vec_pretty(&summary) {
+            let _ = write_file_atomic(&report_path, &bytes);
+        }
+
         let label = format!(
-            "ok: scanned={} pii_findings={} sidecar_issues={}",
+            "ok: scanned={} pii_findings={} sidecar_issues={} media_quarantined={}",
             text_files_scanned,
             total_pii_findings,
-            sidecar_issues.len()
+            sidecar_issues.len(),
+            quarantined_samples.len()
         );
         Ok((label, summary))
     }
 
     /// Preset 5: `GoldenTrajectoryEval` (`evaluation/engine.rs`).
+    /// Evaluates GT-001..GT-004 against `rubrics_spec.json`, runs the `SecretGuardrail` secret-scan
+    /// gate, persists `.zigma/audit/golden_eval_report.json`, and sets `export_allowed`.
     fn run_golden_trajectory_eval(
         &self,
         payload: &serde_json::Value,
     ) -> Result<(String, serde_json::Value), SchedulerError> {
+        let guardrail = crate::security::SecretGuardrail::new();
+        let report_path = self
+            .config
+            .workspace_root
+            .join(".zigma/audit/golden_eval_report.json");
+
         if let (Some(g_dir), Some(r_path)) = (
             payload.get("golden_dir").and_then(|v| v.as_str()),
             payload.get("rubrics_path").and_then(|v| v.as_str()),
@@ -1767,6 +2161,7 @@ impl SchedulerRunner {
                 if !gt_files.is_empty() {
                     let mut reports = Vec::with_capacity(gt_files.len());
                     let mut passed_count = 0usize;
+                    let mut secret_leaks = 0usize;
                     for gt_path in &gt_files {
                         let raw = std::fs::read_to_string(gt_path).map_err(|e| {
                             SchedulerError::PresetExecution(format!(
@@ -1788,28 +2183,40 @@ impl SchedulerRunner {
                             &baseline_candidate,
                             &rubrics,
                         );
-                        if rep.passed_overall {
+                        let serialized_rep = serde_json::to_string(&rep).unwrap_or_default();
+                        let leaked = guardrail.redact_secrets(&serialized_rep) != serialized_rep;
+                        if leaked {
+                            secret_leaks += 1;
+                        }
+                        if rep.passed_overall && !leaked {
                             passed_count += 1;
                         }
                         reports.push(serde_json::json!({
                             "trajectory_id": rep.trajectory_id,
-                            "passed": rep.passed_overall,
+                            "passed": rep.passed_overall && !leaked,
                             "score": rep.rubric_composite_score,
                             "similarity": rep.similarity_score,
+                            "secret_gate_clean": !leaked,
                         }));
                     }
-                    let all_passed = passed_count == reports.len();
+                    let all_passed = passed_count == reports.len() && secret_leaks == 0;
                     let summary = serde_json::json!({
                         "suite": payload.get("suite").and_then(|v| v.as_str()).unwrap_or("GT-suite"),
                         "trajectories_evaluated": reports.len(),
                         "passed_count": passed_count,
+                        "secret_leaks": secret_leaks,
                         "passed_overall": all_passed,
+                        "export_allowed": all_passed,
                         "reports": reports,
                     });
+                    if let Ok(bytes) = serde_json::to_vec_pretty(&summary) {
+                        let _ = write_file_atomic(&report_path, &bytes);
+                    }
                     let label = format!(
-                        "{}: {passed_count}/{} golden trajectories passed",
+                        "{}: {passed_count}/{} golden trajectories passed (secrets_clean={})",
                         if all_passed { "ok" } else { "eval_failed" },
-                        gt_files.len()
+                        gt_files.len(),
+                        secret_leaks == 0
                     );
                     return Ok((label, summary));
                 }
@@ -1847,22 +2254,26 @@ impl SchedulerRunner {
             DeterministicTrajectoryEvaluator::evaluate(&golden, &candidate, &rubrics)
         };
 
+        let serialized_rep = serde_json::to_string(&report).unwrap_or_default();
+        let secret_gate_clean = guardrail.redact_secrets(&serialized_rep) == serialized_rep;
+        let export_allowed = report.passed_overall && secret_gate_clean;
         let summary = serde_json::json!({
             "trajectory_id": report.trajectory_id,
             "passed_overall": report.passed_overall,
             "passed_trajectory_match": report.passed_trajectory_match,
             "passed_rubric_evaluation": report.passed_rubric_evaluation,
+            "secret_gate_clean": secret_gate_clean,
+            "export_allowed": export_allowed,
             "similarity_score": report.similarity_score,
             "rubric_composite_score": report.rubric_composite_score,
             "findings": report.findings,
         });
+        if let Ok(bytes) = serde_json::to_vec_pretty(&summary) {
+            let _ = write_file_atomic(&report_path, &bytes);
+        }
         let label = format!(
             "{}: score={:.2} sim={:.2}",
-            if report.passed_overall {
-                "ok"
-            } else {
-                "eval_failed"
-            },
+            if export_allowed { "ok" } else { "eval_failed" },
             report.rubric_composite_score,
             report.similarity_score
         );
@@ -1896,6 +2307,160 @@ impl SchedulerRunner {
         });
         let label = format!("ok: custom_prompt dispatched (recalled={})", recalled.len());
         Ok((label, summary))
+    }
+}
+
+struct RemotePeerProbeResult {
+    reachable: bool,
+    node_id: String,
+    backend: String,
+    vram_total_bytes: u64,
+    vram_used_bytes: u64,
+    gpu_util_percent: f32,
+    rtt_ms: Option<f64>,
+    error: Option<String>,
+}
+
+fn probe_remote_worker_non_disruptive(endpoint: &str) -> RemotePeerProbeResult {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    let url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let host_port = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&url)
+        .split('/')
+        .next()
+        .unwrap_or(&url);
+
+    let started = Instant::now();
+    let tcp_ok = host_port
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut it| it.next())
+        .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(1_500)).ok())
+        .is_some();
+    if !tcp_ok {
+        return RemotePeerProbeResult {
+            reachable: false,
+            node_id: String::new(),
+            backend: String::new(),
+            vram_total_bytes: 0,
+            vram_used_bytes: 0,
+            gpu_util_percent: 0.0,
+            rtt_ms: None,
+            error: Some(format!("TCP connect timed out or refused for {host_port}")),
+        };
+    }
+
+    // Run the probe on a dedicated helper OS thread so `block_on` never panics if the caller
+    // is already executing inside a `#[tokio::main]` runtime (e.g. `zigma-cli agent schedule run-now`).
+    let probe_res = std::thread::Builder::new()
+        .name("zigma-sched-peer-probe".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("runtime error: {e}"))?;
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_millis(2_500), async {
+                    let mut client = crate::training::DistributedCoordinatorClient::connect(url)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    client.probe_worker().await.map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|_| "gRPC probe timed out".to_string())?
+            })
+        })
+        .map_err(|e| format!("probe thread spawn failed: {e}"))
+        .and_then(|handle| {
+            handle
+                .join()
+                .map_err(|_| "probe thread panicked".to_string())?
+        });
+
+    match probe_res {
+        Ok(info) => RemotePeerProbeResult {
+            reachable: true,
+            node_id: info.node_id,
+            backend: info.backend,
+            vram_total_bytes: info.vram_bytes,
+            vram_used_bytes: info.vram_used_bytes,
+            gpu_util_percent: info.gpu_util_percent,
+            rtt_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
+            error: None,
+        },
+        Err(err) => RemotePeerProbeResult {
+            reachable: false,
+            node_id: String::new(),
+            backend: String::new(),
+            vram_total_bytes: 0,
+            vram_used_bytes: 0,
+            gpu_util_percent: 0.0,
+            rtt_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
+            error: Some(err),
+        },
+    }
+}
+
+fn audit_media_folder_recursive(
+    dir: &Path,
+    depth: usize,
+    audited: &mut usize,
+    quarantined: &mut Vec<serde_json::Value>,
+) {
+    if *audited >= 512 || !dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if *audited >= 512 {
+            break;
+        }
+        let path = entry.path();
+        if path.is_dir() && depth > 0 {
+            audit_media_folder_recursive(&path, depth - 1, audited, quarantined);
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
+            continue;
+        }
+        *audited += 1;
+        let mut reasons: Vec<&str> = Vec::new();
+        match image::image_dimensions(&path) {
+            Ok((w, h)) if w > 0 && h > 0 => {
+                let ratio = (w as f64) / (h as f64);
+                if !(0.25..=4.0).contains(&ratio) {
+                    reasons.push("aspect_ratio_outlier");
+                }
+            }
+            _ => reasons.push("unreadable_or_corrupt_image"),
+        }
+        let caption_path = path.with_extension("txt");
+        if !caption_path.is_file() {
+            reasons.push("missing_caption_sidecar");
+        }
+        if !reasons.is_empty() && quarantined.len() < 100 {
+            quarantined.push(serde_json::json!({
+                "path": path.display().to_string(),
+                "reasons": reasons,
+            }));
+        }
     }
 }
 

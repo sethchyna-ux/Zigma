@@ -70,6 +70,7 @@ impl ZigmaApp {
         bridge.send(BridgeCommand::ProbeNode(state.worker_endpoint.clone()));
         bridge.send(BridgeCommand::ScanExternalRuns);
         bridge.send(BridgeCommand::LoadSecurityAudits);
+        bridge.send(BridgeCommand::LoadDbScheduledTasks);
         bridge.send(BridgeCommand::LoadImageHistory);
         bridge.send(BridgeCommand::ScanDatasets(PathBuf::from(
             state.datasets_dir.trim(),
@@ -2421,7 +2422,20 @@ impl ZigmaApp {
                 }
             }
         }
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        // Wake up near the next due prompt task instead of forcing 1-second repaints while idle.
+        if let Some(earliest_next) = self
+            .state
+            .agent
+            .schedule_store
+            .tasks
+            .iter()
+            .filter(|t| t.enabled)
+            .map(|t| t.next_fire_ms)
+            .min()
+        {
+            let wait_ms = (earliest_next - now).clamp(1_000, 30_000) as u64;
+            ctx.request_repaint_after(std::time::Duration::from_millis(wait_ms));
+        }
     }
 }
 
