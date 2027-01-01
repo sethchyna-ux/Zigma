@@ -1026,6 +1026,20 @@ fn draw_training_controls_body(ui: &mut egui::Ui, state: &mut UiState, bridge: &
                     }
                 }
             }
+
+            ui.label("LoRA patches").on_hover_text(
+                "Optional JSON array of LoraPatch entries (--lora-patches). For --train, set Planner LoRA Application to 'Immediate patch'; cannot be combined with Exact resume.",
+            );
+            if path_with_browse(
+                ui,
+                &mut state.training.lora_patches,
+                path_field_w,
+                "optional lora_patches.json",
+                "Choose LoRA patches JSON",
+                false,
+            ) {
+                state.to_persisted().save();
+            }
             ui.end_row();
 
             ui.label("Labeled tokenizer");
@@ -2050,6 +2064,9 @@ fn start_training(state: &mut UiState, bridge: &Bridge, exact_resume: bool, warm
                     .as_ref()
                     .is_some_and(|p| p.memory_plan.devices.len() <= 1)))
         .then(|| PathBuf::from(state.training.execution_plan.trim())),
+        lora_patches: (!state.training.lora_patches.trim().is_empty()
+            && state.training.resume.trim().is_empty())
+        .then(|| PathBuf::from(state.training.lora_patches.trim())),
         split_mode: state.training.split_mode.clone(),
         stage_split_layer: (state.training.split_mode == "layer" && state.training.distributed)
             .then(|| {

@@ -967,6 +967,11 @@ pub(super) fn run_cli(
     if let Some(plan) = launch.execution_plan {
         command.arg("--from-plan").arg(plan);
     }
+    if launch.resume.is_none() {
+        if let Some(lora_patches) = launch.lora_patches {
+            command.arg("--lora-patches").arg(lora_patches);
+        }
+    }
     if let Some(worker) = launch.worker {
         let boundary_dtype = match launch.boundary_dtype.trim() {
             "f32" => "f32",

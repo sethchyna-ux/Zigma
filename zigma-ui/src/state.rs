@@ -366,6 +366,8 @@ pub struct PersistedWorkspaceState {
     pub planner_plan_path: String,
     #[serde(default)]
     pub execution_plan: String,
+    #[serde(default)]
+    pub lora_patches: String,
     pub ema_alpha: f32,
     pub plot_log_y: bool,
     #[serde(default)]
@@ -583,6 +585,7 @@ impl Default for PersistedWorkspaceState {
             tensor_split: "1,1".into(),
             planner_plan_path: "./zigma-execution-plan.json".into(),
             execution_plan: String::new(),
+            lora_patches: String::new(),
             ema_alpha: 0.6,
             plot_log_y: false,
             lock_x_to_max_steps: false,
@@ -742,6 +745,8 @@ pub struct TrainingForm {
     pub stage_split_layer: String,
     pub tensor_split: String,
     pub execution_plan: String,
+    #[serde(default)]
+    pub lora_patches: String,
     pub data: String,
     pub checkpoint_dir: String,
     pub worker: String,
@@ -821,6 +826,7 @@ impl Default for TrainingForm {
             stage_split_layer: "1".into(),
             tensor_split: "1,1".into(),
             execution_plan: String::new(),
+            lora_patches: String::new(),
             data: String::new(),
             checkpoint_dir: "./checkpoints/zigma".into(),
             worker: String::new(),
@@ -1309,6 +1315,9 @@ impl UiState {
         if !persisted.execution_plan.trim().is_empty() {
             self.training.execution_plan = persisted.execution_plan;
         }
+        if !persisted.lora_patches.trim().is_empty() {
+            self.training.lora_patches = persisted.lora_patches;
+        }
         self.ema_alpha = persisted.ema_alpha.clamp(0.0, 0.99);
         self.plot_log_y = persisted.plot_log_y;
         self.lock_x_to_max_steps = persisted.lock_x_to_max_steps;
@@ -1343,6 +1352,7 @@ impl UiState {
             tensor_split: self.training.tensor_split.clone(),
             planner_plan_path: self.planner_plan_path.clone(),
             execution_plan: self.training.execution_plan.clone(),
+            lora_patches: self.training.lora_patches.clone(),
             ema_alpha: self.ema_alpha,
             plot_log_y: self.plot_log_y,
             lock_x_to_max_steps: self.lock_x_to_max_steps,
@@ -1817,6 +1827,10 @@ impl UiState {
                     let value = take_val(&mut index)?;
                     self.training.execution_plan = value.clone();
                     self.planner_plan_path = value;
+                    applied_flags += 1;
+                }
+                "--lora-patches" => {
+                    self.training.lora_patches = take_val(&mut index)?;
                     applied_flags += 1;
                 }
                 "--data" => {

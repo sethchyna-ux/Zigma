@@ -3873,6 +3873,9 @@ fn command_line(state: &UiState) -> String {
     if !t.execution_plan.trim().is_empty() {
         command.push_str(&format!(" --from-plan {}", t.execution_plan));
     }
+    if !t.lora_patches.trim().is_empty() && t.resume.trim().is_empty() {
+        command.push_str(&format!(" --lora-patches {}", t.lora_patches.trim()));
+    }
     if t.distributed {
         if t.split_mode == "layer" && !t.stage_split_layer.trim().is_empty() {
             command.push_str(&format!(

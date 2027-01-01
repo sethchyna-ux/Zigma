@@ -61,6 +61,7 @@ pub struct TrainingLaunch {
     pub patch_utf8_safe: bool,
     pub data: Option<PathBuf>,
     pub execution_plan: Option<PathBuf>,
+    pub lora_patches: Option<PathBuf>,
     pub split_mode: String,
     pub stage_split_layer: Option<usize>,
     pub tensor_split: Option<String>,

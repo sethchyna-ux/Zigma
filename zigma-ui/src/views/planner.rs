@@ -445,7 +445,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                                     "immediately".into(),
                                                     "Immediate patch",
                                                 );
-                                            });
+                                            })
+                                            .response
+                                            .on_hover_text(
+                                                "Use 'Immediate patch' for --train with --lora-patches; 'Runtime activation' is for --generate.",
+                                            );
                                     });
                                     ui.end_row();
                                 });
