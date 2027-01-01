@@ -5,7 +5,9 @@
 
 use crate::agent::learning::{CapabilityScorecard, ContinuousLearningEngine, RecordEpisodeInput};
 use crate::agent::watchdog::{evaluate_telemetry_window, run_preflight_check, PreflightConfig};
-use crate::compute::auto_fit::{AutoFitEngine, DiffusionPipelineSpec, HostRamSpec};
+use crate::compute::auto_fit::{
+    AutoFitEngine, DiffusionPipelineSpec, DiskOffloadSpec, HostRamSpec,
+};
 use crate::compute::buffer_accounting::{GpuDevice, ModelSpec};
 use crate::compute::interconnect::{InterconnectTopology, InterconnectType};
 use crate::compute::planner::MultiGpuPlanner;
@@ -589,7 +591,9 @@ impl SchedulerRunnerConfig {
             default_max_cost_micros: 500_000,
             max_iterations_per_task: 100,
             consecutive_failure_threshold: 3,
-            execution_timeout: Some(Duration::from_secs(120)),
+            // Persistent per-task circuit breakers span recurring runs across app uptime,
+            // so do not arm a single process-lifetime wall-clock timeout from first dispatch.
+            execution_timeout: None,
             audit_signer_key: None,
             learn_from_jobs: true,
         }
@@ -1534,9 +1538,16 @@ impl SchedulerRunner {
         .map_err(|e| SchedulerError::PresetExecution(format!("MultiGpuPlanner failed: {e}")))?;
 
         let host_ram = HostRamSpec::new(local_ram_total, local_ram_free);
+        let disk_offload = DiskOffloadSpec::new(
+            self.config.workspace_root.join(".zigma/offload"),
+            64 * gib,
+        );
         let diffusion = DiffusionPipelineSpec::sdxl_pipeline();
-        let auto_fit = AutoFitEngine::plan_auto_fit(&diffusion, &devices, &host_ram, None)
-            .map_err(|e| SchedulerError::PresetExecution(format!("AutoFitEngine failed: {e}")))?;
+        let auto_fit =
+            AutoFitEngine::plan_auto_fit(&diffusion, &devices, &host_ram, Some(&disk_offload))
+                .map_err(|e| {
+                    SchedulerError::PresetExecution(format!("AutoFitEngine failed: {e}"))
+                })?;
 
         // Compare against cached execution plan if present to detect significant VRAM/node shift.
         let shift_threshold_pct = payload

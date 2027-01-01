@@ -1219,6 +1219,7 @@ fn write_preview_png(
         seed: config.seed,
         cancel_flag: config.cancel_flag.clone(),
         worker_endpoint: None,
+        require_remote_worker: false,
     };
     let output_res = run_safetensors_sd_pipeline(&sd_params, |_, _, _, _| {});
     let _ = std::fs::remove_file(&tmp_lora);

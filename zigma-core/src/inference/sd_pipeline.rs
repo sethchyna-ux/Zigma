@@ -50,6 +50,9 @@ pub struct SdGenerationParams {
     pub seed: u64,
     pub cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub worker_endpoint: Option<String>,
+    /// When `true` (explicit remote target), fail immediately on remote init/step/VAE errors
+    /// instead of falling back to slow local CPU/GPU execution only to discard the result.
+    pub require_remote_worker: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -548,6 +551,46 @@ fn validate_worker_vae_response(
     ))
 }
 
+/// Executes an async gRPC future on `runtime` with a hard wall-clock `timeout` AND
+/// 100 ms cooperative polling of `cancel_flag`, so blocking remote diffusion calls never
+/// hang the UI or ignore Cancel.
+fn run_cancellable_rpc<T, F>(
+    runtime: &tokio::runtime::Runtime,
+    cancel_flag: &Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    timeout: std::time::Duration,
+    label: &str,
+    fut: F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    check_cancelled(cancel_flag)?;
+    let cancel_opt = cancel_flag.clone();
+    runtime.block_on(async move {
+        let cancel_wait = async {
+            match cancel_opt {
+                Some(flag) => loop {
+                    if flag.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                },
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = cancel_wait => Err("Generation cancelled by user.".to_string()),
+            res = tokio::time::timeout(timeout, fut) => match res {
+                Ok(inner) => inner,
+                Err(_) => Err(format!(
+                    "{label} timed out after {}s",
+                    timeout.as_secs()
+                )),
+            }
+        }
+    })
+}
+
 fn decode_vae_on_worker(
     endpoint: &str,
     model_path: &Path,
@@ -570,39 +613,47 @@ fn decode_vae_on_worker(
         .enable_all()
         .build()
         .map_err(|e| format!("Failed to build remote VAE runtime: {e}"))?;
-    let response = runtime.block_on(async {
-        let mut client =
-            crate::training::distributed::DistributedCoordinatorClient::connect(endpoint)
+    let endpoint_owned = endpoint.to_string();
+    let session_owned = session_id.to_string();
+    let response = run_cancellable_rpc(
+        &runtime,
+        cancel_flag,
+        std::time::Duration::from_secs(90),
+        &format!("Remote VAE decode on {endpoint}"),
+        async move {
+            let mut client =
+                crate::training::distributed::DistributedCoordinatorClient::connect(&endpoint_owned)
+                    .await
+                    .map_err(|e| format!("Failed to connect to VAE worker {endpoint_owned}: {e}"))?;
+            match client.terminate_diffusion_worker(&session_owned).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::debug!(
+                        session_id = session_owned,
+                        endpoint = endpoint_owned,
+                        "Remote diffusion session already released before VAE decode"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        session_id = session_owned,
+                        endpoint = endpoint_owned,
+                        error = %e,
+                        "Best-effort remote UNet release before VAE decode returned error; proceeding to DecodeDiffusionVae"
+                    );
+                }
+            }
+            client
+                .decode_diffusion_vae(
+                    &model_reference,
+                    latent_height as u32,
+                    latent_width as u32,
+                    latent_f32,
+                )
                 .await
-                .map_err(|e| format!("Failed to connect to VAE worker {endpoint}: {e}"))?;
-        match client.terminate_diffusion_worker(session_id).await {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::debug!(
-                    session_id,
-                    endpoint,
-                    "Remote diffusion session already released before VAE decode"
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    session_id,
-                    endpoint,
-                    error = %e,
-                    "Best-effort remote UNet release before VAE decode returned error; proceeding to DecodeDiffusionVae"
-                );
-            }
-        }
-        client
-            .decode_diffusion_vae(
-                &model_reference,
-                latent_height as u32,
-                latent_width as u32,
-                latent_f32,
-            )
-            .await
-            .map_err(|e| format!("Remote VAE decode failed on {endpoint}: {e}"))
-    })?;
+                .map_err(|e| format!("Remote VAE decode failed on {endpoint_owned}: {e}"))
+        },
+    )?;
     check_cancelled(cancel_flag)?;
     validate_worker_vae_response(response, latent_height, latent_width)
 }
@@ -1226,13 +1277,20 @@ pub(crate) fn select_candle_device() -> (Device, DType, &'static str) {
     (Device::Cpu, DType::F32, "CPU (Candle FP32)")
 }
 
-/// Selects the coordinator-side Candle device. When a remote diffusion worker
-/// (e.g. Arch CUDA) is active, keep coordinator orchestration strictly on CPU
-/// so macOS Metal unified memory is never allocated alongside remote offload.
+/// Selects the coordinator-side Candle device.
+///
+/// Even when CFG-splitting with a remote diffusion worker, prefer Apple Metal FP16 on macOS:
+/// Apple Silicon shares unified memory between CPU and GPU, so CPU FP32 consumes ~2x MORE RAM
+/// (~3.4 GB vs ~1.7 GB for SD1.5 UNet) while running ~15-20x slower (~5.5 s/step vs ~0.3 s/step)
+/// and stalling the remote GPU between steps. Set `ZIGMA_COORDINATOR_CPU=1` to force CPU FP32.
 pub(crate) fn select_coordinator_device(
     remote_worker_active: bool,
 ) -> (Device, DType, &'static str) {
-    if remote_worker_active {
+    if remote_worker_active
+        && std::env::var("ZIGMA_COORDINATOR_CPU")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+    {
         return (Device::Cpu, DType::F32, "CPU Coordinator (Remote Offload)");
     }
     select_candle_device()
@@ -3315,6 +3373,13 @@ where
                 device_label: final_device_label.clone(),
             });
         } else if let Some(ref runtime) = rt {
+            check_cancelled(&params.cancel_flag)?;
+            on_event(SdPipelineEvent::StageStarted {
+                stage: SdPipelineStage::Denoise,
+                status: format!(
+                    "Initializing remote diffusion worker {ep} (loading UNet on worker)..."
+                ),
+            });
             let neg_bytes = tensor_to_f32_le_bytes(&neg_emb)?;
             let (_, neg_seq, neg_dim) = neg_emb.dims3().unwrap_or((1, 77, 768));
             let sid = format!("diff_{}", params.seed);
@@ -3325,27 +3390,41 @@ where
                 .as_ref()
                 .map(|p| crate::training::distributed::logical_worker_asset_reference(p))
                 .unwrap_or_default();
-            let res: Result<_, String> = runtime.block_on(async {
-                let mut client =
-                    crate::training::distributed::DistributedCoordinatorClient::connect(ep.clone())
+            let ep_clone = ep.clone();
+            let sid_clone = sid.clone();
+            let model_clone = model_str.clone();
+            let lora_clone = lora_str.clone();
+            let lora_scale = params.lora_scale;
+            let res = run_cancellable_rpc(
+                runtime,
+                &params.cancel_flag,
+                std::time::Duration::from_secs(90),
+                &format!("Remote diffusion worker init on {ep}"),
+                async move {
+                    let mut client =
+                        crate::training::distributed::DistributedCoordinatorClient::connect(
+                            ep_clone,
+                        )
                         .await
                         .map_err(|e| e.to_string())?;
-                let resp = client
-                    .init_diffusion_worker_with_conditioning(
-                        &sid,
-                        &model_str,
-                        &lora_str,
-                        params.lora_scale,
-                        neg_bytes,
-                        neg_seq as u32,
-                        neg_dim as u32,
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok((client, sid, resp))
-            });
+                    let resp = client
+                        .init_diffusion_worker_with_conditioning(
+                            &sid_clone,
+                            &model_clone,
+                            &lora_clone,
+                            lora_scale,
+                            neg_bytes,
+                            neg_seq as u32,
+                            neg_dim as u32,
+                            Vec::new(),
+                            Vec::new(),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok((client, sid_clone, resp))
+                },
+            );
+            check_cancelled(&params.cancel_flag)?;
             match res {
                 Ok((client, sid, resp)) if resp.ready => {
                     final_device_label = format!("{device_label} + {}", resp.device_label);
@@ -3353,22 +3432,32 @@ where
                 }
                 Ok((_, _, resp)) => {
                     let reason = format!(
-                        "Remote diffusion worker {} not ready ({}; model='{model_str}'); falling back to local execution",
+                        "Remote diffusion worker {} not ready ({}; model='{model_str}')",
                         ep, resp.device_label
                     );
-                    tracing::warn!("{reason}");
+                    if params.require_remote_worker {
+                        return Err(format!(
+                            "{reason}. Remote target was selected, so local fallback is disabled."
+                        ));
+                    }
+                    let fallback_msg = format!("{reason}; falling back to local execution");
+                    tracing::warn!("{fallback_msg}");
                     final_device_label = format!("{device_label} (local fallback: worker unready)");
-                    fallback_events.push(reason.clone());
+                    fallback_events.push(fallback_msg.clone());
                     on_event(SdPipelineEvent::RemoteFallback {
-                        reason,
+                        reason: fallback_msg,
                         device_label: final_device_label.clone(),
                     });
                 }
                 Err(err) => {
-                    let reason = format!(
-                        "{}; falling back to local execution",
-                        remote_init_failure_reason("diffusion", ep, &model_str, &lora_str, &err)
-                    );
+                    let base_reason =
+                        remote_init_failure_reason("diffusion", ep, &model_str, &lora_str, &err);
+                    if params.require_remote_worker {
+                        return Err(format!(
+                            "{base_reason}. Remote target was selected, so local fallback is disabled."
+                        ));
+                    }
+                    let reason = format!("{base_reason}; falling back to local execution");
                     tracing::warn!("{reason}");
                     final_device_label = format!("{device_label} (local fallback: init failed)");
                     fallback_events.push(reason.clone());
@@ -3522,20 +3611,30 @@ where
 
                 let (remote_res, local_res) = std::thread::scope(|s| {
                     let r_handle = s.spawn(|| {
-                        runtime.block_on(client.step_diffusion_unet(
-                            sid, t as f64, 1, 4, lh as u32, lw as u32, lat_bytes,
-                        ))
+                        run_cancellable_rpc(
+                            runtime,
+                            &params.cancel_flag,
+                            std::time::Duration::from_secs(60),
+                            &format!("Remote UNet step {}", idx + 1),
+                            async {
+                                client
+                                    .step_diffusion_unet(
+                                        sid, t as f64, 1, 4, lh as u32, lw as u32, lat_bytes,
+                                    )
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            },
+                        )
                     });
                     let l_res = cached
                         .unet
                         .forward(&scaled_single, t as f64, &pos_emb, None);
-                    let r_res = r_handle.join().unwrap_or_else(|_| {
-                        Err(crate::training::distributed::DistributedError::Worker(
-                            "remote thread panicked".into(),
-                        ))
-                    });
+                    let r_res = r_handle
+                        .join()
+                        .unwrap_or_else(|_| Err("remote thread panicked".to_string()));
                     (r_res, l_res)
                 });
+                check_cancelled(&params.cancel_flag)?;
 
                 match resolve_cfg_split_outcome(remote_res, local_res)? {
                     CfgSplitOutcome::BothOk(resp, text_pred) => {
@@ -3552,6 +3651,12 @@ where
                         local: text_pred,
                     } => {
                         remote_session = None;
+                        if params.require_remote_worker {
+                            return Err(format!(
+                                "Remote diffusion worker failed at step {}: {remote_err}. Remote target was selected, so local fallback is disabled.",
+                                idx + 1
+                            ));
+                        }
                         let reason = format!(
                             "Remote diffusion worker failed at step {}: {remote_err}; computing remaining CFG branches locally",
                             idx + 1
@@ -3700,6 +3805,12 @@ where
                     Some(img)
                 }
                 Err(err) => {
+                    check_cancelled(&params.cancel_flag)?;
+                    if params.require_remote_worker {
+                        return Err(format!(
+                            "Remote VAE decode failed ({err}). Remote target was selected, so local fallback is disabled."
+                        ));
+                    }
                     let reason =
                         format!("Remote VAE decode failed ({err}); falling back to local FP32 VAE");
                     tracing::warn!("{reason}");
@@ -4212,6 +4323,13 @@ where
             String,
         )> = None;
         if let (Some(ref ep), Some(ref runtime)) = (&params.worker_endpoint, &rt) {
+            check_cancelled(&params.cancel_flag)?;
+            on_event(SdPipelineEvent::StageStarted {
+                stage: SdPipelineStage::Denoise,
+                status: format!(
+                    "Initializing remote SDXL worker {ep} (loading UNet on worker)..."
+                ),
+            });
             let neg_bytes = tensor_to_f32_le_bytes(&neg_emb)?;
             let (_, neg_seq, neg_dim) = neg_emb.dims3().unwrap_or((1, 77, 2048));
             let neg_pooled_bytes = tensor_to_f32_le_bytes(&neg_pooled)?;
@@ -4224,27 +4342,41 @@ where
                 .as_ref()
                 .map(|p| crate::training::distributed::logical_worker_asset_reference(p))
                 .unwrap_or_default();
-            let res: Result<_, String> = runtime.block_on(async {
-                let mut client =
-                    crate::training::distributed::DistributedCoordinatorClient::connect(ep.clone())
+            let ep_clone = ep.clone();
+            let sid_clone = sid.clone();
+            let model_clone = model_str.clone();
+            let lora_clone = lora_str.clone();
+            let lora_scale = params.lora_scale;
+            let res = run_cancellable_rpc(
+                runtime,
+                &params.cancel_flag,
+                std::time::Duration::from_secs(120),
+                &format!("Remote SDXL worker init on {ep}"),
+                async move {
+                    let mut client =
+                        crate::training::distributed::DistributedCoordinatorClient::connect(
+                            ep_clone,
+                        )
                         .await
                         .map_err(|e| e.to_string())?;
-                let resp = client
-                    .init_diffusion_worker_with_conditioning(
-                        &sid,
-                        &model_str,
-                        &lora_str,
-                        params.lora_scale,
-                        neg_bytes,
-                        neg_seq as u32,
-                        neg_dim as u32,
-                        neg_pooled_bytes,
-                        time_ids_bytes,
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok((client, sid, resp))
-            });
+                    let resp = client
+                        .init_diffusion_worker_with_conditioning(
+                            &sid_clone,
+                            &model_clone,
+                            &lora_clone,
+                            lora_scale,
+                            neg_bytes,
+                            neg_seq as u32,
+                            neg_dim as u32,
+                            neg_pooled_bytes,
+                            time_ids_bytes,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok((client, sid_clone, resp))
+                },
+            );
+            check_cancelled(&params.cancel_flag)?;
             match res {
                 Ok((client, sid, resp)) if resp.ready => {
                     final_device_label = format!("{device_label} + {}", resp.device_label);
@@ -4252,21 +4384,31 @@ where
                 }
                 Ok((_, _, resp)) => {
                     let reason = format!(
-                        "Remote SDXL worker {ep} not ready ({}; model='{model_str}'); running locally",
+                        "Remote SDXL worker {ep} not ready ({}; model='{model_str}')",
                         resp.device_label
                     );
-                    tracing::warn!("{reason}");
-                    fallback_events.push(reason.clone());
+                    if params.require_remote_worker {
+                        return Err(format!(
+                            "{reason}. Remote target was selected, so local fallback is disabled."
+                        ));
+                    }
+                    let fallback_msg = format!("{reason}; running locally");
+                    tracing::warn!("{fallback_msg}");
+                    fallback_events.push(fallback_msg.clone());
                     on_event(SdPipelineEvent::RemoteFallback {
-                        reason,
+                        reason: fallback_msg,
                         device_label: final_device_label.clone(),
                     });
                 }
                 Err(err) => {
-                    let reason = format!(
-                        "{}; running locally",
-                        remote_init_failure_reason("SDXL", ep, &model_str, &lora_str, &err)
-                    );
+                    let base_reason =
+                        remote_init_failure_reason("SDXL", ep, &model_str, &lora_str, &err);
+                    if params.require_remote_worker {
+                        return Err(format!(
+                            "{base_reason}. Remote target was selected, so local fallback is disabled."
+                        ));
+                    }
+                    let reason = format!("{base_reason}; running locally");
                     tracing::warn!("{reason}");
                     fallback_events.push(reason.clone());
                     on_event(SdPipelineEvent::RemoteFallback {
@@ -4311,9 +4453,20 @@ where
                     let lat_bytes = tensor_to_f32_le_bytes(&scaled_single)?;
                     let (remote_res, local_res) = std::thread::scope(|s| {
                         let r_handle = s.spawn(|| {
-                            runtime.block_on(client.step_diffusion_unet(
-                                sid, t as f64, 1, 4, lh as u32, lw as u32, lat_bytes,
-                            ))
+                            run_cancellable_rpc(
+                                runtime,
+                                &params.cancel_flag,
+                                std::time::Duration::from_secs(90),
+                                &format!("Remote SDXL UNet step {}", idx + 1),
+                                async {
+                                    client
+                                        .step_diffusion_unet(
+                                            sid, t as f64, 1, 4, lh as u32, lw as u32, lat_bytes,
+                                        )
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                },
+                            )
                         });
                         let l_res = unet.forward(
                             &scaled_single,
@@ -4321,13 +4474,12 @@ where
                             &pos_emb,
                             Some((&pos_pooled, &time_ids)),
                         );
-                        let r_res = r_handle.join().unwrap_or_else(|_| {
-                            Err(crate::training::distributed::DistributedError::Worker(
-                                "remote SDXL thread panicked".into(),
-                            ))
-                        });
+                        let r_res = r_handle
+                            .join()
+                            .unwrap_or_else(|_| Err("remote SDXL thread panicked".to_string()));
                         (r_res, l_res)
                     });
+                    check_cancelled(&params.cancel_flag)?;
                     match resolve_cfg_split_outcome(remote_res, local_res)? {
                         CfgSplitOutcome::BothOk(resp, text_pred) => {
                             let uncond_pred = f32_le_bytes_to_tensor(
@@ -4343,6 +4495,12 @@ where
                             local: text_pred,
                         } => {
                             remote_session = None;
+                            if params.require_remote_worker {
+                                return Err(format!(
+                                    "Remote SDXL worker failed at step {}: {remote_err}. Remote target was selected, so local fallback is disabled.",
+                                    idx + 1
+                                ));
+                            }
                             let reason = format!(
                                 "Remote SDXL worker failed at step {}: {remote_err}; continuing locally",
                                 idx + 1
@@ -4492,6 +4650,12 @@ where
                         Some(image)
                     }
                     Err(err) => {
+                        check_cancelled(&params.cancel_flag)?;
+                        if params.require_remote_worker {
+                            return Err(format!(
+                                "Remote SDXL VAE decode failed ({err}). Remote target was selected, so local fallback is disabled."
+                            ));
+                        }
                         let reason = format!(
                             "Remote SDXL VAE decode failed ({err}); falling back to local FP32 VAE"
                         );
@@ -4756,9 +4920,18 @@ mod tests {
             "a glowing neon cyberpunk city street at night, reflections, 35mm film photography"
                 .into()
         });
+        let lora_path = std::env::var_os("ZIGMA_TEST_SD_LORA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file());
+        let worker_endpoint = std::env::var("ZIGMA_TEST_SD_WORKER")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let sampler = std::env::var("ZIGMA_TEST_SD_SAMPLER").unwrap_or_else(|_| "dpmpp_2m".into());
+        let scheduler =
+            std::env::var("ZIGMA_TEST_SD_SCHEDULER").unwrap_or_else(|_| "karras".into());
         let params = SdGenerationParams {
             model_path,
-            lora_path: None,
+            lora_path,
             lora_scale: 0.85,
             extra_loras: Vec::new(),
             init_image: None,
@@ -4773,14 +4946,27 @@ mod tests {
             height: size,
             steps,
             cfg_scale: 6.0,
-            sampler: "dpmpp_2m".into(),
-            scheduler: "karras".into(),
+            sampler,
+            scheduler,
             seed: 42,
             cancel_flag: None,
-            worker_endpoint: None,
+            worker_endpoint,
+            require_remote_worker: false,
         };
-        let out = run_safetensors_sd_pipeline(&params, |step, total, ms, _| {
-            println!("step {step}/{total} ({ms:.1} ms)");
+        let t0 = std::time::Instant::now();
+        let out = run_safetensors_sd_pipeline_with_events(&params, |event| match event {
+            SdPipelineEvent::StageStarted { stage, status } => {
+                println!("[{:.2}s] START {:?}: {status}", t0.elapsed().as_secs_f64(), stage);
+            }
+            SdPipelineEvent::StageCompleted { stage, elapsed_ms } => {
+                println!("[{:.2}s] DONE  {:?}: {elapsed_ms:.1} ms", t0.elapsed().as_secs_f64(), stage);
+            }
+            SdPipelineEvent::DenoiseStep { step, total_steps, step_ms, .. } => {
+                println!("[{:.2}s] STEP  {step}/{total_steps} ({step_ms:.1} ms)", t0.elapsed().as_secs_f64(), );
+            }
+            SdPipelineEvent::RemoteFallback { reason, device_label } => {
+                println!("[{:.2}s] FALLBACK -> {device_label}: {reason}", t0.elapsed().as_secs_f64());
+            }
         })
         .expect("SD pipeline should load and run cleanly");
         assert_eq!(out.image.width, size as u32);
@@ -4967,11 +5153,59 @@ mod tests {
     }
 
     #[test]
-    fn select_coordinator_device_avoids_metal_when_remote_worker_active() {
-        let (dev, dtype, label) = select_coordinator_device(true);
-        assert!(matches!(dev, Device::Cpu));
-        assert_eq!(dtype, DType::F32);
-        assert!(label.contains("Remote Offload"));
+    fn select_coordinator_device_matches_active_accelerator_unless_cpu_override() {
+        let (dev_remote, dtype_remote, _label_remote) = select_coordinator_device(true);
+        let (dev_local, dtype_local, _label_local) = select_coordinator_device(false);
+        assert_eq!(dev_remote.is_metal(), dev_local.is_metal());
+        assert_eq!(dtype_remote, dtype_local);
+    }
+
+    #[test]
+    fn run_cancellable_rpc_aborts_immediately_on_cancel_and_timeout() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_trigger = std::sync::Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            cancel_trigger.store(true, Ordering::SeqCst);
+        });
+        let t0 = std::time::Instant::now();
+        let err = run_cancellable_rpc(
+            &rt,
+            &Some(cancel),
+            std::time::Duration::from_secs(30),
+            "test rpc",
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                Ok::<(), String>(())
+            },
+        )
+        .expect_err("cancelled rpc must abort");
+        assert!(err.contains("cancelled"), "unexpected err: {err}");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "cancel took too long: {:?}",
+            t0.elapsed()
+        );
+
+        let timeout_err = run_cancellable_rpc(
+            &rt,
+            &None,
+            std::time::Duration::from_millis(50),
+            "slow rpc",
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Ok::<(), String>(())
+            },
+        )
+        .expect_err("slow rpc must time out");
+        assert!(
+            timeout_err.contains("timed out"),
+            "unexpected timeout err: {timeout_err}"
+        );
     }
 
     #[test]

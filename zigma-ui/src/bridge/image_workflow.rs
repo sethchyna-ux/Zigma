@@ -416,7 +416,13 @@ fn classify_remote_preflight_error(error: &str) -> &'static str {
     }
 }
 
-fn preflight_remote_worker(endpoint: &str) -> Result<String, String> {
+fn preflight_remote_worker(
+    endpoint: &str,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<String, String> {
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err("Generation cancelled by user.".into());
+    }
     let endpoint = endpoint.trim();
     let endpoint = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
         endpoint.to_string()
@@ -427,33 +433,51 @@ fn preflight_remote_worker(endpoint: &str) -> Result<String, String> {
         .enable_all()
         .build()
         .map_err(|error| format!("failed creating probe runtime: {error}"))?;
+    let cancel_watch = Arc::clone(cancel_flag);
     runtime.block_on(async {
-        let mut client = DistributedCoordinatorClient::connect_with_token(
-            endpoint.clone(),
-            crate::rpc_token::get(),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-        let info = client
-            .probe_worker()
+        let cancel_fut = async {
+            loop {
+                if cancel_watch.load(Ordering::SeqCst) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        let probe_fut = async {
+            let mut client = DistributedCoordinatorClient::connect_with_token(
+                endpoint.clone(),
+                crate::rpc_token::get(),
+            )
             .await
             .map_err(|error| error.to_string())?;
-        Ok(format!(
-            "{} / {} / gpu={} / vram={:.1} GiB / image routes={}",
-            info.node_id,
-            info.backend,
-            if info.gpu_arch.trim().is_empty() {
-                "unknown"
-            } else {
-                info.gpu_arch.as_str()
-            },
-            info.vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            if info.supported_image_routes.is_empty() {
-                "unknown".into()
-            } else {
-                info.supported_image_routes.join(",")
+            let info = client
+                .probe_worker()
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok::<String, String>(format!(
+                "{} / {} / gpu={} / vram={:.1} GiB / image routes={}",
+                info.node_id,
+                info.backend,
+                if info.gpu_arch.trim().is_empty() {
+                    "unknown"
+                } else {
+                    info.gpu_arch.as_str()
+                },
+                info.vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                if info.supported_image_routes.is_empty() {
+                    "unknown".into()
+                } else {
+                    info.supported_image_routes.join(",")
+                }
+            ))
+        };
+        tokio::select! {
+            _ = cancel_fut => Err("Generation cancelled by user.".into()),
+            res = tokio::time::timeout(std::time::Duration::from_secs(8), probe_fut) => match res {
+                Ok(inner) => inner,
+                Err(_) => Err(format!("timed out connecting to worker {endpoint} after 8s")),
             }
-        ))
+        }
     })
 }
 
@@ -1118,6 +1142,12 @@ pub(crate) fn apply_param_override_to_launch(
 }
 
 pub(crate) fn apply_device_overrides_to_launch(item: &mut ImageWorkflowLaunch) {
+    // Respect explicit top-level Local device selection so stale per-node `peer:...` overrides
+    // saved in older profiles never silently hijack local Metal runs back to a remote worker.
+    if item.backend.eq_ignore_ascii_case("local-m4") || item.backend.eq_ignore_ascii_case("local") {
+        item.worker_endpoint = None;
+        return;
+    }
     let preferred_node_ids = [
         Some(item.compiled.sampler_node_id),
         item.compiled.checkpoint_node_id,
@@ -1164,37 +1194,99 @@ pub(super) fn handle_queue_image_workflow(
     let _ = thread::Builder::new()
         .name("zigma-image-gen".into())
         .spawn(move || {
-            // Serialize image generation threads so rapid re-queues / draft slider drags
-            // never overlap multiple multi-GB diffusion/VAE workloads simultaneously.
-            let _run_guard = match image_gen_run_lock().lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
+            // Acquire the run serialization lock cooperatively so cancellation works immediately
+            // and the UI clearly reports when waiting for a previous run to release GPU/worker.
+            let mut notified_waiting = false;
+            let _run_guard = loop {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return;
+                }
+                match image_gen_run_lock().try_lock() {
+                    Ok(g) => break g,
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        if !notified_waiting {
+                            notified_waiting = true;
+                            let _ = tx_clone.send(UiEvent::ImageNodeProgress {
+                                node_id: None,
+                                step: 0,
+                                total_steps: launch.steps.max(1),
+                                ms_per_step: 0.0,
+                                status: "Waiting for previous generation to finish releasing GPU/worker…".into(),
+                                expanded_prompt: None,
+                                preview_png: None,
+                            });
+                        }
+                        thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
             };
             if cancel_flag.load(Ordering::SeqCst) {
                 return;
             }
-            let sweep_runs = launch.compiled.resolved_runs.clone();
-            if sweep_runs.len() > 1 {
-                let total_cells = sweep_runs.len();
-                for (cell_idx, ov) in sweep_runs.iter().enumerate() {
-                    if cell_idx > 0 && cancel_flag.load(Ordering::SeqCst) {
+            let panic_tx = tx_clone.clone();
+            let panic_cancel = Arc::clone(&cancel_flag);
+            let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let sweep_runs = launch.compiled.resolved_runs.clone();
+                if sweep_runs.len() > 1 {
+                    let total_cells = sweep_runs.len();
+                    for (cell_idx, ov) in sweep_runs.iter().enumerate() {
+                        if cell_idx > 0 && cancel_flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let mut item = (*launch).clone();
+                        apply_param_override_to_launch(&mut item, ov);
+                        apply_device_overrides_to_launch(&mut item);
+                        if let Some(ref tag) = ov.label {
+                            let _ = tx_clone.send(UiEvent::ImageNodeProgress {
+                                node_id: Some(item.compiled.sampler_node_id),
+                                step: 0,
+                                total_steps: item.steps,
+                                ms_per_step: 0.0,
+                                status: format!(
+                                    "XY Sweep [{}/{}]: {}",
+                                    cell_idx + 1,
+                                    total_cells,
+                                    tag
+                                ),
+                                expanded_prompt: None,
+                                preview_png: None,
+                            });
+                        }
+                        let batch_done = cell_idx + 1 == total_cells;
+                        let ok = run_image_workflow(
+                            item,
+                            tx_clone.clone(),
+                            Arc::clone(&cancel_flag),
+                            batch_done,
+                        );
+                        if !ok {
+                            break;
+                        }
+                    }
+                    return;
+                }
+
+                let total_batch = launch.batch_count.clamp(1, 4);
+                let base_seed = launch.seed;
+                let single_override = sweep_runs.first().cloned();
+                for b_idx in 0..total_batch {
+                    if b_idx > 0 && cancel_flag.load(Ordering::SeqCst) {
                         break;
                     }
                     let mut item = (*launch).clone();
-                    apply_param_override_to_launch(&mut item, ov);
-                    apply_device_overrides_to_launch(&mut item);
-                    if let Some(ref tag) = ov.label {
-                        let _ = tx_clone.send(UiEvent::ImageNodeProgress {
-                            node_id: Some(item.compiled.sampler_node_id),
-                            step: 0,
-                            total_steps: item.steps,
-                            ms_per_step: 0.0,
-                            status: format!("XY Sweep [{}/{}]: {}", cell_idx + 1, total_cells, tag),
-                            expanded_prompt: None,
-                            preview_png: None,
-                        });
+                    if let Some(ref ov) = single_override {
+                        apply_param_override_to_launch(&mut item, ov);
+                        if ov.seed.is_none() {
+                            item.seed = base_seed.wrapping_add(b_idx as u64);
+                        } else if b_idx > 0 {
+                            item.seed = item.seed.wrapping_add(b_idx as u64);
+                        }
+                    } else {
+                        item.seed = base_seed.wrapping_add(b_idx as u64);
                     }
-                    let batch_done = cell_idx + 1 == total_cells;
+                    apply_device_overrides_to_launch(&mut item);
+                    let batch_done = b_idx + 1 == total_batch;
                     let ok = run_image_workflow(
                         item,
                         tx_clone.clone(),
@@ -1205,37 +1297,17 @@ pub(super) fn handle_queue_image_workflow(
                         break;
                     }
                 }
-                return;
-            }
-
-            let total_batch = launch.batch_count.clamp(1, 4);
-            let base_seed = launch.seed;
-            let single_override = sweep_runs.first().cloned();
-            for b_idx in 0..total_batch {
-                if b_idx > 0 && cancel_flag.load(Ordering::SeqCst) {
-                    break;
-                }
-                let mut item = (*launch).clone();
-                if let Some(ref ov) = single_override {
-                    apply_param_override_to_launch(&mut item, ov);
-                    if ov.seed.is_none() {
-                        item.seed = base_seed.wrapping_add(b_idx as u64);
-                    } else if b_idx > 0 {
-                        item.seed = item.seed.wrapping_add(b_idx as u64);
-                    }
-                } else {
-                    item.seed = base_seed.wrapping_add(b_idx as u64);
-                }
-                apply_device_overrides_to_launch(&mut item);
-                let batch_done = b_idx + 1 == total_batch;
-                let ok = run_image_workflow(
-                    item,
-                    tx_clone.clone(),
-                    Arc::clone(&cancel_flag),
-                    batch_done,
-                );
-                if !ok {
-                    break;
+            }));
+            if let Err(payload) = run_result {
+                if !panic_cancel.load(Ordering::SeqCst) {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unexpected internal panic".to_string());
+                    let _ = panic_tx.send(UiEvent::Error(format!(
+                        "Image generation worker aborted: {msg}"
+                    )));
                 }
             }
         });
@@ -1333,7 +1405,7 @@ pub(super) fn run_image_workflow(
             expanded_prompt: None,
             preview_png: None,
         });
-        match preflight_remote_worker(&endpoint) {
+        match preflight_remote_worker(&endpoint, &cancel_flag) {
             Ok(worker) => {
                 let _ = tx.send(UiEvent::ImageNodeProgress {
                     node_id: None,
@@ -1346,6 +1418,9 @@ pub(super) fn run_image_workflow(
                 });
             }
             Err(error) => {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return false;
+                }
                 let category = classify_remote_preflight_error(&error);
                 let detail =
                     format!("Remote worker preflight failed ({category}) for {endpoint}: {error}");
@@ -2117,6 +2192,7 @@ pub(super) fn run_image_workflow(
             seed: launch.seed,
             cancel_flag: Some(Arc::clone(&cancel_flag)),
             worker_endpoint: launch.worker_endpoint.clone(),
+            require_remote_worker: explicit_remote,
         };
 
         let stage_to_node =
@@ -2888,6 +2964,14 @@ mod tests {
             launch.worker_endpoint.as_deref(),
             Some("http://10.77.0.2:50051")
         );
+
+        // Explicit Local device selection must not be hijacked by stale per-node `peer:` overrides.
+        let mut local_launch = launch.clone();
+        local_launch.backend = "local-m4".into();
+        local_launch.worker_endpoint = Some("http://10.77.0.2:50051".into());
+        apply_device_overrides_to_launch(&mut local_launch);
+        assert_eq!(local_launch.backend, "local-m4");
+        assert!(local_launch.worker_endpoint.is_none());
 
         // Draft mode reduces steps, halves resolution aligned to 8, disables disk save, and picks fast sampler.
         let draft = super::build_draft_launch(&launch);
