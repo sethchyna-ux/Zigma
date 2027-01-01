@@ -10,9 +10,10 @@ use crate::inference::motion_module::{
     sample_correlated_video_noise, VanillaTemporalModule, DEFAULT_TEMPORAL_SLICE_SIZE,
 };
 use crate::inference::sd_pipeline::{
-    apply_lora_to_maps, encode_clip_prompt, insert_sdxl_clip2_tensor, latent_to_quick_preview,
-    load_clip_tokenizer, remap_sdxl_unet_key, remap_unet_key, remap_vae_key, scale_tensor_f32,
-    sd15_unet_config, sdxl_unet_config, select_candle_device, tensor_to_rgba, SdImageBuffer,
+    apply_lora_to_maps, encode_clip_prompt_chunked, encode_sdxl_clip_prompt_chunked,
+    insert_sdxl_clip2_tensor, latent_to_quick_preview, load_clip_tokenizer, prompt_chunk_count,
+    remap_sdxl_unet_key, remap_unet_key, remap_vae_key, scale_tensor_f32, sd15_unet_config,
+    sdxl_unet_config, select_candle_device, tensor_to_rgba, vae_decode_fp32_auto, SdImageBuffer,
     SdPipelineEvent, SdPipelineStage, SdStageTimings,
 };
 use candle::{DType, Device, Module, Result as CandleResult, Tensor, D};
@@ -171,9 +172,12 @@ impl SpatialCrossAttention {
             .reshape((b * self.heads, seq_k, d_head))?
             .to_dtype(DType::F32)?;
 
-        // Slice along batch*heads to keep attention scores memory-bounded across 16 frames
+        // Dynamically bound attention slice width by `seq_q * seq_k` so each F32 attention
+        // matrix stays <= ~64 MiB (16M f32 elements). At `seq=4096` this drops peak transient
+        // allocation from 4.0 GiB (slice_bh=32) down to 128 MiB (slice_bh=1).
         let total_bh = b * self.heads;
-        let slice_bh = 32usize;
+        let matrix_elems = seq_q.saturating_mul(seq_k).max(1);
+        let slice_bh = (16_777_216usize / matrix_elems).clamp(1, 32);
         let attended = if total_bh <= slice_bh {
             let scores = q.matmul(&(k.t()? * self.scale)?)?;
             nn::ops::softmax_last_dim(&scores)?.matmul(&v)?
@@ -885,17 +889,24 @@ fn encode_i2v_anchor_latent(
         chw[plane + idx] = (raw[3 * idx + 1] as f32 / 127.5) - 1.0;
         chw[2 * plane + idx] = (raw[3 * idx + 2] as f32 / 127.5) - 1.0;
     }
-    let img_t = Tensor::from_vec(chw, (1, 3, height, width), device)
-        .and_then(|t| t.to_dtype(dtype))
-        .map_err(|e| e.to_string())?;
+    // Always run I2V VAE encode in F32 (avoiding SDXL FP16 VAE NaN/black-frame overflow),
+    // then cast the compact latent back to `dtype`.
+    let img_t = Tensor::from_vec(chw, (1, 3, height, width), device).map_err(|e| e.to_string())?;
     let dist = vae
         .encode(&img_t)
         .map_err(|e| format!("VAE encode anchor failed: {e}"))?;
     let lat_z = dist
         .sample()
         .map_err(|e| format!("VAE latent sample error: {e}"))?;
-    let lat =
-        scale_tensor_f32(&lat_z, vae_scale).map_err(|e| format!("VAE latent sample error: {e}"))?;
+    let lat = scale_tensor_f32(&lat_z, vae_scale)
+        .and_then(|t| {
+            if t.dtype() != dtype {
+                t.to_dtype(dtype).map_err(|e| e.to_string())
+            } else {
+                Ok(t)
+            }
+        })
+        .map_err(|e| format!("VAE latent sample error: {e}"))?;
     Ok(lat)
 }
 
@@ -956,6 +967,7 @@ where
 
     let mut clip_map = HashMap::new();
     let mut clip2_map = HashMap::new();
+    let mut clip2_text_projection: Option<Tensor> = None;
     for name in &all_names {
         if let Some(rest) = name
             .strip_prefix("cond_stage_model.transformer.")
@@ -966,6 +978,12 @@ where
                 .and_then(|x| x.to_dtype(dtype))
                 .map_err(|e| e.to_string())?;
             clip_map.insert(rest.to_string(), t);
+        } else if is_sdxl && name == "conditioner.embedders.1.model.text_projection" {
+            let t = mmap
+                .load(name, &device)
+                .and_then(|x| x.to_dtype(dtype))
+                .map_err(|e| e.to_string())?;
+            clip2_text_projection = Some(t);
         } else if is_sdxl && name.starts_with("conditioner.embedders.1.model.") {
             let t = mmap
                 .load(name, &device)
@@ -985,8 +1003,10 @@ where
         elapsed_ms: stage_timings.checkpoint_load_ms,
     });
 
-    // 1. CLIP Conditioning
+    // 1. CLIP Conditioning (equalized chunk counts across pos/neg + true SDXL penultimate -2 & EOS pooled)
     let tokenizer = load_clip_tokenizer()?;
+    let target_chunks = prompt_chunk_count(&tokenizer, &params.prompt)?
+        .max(prompt_chunk_count(&tokenizer, &params.negative_prompt)?);
     let vs_clip = VarBuilder::from_tensors(clip_map, dtype, &device);
     let clip_model = ClipTextTransformer::new(vs_clip, &sd_cfg.clip)
         .map_err(|e| format!("CLIP init error: {e}"))?;
@@ -996,7 +1016,19 @@ where
         status: "Encoding positive video prompt...".into(),
     });
     let t_pos = std::time::Instant::now();
-    let mut pos_emb = encode_clip_prompt(&tokenizer, &clip_model, &params.prompt, &device)?;
+    let mut pos_emb = if is_sdxl {
+        encode_sdxl_clip_prompt_chunked(
+            &tokenizer,
+            &clip_model,
+            &params.prompt,
+            49407,
+            target_chunks,
+            &device,
+        )?
+        .0
+    } else {
+        encode_clip_prompt_chunked(&tokenizer, &clip_model, &params.prompt, target_chunks, &device)?
+    };
     stage_timings.clip_pos_ms = t_pos.elapsed().as_secs_f64() * 1000.0;
 
     on_event(SdPipelineEvent::StageStarted {
@@ -1004,27 +1036,46 @@ where
         status: "Encoding negative video prompt...".into(),
     });
     let t_neg = std::time::Instant::now();
-    let mut neg_emb =
-        encode_clip_prompt(&tokenizer, &clip_model, &params.negative_prompt, &device)?;
+    let mut neg_emb = if is_sdxl {
+        encode_sdxl_clip_prompt_chunked(
+            &tokenizer,
+            &clip_model,
+            &params.negative_prompt,
+            49407,
+            target_chunks,
+            &device,
+        )?
+        .0
+    } else {
+        encode_clip_prompt_chunked(
+            &tokenizer,
+            &clip_model,
+            &params.negative_prompt,
+            target_chunks,
+            &device,
+        )?
+    };
     drop(clip_model);
+    if device.is_metal() {
+        let _ = device.synchronize();
+    }
     stage_timings.clip_neg_ms = t_neg.elapsed().as_secs_f64() * 1000.0;
 
     let mut sdxl_cond_cfg: Option<(Tensor, Tensor)> = None;
     if is_sdxl {
         if let Some(ref clip2_cfg) = sd_cfg.clip2 {
-            let clip2_text_projection = clip2_map.remove("text_projection");
             let vs_clip2 = VarBuilder::from_tensors(clip2_map, dtype, &device);
             let clip2 = ClipTextTransformer::new(vs_clip2, clip2_cfg)
                 .map_err(|e| format!("SDXL CLIP2 error: {e}"))?;
-            let pos2 = encode_clip_prompt(&tokenizer, &clip2, &params.prompt, &device)?;
-            let pos2_eos = pos2
-                .narrow(
-                    1,
-                    pos2.dim(1).map_err(|e| e.to_string())?.saturating_sub(1),
-                    1,
-                )
-                .and_then(|t| t.squeeze(1))
-                .map_err(|e| format!("SDXL CLIP2 pos pooled error: {e}"))?;
+            // OpenCLIP-2 uses pad_id=0, penultimate (-2) hidden states, and EOS token pooled projection.
+            let (pos2, pos2_eos) = encode_sdxl_clip_prompt_chunked(
+                &tokenizer,
+                &clip2,
+                &params.prompt,
+                0,
+                target_chunks,
+                &device,
+            )?;
             let pos_pooled = if let Some(ref proj) = clip2_text_projection {
                 pos2_eos
                     .matmul(proj)
@@ -1033,15 +1084,14 @@ where
                 pos2_eos
             };
             pos_emb = Tensor::cat(&[&pos_emb, &pos2], D::Minus1).map_err(|e| e.to_string())?;
-            let neg2 = encode_clip_prompt(&tokenizer, &clip2, &params.negative_prompt, &device)?;
-            let neg2_eos = neg2
-                .narrow(
-                    1,
-                    neg2.dim(1).map_err(|e| e.to_string())?.saturating_sub(1),
-                    1,
-                )
-                .and_then(|t| t.squeeze(1))
-                .map_err(|e| format!("SDXL CLIP2 neg pooled error: {e}"))?;
+            let (neg2, neg2_eos) = encode_sdxl_clip_prompt_chunked(
+                &tokenizer,
+                &clip2,
+                &params.negative_prompt,
+                0,
+                target_chunks,
+                &device,
+            )?;
             let neg_pooled = if let Some(ref proj) = clip2_text_projection {
                 neg2_eos
                     .matmul(proj)
@@ -1050,6 +1100,9 @@ where
                 neg2_eos
             };
             drop(clip2);
+            if device.is_metal() {
+                let _ = device.synchronize();
+            }
             neg_emb = Tensor::cat(&[&neg_emb, &neg2], D::Minus1).map_err(|e| e.to_string())?;
 
             let neg_pooled_frames = neg_pooled
@@ -1101,12 +1154,13 @@ where
                 i2v_path.display()
             ),
         });
+        // Load VAE in F32 for I2V anchor encoding (avoids SDXL FP16 VAE NaN overflow).
         let mut vae_enc_map = HashMap::new();
         for name in &all_names {
             if name.starts_with("first_stage_model.") {
                 let t = mmap
                     .load(name, &device)
-                    .and_then(|x| x.to_dtype(dtype))
+                    .and_then(|x| x.to_dtype(DType::F32))
                     .map_err(|e| e.to_string())?;
                 vae_enc_map.insert(remap_vae_key(name), t);
             }
@@ -1120,7 +1174,7 @@ where
             use_post_quant_conv: true,
         };
         let vae = AutoEncoderKL::new(
-            VarBuilder::from_tensors(vae_enc_map, dtype, &device),
+            VarBuilder::from_tensors(vae_enc_map, DType::F32, &device),
             3,
             3,
             vae_cfg,
@@ -1129,6 +1183,9 @@ where
         let z0 =
             encode_i2v_anchor_latent(i2v_path, &vae, width, height, vae_scale, dtype, &device)?;
         drop(vae);
+        if device.is_metal() {
+            let _ = device.synchronize();
+        }
         Some(z0)
     } else {
         None
@@ -1176,18 +1233,21 @@ where
             HashMap::new()
         };
 
-    // If user passed a Motion LoRA in `motion_module_path` (or `lora_path`) without base temporal weights,
-    // seed deterministic temporal bases first and apply Motion LoRA deltas!
     let unet_cfg = if is_sdxl {
         sdxl_unet_config(Some(1))
     } else {
         sd15_unet_config()
     };
-    if motion_map
-        .keys()
-        .filter(|k| k.contains(".temporal_transformer."))
-        .count()
-        == 0
+    let has_motion_source = params.motion_module_path.as_ref().is_some_and(|p| p.is_file())
+        || params.lora_path.as_ref().is_some_and(|p| p.is_file());
+    // Only seed temporal modules if a motion LoRA/file was provided; otherwise skip allocating
+    // 21 zero-output temporal blocks (~834 MB–1.5 GB FP16) that compute an identity no-op.
+    if has_motion_source
+        && motion_map
+            .keys()
+            .filter(|k| k.contains(".temporal_transformer."))
+            .count()
+            == 0
     {
         let mut seeded_motion = HashMap::new();
         let mut seed_idx = 500u64;
@@ -1417,14 +1477,18 @@ where
         elapsed_ms: stage_timings.denoise_ms,
     });
     drop(unet);
+    if device.is_metal() {
+        let _ = device.synchronize();
+    }
 
-    // 5. VRAM-Bounded Mini-Batch VAE Frame Decode
+    // 5. VRAM-Bounded Tiled FP32 VAE Frame Decode
     on_event(SdPipelineEvent::StageStarted {
         stage: SdPipelineStage::VaeDecode,
-        status: format!("Decoding {num_frames} frames via tiled/batched VAE..."),
+        status: format!("Decoding {num_frames} frames via tiled FP32 VAE..."),
     });
     let t_vae = std::time::Instant::now();
     let mut vae_map = HashMap::new();
+    let mut vae_loaded = 0usize;
     for name in &all_names {
         if name.starts_with("first_stage_model.") {
             let t = mmap
@@ -1432,7 +1496,15 @@ where
                 .and_then(|x| x.to_dtype(DType::F32))
                 .map_err(|e| e.to_string())?;
             vae_map.insert(remap_vae_key(name), t);
+            vae_loaded += 1;
+            if device.is_metal() && vae_loaded.is_multiple_of(32) {
+                let _ = device.synchronize();
+            }
         }
+    }
+    drop(mmap);
+    if device.is_metal() {
+        let _ = device.synchronize();
     }
     let vae_cfg = AutoEncoderKLConfig {
         block_out_channels: vec![128, 256, 512, 512],
@@ -1453,13 +1525,27 @@ where
     let mut frames = Vec::with_capacity(num_frames);
     let mut frames_png = Vec::with_capacity(num_frames);
     for f_idx in 0..num_frames {
+        if params
+            .cancel_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return Err("Video generation cancelled by user.".into());
+        }
         let single_lat = latents.narrow(0, f_idx, 1).map_err(|e| e.to_string())?;
         let single_lat = scale_tensor_f32(&single_lat, vae_scale.recip())
             .and_then(|t| t.to_dtype(DType::F32).map_err(|e| e.to_string()))?;
-        let decoded = vae
-            .decode(&single_lat)
-            .map_err(|e| format!("VAE decode error on frame {f_idx}: {e}"))?;
+        let decoded = vae_decode_fp32_auto(
+            &vae,
+            &single_lat,
+            &device,
+            &params.cancel_flag,
+            |_, _| {},
+        )?;
         let rgba_buf = tensor_to_rgba(&decoded)?;
+        if device.is_metal() {
+            let _ = device.synchronize();
+        }
         let mut png_bytes = Vec::new();
         let encoder = PngEncoder::new(&mut png_bytes);
         encoder
@@ -1472,6 +1558,10 @@ where
             .map_err(|e| format!("PNG frame encode error: {e}"))?;
         frames_png.push(png_bytes);
         frames.push(rgba_buf);
+    }
+    drop(vae);
+    if device.is_metal() {
+        let _ = device.synchronize();
     }
     stage_timings.vae_decode_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
     on_event(SdPipelineEvent::StageCompleted {
@@ -1508,22 +1598,22 @@ pub fn export_video_frames_to_disk(
         }
     }
     let delay_ms = (1000 / fps.max(1)).max(20);
-    let mut gif_frames = Vec::with_capacity(frames.len());
-    for buf in frames {
-        let img = RgbaImage::from_raw(buf.width, buf.height, buf.rgba.clone())
-            .ok_or_else(|| "Invalid RGBA buffer dimensions".to_string())?;
-        let delay = Delay::from_numer_denom_ms(delay_ms, 1);
-        gif_frames.push(Frame::from_parts(img, 0, 0, delay));
-    }
     let gif_file = std::fs::File::create(out_gif_path)
         .map_err(|e| format!("Failed creating {}: {e}", out_gif_path.display()))?;
     let mut gif_enc = GifEncoder::new_with_speed(gif_file, 10);
     gif_enc
         .set_repeat(Repeat::Infinite)
         .map_err(|e| e.to_string())?;
-    gif_enc
-        .encode_frames(gif_frames)
-        .map_err(|e| format!("GIF encode error: {e}"))?;
+    // Stream each frame directly into the GIF encoder instead of cloning all RGBA frames into RAM.
+    for buf in frames {
+        let img = RgbaImage::from_raw(buf.width, buf.height, buf.rgba.clone())
+            .ok_or_else(|| "Invalid RGBA buffer dimensions".to_string())?;
+        let delay = Delay::from_numer_denom_ms(delay_ms, 1);
+        gif_enc
+            .encode_frame(Frame::from_parts(img, 0, 0, delay))
+            .map_err(|e| format!("GIF encode error: {e}"))?;
+    }
+    drop(gif_enc);
 
     if let Some(mp4_path) = out_mp4_path {
         let _ = std::process::Command::new("ffmpeg")

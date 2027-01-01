@@ -35,19 +35,33 @@ pub fn draw(
         "Run single-model generation, side-by-side A/B checkpoint arena, and CubeCL/WGSL kernel benchmarks.",
         crate::ui_kit::CardTone::CyanNode,
         |ui| {
-            crate::ui_kit::status_pill(
-                ui,
-                if state.inference_running {
-                    "STREAMING TOKENS"
-                } else {
-                    "ENGINE IDLE"
-                },
-                if state.inference_running {
-                    crate::ui_kit::CardTone::EmeraldSecure
-                } else {
-                    crate::ui_kit::CardTone::Neutral
-                },
-            );
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !state.inference_running,
+                        egui::Button::new("🧹 Free Model Cache"),
+                    )
+                    .on_hover_text(
+                        "Evict cached GGUF, Qwen2, and checkpoint inference weights from RAM/VRAM",
+                    )
+                    .clicked()
+                {
+                    bridge.send(BridgeCommand::ClearInferenceCache);
+                }
+                crate::ui_kit::status_pill(
+                    ui,
+                    if state.inference_running {
+                        "STREAMING TOKENS"
+                    } else {
+                        "ENGINE IDLE"
+                    },
+                    if state.inference_running {
+                        crate::ui_kit::CardTone::EmeraldSecure
+                    } else {
+                        crate::ui_kit::CardTone::Neutral
+                    },
+                );
+            });
         },
     );
 

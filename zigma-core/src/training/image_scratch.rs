@@ -489,22 +489,68 @@ impl AeResBlock {
     }
 }
 
+/// Inspects `ZigmaConvVAE` architecture directly from the safetensors JSON header
+/// (zero tensor deserialization or CPU buffer allocation).
 fn infer_vae_arch_from_bytes(bytes: &[u8]) -> (usize, usize, usize) {
-    let Ok(tensors) = candle::safetensors::load_buffer(bytes, &Device::Cpu) else {
+    if bytes.len() < 8 {
+        return (48, 2, 3);
+    }
+    let header_len = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]) as usize;
+    let Some(header_slice) = bytes.get(8..8usize.saturating_add(header_len)) else {
         return (48, 2, 3);
     };
-    let base_ch = tensors
-        .get("enc_in.weight")
-        .and_then(|t| t.dims4().ok())
-        .map(|d| d.0)
-        .unwrap_or(48);
-    let down_k = tensors
-        .get("enc_down_0.weight")
-        .and_then(|t| t.dims4().ok())
-        .map(|d| d.2)
-        .unwrap_or(3);
+    let Ok(header_val) = serde_json::from_slice::<serde_json::Value>(header_slice) else {
+        return (48, 2, 3);
+    };
+    let Some(obj) = header_val.as_object() else {
+        return (48, 2, 3);
+    };
+    let shape_dim = |key: &str, dim_idx: usize| -> Option<usize> {
+        obj.get(key)?
+            .get("shape")?
+            .as_array()?
+            .get(dim_idx)?
+            .as_u64()
+            .map(|v| v as usize)
+    };
+    let base_ch = shape_dim("enc_in.weight", 0).unwrap_or(48);
+    let down_k = shape_dim("enc_down_0.weight", 2).unwrap_or(3);
     let extra_mids = (1usize..8)
-        .take_while(|i| tensors.contains_key(&format!("enc_mid_{i}.conv1.weight")))
+        .take_while(|i| obj.contains_key(&format!("enc_mid_{i}.conv1.weight")))
+        .count();
+    (base_ch, 1 + extra_mids, down_k)
+}
+
+/// Inspects `ZigmaConvVAE` architecture from a safetensors file by reading only its header.
+fn infer_vae_arch_from_path(path: &Path) -> (usize, usize, usize) {
+    let Ok(mmap) = (unsafe { candle::safetensors::MmapedSafetensors::new(path) }) else {
+        return (48, 2, 3);
+    };
+    let mut base_ch = 48usize;
+    let mut down_k = 3usize;
+    let mut mid_indices = std::collections::HashSet::new();
+    for (name, view) in mmap.tensors() {
+        let shape = view.shape();
+        if name == "enc_in.weight" {
+            if let Some(&c) = shape.first() {
+                base_ch = c;
+            }
+        } else if name == "enc_down_0.weight" {
+            if let Some(&k) = shape.get(2) {
+                down_k = k;
+            }
+        } else if let Some(rest) = name.strip_prefix("enc_mid_") {
+            if let Some(num) = rest.strip_suffix(".conv1.weight") {
+                if let Ok(idx) = num.parse::<usize>() {
+                    mid_indices.insert(idx);
+                }
+            }
+        }
+    }
+    let extra_mids = (1usize..8)
+        .take_while(|i| mid_indices.contains(i))
         .count();
     (base_ch, 1 + extra_mids, down_k)
 }
@@ -1834,21 +1880,20 @@ where
     cfg.validate()?;
 
     let dev = select_compute_device(prefer_metal);
-    let varmap = VarMap::new();
+    let mut varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, &dev);
     let model = ZigmaFlowDiT::new(cfg.clone(), vb)?;
     let weights_path = checkpoint_dir.join("model.safetensors");
-    let bytes = std::fs::read(&weights_path)
-        .map_err(|e| format!("Failed to read {}: {e}", weights_path.display()))?;
-    load_safetensors_bytes_into_varmap(&varmap, &bytes, None, &dev)?;
+    // Load via mmap (`VarMap::load`) directly into existing vars instead of reading into Vec<u8>
+    // + `load_buffer` + `var.set` (eliminates 3× peak RAM during Scratch DiT inference).
+    load_safetensors_path_into_varmap(&mut varmap, &weights_path, &dev)?;
 
     let vae_holder = if cfg.latent_channels > 0 {
-        let vae_vm = VarMap::new();
+        let mut vae_vm = VarMap::new();
         let vae_vb = VarBuilder::from_varmap(&vae_vm, DType::F32, &dev);
         let vae_weights = checkpoint_dir.join("vae.safetensors");
-        let vbytes = std::fs::read(&vae_weights)
-            .map_err(|e| format!("Failed to read {}: {e}", vae_weights.display()))?;
-        let (base_ch, mid_blocks, down_k) = infer_vae_arch_from_bytes(&vbytes);
+        // Inspect architecture from mmap header metadata without deserializing any tensors.
+        let (base_ch, mid_blocks, down_k) = infer_vae_arch_from_path(&vae_weights);
         let vae = ZigmaConvVAE::new_with_arch(
             cfg.latent_channels,
             cfg.effective_downsample(),
@@ -1857,7 +1902,7 @@ where
             down_k,
             vae_vb,
         )?;
-        load_safetensors_bytes_into_varmap(&vae_vm, &vbytes, None, &dev)?;
+        load_safetensors_path_into_varmap(&mut vae_vm, &vae_weights, &dev)?;
         Some(vae)
     } else {
         None
@@ -2058,6 +2103,64 @@ fn export_varmap_safetensors_bytes(varmap: &VarMap) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Streams tensors directly from a `.safetensors` file via mmap into `varmap`, verifying that
+/// every required weight exists and has matching shape (no silent uninitialized layers, no 3× copy).
+fn load_safetensors_path_into_varmap(
+    varmap: &mut VarMap,
+    path: &Path,
+    dev: &Device,
+) -> Result<(), String> {
+    let mmap = unsafe { candle::safetensors::MmapedSafetensors::new(path) }
+        .map_err(|e| format!("Failed to mmap {}: {e}", path.display()))?;
+    let data = varmap
+        .data()
+        .lock()
+        .map_err(|_| "VarMap mutex poisoned".to_string())?;
+    let mut loaded = 0usize;
+    let mut missing = Vec::new();
+    for (k, var) in data.iter() {
+        let src = match mmap.load(k, dev) {
+            Ok(t) => t,
+            Err(_) => {
+                missing.push(k.clone());
+                continue;
+            }
+        };
+        if src.dims() != var.dims() {
+            return Err(format!(
+                "Checkpoint {} shape mismatch for '{k}': expected {:?}, found {:?}",
+                path.display(),
+                var.dims(),
+                src.dims()
+            ));
+        }
+        let cast = if src.dtype() != DType::F32 {
+            src.to_dtype(DType::F32).map_err(|e| e.to_string())?
+        } else {
+            src
+        };
+        var.set(&cast)
+            .map_err(|e| format!("Failed setting {k}: {e}"))?;
+        loaded += 1;
+        if dev.is_metal() && loaded.is_multiple_of(32) {
+            let _ = dev.synchronize();
+        }
+    }
+    drop(mmap);
+    if dev.is_metal() {
+        let _ = dev.synchronize();
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "Checkpoint {} is missing {} required tensor(s) (first: {})",
+            path.display(),
+            missing.len(),
+            missing[0]
+        ));
+    }
+    Ok(())
+}
+
 fn load_safetensors_bytes_into_varmap(
     varmap: &VarMap,
     bytes: &[u8],
@@ -2078,12 +2181,18 @@ fn load_safetensors_bytes_into_varmap(
                 continue;
             }
         }
-        if let Some(src) = loaded.get(k) {
-            if src.dims() == var.dims() {
-                var.set(&src.to_dtype(DType::F32).map_err(|e| e.to_string())?)
-                    .map_err(|e| format!("Failed setting {k}: {e}"))?;
-            }
+        let Some(src) = loaded.get(k) else {
+            return Err(format!("Missing tensor '{k}' in checkpoint payload"));
+        };
+        if src.dims() != var.dims() {
+            return Err(format!(
+                "Shape mismatch for '{k}': expected {:?}, found {:?}",
+                var.dims(),
+                src.dims()
+            ));
         }
+        var.set(&src.to_dtype(DType::F32).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("Failed setting {k}: {e}"))?;
     }
     Ok(())
 }

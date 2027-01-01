@@ -153,6 +153,25 @@ struct CachedGgufModel {
 
 static GGUF_MODEL_CACHE: OnceLock<Mutex<Option<CachedGgufModel>>> = OnceLock::new();
 
+/// Drops any cached GGUF LLM weights from RAM/VRAM.
+/// Uses `try_lock()` so eviction never stalls the UI bridge thread while generation is active.
+pub fn clear_gguf_model_cache() -> bool {
+    if let Some(lock) = GGUF_MODEL_CACHE.get() {
+        if let Ok(mut guard) = lock.try_lock() {
+            return guard.take().is_some();
+        }
+    }
+    false
+}
+
+/// Returns true if a GGUF LLM is currently cached in memory.
+pub fn is_gguf_model_cached() -> bool {
+    GGUF_MODEL_CACHE
+        .get()
+        .and_then(|lock| lock.try_lock().ok())
+        .is_some_and(|guard| guard.is_some())
+}
+
 enum GgufTokenizer {
     Hf(Box<tokenizers::Tokenizer>),
     Embedded {
@@ -519,6 +538,9 @@ where
 
     if needs_reload {
         *guard = None;
+        // Reclaim other resident diffusion/LLM caches before loading a new GGUF model.
+        let _ = crate::inference::sd_pipeline::clear_sd_model_cache();
+        let _ = crate::inference::model_loader::clear_qwen2_model_cache();
         let file = File::open(&params.model_path)
             .map_err(|e| format!("Failed opening GGUF {}: {e}", params.model_path.display()))?;
         let mut reader = BufReader::new(file);

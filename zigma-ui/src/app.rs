@@ -7,6 +7,32 @@ use crate::views;
 use eframe::egui::{self, Margin, RichText, Stroke};
 use std::path::PathBuf;
 
+/// Fast, allocation-free content fingerprint `(len, fnv1a_hash)` for UI image/shader buffers.
+/// Avoids `(Vec::as_ptr(), len)` pointer-reuse ABA cache collisions when buffers are replaced.
+pub(crate) fn bytes_fingerprint(bytes: &[u8]) -> (usize, u64) {
+    let len = bytes.len();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (len as u64);
+    let mix = |h: &mut u64, slice: &[u8]| {
+        for &b in slice {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    if len <= 1024 {
+        mix(&mut hash, bytes);
+    } else {
+        mix(&mut hash, &bytes[..256]);
+        mix(&mut hash, &bytes[len - 256..]);
+        let stride = ((len - 512) / 64).max(8);
+        let mut pos = 256;
+        while pos + 8 <= len - 256 {
+            mix(&mut hash, &bytes[pos..pos + 8]);
+            pos += stride;
+        }
+    }
+    (len, hash)
+}
+
 pub struct ZigmaApp {
     pub state: UiState,
     pub bridge: Bridge,
@@ -14,11 +40,16 @@ pub struct ZigmaApp {
     pub selected_discovered_run_idx: usize,
     pub logo_texture: Option<egui::TextureHandle>,
     pub studio_preview_texture: Option<egui::TextureHandle>,
-    studio_preview_loaded_key: Option<(usize, usize)>,
+    studio_preview_loaded_key: Option<(usize, u64)>,
+    studio_prev_split_texture: Option<egui::TextureHandle>,
+    studio_prev_split_loaded_key: Option<(usize, u64)>,
+    studio_video_textures: Vec<Option<egui::TextureHandle>>,
+    studio_video_loaded_rev: u64,
     theme_applied: bool,
     pub inference_image_texture: Option<egui::TextureHandle>,
-    pub inference_image_loaded_key: Option<(String, usize)>,
+    pub inference_image_loaded_key: Option<(String, usize, u64)>,
     pub lora_preview_texture: Option<egui::TextureHandle>,
+    lora_preview_loaded_key: Option<(usize, u64)>,
     pub sysmon: crate::sysmon::SysMonitor,
     pub worker_stats: Option<crate::bridge::WorkerStatsSnapshot>,
     pub worker_stats_last_poll: Option<std::time::Instant>,
@@ -54,10 +85,15 @@ impl ZigmaApp {
             logo_texture: None,
             studio_preview_texture: None,
             studio_preview_loaded_key: None,
+            studio_prev_split_texture: None,
+            studio_prev_split_loaded_key: None,
+            studio_video_textures: Vec::new(),
+            studio_video_loaded_rev: 0,
             theme_applied: false,
             inference_image_texture: None,
             inference_image_loaded_key: None,
             lora_preview_texture: None,
+            lora_preview_loaded_key: None,
             sysmon: crate::sysmon::SysMonitor::spawn(),
             worker_stats: None,
             worker_stats_last_poll: None,
@@ -354,6 +390,18 @@ impl ZigmaApp {
                 UiEvent::Generation(value) => self.state.inference_output.push_str(&value),
                 UiEvent::TokenSamples(samples) => self.state.inference_token_heatmap = samples,
                 UiEvent::GenerationFinished => self.state.inference_running = false,
+                UiEvent::ModelCacheCleared(msg) => {
+                    if self.state.inference_output.is_empty() {
+                        self.state.inference_output = format!("[CACHE] {msg}\n");
+                    } else {
+                        if !self.state.inference_output.ends_with('\n') {
+                            self.state.inference_output.push('\n');
+                        }
+                        self.state
+                            .inference_output
+                            .push_str(&format!("[CACHE] {msg}\n"));
+                    }
+                }
                 UiEvent::ArenaReport(report) => self.state.arena_report = Some(*report),
                 UiEvent::KernelReport(value) => self.state.inference_kernel_report = value,
                 UiEvent::WorkerStats(snapshot) => {
@@ -436,8 +484,9 @@ impl ZigmaApp {
                         self.state.image_studio.expanded_prompt = exp;
                     }
                     if let Some(png) = preview_png {
-                        self.state.image_studio.latest_png_bytes = Some(png);
-                        self.studio_preview_texture = None;
+                        // Stream intermediate denoising previews separately so `latest_png_bytes`
+                        // preserves the previous completed render for Split-Wipe "Before".
+                        self.state.image_studio.live_preview_png_bytes = Some(png);
                     }
                 }
                 UiEvent::ImageNodeLifecycle {
@@ -500,17 +549,20 @@ impl ZigmaApp {
                         }
                     }
                     self.state.image_studio.latest_output_path = Some(row.output_png_path.clone());
+                    self.state.image_studio.live_preview_png_bytes = None;
                     if let Some(prev) = self.state.image_studio.latest_png_bytes.take() {
                         self.state.image_studio.previous_png_bytes = Some(prev);
                     }
                     self.state.image_studio.latest_png_bytes = Some(png_bytes);
                     self.state.image_studio.video_frames_png = video_frames_png;
+                    self.state.image_studio.video_frames_rev =
+                        self.state.image_studio.video_frames_rev.wrapping_add(1);
                     self.state.image_studio.active_video_frame_idx = 0;
                     self.state.image_studio.last_frame_tick_ms = zigma_core::db::now_ms();
                     self.state.image_studio.video_playing =
                         !self.state.image_studio.video_frames_png.is_empty();
-                    self.studio_preview_texture = None;
                     self.state.image_studio.history.insert(0, *row);
+                    self.state.image_studio.history.truncate(50);
                     if batch_done {
                         self.trigger_completion_signal(
                             View::ImageStudio,
@@ -2396,7 +2448,18 @@ impl eframe::App for ZigmaApp {
             }
         }
 
-        // Advance looping video playback in Image Studio viewport
+        // Sync cached video-frame GPU texture slots with `video_frames_rev` (evicts immediately
+        // when video frames are cleared or replaced).
+        if self.studio_video_loaded_rev != self.state.image_studio.video_frames_rev
+            || self.studio_video_textures.len() != self.state.image_studio.video_frames_png.len()
+        {
+            self.studio_video_loaded_rev = self.state.image_studio.video_frames_rev;
+            self.studio_video_textures =
+                vec![None; self.state.image_studio.video_frames_png.len()];
+        }
+
+        // Advance looping video playback in Image Studio viewport (reuses cached GPU textures;
+        // zero per-frame PNG clones, decodes, or texture recreate/drop churn after loop 1).
         if self.state.view == View::ImageStudio
             && self.state.image_studio.video_playing
             && self.state.image_studio.video_frames_png.len() > 1
@@ -2416,48 +2479,120 @@ impl eframe::App for ZigmaApp {
                 self.state.image_studio.active_video_frame_idx =
                     (self.state.image_studio.active_video_frame_idx + 1)
                         % self.state.image_studio.video_frames_png.len();
-                let frame_bytes = self.state.image_studio.video_frames_png
-                    [self.state.image_studio.active_video_frame_idx]
-                    .clone();
-                self.state.image_studio.latest_png_bytes = Some(frame_bytes);
-                self.studio_preview_texture = None;
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(frame_interval_ms as u64));
         }
 
-        let desired_studio_key = self
-            .state
-            .image_studio
-            .latest_png_bytes
-            .as_ref()
-            .map(|b| (b.as_ptr() as usize, b.len()));
-        if self.studio_preview_texture.is_none()
-            || self.studio_preview_loaded_key != desired_studio_key
-        {
-            self.studio_preview_loaded_key = desired_studio_key;
-            self.studio_preview_texture = None;
-            if let Some(ref png_bytes) = self.state.image_studio.latest_png_bytes {
-                if let Ok(img) = image::load_from_memory(png_bytes) {
-                    let rgba = img.to_rgba8();
-                    let (w, h) = rgba.dimensions();
-                    let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                        [w as usize, h as usize],
-                        &rgba.into_raw(),
-                    );
-                    self.studio_preview_texture = Some(ctx.load_texture(
-                        "studio_preview",
-                        color_image,
-                        egui::TextureOptions::LINEAR,
-                    ));
+        // Lazily decode the active video frame into its cached GPU texture when showing video.
+        let showing_video_frame = self.state.image_studio.live_preview_png_bytes.is_none()
+            && !self.state.image_studio.video_frames_png.is_empty();
+        if showing_video_frame {
+            let idx = self
+                .state
+                .image_studio
+                .active_video_frame_idx
+                .min(self.state.image_studio.video_frames_png.len().saturating_sub(1));
+            self.state.image_studio.active_video_frame_idx = idx;
+            if self.studio_video_textures.get(idx).is_some_and(Option::is_none) {
+                if let Some(png_bytes) = self.state.image_studio.video_frames_png.get(idx) {
+                    if let Ok(img) = image::load_from_memory(png_bytes) {
+                        let rgba = img.to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                            [w as usize, h as usize],
+                            &rgba.into_raw(),
+                        );
+                        self.studio_video_textures[idx] = Some(ctx.load_texture(
+                            format!("studio_video_frame_{idx}"),
+                            color_image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
                 }
+            }
+        } else {
+            let active_png = self
+                .state
+                .image_studio
+                .live_preview_png_bytes
+                .as_deref()
+                .or(self.state.image_studio.latest_png_bytes.as_deref());
+            let desired_studio_key = active_png.map(bytes_fingerprint);
+            if self.studio_preview_loaded_key != desired_studio_key
+                || (desired_studio_key.is_some() && self.studio_preview_texture.is_none())
+            {
+                self.studio_preview_loaded_key = desired_studio_key;
+                if let Some(png_bytes) = active_png {
+                    if let Ok(img) = image::load_from_memory(png_bytes) {
+                        let rgba = img.to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                            [w as usize, h as usize],
+                            &rgba.into_raw(),
+                        );
+                        if let Some(ref mut tex) = self.studio_preview_texture {
+                            tex.set(color_image, egui::TextureOptions::LINEAR);
+                        } else {
+                            self.studio_preview_texture = Some(ctx.load_texture(
+                                "studio_preview",
+                                color_image,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
+                    }
+                } else {
+                    self.studio_preview_texture = None;
+                }
+            }
+        }
+
+        // Cache Split-Wipe "Before" texture only while Split-Wipe is enabled (zero per-frame PNG decode).
+        let desired_split_key = if self.state.view == View::ImageStudio
+            && self.state.image_studio.viewport_split_compare
+        {
+            self.state
+                .image_studio
+                .previous_png_bytes
+                .as_deref()
+                .map(bytes_fingerprint)
+        } else {
+            None
+        };
+        if self.studio_prev_split_loaded_key != desired_split_key {
+            self.studio_prev_split_loaded_key = desired_split_key;
+            if desired_split_key.is_some() {
+                if let Some(prev_bytes) = self.state.image_studio.previous_png_bytes.as_deref() {
+                    if let Ok(img) = image::load_from_memory(prev_bytes) {
+                        let rgba = img.to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                            [w as usize, h as usize],
+                            &rgba.into_raw(),
+                        );
+                        if let Some(ref mut tex) = self.studio_prev_split_texture {
+                            tex.set(color_image, egui::TextureOptions::LINEAR);
+                        } else {
+                            self.studio_prev_split_texture = Some(ctx.load_texture(
+                                "zigma_viewport_prev_split",
+                                color_image,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
+                    }
+                }
+            } else {
+                self.studio_prev_split_texture = None;
             }
         }
 
         let desired_inf_key = self
             .state
             .inference_image_preview_bytes
-            .as_ref()
-            .map(|b| (self.state.inference_image_path.clone(), b.len()));
+            .as_deref()
+            .map(|b| {
+                let (len, hash) = bytes_fingerprint(b);
+                (self.state.inference_image_path.clone(), len, hash)
+            });
         if self.inference_image_loaded_key != desired_inf_key {
             self.inference_image_loaded_key = desired_inf_key;
             self.inference_image_texture = self
@@ -2480,8 +2615,22 @@ impl eframe::App for ZigmaApp {
                 });
         }
 
-        if self.lora_preview_texture.is_none() {
-            if let Some(ref png_bytes) = self.state.image_studio.lora_trainer.preview_png_bytes {
+        let desired_lora_key = self
+            .state
+            .image_studio
+            .lora_trainer
+            .preview_png_bytes
+            .as_deref()
+            .map(bytes_fingerprint);
+        if self.lora_preview_loaded_key != desired_lora_key {
+            self.lora_preview_loaded_key = desired_lora_key;
+            if let Some(png_bytes) = self
+                .state
+                .image_studio
+                .lora_trainer
+                .preview_png_bytes
+                .as_deref()
+            {
                 if let Ok(img) = image::load_from_memory(png_bytes) {
                     let rgba = img.to_rgba8();
                     let (w, h) = rgba.dimensions();
@@ -2489,12 +2638,19 @@ impl eframe::App for ZigmaApp {
                         [w as usize, h as usize],
                         &rgba.into_raw(),
                     );
-                    self.lora_preview_texture = Some(ctx.load_texture(
-                        "lora_preview",
-                        color_image,
-                        egui::TextureOptions::LINEAR,
-                    ));
+                    if let Some(ref mut tex) = self.lora_preview_texture {
+                        tex.set(color_image, egui::TextureOptions::LINEAR);
+                    } else {
+                        self.lora_preview_texture = Some(ctx.load_texture(
+                            "lora_preview",
+                            color_image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
                 }
+            } else {
+                // Drop previous run's preview immediately when cleared at start of a new LoRA run.
+                self.lora_preview_texture = None;
             }
         }
 
@@ -2508,15 +2664,36 @@ impl eframe::App for ZigmaApp {
             || self.state.model_export.is_inspecting
             || self.state.probe_in_flight
             || self.state.terminal_is_running;
-        let repaint_ms = if is_active { 100 } else { 1000 };
+        let (focused, minimized) = ctx.input(|i| {
+            (
+                i.focused,
+                i.viewport().minimized.unwrap_or(false),
+            )
+        });
+        let repaint_ms = if is_active {
+            100
+        } else if minimized {
+            10_000
+        } else if focused {
+            2_000
+        } else {
+            5_000
+        };
         ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
 
         let endpoint = self.state.worker_endpoint.trim().to_string();
+        let poll_interval = if is_active {
+            std::time::Duration::from_secs(3)
+        } else if focused {
+            std::time::Duration::from_secs(5)
+        } else {
+            std::time::Duration::from_secs(15)
+        };
         let due = self
             .worker_stats_last_poll
-            .map(|t| t.elapsed() >= std::time::Duration::from_secs(3))
+            .map(|t| t.elapsed() >= poll_interval)
             .unwrap_or(true);
-        if due && !endpoint.is_empty() {
+        if due && !minimized && !endpoint.is_empty() {
             self.worker_stats_last_poll = Some(std::time::Instant::now());
             self.bridge.send(BridgeCommand::PollWorkerStats(endpoint));
         }
@@ -3300,22 +3477,32 @@ impl eframe::App for ZigmaApp {
 
                     ui.label(
                         RichText::new(format!(
-                            "RAM {}/{} GiB",
+                            "Host RAM {}/{} GiB",
                             crate::sysmon::fmt_gib(sys.ram_used_bytes),
                             crate::sysmon::fmt_gib(sys.ram_total_bytes)
                         ))
                         .monospace()
                         .size(11.0)
                         .color(palette::TEXT_SECONDARY),
-                    );
+                    )
+                    .on_hover_text(format!(
+                        "Host system RAM: {}/{} GiB\nZigma app footprint: {}\n(Includes unified Metal/display buffers on macOS)",
+                        crate::sysmon::fmt_gib(sys.ram_used_bytes),
+                        crate::sysmon::fmt_gib(sys.ram_total_bytes),
+                        crate::sysmon::fmt_mem(sys.process_mem_bytes),
+                    ));
                     ui.separator();
 
                     ui.label(
-                        RichText::new(format!("CPU {:>2.0}%", sys.cpu_percent))
+                        RichText::new(format!("Host CPU {:>2.0}%", sys.cpu_percent))
                             .monospace()
                             .size(11.0)
                             .color(palette::TEXT_SECONDARY),
-                    );
+                    )
+                    .on_hover_text(format!(
+                        "Host system CPU: {:.1}%\nZigma app CPU: {:.1}%",
+                        sys.cpu_percent, sys.process_cpu_percent,
+                    ));
                 });
             });
 
@@ -3434,13 +3621,24 @@ impl eframe::App for ZigmaApp {
                         &self.bridge,
                         self.inference_image_texture.as_ref(),
                     ),
-                    View::ImageStudio => views::image_studio::draw(
-                        ui,
-                        &mut self.state,
-                        &self.bridge,
-                        self.studio_preview_texture.as_ref(),
-                        self.lora_preview_texture.as_ref(),
-                    ),
+                    View::ImageStudio => {
+                        let active_studio_tex = if showing_video_frame {
+                            self.studio_video_textures
+                                .get(self.state.image_studio.active_video_frame_idx)
+                                .and_then(Option::as_ref)
+                                .or(self.studio_preview_texture.as_ref())
+                        } else {
+                            self.studio_preview_texture.as_ref()
+                        };
+                        views::image_studio::draw(
+                            ui,
+                            &mut self.state,
+                            &self.bridge,
+                            active_studio_tex,
+                            self.studio_prev_split_texture.as_ref(),
+                            self.lora_preview_texture.as_ref(),
+                        )
+                    }
                     View::Planner => views::planner::draw(ui, &mut self.state, &self.bridge),
                     View::Security => views::security::draw(ui, &mut self.state, &self.bridge),
                 }

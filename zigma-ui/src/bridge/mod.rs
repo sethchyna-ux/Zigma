@@ -27,6 +27,7 @@ use crate::state::{
     checkpoint_dir_signature, ArenaComparisonReport, AttachedProcess, CheckpointInfo,
     DiscoveredRun, TokenSampleTelemetry,
 };
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -323,6 +324,7 @@ pub enum BridgeCommand {
     QueueImageWorkflow(Box<ImageWorkflowLaunch>),
     CancelImageWorkflow,
     ClearDiffusionCache,
+    ClearInferenceCache,
     LoadImageHistory,
     StartImageLoraTraining(Box<ImageLoraLaunch>),
     CancelImageLoraTraining,
@@ -506,6 +508,7 @@ pub enum UiEvent {
     Generation(String),
     TokenSamples(Vec<TokenSampleTelemetry>),
     GenerationFinished,
+    ModelCacheCleared(String),
     ArenaReport(Box<ArenaComparisonReport>),
     Planner {
         report: String,
@@ -726,8 +729,10 @@ struct BridgeContext {
     attached_slot: Arc<Mutex<Option<AttachedProcess>>>,
     checkpoint_watch: Arc<Mutex<(PathBuf, bool, u64)>>,
     image_cancel: Arc<Mutex<Arc<AtomicBool>>>,
+    pending_image_cancels: Arc<Mutex<VecDeque<Arc<AtomicBool>>>>,
     lora_cancel: Arc<AtomicBool>,
-    scratch_dit_cancel: Arc<AtomicBool>,
+    scratch_dit_cancel: Arc<Mutex<Arc<AtomicBool>>>,
+    pending_scratch_cancels: Arc<Mutex<VecDeque<Arc<AtomicBool>>>>,
     agent_cancel: Arc<AtomicBool>,
     voice_record_slot: Arc<Mutex<Option<Child>>>,
     voice_play_slot: Arc<Mutex<Option<Child>>>,
@@ -737,8 +742,10 @@ pub struct Bridge {
     commands: mpsc::Sender<BridgeCommand>,
     events: mpsc::Receiver<UiEvent>,
     image_cancel: Arc<Mutex<Arc<AtomicBool>>>,
+    pending_image_cancels: Arc<Mutex<VecDeque<Arc<AtomicBool>>>>,
     lora_cancel: Arc<AtomicBool>,
-    scratch_dit_cancel: Arc<AtomicBool>,
+    scratch_dit_cancel: Arc<Mutex<Arc<AtomicBool>>>,
+    pending_scratch_cancels: Arc<Mutex<VecDeque<Arc<AtomicBool>>>>,
     agent_cancel: Arc<AtomicBool>,
 }
 
@@ -751,8 +758,10 @@ impl Bridge {
         let attached: Arc<Mutex<Option<AttachedProcess>>> = Arc::new(Mutex::new(None));
         let checkpoint_watch = Arc::new(Mutex::new((PathBuf::from("./checkpoints"), true, 0u64)));
         let image_cancel = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
+        let pending_image_cancels = Arc::new(Mutex::new(VecDeque::new()));
         let lora_cancel = Arc::new(AtomicBool::new(false));
-        let scratch_dit_cancel = Arc::new(AtomicBool::new(false));
+        let scratch_dit_cancel = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
+        let pending_scratch_cancels = Arc::new(Mutex::new(VecDeque::new()));
         let agent_cancel = Arc::new(AtomicBool::new(false));
         let voice_record_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let voice_play_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
@@ -773,8 +782,10 @@ impl Bridge {
         let attached_clone = Arc::clone(&attached);
         let watch_clone = Arc::clone(&checkpoint_watch);
         let cancel_clone = Arc::clone(&image_cancel);
+        let pending_img_clone = Arc::clone(&pending_image_cancels);
         let lora_cancel_clone = Arc::clone(&lora_cancel);
         let scratch_dit_cancel_clone = Arc::clone(&scratch_dit_cancel);
+        let pending_scratch_clone = Arc::clone(&pending_scratch_cancels);
         let agent_cancel_clone = Arc::clone(&agent_cancel);
         let voice_rec_clone = Arc::clone(&voice_record_slot);
         let voice_play_clone = Arc::clone(&voice_play_slot);
@@ -789,8 +800,10 @@ impl Bridge {
                         attached_slot: Arc::clone(&attached_clone),
                         checkpoint_watch: Arc::clone(&watch_clone),
                         image_cancel: Arc::clone(&cancel_clone),
+                        pending_image_cancels: Arc::clone(&pending_img_clone),
                         lora_cancel: Arc::clone(&lora_cancel_clone),
                         scratch_dit_cancel: Arc::clone(&scratch_dit_cancel_clone),
+                        pending_scratch_cancels: Arc::clone(&pending_scratch_clone),
                         agent_cancel: Arc::clone(&agent_cancel_clone),
                         voice_record_slot: Arc::clone(&voice_rec_clone),
                         voice_play_slot: Arc::clone(&voice_play_clone),
@@ -806,17 +819,43 @@ impl Bridge {
             commands,
             events,
             image_cancel,
+            pending_image_cancels,
             lora_cancel,
             scratch_dit_cancel,
+            pending_scratch_cancels,
             agent_cancel,
         }
     }
 
     pub fn send(&self, command: BridgeCommand) {
         if matches!(command, BridgeCommand::CancelImageWorkflow) {
-            if let Ok(guard) = self.image_cancel.lock() {
+            let guard = match self.image_cancel.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.store(true, Ordering::SeqCst);
+            return;
+        }
+        if matches!(command, BridgeCommand::QueueImageWorkflow(_)) {
+            // Allocate the new run's cancel token synchronously on `send()` so any subsequent
+            // `CancelImageWorkflow` cancels it immediately even while still queued in `commands`.
+            let fresh = Arc::new(AtomicBool::new(false));
+            {
+                let mut guard = match self.image_cancel.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
                 guard.store(true, Ordering::SeqCst);
+                *guard = Arc::clone(&fresh);
             }
+            {
+                let mut pending = match self.pending_image_cancels.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                pending.push_back(fresh);
+            }
+            let _ = self.commands.send(command);
             return;
         }
         if matches!(command, BridgeCommand::CancelImageLoraTraining) {
@@ -824,7 +863,31 @@ impl Bridge {
             return;
         }
         if matches!(command, BridgeCommand::StopScratchDitTrain) {
-            self.scratch_dit_cancel.store(true, Ordering::SeqCst);
+            let guard = match self.scratch_dit_cancel.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.store(true, Ordering::SeqCst);
+            return;
+        }
+        if matches!(command, BridgeCommand::StartScratchDitTrain(_)) {
+            let fresh = Arc::new(AtomicBool::new(false));
+            {
+                let mut guard = match self.scratch_dit_cancel.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard.store(true, Ordering::SeqCst);
+                *guard = Arc::clone(&fresh);
+            }
+            {
+                let mut pending = match self.pending_scratch_cancels.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                pending.push_back(fresh);
+            }
+            let _ = self.commands.send(command);
             return;
         }
         if matches!(command, BridgeCommand::CancelAgentTurn) {
@@ -846,9 +909,24 @@ fn watcher_loop(
 ) {
     let persistent_db = ZirconDb::open_default().ok();
     let mut tick = 0u64;
+    let mut last_runs: Option<Vec<DiscoveredRun>> = None;
+    let mut last_has_alive = false;
     loop {
-        let runs = training::scan_all_external_runs(persistent_db.as_ref());
-        let _ = tx.send(UiEvent::ExternalRunsUpdated(runs));
+        let has_attached = attached_slot
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.is_some());
+
+        // Poll every 1s when a run is attached or alive; throttle to every 5s when idle
+        // to avoid scanning `.zigma/runs` and SQLite continuously while nothing is running.
+        if has_attached || last_has_alive || tick.is_multiple_of(5) {
+            let runs = training::scan_all_external_runs(persistent_db.as_ref());
+            last_has_alive = runs.iter().any(|r| r.is_alive);
+            if last_runs.as_ref() != Some(&runs) {
+                last_runs = Some(runs.clone());
+                let _ = tx.send(UiEvent::ExternalRunsUpdated(runs));
+            }
+        }
 
         if let Ok(mut guard) = attached_slot.lock() {
             let mut should_detach = false;
@@ -1110,21 +1188,40 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
             }
         }
         BridgeCommand::QueueImageWorkflow(launch) => {
-            let fresh_cancel = Arc::new(AtomicBool::new(false));
-            if let Ok(mut guard) = ctx.image_cancel.lock() {
-                // Permanently cancel any in-flight job so it cannot be un-cancelled by the new run.
+            let fresh_cancel = {
+                let mut pending = match ctx.pending_image_cancels.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                pending.pop_front()
+            }
+            .unwrap_or_else(|| {
+                let fresh = Arc::new(AtomicBool::new(false));
+                let mut guard = match ctx.image_cancel.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
                 guard.store(true, Ordering::SeqCst);
-                *guard = Arc::clone(&fresh_cancel);
+                *guard = Arc::clone(&fresh);
+                fresh
+            });
+            if fresh_cancel.load(Ordering::SeqCst) {
+                return;
             }
             image_workflow::handle_queue_image_workflow(launch, tx, fresh_cancel);
         }
         BridgeCommand::CancelImageWorkflow => {
-            if let Ok(guard) = ctx.image_cancel.lock() {
-                guard.store(true, Ordering::SeqCst);
-            }
+            let guard = match ctx.image_cancel.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.store(true, Ordering::SeqCst);
         }
         BridgeCommand::ClearDiffusionCache => {
-            let freed = zigma_core::inference::sd_pipeline::clear_sd_model_cache();
+            let freed_sd = zigma_core::inference::sd_pipeline::clear_sd_model_cache();
+            let freed_gguf = zigma_core::inference::gguf_loader::clear_gguf_model_cache();
+            let freed_qwen = zigma_core::inference::model_loader::clear_qwen2_model_cache();
+            let freed_inf = inference::clear_inference_session_cache();
             let cleared_artifacts = image_workflow::clear_workflow_artifact_cache();
             let stats = image_workflow::workflow_artifact_cache_stats();
             let _ = tx.send(UiEvent::ImageCacheTelemetry {
@@ -1133,12 +1230,30 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
                 used_bytes: stats.used_bytes,
                 entries: stats.entries,
             });
-            let msg = if freed || cleared_artifacts > 0 {
+            let mut freed_parts: Vec<&'static str> = Vec::new();
+            if freed_sd {
+                freed_parts.push("diffusion");
+            }
+            if freed_gguf {
+                freed_parts.push("GGUF LLM");
+            }
+            if freed_qwen {
+                freed_parts.push("Qwen2 LLM");
+            }
+            if freed_inf {
+                freed_parts.push("checkpoint session");
+            }
+            let msg = if !freed_parts.is_empty() || cleared_artifacts > 0 {
+                let models_desc = if freed_parts.is_empty() {
+                    "no resident model weights".to_string()
+                } else {
+                    format!("resident {} weights", freed_parts.join(" + "))
+                };
                 format!(
-                    "Freed GPU-resident diffusion cache and cleared {cleared_artifacts} dirty-hash graph artifact(s)."
+                    "Freed {models_desc} and cleared {cleared_artifacts} dirty-hash graph artifact(s)."
                 )
             } else {
-                "Diffusion & graph artifact caches were already empty.".to_string()
+                "Diffusion, LLM, and graph artifact caches were already empty.".to_string()
             };
             let _ = tx.send(UiEvent::ImageNodeProgress {
                 node_id: None,
@@ -1150,6 +1265,27 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
                 preview_png: None,
             });
         }
+        BridgeCommand::ClearInferenceCache => {
+            let freed_gguf = zigma_core::inference::gguf_loader::clear_gguf_model_cache();
+            let freed_qwen = zigma_core::inference::model_loader::clear_qwen2_model_cache();
+            let freed_inf = inference::clear_inference_session_cache();
+            let mut freed_parts: Vec<&'static str> = Vec::new();
+            if freed_gguf {
+                freed_parts.push("GGUF LLM");
+            }
+            if freed_qwen {
+                freed_parts.push("Qwen2 LLM");
+            }
+            if freed_inf {
+                freed_parts.push("checkpoint session");
+            }
+            let msg = if freed_parts.is_empty() {
+                "Inference model caches were already empty.".to_string()
+            } else {
+                format!("Freed cached {} weights from memory.", freed_parts.join(" + "))
+            };
+            let _ = tx.send(UiEvent::ModelCacheCleared(msg));
+        }
         BridgeCommand::StartImageLoraTraining(launch) => {
             image_lora::handle_start_image_lora(launch, tx, ctx.lora_cancel);
         }
@@ -1157,10 +1293,34 @@ fn handle_command(command: BridgeCommand, ctx: BridgeContext) {
             ctx.lora_cancel.store(true, Ordering::SeqCst);
         }
         BridgeCommand::StartScratchDitTrain(launch) => {
-            image_scratch::handle_start_scratch_dit(launch, tx, ctx.scratch_dit_cancel);
+            let fresh_cancel = {
+                let mut pending = match ctx.pending_scratch_cancels.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                pending.pop_front()
+            }
+            .unwrap_or_else(|| {
+                let fresh = Arc::new(AtomicBool::new(false));
+                let mut guard = match ctx.scratch_dit_cancel.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard.store(true, Ordering::SeqCst);
+                *guard = Arc::clone(&fresh);
+                fresh
+            });
+            if fresh_cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            image_scratch::handle_start_scratch_dit(launch, tx, fresh_cancel);
         }
         BridgeCommand::StopScratchDitTrain => {
-            ctx.scratch_dit_cancel.store(true, Ordering::SeqCst);
+            let guard = match ctx.scratch_dit_cancel.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.store(true, Ordering::SeqCst);
         }
         BridgeCommand::GenerateScratchDitImage(launch) => {
             image_scratch::handle_generate_scratch_dit(launch, tx);

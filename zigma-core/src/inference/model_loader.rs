@@ -136,6 +136,25 @@ struct CachedQwen2 {
 
 static QWEN2_CACHE: OnceLock<Mutex<Option<CachedQwen2>>> = OnceLock::new();
 
+/// Drops any cached Qwen2 safetensors weights from RAM/VRAM.
+/// Uses `try_lock()` so eviction never stalls the UI bridge thread while generation is active.
+pub fn clear_qwen2_model_cache() -> bool {
+    if let Some(lock) = QWEN2_CACHE.get() {
+        if let Ok(mut guard) = lock.try_lock() {
+            return guard.take().is_some();
+        }
+    }
+    false
+}
+
+/// Returns true if a Qwen2 model is currently cached in memory.
+pub fn is_qwen2_model_cached() -> bool {
+    QWEN2_CACHE
+        .get()
+        .and_then(|lock| lock.try_lock().ok())
+        .is_some_and(|guard| guard.is_some())
+}
+
 fn format_candle_err(prefix: &str, err: candle::Error) -> String {
     let msg = err.to_string();
     if msg.trim().is_empty() {
@@ -567,9 +586,10 @@ where
 
     if needs_reload {
         *guard = None;
-        // Reclaim any GPU-resident Stable Diffusion weights before loading a 5.7 GB Qwen2 LLM
+        // Reclaim any GPU-resident Stable Diffusion or GGUF weights before loading a Qwen2 LLM
         // on 16 GiB unified-memory Apple Silicon hosts.
         let _ = crate::inference::sd_pipeline::clear_sd_model_cache();
+        let _ = crate::inference::gguf_loader::clear_gguf_model_cache();
         let tok_path = find_qwen_tokenizer(&params.model_path, params.tokenizer_path.as_deref())?;
         let tokenizer = tokenizers::Tokenizer::from_file(&tok_path)
             .map_err(|e| format!("Failed to load Qwen2 tokenizer {}: {e}", tok_path.display()))?;

@@ -294,6 +294,47 @@ fn sinusoidal_timestep_embedding(
     }
 }
 
+/// Helper store for loading LTX-Video DiT layers directly from GGUF `QTensor`s without
+/// dequantizing 2D weight matrices into dense FP16/FP32 tensors.
+struct GgufTensorStore {
+    qtensors: HashMap<String, candle::quantized::QTensor>,
+    dtype: DType,
+    device: Device,
+}
+
+impl GgufTensorStore {
+    fn take_tensor(&mut self, key: &str) -> Result<Tensor> {
+        let qt = self.qtensors.remove(key).ok_or_else(|| {
+            candle::Error::Msg(format!("Missing GGUF tensor '{key}' in LTX checkpoint"))
+        })?;
+        let t = qt.dequantize(&self.device)?;
+        if t.dtype() != self.dtype {
+            t.to_dtype(self.dtype)
+        } else {
+            Ok(t)
+        }
+    }
+
+    fn take_linear(&mut self, prefix: &str, bias: bool) -> Result<LtxLinear> {
+        let w_key = format!("{prefix}.weight");
+        let qt = self.qtensors.remove(&w_key).ok_or_else(|| {
+            candle::Error::Msg(format!("Missing GGUF weight '{w_key}' in LTX checkpoint"))
+        })?;
+        let b = if bias {
+            let b_key = format!("{prefix}.bias");
+            if self.qtensors.contains_key(&b_key) {
+                Some(self.take_tensor(&b_key)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let qmm = QMatMul::from_qtensor(qt)?;
+        Ok(LtxLinear::quantized(qmm, b))
+    }
+}
+
 /// AdaLN-Single timestep conditioning producing 6 global modulation vectors `[B, 6, hidden]`.
 pub struct AdaLayerNormSingle {
     linear_1: LtxLinear,
@@ -317,6 +358,18 @@ impl AdaLayerNormSingle {
             vb.pp("emb.timestep_embedder.linear_2"),
         )?;
         let out_proj = LtxLinear::dense(hidden_size, 6 * hidden_size, true, vb.pp("linear"))?;
+        Ok(Self {
+            linear_1,
+            linear_2,
+            out_proj,
+            hidden_size,
+        })
+    }
+
+    fn load_gguf(hidden_size: usize, prefix: &str, store: &mut GgufTensorStore) -> Result<Self> {
+        let linear_1 = store.take_linear(&format!("{prefix}.emb.timestep_embedder.linear_1"), true)?;
+        let linear_2 = store.take_linear(&format!("{prefix}.emb.timestep_embedder.linear_2"), true)?;
+        let out_proj = store.take_linear(&format!("{prefix}.linear"), true)?;
         Ok(Self {
             linear_1,
             linear_2,
@@ -377,6 +430,25 @@ impl LtxAttention {
         })
     }
 
+    fn load_gguf(
+        num_heads: usize,
+        head_dim: usize,
+        eps: f64,
+        prefix: &str,
+        store: &mut GgufTensorStore,
+    ) -> Result<Self> {
+        Ok(Self {
+            to_q: store.take_linear(&format!("{prefix}.to_q"), true)?,
+            to_k: store.take_linear(&format!("{prefix}.to_k"), true)?,
+            to_v: store.take_linear(&format!("{prefix}.to_v"), true)?,
+            to_out: store.take_linear(&format!("{prefix}.to_out.0"), true)?,
+            q_norm: LtxRmsNorm::from_tensor(store.take_tensor(&format!("{prefix}.norm_q.weight"))?, eps),
+            k_norm: LtxRmsNorm::from_tensor(store.take_tensor(&format!("{prefix}.norm_k.weight"))?, eps),
+            num_heads,
+            head_dim,
+        })
+    }
+
     pub fn forward(
         &self,
         x: &Tensor,
@@ -384,6 +456,7 @@ impl LtxAttention {
         rope: Option<(&Tensor, &Tensor)>,
     ) -> Result<Tensor> {
         let (b, n_q, _) = x.dims3()?;
+        let in_dtype = x.dtype();
         let kv_in = context.unwrap_or(x);
         let (_, n_kv, _) = kv_in.dims3()?;
 
@@ -409,11 +482,34 @@ impl LtxAttention {
             k = apply_rope_3d(&k, cos, sin)?;
         }
 
+        // Chunked F32 attention prevents multi-GB O(N^2) OOM on 3D video tokens (e.g., 5.78 GB
+        // at 1280x768x49f) and avoids FP16 softmax overflow.
         let scale = 1.0 / (self.head_dim as f64).sqrt();
-        let attn_scores = (q.matmul(&k.transpose(2, 3)?)? * scale)?;
-        let attn_probs = candle_nn::ops::softmax_last_dim(&attn_scores)?;
-        let ctx = attn_probs
-            .matmul(&v)?
+        let kt_f32 = (k.transpose(2, 3)?.to_dtype(DType::F32)? * scale)?;
+        let v_f32 = v.to_dtype(DType::F32)?;
+        let q_chunk = 512usize;
+        let attended_f32 = if n_q <= q_chunk {
+            let scores = q.to_dtype(DType::F32)?.matmul(&kt_f32)?;
+            candle_nn::ops::softmax_last_dim(&scores)?.matmul(&v_f32)?
+        } else {
+            let mut chunks = Vec::with_capacity(n_q.div_ceil(q_chunk));
+            let mut start = 0usize;
+            while start < n_q {
+                let len = (n_q - start).min(q_chunk);
+                let q_slice = q.narrow(2, start, len)?.to_dtype(DType::F32)?;
+                let scores = q_slice.matmul(&kt_f32)?;
+                let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+                chunks.push(probs.matmul(&v_f32)?);
+                start += len;
+            }
+            Tensor::cat(&chunks, 2)?
+        };
+        let attended = if in_dtype != DType::F32 {
+            attended_f32.to_dtype(in_dtype)?
+        } else {
+            attended_f32
+        };
+        let ctx = attended
             .transpose(1, 2)?
             .contiguous()?
             .reshape((b, n_q, self.num_heads * self.head_dim))?;
@@ -433,6 +529,13 @@ impl LtxFeedForward {
         Ok(Self {
             proj_in: LtxLinear::dense(hidden_size, inner, true, vb.pp("net.0.proj"))?,
             proj_out: LtxLinear::dense(inner, hidden_size, true, vb.pp("net.2"))?,
+        })
+    }
+
+    fn load_gguf(prefix: &str, store: &mut GgufTensorStore) -> Result<Self> {
+        Ok(Self {
+            proj_in: store.take_linear(&format!("{prefix}.net.0.proj"), true)?,
+            proj_out: store.take_linear(&format!("{prefix}.net.2"), true)?,
         })
     }
 
@@ -472,6 +575,32 @@ impl LtxTransformerBlock {
             vb.pp("attn2"),
         )?;
         let ff = LtxFeedForward::load(hidden, vb.pp("ff"))?;
+        Ok(Self {
+            scale_shift_table,
+            attn1,
+            attn2,
+            ff,
+            eps: cfg.eps,
+        })
+    }
+
+    fn load_gguf(cfg: &LtxDitConfig, prefix: &str, store: &mut GgufTensorStore) -> Result<Self> {
+        let scale_shift_table = store.take_tensor(&format!("{prefix}.scale_shift_table"))?;
+        let attn1 = LtxAttention::load_gguf(
+            cfg.num_attention_heads,
+            cfg.attention_head_dim,
+            cfg.eps,
+            &format!("{prefix}.attn1"),
+            store,
+        )?;
+        let attn2 = LtxAttention::load_gguf(
+            cfg.num_attention_heads,
+            cfg.attention_head_dim,
+            cfg.eps,
+            &format!("{prefix}.attn2"),
+            store,
+        )?;
+        let ff = LtxFeedForward::load_gguf(&format!("{prefix}.ff"), store)?;
         Ok(Self {
             scale_shift_table,
             attn1,
@@ -576,7 +705,8 @@ impl LtxVideoTransformer3DModel {
         })
     }
 
-    /// Loads an LTX-Video DiT checkpoint from `.safetensors` (stripping optional `model.diffusion_model.` prefix).
+    /// Loads an LTX-Video DiT checkpoint from `.safetensors` (stripping optional `model.diffusion_model.` prefix
+    /// and skipping unused VAE / text-encoder weights in combined checkpoints).
     pub fn load_from_safetensors(
         path: &Path,
         cfg: LtxDitConfig,
@@ -586,7 +716,18 @@ impl LtxVideoTransformer3DModel {
         let mmap = unsafe { candle::safetensors::MmapedSafetensors::new(path) }
             .map_err(|e| format!("Failed opening LTX safetensors {}: {e}", path.display()))?;
         let mut map = HashMap::new();
+        let mut loaded = 0usize;
         for (name, _) in mmap.tensors() {
+            // Skip VAE and text-encoder tensors bundled in combined LTX checkpoints (~1.6 GB savings).
+            if name.starts_with("vae.")
+                || name.starts_with("first_stage_model.")
+                || name.starts_with("text_encoder.")
+                || name.starts_with("cond_stage_model.")
+                || name.starts_with("decoder.")
+                || name.starts_with("encoder.")
+            {
+                continue;
+            }
             let clean = name
                 .strip_prefix("model.diffusion_model.")
                 .or_else(|| name.strip_prefix("transformer."))
@@ -603,13 +744,22 @@ impl LtxVideoTransformer3DModel {
                 })
                 .map_err(|e| format!("Failed loading tensor {name}: {e}"))?;
             map.insert(clean, t);
+            loaded += 1;
+            if device.is_metal() && loaded.is_multiple_of(32) {
+                let _ = device.synchronize();
+            }
+        }
+        drop(mmap);
+        if device.is_metal() {
+            let _ = device.synchronize();
         }
         let vb = VarBuilder::from_tensors(map, dtype, device);
         Self::load(cfg, vb).map_err(|e| format!("Failed building LTX DiT from safetensors: {e}"))
     }
 
     /// Loads an LTX-Video DiT checkpoint from quantized `.gguf` (`Q4_K_M`, `Q8_0`, etc.).
-    /// Dequantizes 1D norms/biases to `dtype` and wraps 2D weight matrices in `QMatMul` (or dense tensors).
+    /// Keeps 2D weight matrices quantized via `LtxLinear::Quantized` (`QMatMul`) instead of
+    /// dequantizing the entire 2B model to dense FP16/FP32 (~3×–6× memory reduction).
     pub fn load_from_gguf(
         path: &Path,
         cfg: LtxDitConfig,
@@ -621,9 +771,15 @@ impl LtxVideoTransformer3DModel {
         let content = gguf_file::Content::read(&mut file)
             .map_err(|e| format!("Failed parsing LTX GGUF header {}: {e}", path.display()))?;
 
-        let mut map = HashMap::new();
+        let mut qtensors = HashMap::new();
         let names: Vec<String> = content.tensor_infos.keys().cloned().collect();
         for name in names {
+            if name.starts_with("vae.")
+                || name.starts_with("first_stage_model.")
+                || name.starts_with("text_encoder.")
+            {
+                continue;
+            }
             let clean = name
                 .strip_prefix("model.diffusion_model.")
                 .or_else(|| name.strip_prefix("transformer."))
@@ -632,20 +788,59 @@ impl LtxVideoTransformer3DModel {
             let qtensor = content
                 .tensor(&mut file, &name, device)
                 .map_err(|e| format!("Failed reading GGUF tensor {name}: {e}"))?;
-            let dense = qtensor
-                .dequantize(device)
-                .and_then(|t| {
-                    if t.dtype() != dtype {
-                        t.to_dtype(dtype)
-                    } else {
-                        Ok(t)
-                    }
-                })
-                .map_err(|e| format!("Failed dequantizing GGUF tensor {name}: {e}"))?;
-            map.insert(clean, dense);
+            qtensors.insert(clean, qtensor);
         }
-        let vb = VarBuilder::from_tensors(map, dtype, device);
-        Self::load(cfg, vb).map_err(|e| format!("Failed building LTX DiT from GGUF: {e}"))
+        drop(file);
+
+        let hidden = cfg.hidden_size();
+        let mut store = GgufTensorStore {
+            qtensors,
+            dtype,
+            device: device.clone(),
+        };
+        let proj_in = store
+            .take_linear("proj_in", true)
+            .map_err(|e| format!("Failed loading GGUF proj_in: {e}"))?;
+        let caption_proj_1 = store
+            .take_linear("caption_projection.linear_1", true)
+            .map_err(|e| format!("Failed loading GGUF caption_projection.linear_1: {e}"))?;
+        let caption_proj_2 = store
+            .take_linear("caption_projection.linear_2", true)
+            .map_err(|e| format!("Failed loading GGUF caption_projection.linear_2: {e}"))?;
+        let adaln_single = AdaLayerNormSingle::load_gguf(hidden, "time_embed", &mut store)
+            .map_err(|e| format!("Failed loading GGUF time_embed: {e}"))?;
+
+        let mut blocks = Vec::with_capacity(cfg.num_layers);
+        for i in 0..cfg.num_layers {
+            blocks.push(
+                LtxTransformerBlock::load_gguf(
+                    &cfg,
+                    &format!("transformer_blocks.{i}"),
+                    &mut store,
+                )
+                .map_err(|e| format!("Failed loading GGUF transformer_blocks.{i}: {e}"))?,
+            );
+        }
+        let scale_shift_table = store
+            .take_tensor("scale_shift_table")
+            .map_err(|e| format!("Failed loading GGUF scale_shift_table: {e}"))?;
+        let proj_out = store
+            .take_linear("proj_out", true)
+            .map_err(|e| format!("Failed loading GGUF proj_out: {e}"))?;
+        drop(store);
+        if device.is_metal() {
+            let _ = device.synchronize();
+        }
+        Ok(Self {
+            config: cfg,
+            proj_in,
+            caption_proj_1,
+            caption_proj_2,
+            adaln_single,
+            blocks,
+            scale_shift_table,
+            proj_out,
+        })
     }
 
     /// Runs a single forward velocity prediction `v_pred` on patchified video tokens.

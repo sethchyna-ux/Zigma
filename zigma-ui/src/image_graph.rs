@@ -514,16 +514,27 @@ pub fn flatten_compound_subgraphs(
     let mut cur_edges = edges.to_vec();
     let mut cur_bypassed = bypassed.to_vec();
 
-    for depth in 0..8 {
-        let Some(compound_idx) = cur_nodes
+    // Each outer iteration expands all `CompoundSubgraph` nodes currently present at this depth
+    // level, so flat graphs with many sibling subgraphs succeed while true nesting > 8 is rejected.
+    for depth in 0..=8 {
+        if !cur_nodes
             .iter()
-            .position(|n| n.kind == StudioNodeKind::CompoundSubgraph)
-        else {
+            .any(|n| n.kind == StudioNodeKind::CompoundSubgraph)
+        {
             return Ok((cur_nodes, cur_edges, cur_bypassed));
-        };
-        if depth == 7 {
+        }
+        if depth == 8 {
             return Err("CompoundSubgraph nesting exceeded maximum depth (8)".into());
         }
+        let level_ids: Vec<usize> = cur_nodes
+            .iter()
+            .filter(|n| n.kind == StudioNodeKind::CompoundSubgraph)
+            .map(|n| n.id)
+            .collect();
+        for target_id in level_ids {
+            let Some(compound_idx) = cur_nodes.iter().position(|n| n.id == target_id) else {
+                continue;
+            };
         let compound = cur_nodes.remove(compound_idx);
         let compound_id = compound.id;
         let compound_mode = {
@@ -672,6 +683,7 @@ pub fn flatten_compound_subgraphs(
         cur_bypassed.retain(|&id| id != compound_id);
         cur_nodes.extend(sg.inner_nodes);
         cur_edges = next_edges;
+        }
     }
 
     Ok((cur_nodes, cur_edges, cur_bypassed))
@@ -1186,8 +1198,9 @@ fn compute_single_node_digest(
         }
         StudioNodeKind::ZigmaLlmExpander => {
             hasher.update(format!(
-                "llm:{}|temp:{:.3}|prompt:{}",
+                "llm:{}|model:{}|temp:{:.3}|prompt:{}",
                 ctx.llm_checkpoint.trim(),
+                ctx.model_path.trim(),
                 ctx.temperature,
                 ctx.prompt
             ));
@@ -1200,8 +1213,11 @@ fn compute_single_node_digest(
         }
         StudioNodeKind::EmptyLatentImage => {
             hasher.update(format!(
-                "latent:{}x{}x{}",
-                ctx.width, ctx.height, ctx.num_frames
+                "latent:{}x{}x{}|init:{}",
+                ctx.width,
+                ctx.height,
+                ctx.num_frames,
+                ctx.init_image_path.trim()
             ));
         }
         StudioNodeKind::LoadI2vImage => {
@@ -1222,13 +1238,14 @@ fn compute_single_node_digest(
         }
         StudioNodeKind::KSampler => {
             hasher.update(format!(
-                "ks:steps={}|cfg={:.3}|den={:.3}|samp={}|sched={}|seed={}|ctrl={}:{}:{:.3}|mask={}",
+                "ks:steps={}|cfg={:.3}|den={:.3}|samp={}|sched={}|seed={}|init={}|ctrl={}:{}:{:.3}|mask={}",
                 ctx.steps,
                 ctx.cfg_scale,
                 ctx.denoise,
                 ctx.sampler,
                 ctx.scheduler,
                 ctx.seed,
+                ctx.init_image_path.trim(),
                 ctx.control_image_path.trim(),
                 ctx.control_mode,
                 ctx.control_strength,
@@ -1298,14 +1315,29 @@ pub fn compute_graph_node_digests(
     bypassed: &[usize],
     ctx: &GraphDigestContext,
 ) -> HashMap<usize, String> {
-    let bypassed_set: HashSet<usize> = bypassed.iter().copied().collect();
-    let mut memo = HashMap::with_capacity(nodes.len());
-    for node in nodes {
+    // Flatten `CompoundSubgraph`s first (matching `compile_image_graph`) so returned
+    // digest keys align with the flattened node IDs in `CompiledImageGraph`.
+    let flattened = if nodes
+        .iter()
+        .any(|n| n.kind == StudioNodeKind::CompoundSubgraph)
+    {
+        flatten_compound_subgraphs(nodes, edges, bypassed).ok()
+    } else {
+        None
+    };
+    let (eff_nodes, eff_edges, eff_bypassed): (&[StudioNode], &[GraphEdge], &[usize]) =
+        match flattened.as_ref() {
+            Some((fnodes, fedges, fbypassed)) => (fnodes, fedges, fbypassed),
+            None => (nodes, edges, bypassed),
+        };
+    let bypassed_set: HashSet<usize> = eff_bypassed.iter().copied().collect();
+    let mut memo = HashMap::with_capacity(eff_nodes.len());
+    for node in eff_nodes {
         let mut visiting = HashSet::new();
         compute_single_node_digest(
             node.id,
-            nodes,
-            edges,
+            eff_nodes,
+            eff_edges,
             &bypassed_set,
             ctx,
             &mut memo,
@@ -1827,6 +1859,9 @@ impl<'a> MathParser<'a> {
     }
 
     fn parse_power(&mut self, depth: usize) -> Result<f64, String> {
+        if depth > 64 {
+            return Err("MathExpression exceeded maximum nesting depth".into());
+        }
         let base = self.parse_unary(depth + 1)?;
         if matches!(self.peek(), Some(MathToken::Caret)) {
             self.next();
@@ -1838,6 +1873,9 @@ impl<'a> MathParser<'a> {
     }
 
     fn parse_unary(&mut self, depth: usize) -> Result<f64, String> {
+        if depth > 64 {
+            return Err("MathExpression exceeded maximum nesting depth".into());
+        }
         match self.peek() {
             Some(MathToken::Plus) => {
                 self.next();
@@ -2106,15 +2144,15 @@ impl<'a> ScalarEvalContext<'a> {
             }
             _ => {
                 // Non-utility node feeding a text/param pin (if any).
-                if let Some(p) = node.params.first() {
+                // Return via `result` so `visiting.remove(&node_id)` always executes below.
+                let val = node.params.first().and_then(|p| {
                     if let Some(t) = p.value.as_text() {
-                        return Ok(Some(ScalarEvalValue::Text(t.to_string())));
+                        Some(ScalarEvalValue::Text(t.to_string()))
+                    } else {
+                        p.value.as_f64().map(ScalarEvalValue::Number)
                     }
-                    if let Some(n) = p.value.as_f64() {
-                        return Ok(Some(ScalarEvalValue::Number(n)));
-                    }
-                }
-                Ok(None)
+                });
+                Ok(val)
             }
         };
 
@@ -4391,5 +4429,96 @@ mod tests {
         assert!(nodes
             .iter()
             .any(|n| n.kind == StudioNodeKind::CompoundSubgraph));
+    }
+
+    #[test]
+    fn math_parser_rejects_deep_unary_and_power_recursion_without_stack_overflow() {
+        let deep_unary = format!("{}1", "-".repeat(120));
+        let err_unary = eval_math_expression(&deep_unary, 0.0, 0.0, 0.0)
+            .expect_err("deep unary recursion must be rejected");
+        assert!(err_unary.contains("nesting depth"));
+
+        let deep_pow = "2^".repeat(120) + "2";
+        let err_pow = eval_math_expression(&deep_pow, 0.0, 0.0, 0.0)
+            .expect_err("deep power recursion must be rejected");
+        assert!(err_pow.contains("nesting depth"));
+    }
+
+    #[test]
+    fn flatten_allows_many_sibling_compound_subgraphs_at_depth_one() {
+        use super::{flatten_compound_subgraphs, group_nodes_into_compound};
+
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        for i in 0..9usize {
+            let base_id = 100 + i * 3;
+            for offset in 0..2usize {
+                let mut node = default_comfy_graph_nodes()[0].clone();
+                node.id = base_id + offset;
+                node.kind = StudioNodeKind::FloatConstant;
+                node.title = format!("Const {i}_{offset}");
+                node.inputs.clear();
+                node.outputs = vec![crate::state::GraphPort {
+                    name: "val".into(),
+                    port_type: PortType::Float,
+                    param_key: None,
+                }];
+                node.params = super::default_params_for_kind(StudioNodeKind::FloatConstant);
+                nodes.push(node);
+            }
+            group_nodes_into_compound(
+                &mut nodes,
+                &mut edges,
+                &[base_id, base_id + 1],
+                format!("Group {i}"),
+            )
+            .expect("group sibling subgraph");
+        }
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| n.kind == StudioNodeKind::CompoundSubgraph)
+                .count(),
+            9
+        );
+        let (flat_nodes, _, _) =
+            flatten_compound_subgraphs(&nodes, &edges, &[]).expect("9 siblings at depth 1 flatten");
+        assert_eq!(
+            flat_nodes
+                .iter()
+                .filter(|n| n.kind == StudioNodeKind::FloatConstant)
+                .count(),
+            18
+        );
+    }
+
+    #[test]
+    fn dirty_hash_tracks_init_image_path_for_img2img_workflows() {
+        use super::{compute_graph_node_digests, GraphDigestContext};
+
+        let nodes = default_comfy_graph_nodes();
+        let edges = default_comfy_graph_edges();
+        let compiled = compile_image_graph(&nodes, &edges, &[]).expect("compile");
+        let mut ctx_a = GraphDigestContext {
+            schema_version: 3,
+            workflow_mode: "t2i".into(),
+            model_path: "models/test.safetensors".into(),
+            init_image_path: "data/img_a.png".into(),
+            width: 512,
+            height: 512,
+            steps: 20,
+            cfg_scale: 7.0,
+            denoise: 0.75,
+            seed: 42,
+            ..Default::default()
+        };
+        let d_a = compute_graph_node_digests(&nodes, &edges, &[], &ctx_a);
+        ctx_a.init_image_path = "data/img_b.png".into();
+        let d_b = compute_graph_node_digests(&nodes, &edges, &[], &ctx_a);
+        assert_ne!(
+            d_a.get(&compiled.vae_node_id),
+            d_b.get(&compiled.vae_node_id),
+            "changing init_image_path must invalidate downstream VaeDecode digest"
+        );
     }
 }

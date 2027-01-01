@@ -2532,6 +2532,22 @@ impl Default for ScratchDitUiState {
     }
 }
 
+/// Clamps deserialized or user-configured inpaint mask dimensions to a safe non-zero range
+/// so corrupted profiles cannot underflow (`0 - 1`) or trigger multi-GiB allocations.
+pub fn sanitize_inpaint_mask_size(size: (u32, u32)) -> (u32, u32) {
+    let w = if size.0 == 0 {
+        128
+    } else {
+        size.0.clamp(16, 1024)
+    };
+    let h = if size.1 == 0 {
+        128
+    } else {
+        size.1.clamp(16, 1024)
+    };
+    (w, h)
+}
+
 #[derive(Debug, Clone)]
 pub struct ImageStudioState {
     pub active_tab: String,
@@ -2574,7 +2590,10 @@ pub struct ImageStudioState {
     pub total_steps: usize,
     pub ms_per_step: f64,
     pub status_line: String,
+    /// Last completed render PNG (preserved during generation so Split-Wipe "Before" captures it).
     pub latest_png_bytes: Option<Vec<u8>>,
+    /// Ephemeral intermediate denoising preview PNG shown while `is_generating == true`.
+    pub live_preview_png_bytes: Option<Vec<u8>>,
     pub latest_output_path: Option<String>,
     pub history: Vec<zigma_core::db::ImageGenerationRow>,
     // --- Video Generation (T2V / I2V) State ---
@@ -2595,6 +2614,7 @@ pub struct ImageStudioState {
     pub camera_motion: String, // "none", "zoom_in", "pan_left", "pan_right", "orbit", "subtle_breathe"
     pub i2v_noise_aug: String, // "0.18" default
     pub video_frames_png: Vec<Vec<u8>>, // Decoded PNG frames for live looping playback
+    pub video_frames_rev: u64,          // Monotonic revision bumped when `video_frames_png` changes
     pub video_playing: bool,
     pub active_video_frame_idx: usize,
     pub last_frame_tick_ms: i64,
@@ -2605,6 +2625,7 @@ pub struct ImageStudioState {
     pub inpaint_erase: bool,
     pub inpaint_mask_size: (u32, u32),
     pub inpaint_mask: Vec<u8>,
+    pub inpaint_mask_rev: u64,
     // --- Phase 5: Split Wipe, Outpaint & Regional Conditioning ---
     pub previous_png_bytes: Option<Vec<u8>>,
     pub viewport_split_compare: bool,
@@ -2701,6 +2722,7 @@ impl Default for ImageStudioState {
             status_line: "Graph ready — 9 nodes linked (execution target is capability-selected)"
                 .into(),
             latest_png_bytes: None,
+            live_preview_png_bytes: None,
             latest_output_path: None,
             history: Vec::new(),
             workflow_mode: "t2i".into(),
@@ -2720,6 +2742,7 @@ impl Default for ImageStudioState {
             camera_motion: "zoom_in".into(),
             i2v_noise_aug: "0.18".into(),
             video_frames_png: Vec::new(),
+            video_frames_rev: 0,
             video_playing: true,
             active_video_frame_idx: 0,
             last_frame_tick_ms: 0,
@@ -2729,6 +2752,7 @@ impl Default for ImageStudioState {
             inpaint_erase: false,
             inpaint_mask_size: (128, 128),
             inpaint_mask: Vec::new(),
+            inpaint_mask_rev: 0,
             previous_png_bytes: None,
             viewport_split_compare: false,
             viewport_split_ratio: 0.5,
@@ -3534,5 +3558,12 @@ mod tests {
         state.record_tok_per_sec(590.0);
         // Should drop the 44.0 and average 600, 610, 590 = 600.0
         assert_eq!(state.rolling_avg_tok_per_sec(), 600.0);
+    }
+
+    #[test]
+    fn sanitizes_corrupted_inpaint_mask_dimensions() {
+        assert_eq!(super::sanitize_inpaint_mask_size((0, 0)), (128, 128));
+        assert_eq!(super::sanitize_inpaint_mask_size((4, 99_999)), (16, 1024));
+        assert_eq!(super::sanitize_inpaint_mask_size((256, 512)), (256, 512));
     }
 }

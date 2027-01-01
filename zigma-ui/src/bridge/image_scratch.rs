@@ -2,8 +2,13 @@ use super::UiEvent;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc,
+    mpsc, Arc, Mutex, OnceLock,
 };
+
+fn scratch_train_run_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 use zigma_core::training::corpus_bpe::CorpusBpeTokenizer;
 use zigma_core::training::image_scratch::{
     generate_scratch_dit, train_scratch_dit, train_scratch_dit_distributed,
@@ -71,8 +76,16 @@ pub(super) fn handle_start_scratch_dit(
     tx: mpsc::Sender<UiEvent>,
     cancel_flag: Arc<AtomicBool>,
 ) {
-    cancel_flag.store(false, Ordering::SeqCst);
+    // Runs on its own dedicated `cancel_flag` and serializes via `scratch_train_run_lock` so a
+    // restarted training run waits for the prior cancelled run to release GPU/checkpoint files.
     std::thread::spawn(move || {
+        let _run_guard = match scratch_train_run_lock().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if cancel_flag.load(Ordering::SeqCst) {
+            return;
+        }
         let (vocab_size, encoder) = match build_encoder(launch.tokenizer_path.as_ref()) {
             Ok(v) => v,
             Err(e) => {

@@ -968,10 +968,15 @@ fn render_program_end_card(
                     .strong()
                     .color(TEXT_PRIMARY),
             );
+            let mem_str = if conn.program_mem_gb > 0.0 && conn.program_mem_gb < 1.0 {
+                format!("{:.0} MiB", conn.program_mem_gb * 1024.0)
+            } else {
+                format!("{:.2} GiB", conn.program_mem_gb)
+            };
             ui.label(
                 RichText::new(format!(
-                    "Running: {} • CPU: {:.0}% • Mem: {:.1} GB",
-                    conn.live_program_command, conn.program_cpu_pct, conn.program_mem_gb
+                    "Running: {} • CPU: {:.1}% • App Mem: {}",
+                    conn.live_program_command, conn.program_cpu_pct, mem_str
                 ))
                 .size(10.5)
                 .color(TEXT_MUTED),

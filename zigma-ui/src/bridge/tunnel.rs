@@ -810,7 +810,7 @@ impl TunnelUiBridge {
     /// studio task status into `TunnelHub` connections so the UI reflects real telemetry.
     pub fn sync_live_telemetry(&mut self, ctx: TunnelLiveTelemetry<'_>) {
         const GIB: f32 = (1024.0 * 1024.0 * 1024.0) as f32;
-        let prog_mem_gb = ctx.sys.ram_used_bytes as f32 / GIB;
+        let prog_mem_gb = ctx.sys.process_mem_bytes as f32 / GIB;
         let local_vram_used_gb = ctx
             .sys
             .vram_used_bytes
@@ -852,7 +852,7 @@ impl TunnelUiBridge {
             let matches_worker = !clean_worker_ep.is_empty() && conn.node_ip == clean_worker_ep;
 
             let _ = self.hub.update_connection(&conn.tunnel_id, |c| {
-                c.program_cpu_pct = ctx.sys.cpu_percent;
+                c.program_cpu_pct = ctx.sys.process_cpu_percent;
                 c.program_mem_gb = prog_mem_gb;
                 c.mcp_tool_count = Some(ctx.mcp_tool_count);
 
@@ -1371,6 +1371,8 @@ mod tests {
             cpu_percent: 42.5,
             ram_used_bytes: 8 * 1024 * 1024 * 1024,
             ram_total_bytes: 16 * 1024 * 1024 * 1024,
+            process_mem_bytes: 384 * 1024 * 1024,
+            process_cpu_percent: 3.5,
             gpu_percent: Some(30.0),
             vram_used_bytes: Some(2 * 1024 * 1024 * 1024),
             vram_total_bytes: None,
@@ -1397,8 +1399,8 @@ mod tests {
         });
 
         let updated = bridge.active_connection().expect("updated connection");
-        assert!((updated.program_cpu_pct - 42.5).abs() < 0.01);
-        assert!((updated.program_mem_gb - 8.0).abs() < 0.01);
+        assert!((updated.program_cpu_pct - 3.5).abs() < 0.01);
+        assert!((updated.program_mem_gb - 0.375).abs() < 0.01);
         assert_eq!(updated.mcp_tool_count, Some(28));
         assert!((updated.node_vram_used_gb - 6.0).abs() < 0.01);
         assert!((updated.node_vram_total_gb - 8.0).abs() < 0.01);

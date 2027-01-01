@@ -1,9 +1,10 @@
 use super::inference::{execute_model_generation, SamplingParams};
 use super::{ImageWorkflowLaunch, UiEvent};
 use crate::image_graph::NodeLifecycleState;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
@@ -15,6 +16,8 @@ use zigma_core::training::{
 };
 
 /// Content-addressed artifact stored in the bounded workflow LRU cache.
+/// Large image buffers use `Arc<[u8]>` so cache hits never deep-clone multi-MiB payloads under
+/// the global cache mutex.
 #[derive(Debug, Clone)]
 pub(crate) enum CachedArtifact {
     ExpandedPrompt(String),
@@ -24,19 +27,19 @@ pub(crate) enum CachedArtifact {
     DecodedImage {
         width: u32,
         height: u32,
-        rgba: Vec<u8>,
-        png_bytes: Vec<u8>,
+        rgba: Arc<[u8]>,
+        png_bytes: Arc<[u8]>,
     },
 }
 
 impl CachedArtifact {
     fn approx_bytes(&self) -> usize {
         match self {
-            CachedArtifact::ExpandedPrompt(s) => s.len().max(16),
-            CachedArtifact::StageMarker { label } => label.len().max(16),
+            CachedArtifact::ExpandedPrompt(s) => s.capacity().max(16) + 64,
+            CachedArtifact::StageMarker { label } => label.capacity().max(16) + 64,
             CachedArtifact::DecodedImage {
                 rgba, png_bytes, ..
-            } => rgba.len() + png_bytes.len() + 64,
+            } => rgba.len() + png_bytes.len() + 96,
         }
     }
 }
@@ -90,7 +93,7 @@ impl WorkflowArtifactCache {
     }
 
     pub(crate) fn insert(&mut self, key: String, artifact: CachedArtifact) {
-        let bytes = artifact.approx_bytes();
+        let bytes = artifact.approx_bytes() + key.capacity();
         if bytes > self.max_bytes {
             return;
         }
@@ -126,6 +129,7 @@ impl WorkflowArtifactCache {
     pub(crate) fn clear(&mut self) -> usize {
         let count = self.slots.len();
         self.slots.clear();
+        self.slots.shrink_to_fit();
         self.used_bytes = 0;
         count
     }
@@ -170,6 +174,127 @@ fn cache_insert(key: String, artifact: CachedArtifact) {
     }
 }
 
+fn image_gen_run_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn validate_no_parent_traversal(path: &Path) -> Result<(), String> {
+    if path.to_string_lossy().contains('\0') {
+        return Err("LoRA dataset path contains NUL byte".into());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!(
+            "LoRA dataset path '{}' must not contain '..' traversal segments",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves a graph-supplied `StageToLoraDataset` directory strictly within the current workspace
+/// root so untrusted workflow JSON or agent mutations cannot write outside the workspace.
+pub(crate) fn resolve_safe_lora_dataset_dir(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    let rel = if trimmed.is_empty() {
+        PathBuf::from("data/staged_lora")
+    } else {
+        PathBuf::from(trimmed)
+    };
+    validate_no_parent_traversal(&rel)?;
+    let ws_root = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| format!("Failed resolving workspace root: {e}"))?;
+    let candidate = if rel.is_absolute() {
+        rel
+    } else {
+        ws_root.join(rel)
+    };
+    // Verify containment against the nearest existing ancestor (the leaf may not exist yet).
+    let mut probe = candidate.as_path();
+    while !probe.exists() {
+        match probe.parent() {
+            Some(parent) => probe = parent,
+            None => break,
+        }
+    }
+    let canon_ancestor = std::fs::canonicalize(probe)
+        .map_err(|e| format!("Failed canonicalizing dataset path ancestor: {e}"))?;
+    if !canon_ancestor.starts_with(&ws_root) {
+        return Err(format!(
+            "Refusing to stage LoRA dataset outside workspace root ({}): {}",
+            ws_root.display(),
+            candidate.display()
+        ));
+    }
+    Ok(candidate)
+}
+
+/// Computes a compact 16-hex-char fingerprint of LLM-relevant prompt expansion inputs so
+/// XY sweeps overriding prompt/temperature don't collide while image-only seed edits keep
+/// the expanded prompt cached.
+fn compute_llm_item_digest(launch: &ImageWorkflowLaunch) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(format!(
+        "temp={:.4}|model={}|llm={}|p={}",
+        launch.temperature,
+        launch.model_path.trim(),
+        launch
+            .llm_checkpoint
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        launch.prompt,
+    ));
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// Computes a compact 16-hex-char fingerprint of all mutable per-item launch parameters
+/// (batch seeds, XY-sweep overrides, prompts, dimensions, img2img path) so batch items and
+/// XY-sweep cells never collide on the same pre-computed `node_digests` cache key.
+fn compute_launch_item_digest(launch: &ImageWorkflowLaunch) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(format!(
+        "seed={}|steps={}|cfg={:.4}|{}x{}|den={:.4}|temp={:.4}|samp={}|sched={}|lora={:.4}|llm={}|f={}|fps={}|ms={:.4}|cam={}|init={}|p={}|np={}",
+        launch.seed,
+        launch.steps,
+        launch.cfg_scale,
+        launch.width,
+        launch.height,
+        launch.denoise,
+        launch.temperature,
+        launch.sampler,
+        launch.scheduler,
+        launch.lora_scale,
+        launch.use_llm_expander,
+        launch.num_frames,
+        launch.fps,
+        launch.motion_scale,
+        launch.camera_motion,
+        launch
+            .init_image_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        launch.prompt,
+        launch.negative_prompt,
+    ));
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
 /// Stages an approved Image Studio RGBA render and its caption sidecar into a Kohya/Zigma LoRA
 /// dataset directory, validating the written PNG dimensions for closed-loop LoRA curation.
 pub(crate) fn stage_image_to_lora_dataset(
@@ -177,6 +302,7 @@ pub(crate) fn stage_image_to_lora_dataset(
     dataset_dir: &Path,
     caption: &str,
 ) -> Result<(PathBuf, PathBuf), String> {
+    static STAGED_SEQ: AtomicU64 = AtomicU64::new(0);
     if rgba.width() < 16 || rgba.height() < 16 {
         return Err(format!(
             "Image dimensions {}x{} are too small for LoRA dataset staging",
@@ -189,9 +315,11 @@ pub(crate) fn stage_image_to_lora_dataset(
     } else {
         dataset_dir.to_path_buf()
     };
+    validate_no_parent_traversal(&dir)?;
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed creating LoRA dataset dir {}: {e}", dir.display()))?;
-    let stem = format!("staged_{}", zigma_core::db::now_ms());
+    let seq = STAGED_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = format!("staged_{}_{}", zigma_core::db::now_ms(), seq);
     let img_path = dir.join(format!("{stem}.png"));
     let cap_path = dir.join(format!("{stem}.txt"));
     rgba.save(&img_path)
@@ -1029,10 +1157,22 @@ pub(super) fn handle_queue_image_workflow(
     tx: mpsc::Sender<UiEvent>,
     cancel_flag: Arc<AtomicBool>,
 ) {
+    if cancel_flag.load(Ordering::SeqCst) {
+        return;
+    }
     let tx_clone = tx.clone();
     let _ = thread::Builder::new()
         .name("zigma-image-gen".into())
         .spawn(move || {
+            // Serialize image generation threads so rapid re-queues / draft slider drags
+            // never overlap multiple multi-GB diffusion/VAE workloads simultaneously.
+            let _run_guard = match image_gen_run_lock().lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if cancel_flag.load(Ordering::SeqCst) {
+                return;
+            }
             let sweep_runs = launch.compiled.resolved_runs.clone();
             if sweep_runs.len() > 1 {
                 let total_cells = sweep_runs.len();
@@ -1108,6 +1248,9 @@ pub(super) fn run_image_workflow(
     batch_done: bool,
 ) -> bool {
     let started = Instant::now();
+    if cancel_flag.load(Ordering::SeqCst) {
+        return false;
+    }
     let guardrail = SecretGuardrail::new();
     if let Err(violation) = guardrail.validate_prompt_template(&launch.prompt) {
         let _ = tx.send(UiEvent::Error(format!(
@@ -1152,9 +1295,8 @@ pub(super) fn run_image_workflow(
         }
     };
 
-    if cancel_flag.load(Ordering::SeqCst) {
-        return false;
-    }
+    let item_digest = compute_launch_item_digest(&launch);
+    let llm_item_digest = compute_llm_item_digest(&launch);
 
     let ckpt_dir = PathBuf::from(launch.model_path.trim());
     if ckpt_dir.is_dir()
@@ -1243,7 +1385,7 @@ pub(super) fn run_image_workflow(
             let llm_cache_key = launch
                 .node_digests
                 .get(&llm_node_id)
-                .map(|d| format!("llm:{d}"));
+                .map(|d| format!("llm:{d}:{llm_item_digest}"));
             if let Some(CachedArtifact::ExpandedPrompt(cached_prompt)) =
                 llm_cache_key.as_deref().and_then(cache_get)
             {
@@ -1336,8 +1478,11 @@ pub(super) fn run_image_workflow(
                 prompt_was_expanded = final_prompt != launch.prompt;
                 let llm_ms = t_llm.elapsed().as_secs_f64() * 1000.0;
                 record_node_timing(llm_node_id, llm_ms);
-                if let Some(key) = llm_cache_key {
-                    cache_insert(key, CachedArtifact::ExpandedPrompt(final_prompt.clone()));
+                // Only cache successful expansions so transient LLM load errors never poison the cache.
+                if prompt_was_expanded {
+                    if let Some(key) = llm_cache_key {
+                        cache_insert(key, CachedArtifact::ExpandedPrompt(final_prompt.clone()));
+                    }
                 }
                 emit_lifecycle(llm_node_id, NodeLifecycleState::Idle, Some(llm_ms));
                 emit_cache_stats();
@@ -1513,19 +1658,21 @@ pub(super) fn run_image_workflow(
             launch
                 .node_digests
                 .get(&compiled.vae_node_id)
-                .map(|d| format!("vae:{d}"))
+                .map(|d| format!("vae:{d}:{item_digest}"))
         })
         .flatten();
     let cached_decoded = vae_cache_key.as_deref().and_then(cache_get);
+    let mut cached_png_hit: Option<Arc<[u8]>> = None;
 
     let (base_rgba, sampler_ms, device_label) = if let Some(CachedArtifact::DecodedImage {
         width,
         height,
         rgba,
-        ..
+        png_bytes,
     }) = cached_decoded
     {
-        if let Some(img) = image::RgbaImage::from_raw(width, height, rgba) {
+        if let Some(img) = image::RgbaImage::from_raw(width, height, rgba.to_vec()) {
+            cached_png_hit = Some(png_bytes);
             emit_lifecycle(
                 compiled.sampler_node_id,
                 NodeLifecycleState::Cached,
@@ -2150,31 +2297,43 @@ pub(super) fn run_image_workflow(
         (rgba, ms, sd_out.device_label)
     };
 
-    let t_encode = Instant::now();
-    let mut final_png = Vec::new();
-    let encoder = image::codecs::png::PngEncoder::new(&mut final_png);
-    if let Err(err) = image::ImageEncoder::write_image(
-        encoder,
-        base_rgba.as_raw(),
-        base_rgba.width(),
-        base_rgba.height(),
-        image::ExtendedColorType::Rgba8,
-    ) {
-        let _ = tx.send(UiEvent::Error(format!("Failed to encode final PNG: {err}")));
+    if cancel_flag.load(Ordering::SeqCst) {
         return false;
     }
 
-    if let Some(key) = vae_cache_key {
-        cache_insert(
-            key,
-            CachedArtifact::DecodedImage {
-                width: base_rgba.width(),
-                height: base_rgba.height(),
-                rgba: base_rgba.as_raw().clone(),
-                png_bytes: final_png.clone(),
-            },
-        );
-        emit_cache_stats();
+    let t_encode = Instant::now();
+    let mut final_png = if let Some(cached_png) = cached_png_hit.as_ref() {
+        cached_png.to_vec()
+    } else {
+        let mut png_buf = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut png_buf);
+        if let Err(err) = image::ImageEncoder::write_image(
+            encoder,
+            base_rgba.as_raw(),
+            base_rgba.width(),
+            base_rgba.height(),
+            image::ExtendedColorType::Rgba8,
+        ) {
+            let _ = tx.send(UiEvent::Error(format!("Failed to encode final PNG: {err}")));
+            return false;
+        }
+        if let Some(key) = vae_cache_key {
+            cache_insert(
+                key,
+                CachedArtifact::DecodedImage {
+                    width: base_rgba.width(),
+                    height: base_rgba.height(),
+                    rgba: Arc::from(base_rgba.as_raw().as_slice()),
+                    png_bytes: Arc::from(png_buf.as_slice()),
+                },
+            );
+            emit_cache_stats();
+        }
+        png_buf
+    };
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        return false;
     }
 
     // Phase 4: Execute any active CustomWgsl GPU shader nodes downstream of VaeDecode.
@@ -2300,6 +2459,10 @@ pub(super) fn run_image_workflow(
         }
     }
 
+    if cancel_flag.load(Ordering::SeqCst) {
+        return false;
+    }
+
     // Phase 5: Execute StageToLoraDataset sink if wired into the post-decode chain.
     if let Some(ref sink_cfg) = compiled.stage_lora_sink {
         let t_stage = Instant::now();
@@ -2309,7 +2472,15 @@ pub(super) fn run_image_workflow(
         } else {
             format!("{}, {}", sink_cfg.caption_prefix.trim(), final_prompt)
         };
-        match stage_image_to_lora_dataset(&base_rgba, Path::new(&sink_cfg.dataset_dir), &caption) {
+        let safe_dir = match resolve_safe_lora_dataset_dir(&sink_cfg.dataset_dir) {
+            Ok(dir) => dir,
+            Err(err) => {
+                emit_lifecycle(sink_cfg.node_id, NodeLifecycleState::Error, None);
+                let _ = tx.send(UiEvent::Error(format!("StageToLoraDataset blocked: {err}")));
+                return false;
+            }
+        };
+        match stage_image_to_lora_dataset(&base_rgba, &safe_dir, &caption) {
             Ok((staged_img, _)) => {
                 let stage_ms = t_stage.elapsed().as_secs_f64() * 1000.0;
                 record_node_timing(sink_cfg.node_id, stage_ms);
@@ -2382,7 +2553,12 @@ pub(super) fn run_image_workflow(
             &launch.camera_motion,
             launch.seed,
             compiled.save_to_disk.then_some(gif_path.as_path()),
+            Some(&cancel_flag),
         );
+        if cancel_flag.load(Ordering::SeqCst) {
+            let _ = std::fs::remove_file(&gif_path);
+            return false;
+        }
         if compiled.save_to_disk {
             let mp4_path = out_dir.join(format!("{job_id}.mp4"));
             let _ = std::process::Command::new("ffmpeg")
@@ -2456,6 +2632,10 @@ pub(super) fn run_image_workflow(
         created_at_ms: zigma_core::db::now_ms(),
     };
 
+    if cancel_flag.load(Ordering::SeqCst) {
+        return false;
+    }
+
     if compiled.save_to_disk {
         if let Ok(db) = ZirconDb::open_default() {
             let _ = db.insert_image_generation(&row);
@@ -2473,7 +2653,8 @@ pub(super) fn run_image_workflow(
 }
 
 /// Generates an N-frame coherent 2D camera pan/zoom sequence from a base image using bilinear
-/// sampling and saves an animated `.gif` when `out_gif_path` is provided.
+/// sampling and streams animated `.gif` frames directly to disk when `out_gif_path` is provided
+/// (avoiding holding all uncompressed RGBA frames simultaneously in RAM).
 #[allow(clippy::too_many_arguments)]
 fn build_temporal_video_frames_and_gif(
     base_rgba: &image::RgbaImage,
@@ -2484,6 +2665,7 @@ fn build_temporal_video_frames_and_gif(
     camera_motion: &str,
     seed: u64,
     out_gif_path: Option<&std::path::Path>,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Vec<Vec<u8>> {
     use image::codecs::gif::{GifEncoder, Repeat};
     use image::codecs::png::PngEncoder;
@@ -2492,10 +2674,18 @@ fn build_temporal_video_frames_and_gif(
     let (w, h) = base_rgba.dimensions();
     let total_f = num_frames.clamp(4, 64);
     let mut frames_png = Vec::with_capacity(total_f as usize);
-    let mut gif_frames = Vec::with_capacity(total_f as usize);
     let delay_ms = (1000 / fps.max(1)).max(20);
+    let mut gif_enc = out_gif_path.and_then(|gif_path| {
+        let file = std::fs::File::create(gif_path).ok()?;
+        let mut enc = GifEncoder::new_with_speed(file, 10);
+        let _ = enc.set_repeat(Repeat::Infinite);
+        Some(enc)
+    });
 
     for f_idx in 0..total_f {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            break;
+        }
         let t = f_idx as f32 / (total_f.max(1) as f32);
         let phase = t * std::f32::consts::TAU;
         let mut frame_img = image::RgbaImage::new(w, h);
@@ -2542,17 +2732,9 @@ fn build_temporal_video_frames_and_gif(
         let _ = encoder.write_image(frame_img.as_raw(), w, h, image::ExtendedColorType::Rgba8);
         frames_png.push(png_buf);
 
-        if out_gif_path.is_some() {
+        if let Some(ref mut enc) = gif_enc {
             let delay = Delay::from_numer_denom_ms(delay_ms, 1);
-            gif_frames.push(Frame::from_parts(frame_img, 0, 0, delay));
-        }
-    }
-
-    if let Some(gif_path) = out_gif_path {
-        if let Ok(file) = std::fs::File::create(gif_path) {
-            let mut gif_enc = GifEncoder::new_with_speed(file, 10);
-            let _ = gif_enc.set_repeat(Repeat::Infinite);
-            let _ = gif_enc.encode_frames(gif_frames);
+            let _ = enc.encode_frame(Frame::from_parts(frame_img, 0, 0, delay));
         }
     }
 
@@ -2745,12 +2927,88 @@ mod tests {
             CachedArtifact::DecodedImage {
                 width: 16,
                 height: 16,
-                rgba: vec![255u8; 700],
-                png_bytes: vec![0u8; 200],
+                rgba: std::sync::Arc::from(vec![255u8; 700]),
+                png_bytes: std::sync::Arc::from(vec![0u8; 200]),
             },
         );
         assert!(cache.stats().used_bytes <= 1024);
         assert!(cache.get("vae:dddd").is_some());
+    }
+
+    #[test]
+    fn stage_image_to_lora_dataset_rejects_parent_traversal_and_resolves_safe_dir() {
+        let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([80, 120, 200, 255]));
+        let err = super::stage_image_to_lora_dataset(
+            &img,
+            std::path::Path::new("../../etc/escape"),
+            "test",
+        )
+        .expect_err("parent traversal must be rejected");
+        assert!(err.contains(".."));
+
+        let escape = super::resolve_safe_lora_dataset_dir("/etc/zigma_escape_test")
+            .expect_err("absolute path outside workspace must be rejected");
+        assert!(escape.contains("outside workspace root"));
+    }
+
+    #[test]
+    fn launch_item_digest_differs_across_batch_seeds_and_xy_overrides() {
+        let nodes = default_comfy_graph_nodes();
+        let compiled =
+            compile_image_graph(&nodes, &default_comfy_graph_edges(), &[]).expect("compile");
+        let base = ImageWorkflowLaunch {
+            workflow_mode: "t2i".into(),
+            prompt: "a fox".into(),
+            negative_prompt: "blurry".into(),
+            model_path: "models/test.safetensors".into(),
+            ltx_t5_path: None,
+            ltx_vae_path: None,
+            ltx_stg_scale: 1.0,
+            motion_module_path: None,
+            i2v_source_image_path: None,
+            lora_path: None,
+            lora_scale: 0.85,
+            extra_loras: Vec::new(),
+            init_image_path: None,
+            inpaint_mask: None,
+            control_image_path: None,
+            control_mode: "canny".into(),
+            control_strength: 0.65,
+            denoise: 1.0,
+            temperature: 0.7,
+            use_llm_expander: false,
+            llm_checkpoint: None,
+            width: 512,
+            height: 512,
+            steps: 20,
+            cfg_scale: 7.0,
+            sampler: "dpmpp_2m".into(),
+            scheduler: "karras".into(),
+            seed: 42,
+            num_frames: 16,
+            fps: 12,
+            motion_scale: 1.0,
+            camera_motion: "zoom_in".into(),
+            i2v_noise_aug: 0.18,
+            backend: "local".into(),
+            worker_endpoint: None,
+            workflow_json: "{}".into(),
+            batch_count: 2,
+            compiled,
+            node_digests: std::collections::HashMap::new(),
+            is_draft: false,
+        };
+        let mut batch_1 = base.clone();
+        batch_1.seed = 43;
+        let mut sweep_cfg = base.clone();
+        sweep_cfg.cfg_scale = 9.0;
+
+        let d0 = super::compute_launch_item_digest(&base);
+        let d1 = super::compute_launch_item_digest(&batch_1);
+        let d2 = super::compute_launch_item_digest(&sweep_cfg);
+        assert_ne!(d0, d1);
+        assert_ne!(d0, d2);
+        assert_ne!(d1, d2);
     }
 
     #[test]

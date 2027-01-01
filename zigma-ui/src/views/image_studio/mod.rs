@@ -83,6 +83,7 @@ pub fn draw(
     state: &mut UiState,
     bridge: &Bridge,
     preview_texture: Option<&egui::TextureHandle>,
+    previous_preview_texture: Option<&egui::TextureHandle>,
     lora_preview_texture: Option<&egui::TextureHandle>,
 ) {
     fill_available_width(ui);
@@ -187,6 +188,7 @@ pub fn draw(
             bridge.send(BridgeCommand::CancelImageWorkflow);
             state.image_studio.is_generating = false;
             state.image_studio.active_execution_node = None;
+            state.image_studio.live_preview_png_bytes = None;
             state.image_studio.status_line = "Generation cancelled.".into();
         }
 
@@ -554,25 +556,53 @@ pub fn draw(
         }
     });
 
-    // Refresh live per-node VRAM estimates using auto_fit + buffer_accounting.
+    // Refresh live per-node VRAM estimates only when graph/model/resolution inputs change
+    // (avoids re-running AutoFitEngine::plan_auto_fit on every single egui repaint).
     {
+        use std::hash::{Hash, Hasher};
         let bypassed_now = profiles::with_profile_store(|s| s.bypassed_nodes.clone());
         let est_w = state.image_studio.width.parse::<u32>().unwrap_or(512);
         let est_h = state.image_studio.height.parse::<u32>().unwrap_or(512);
-        let local_ram = *cached_local_ram_bytes();
-        let vram_plan = crate::image_graph::estimate_graph_vram_plan(
-            &state.image_studio.nodes,
-            &bypassed_now,
-            est_w,
-            est_h,
-            &state.image_studio.model_path,
-            local_ram,
-            local_ram,
-        );
-        state.image_studio.node_vram_mib = vram_plan.per_node_vram_mib;
-        state.image_studio.total_estimated_vram_mib = vram_plan.total_peak_vram_mib;
-        state.image_studio.vram_fits_local = vram_plan.fits_local_vram;
-        state.image_studio.vram_plan_warning = vram_plan.warning;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        state.image_studio.model_path.hash(&mut h);
+        est_w.hash(&mut h);
+        est_h.hash(&mut h);
+        bypassed_now.hash(&mut h);
+        state.image_studio.nodes.len().hash(&mut h);
+        for n in &state.image_studio.nodes {
+            n.id.hash(&mut h);
+            std::mem::discriminant(&n.kind).hash(&mut h);
+            std::mem::discriminant(&n.exec_mode).hash(&mut h);
+            n.target_device.hash(&mut h);
+        }
+        let vram_sig = h.finish();
+        thread_local! {
+            static LAST_VRAM_SIG: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+        }
+        let needs_recompute = LAST_VRAM_SIG.with(|c| {
+            if c.get() != Some(vram_sig) {
+                c.set(Some(vram_sig));
+                true
+            } else {
+                false
+            }
+        });
+        if needs_recompute {
+            let local_ram = *cached_local_ram_bytes();
+            let vram_plan = crate::image_graph::estimate_graph_vram_plan(
+                &state.image_studio.nodes,
+                &bypassed_now,
+                est_w,
+                est_h,
+                &state.image_studio.model_path,
+                local_ram,
+                local_ram,
+            );
+            state.image_studio.node_vram_mib = vram_plan.per_node_vram_mib;
+            state.image_studio.total_estimated_vram_mib = vram_plan.total_peak_vram_mib;
+            state.image_studio.vram_fits_local = vram_plan.fits_local_vram;
+            state.image_studio.vram_plan_warning = vram_plan.warning;
+        }
     }
 
     // --- ROW 2: PROFILE & FAVORITES BAR + WORKFLOW JSON IMPORT/EXPORT ---
@@ -811,7 +841,14 @@ pub fn draw(
             .id_salt("img-studio-viewport-pane-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                viewport::draw_live_viewport_and_gallery(ui, state, bridge, preview_texture, vp_h);
+                viewport::draw_live_viewport_and_gallery(
+                    ui,
+                    state,
+                    bridge,
+                    preview_texture,
+                    previous_preview_texture,
+                    vp_h,
+                );
             });
     });
 }
@@ -944,7 +981,9 @@ fn queue_graph_with_mode(state: &mut UiState, bridge: &Bridge, draft_mode: bool)
     state.image_studio.expanded_prompt.clear();
     state.image_studio.current_step = 0;
     state.image_studio.total_steps = steps;
+    state.image_studio.live_preview_png_bytes = None;
     state.image_studio.video_frames_png.clear();
+    state.image_studio.video_frames_rev = state.image_studio.video_frames_rev.wrapping_add(1);
     state.image_studio.active_video_frame_idx = 0;
     state.image_studio.status_line = if compiled.resolved_runs.len() > 1 {
         format!(
@@ -1081,17 +1120,17 @@ fn queue_graph_with_mode(state: &mut UiState, bridge: &Bridge, draft_mode: bool)
         .clamp(0.0, 4.0);
 
     let inpaint_mask_hash = if has_active_mask {
-        format!(
-            "{}x{}:{}",
-            state.image_studio.inpaint_mask_size.0,
-            state.image_studio.inpaint_mask_size.1,
-            state
-                .image_studio
-                .inpaint_mask
-                .iter()
-                .filter(|&&b| b > 0)
-                .count()
-        )
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(state.image_studio.inpaint_mask_size.0.to_le_bytes());
+        hasher.update(state.image_studio.inpaint_mask_size.1.to_le_bytes());
+        hasher.update(&state.image_studio.inpaint_mask);
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(16);
+        for byte in digest.iter().take(8) {
+            hex.push_str(&format!("{byte:02x}"));
+        }
+        hex
     } else {
         String::new()
     };

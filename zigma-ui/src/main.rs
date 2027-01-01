@@ -65,7 +65,13 @@ fn main() -> Result<(), eframe::Error> {
     let icon_data = image::load_from_memory(include_bytes!("../assets/zigma_icon.png"))
         .ok()
         .map(|img| {
-            let rgba = img.to_rgba8();
+            // Downscale from 1024x1024 (4 MiB RGBA) to 256x256 (256 KiB RGBA) for window icon.
+            let resized = if img.width() > 256 || img.height() > 256 {
+                img.resize_exact(256, 256, image::imageops::FilterType::Lanczos3)
+            } else {
+                img
+            };
+            let rgba = resized.to_rgba8();
             let (width, height) = rgba.dimensions();
             eframe::egui::IconData {
                 rgba: rgba.into_raw(),

@@ -66,6 +66,16 @@ struct CachedInferenceState {
 static INFERENCE_SESSION_CACHE: std::sync::OnceLock<Mutex<Option<CachedInferenceState>>> =
     std::sync::OnceLock::new();
 
+/// Drops any cached checkpoint/WGPU inference session from memory.
+pub(super) fn clear_inference_session_cache() -> bool {
+    if let Some(lock) = INFERENCE_SESSION_CACHE.get() {
+        if let Ok(mut guard) = lock.try_lock() {
+            return guard.take().is_some();
+        }
+    }
+    false
+}
+
 fn sample_with_telemetry(
     logits: &[f32],
     temperature: f32,

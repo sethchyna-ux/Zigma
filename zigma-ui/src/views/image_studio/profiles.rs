@@ -464,8 +464,14 @@ pub fn apply_profile_to_state(state: &mut UiState, p: &ImageStudioProfile) {
     s.control_mode = p.control_mode.clone();
     s.control_strength = p.control_strength.clone();
     s.inpaint_mode = p.inpaint_mode;
-    s.inpaint_mask_size = p.inpaint_mask_size;
-    s.inpaint_mask = p.inpaint_mask.clone();
+    s.inpaint_mask_size = crate::state::sanitize_inpaint_mask_size(p.inpaint_mask_size);
+    let expected_mask_len = (s.inpaint_mask_size.0 as usize) * (s.inpaint_mask_size.1 as usize);
+    s.inpaint_mask = if p.inpaint_mask.len() == expected_mask_len {
+        p.inpaint_mask.clone()
+    } else {
+        Vec::new()
+    };
+    s.inpaint_mask_rev = s.inpaint_mask_rev.wrapping_add(1);
     if !p.nodes.is_empty() {
         s.nodes = p.nodes.clone();
         for node in &mut s.nodes {
@@ -845,6 +851,8 @@ pub(super) fn draw_simple_form_workbench(
 
             // Render any promoted or exposed parameters from root nodes & Compound Subgraphs.
             let mut exposed_count = 0usize;
+            let mut synced_edits: Vec<(usize, crate::state::StudioNodeKind, String, ParamValue)> =
+                Vec::new();
             for node in &mut state.image_studio.nodes {
                 for param in &mut node.params {
                     if !(param.exposed_on_parent || param.promoted_to_input) {
@@ -860,6 +868,7 @@ pub(super) fn draw_simple_form_workbench(
                         );
                     }
                     exposed_count += 1;
+                    let mut changed = false;
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(format!("{} • {}", node.title, param.label))
@@ -871,37 +880,65 @@ pub(super) fn draw_simple_form_workbench(
                                 let lo = param.constraint.min.unwrap_or(-10_000.0);
                                 let hi = param.constraint.max.unwrap_or(10_000.0);
                                 let step = param.constraint.step.unwrap_or(0.1);
-                                ui.add(
-                                    egui::DragValue::new(v)
-                                        .range(lo..=hi)
-                                        .speed(step)
-                                        .max_decimals(3),
-                                );
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(v)
+                                            .range(lo..=hi)
+                                            .speed(step)
+                                            .max_decimals(3),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
                             }
                             ParamValue::Int(v) => {
                                 let lo = param.constraint.min.map(|x| x as i64).unwrap_or(0);
                                 let hi =
                                     param.constraint.max.map(|x| x as i64).unwrap_or(1_000_000);
-                                ui.add(egui::DragValue::new(v).range(lo..=hi));
+                                if ui.add(egui::DragValue::new(v).range(lo..=hi)).changed() {
+                                    changed = true;
+                                }
                             }
                             ParamValue::Bool(b) => {
-                                ui.checkbox(b, "");
+                                if ui.checkbox(b, "").changed() {
+                                    changed = true;
+                                }
                             }
                             ParamValue::Text(s) | ParamValue::Json(s) | ParamValue::CodeWgsl(s) => {
-                                ui.add(TextEdit::singleline(s).desired_width(220.0));
+                                if ui.add(TextEdit::singleline(s).desired_width(220.0)).changed() {
+                                    changed = true;
+                                }
                             }
                             ParamValue::Choice { selected, options } => {
                                 egui::ComboBox::from_id_salt(("form-choice", node.id, &param.key))
                                     .selected_text(selected.as_str())
                                     .show_ui(ui, |ui| {
                                         for opt in options.iter() {
-                                            ui.selectable_value(selected, opt.clone(), opt);
+                                            if ui
+                                                .selectable_label(selected == opt, opt)
+                                                .clicked()
+                                            {
+                                                *selected = opt.clone();
+                                                changed = true;
+                                            }
                                         }
                                     });
                             }
                         }
                     });
+                    if changed {
+                        synced_edits.push((
+                            node.id,
+                            node.kind,
+                            param.key.clone(),
+                            param.value.clone(),
+                        ));
+                    }
                 }
+            }
+            for (nid, kind, key, val) in synced_edits {
+                super::inspector::sync_node_param_to_studio_state(state, nid, kind, &key, val);
             }
             if exposed_count == 0 {
                 ui.add_space(4.0);

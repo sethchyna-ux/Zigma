@@ -15,6 +15,7 @@ pub(super) fn draw_live_viewport_and_gallery(
     state: &mut UiState,
     bridge: &Bridge,
     preview_texture: Option<&egui::TextureHandle>,
+    previous_preview_texture: Option<&egui::TextureHandle>,
     total_avail_h: f32,
 ) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -49,9 +50,6 @@ pub(super) fn draw_live_viewport_and_gallery(
                     state.image_studio.video_playing = false;
                     let idx = f_display.saturating_sub(1);
                     state.image_studio.active_video_frame_idx = idx;
-                    if let Some(frame_bytes) = state.image_studio.video_frames_png.get(idx) {
-                        state.image_studio.latest_png_bytes = Some(frame_bytes.clone());
-                    }
                 }
                 ui.label(
                     RichText::new(format!(
@@ -83,8 +81,13 @@ pub(super) fn draw_live_viewport_and_gallery(
                     state.image_studio.inpaint_mode = !state.image_studio.inpaint_mode;
                     if state.image_studio.inpaint_mode && state.image_studio.inpaint_mask.is_empty()
                     {
-                        let (mw, mh) = state.image_studio.inpaint_mask_size;
+                        let (mw, mh) = crate::state::sanitize_inpaint_mask_size(
+                            state.image_studio.inpaint_mask_size,
+                        );
+                        state.image_studio.inpaint_mask_size = (mw, mh);
                         state.image_studio.inpaint_mask = vec![0u8; (mw as usize) * (mh as usize)];
+                        state.image_studio.inpaint_mask_rev =
+                            state.image_studio.inpaint_mask_rev.wrapping_add(1);
                     }
                 }
                 if state.image_studio.previous_png_bytes.is_some()
@@ -215,9 +218,13 @@ pub(super) fn draw_live_viewport_and_gallery(
                     for px in &mut state.image_studio.inpaint_mask {
                         *px = 255 - *px;
                     }
+                    state.image_studio.inpaint_mask_rev =
+                        state.image_studio.inpaint_mask_rev.wrapping_add(1);
                 }
                 if ui.small_button("Clear").clicked() {
                     state.image_studio.inpaint_mask.fill(0);
+                    state.image_studio.inpaint_mask_rev =
+                        state.image_studio.inpaint_mask_rev.wrapping_add(1);
                 }
                 let has_mask = state.image_studio.inpaint_mask.iter().any(|&p| p > 0);
                 if ui
@@ -273,8 +280,11 @@ pub(super) fn draw_live_viewport_and_gallery(
                             Ok(res) => {
                                 state.image_studio.init_image_path =
                                     res.expanded_path.display().to_string();
-                                state.image_studio.inpaint_mask_size = res.mask_size;
+                                state.image_studio.inpaint_mask_size =
+                                    crate::state::sanitize_inpaint_mask_size(res.mask_size);
                                 state.image_studio.inpaint_mask = res.mask;
+                                state.image_studio.inpaint_mask_rev =
+                                    state.image_studio.inpaint_mask_rev.wrapping_add(1);
                                 state.image_studio.width = res.width.to_string();
                                 state.image_studio.height = res.height.to_string();
                                 state.image_studio.inpaint_mode = true;
@@ -380,7 +390,12 @@ pub(super) fn draw_live_viewport_and_gallery(
                             };
 
                             if state.image_studio.viewport_split_compare {
-                                draw_split_wipe_overlay(ui, state, &img_resp);
+                                draw_split_wipe_overlay(
+                                    ui,
+                                    state,
+                                    &img_resp,
+                                    previous_preview_texture,
+                                );
                             }
                             if !state.image_studio.regional_boxes.is_empty() {
                                 draw_regional_boxes_overlay(ui, state, &img_resp);
@@ -607,50 +622,36 @@ pub(super) fn draw_live_viewport_and_gallery(
                         .wrap(),
                     );
                 } else {
-                    for row in state.image_studio.history.clone() {
+                    let mut restore_idx: Option<usize> = None;
+                    let mut fav_idx: Option<usize> = None;
+                    for (idx, row) in state.image_studio.history.iter().enumerate() {
+                        let width = row.width;
+                        let height = row.height;
+                        let steps = row.steps;
+                        let ms_per_step = row.ms_per_step;
+                        let seed = row.seed;
+                        let short_p = if row.prompt.chars().count() > 38 {
+                            format!("{}…", row.prompt.chars().take(38).collect::<String>())
+                        } else {
+                            row.prompt.clone()
+                        };
+                        let out_path_hover = row.output_png_path.clone();
                         ui.horizontal_wrapped(|ui| {
                             if ui.small_button("↺ Restore").clicked() {
-                                state.image_studio.prompt = row.prompt.clone();
-                                state.image_studio.expanded_prompt = row.expanded_prompt.clone();
-                                state.image_studio.negative_prompt = row.negative_prompt.clone();
-                                state.image_studio.width = row.width.to_string();
-                                state.image_studio.height = row.height.to_string();
-                                state.image_studio.steps = row.steps.to_string();
-                                state.image_studio.cfg_scale = format!("{:.1}", row.cfg_scale);
-                                state.image_studio.seed = row.seed.to_string();
-                                if let Ok(bytes) = std::fs::read(&row.output_png_path) {
-                                    state.image_studio.latest_png_bytes = Some(bytes);
-                                    state.image_studio.latest_output_path =
-                                        Some(row.output_png_path.clone());
-                                }
+                                restore_idx = Some(idx);
                             }
                             if ui
                                 .small_button("⭐")
                                 .on_hover_text("Save this historical run as a Favorite Profile")
                                 .clicked()
                             {
-                                state.image_studio.prompt = row.prompt.clone();
-                                state.image_studio.width = row.width.to_string();
-                                state.image_studio.height = row.height.to_string();
-                                state.image_studio.steps = row.steps.to_string();
-                                state.image_studio.cfg_scale = format!("{:.1}", row.cfg_scale);
-                                state.image_studio.seed = row.seed.to_string();
-                                let fav_name = format!(
-                                    "⭐ Seed {} ({}x{})",
-                                    row.seed, row.width, row.height
-                                );
-                                let snap = capture_profile_from_state(state, fav_name.clone(), true);
-                                with_profile_store(|store| {
-                                    store.profiles.push(snap);
-                                    store.active_profile_name = fav_name;
-                                    save_profile_store_to_disk(store);
-                                });
+                                fav_idx = Some(idx);
                             }
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(format!(
                                         "[{}x{} | {} steps | {:.1} ms/step | seed {}]",
-                                        row.width, row.height, row.steps, row.ms_per_step, row.seed
+                                        width, height, steps, ms_per_step, seed
                                     ))
                                     .monospace()
                                     .small()
@@ -658,15 +659,50 @@ pub(super) fn draw_live_viewport_and_gallery(
                                 )
                                 .wrap(),
                             );
-                            let short_p = if row.prompt.chars().count() > 38 {
-                                format!("{}…", row.prompt.chars().take(38).collect::<String>())
-                            } else {
-                                row.prompt.clone()
-                            };
                             ui.add(egui::Label::new(RichText::new(short_p).small()).wrap())
-                                .on_hover_text(&row.output_png_path);
+                                .on_hover_text(out_path_hover);
                         });
                         ui.add_space(2.0);
+                    }
+                    if let Some(idx) = restore_idx {
+                        if let Some(row) = state.image_studio.history.get(idx).cloned() {
+                            state.image_studio.prompt = row.prompt;
+                            state.image_studio.expanded_prompt = row.expanded_prompt;
+                            state.image_studio.negative_prompt = row.negative_prompt;
+                            state.image_studio.width = row.width.to_string();
+                            state.image_studio.height = row.height.to_string();
+                            state.image_studio.steps = row.steps.to_string();
+                            state.image_studio.cfg_scale = format!("{:.1}", row.cfg_scale);
+                            state.image_studio.seed = row.seed.to_string();
+                            state.image_studio.video_playing = false;
+                            state.image_studio.video_frames_png.clear();
+                            state.image_studio.video_frames_rev =
+                                state.image_studio.video_frames_rev.wrapping_add(1);
+                            state.image_studio.active_video_frame_idx = 0;
+                            state.image_studio.live_preview_png_bytes = None;
+                            if let Ok(bytes) = std::fs::read(&row.output_png_path) {
+                                state.image_studio.latest_png_bytes = Some(bytes);
+                                state.image_studio.latest_output_path = Some(row.output_png_path);
+                            }
+                        }
+                    }
+                    if let Some(idx) = fav_idx {
+                        if let Some(row) = state.image_studio.history.get(idx).cloned() {
+                            state.image_studio.prompt = row.prompt;
+                            state.image_studio.width = row.width.to_string();
+                            state.image_studio.height = row.height.to_string();
+                            state.image_studio.steps = row.steps.to_string();
+                            state.image_studio.cfg_scale = format!("{:.1}", row.cfg_scale);
+                            state.image_studio.seed = row.seed.to_string();
+                            let fav_name =
+                                format!("⭐ Seed {} ({}x{})", row.seed, row.width, row.height);
+                            let snap = capture_profile_from_state(state, fav_name.clone(), true);
+                            with_profile_store(|store| {
+                                store.profiles.push(snap);
+                                store.active_profile_name = fav_name;
+                                save_profile_store_to_disk(store);
+                            });
+                        }
                     }
                 }
             });
@@ -678,17 +714,26 @@ fn draw_and_edit_inpaint_mask_overlay(
     state: &mut UiState,
     img_resp: &egui::Response,
 ) {
+    type MaskOverlayCache = ((u64, usize, usize), egui::TextureHandle);
+    thread_local! {
+        static MASK_OVERLAY_TEX: std::cell::RefCell<Option<MaskOverlayCache>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
     let rect = img_resp.rect;
     if rect.width() < 2.0 || rect.height() < 2.0 {
         return;
     }
-    let (mw, mh) = state.image_studio.inpaint_mask_size;
+    let (mw, mh) = crate::state::sanitize_inpaint_mask_size(state.image_studio.inpaint_mask_size);
+    state.image_studio.inpaint_mask_size = (mw, mh);
     let mw_u = mw as usize;
     let mh_u = mh as usize;
     if state.image_studio.inpaint_mask.len() != mw_u * mh_u {
         state.image_studio.inpaint_mask = vec![0u8; mw_u * mh_u];
+        state.image_studio.inpaint_mask_rev = state.image_studio.inpaint_mask_rev.wrapping_add(1);
     }
 
+    let mut mask_mutated = false;
     if (img_resp.dragged() || img_resp.clicked()) && img_resp.interact_pointer_pos().is_some() {
         if let Some(pos) = img_resp.interact_pointer_pos() {
             let u = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
@@ -714,43 +759,67 @@ fn draw_and_edit_inpaint_mask_overlay(
                             ((1.0 - dist) / (1.0 - hardness).max(0.001)).clamp(0.0, 1.0)
                         };
                         let idx = y * mw_u + x;
-                        if state.image_studio.inpaint_erase {
-                            let next = (f32::from(state.image_studio.inpaint_mask[idx])
-                                * (1.0 - falloff))
-                                .round() as u8;
-                            state.image_studio.inpaint_mask[idx] = next;
+                        let prev_px = state.image_studio.inpaint_mask[idx];
+                        let next_px = if state.image_studio.inpaint_erase {
+                            (f32::from(prev_px) * (1.0 - falloff)).round() as u8
                         } else {
                             let brush_alpha = (falloff * 255.0).round() as u8;
-                            state.image_studio.inpaint_mask[idx] =
-                                state.image_studio.inpaint_mask[idx].max(brush_alpha);
+                            prev_px.max(brush_alpha)
+                        };
+                        if next_px != prev_px {
+                            state.image_studio.inpaint_mask[idx] = next_px;
+                            mask_mutated = true;
                         }
                     }
                 }
             }
         }
     }
+    if mask_mutated {
+        state.image_studio.inpaint_mask_rev = state.image_studio.inpaint_mask_rev.wrapping_add(1);
+    }
 
     if state.image_studio.inpaint_mask.iter().any(|&p| p > 0) {
-        let mut rgba = Vec::with_capacity(mw_u * mh_u * 4);
-        for &m in &state.image_studio.inpaint_mask {
-            if m > 0 {
-                rgba.extend_from_slice(&[240, 60, 75, 130]);
-            } else {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
+        let key = (state.image_studio.inpaint_mask_rev, mw_u, mh_u);
+        let tex_id = MASK_OVERLAY_TEX.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let needs_upload = slot.as_ref().map(|(k, _)| *k) != Some(key);
+            if needs_upload {
+                let mut rgba = Vec::with_capacity(mw_u * mh_u * 4);
+                for &m in &state.image_studio.inpaint_mask {
+                    if m > 0 {
+                        rgba.extend_from_slice(&[240, 60, 75, 130]);
+                    } else {
+                        rgba.extend_from_slice(&[0, 0, 0, 0]);
+                    }
+                }
+                let color_img = egui::ColorImage::from_rgba_unmultiplied([mw_u, mh_u], &rgba);
+                if let Some((prev_key, ref mut tex)) = slot.as_mut() {
+                    tex.set(color_img, egui::TextureOptions::LINEAR);
+                    *prev_key = key;
+                } else {
+                    let tex = ui.ctx().load_texture(
+                        "zigma_inpaint_mask_overlay",
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    *slot = Some((key, tex));
+                }
             }
+            slot.as_ref().map(|(_, tex)| tex.id())
+        });
+        if let Some(id) = tex_id {
+            ui.painter().image(
+                id,
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
         }
-        let color_img = egui::ColorImage::from_rgba_unmultiplied([mw_u, mh_u], &rgba);
-        let tex = ui.ctx().load_texture(
-            "zigma_inpaint_mask_overlay",
-            color_img,
-            egui::TextureOptions::LINEAR,
-        );
-        ui.painter().image(
-            tex.id(),
-            rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
+    } else {
+        MASK_OVERLAY_TEX.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
     }
 
     if let Some(hover) = img_resp.hover_pos() {
@@ -765,8 +834,13 @@ fn draw_and_edit_inpaint_mask_overlay(
     }
 }
 
-fn draw_split_wipe_overlay(ui: &mut egui::Ui, state: &mut UiState, img_resp: &egui::Response) {
-    let Some(ref prev_bytes) = state.image_studio.previous_png_bytes else {
+fn draw_split_wipe_overlay(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    img_resp: &egui::Response,
+    previous_preview_texture: Option<&egui::TextureHandle>,
+) {
+    let Some(prev_tex) = previous_preview_texture else {
         return;
     };
     let rect = img_resp.rect;
@@ -776,22 +850,10 @@ fn draw_split_wipe_overlay(ui: &mut egui::Ui, state: &mut UiState, img_resp: &eg
     let ratio = state.image_studio.viewport_split_ratio.clamp(0.05, 0.95);
     let split_x = rect.left() + rect.width() * ratio;
 
-    if let Ok(prev_img) = image::load_from_memory(prev_bytes) {
-        let rgba = prev_img.to_rgba8();
-        let color_img = egui::ColorImage::from_rgba_unmultiplied(
-            [rgba.width() as usize, rgba.height() as usize],
-            rgba.as_raw(),
-        );
-        let prev_tex = ui.ctx().load_texture(
-            "zigma_viewport_prev_split",
-            color_img,
-            egui::TextureOptions::LINEAR,
-        );
-        let left_rect = egui::Rect::from_min_max(rect.min, egui::pos2(split_x, rect.bottom()));
-        let uv_rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(ratio, 1.0));
-        ui.painter()
-            .image(prev_tex.id(), left_rect, uv_rect, Color32::WHITE);
-    }
+    let left_rect = egui::Rect::from_min_max(rect.min, egui::pos2(split_x, rect.bottom()));
+    let uv_rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(ratio, 1.0));
+    ui.painter()
+        .image(prev_tex.id(), left_rect, uv_rect, Color32::WHITE);
 
     ui.painter().line_segment(
         [

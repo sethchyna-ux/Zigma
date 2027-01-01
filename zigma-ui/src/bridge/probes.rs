@@ -4,7 +4,7 @@ use super::UiEvent;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use zigma_core::compute::{GpuAdapterSummary, WgpuEngine};
 use zigma_core::training::DistributedCoordinatorClient;
@@ -381,31 +381,76 @@ pub(super) fn endpoint_link_class(endpoint: &str) -> &'static str {
     }
 }
 
-pub(super) fn handle_poll_worker_stats(endpoint: String, tx: mpsc::Sender<UiEvent>) {
-    let (normalized_url, target) = normalize_worker_endpoint(&endpoint);
-    let reachable = target
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut addrs| addrs.next())
-        .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok())
-        .is_some();
-    let snapshot = if reachable {
+struct CachedWorkerPoller {
+    endpoint: String,
+    token: Option<String>,
+    client: DistributedCoordinatorClient,
+}
+
+fn worker_poll_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    RT.get_or_init(|| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .ok()
-            .and_then(|runtime| {
+            .map_err(|err| err.to_string())
+    })
+    .as_ref()
+    .ok()
+}
+
+fn worker_poll_client_slot() -> &'static Mutex<Option<CachedWorkerPoller>> {
+    static SLOT: OnceLock<Mutex<Option<CachedWorkerPoller>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+pub(super) fn handle_poll_worker_stats(endpoint: String, tx: mpsc::Sender<UiEvent>) {
+    let (normalized_url, target) = normalize_worker_endpoint(&endpoint);
+    let token = crate::rpc_token::get();
+
+    let snapshot = worker_poll_runtime().and_then(|runtime| {
+        let mut slot = worker_poll_client_slot().lock().ok()?;
+
+        // Fast path: reuse the existing HTTP/2 gRPC channel if endpoint & token match.
+        let reused_probe = match slot.as_mut() {
+            Some(cached) if cached.endpoint == normalized_url && cached.token == token => {
+                runtime.block_on(cached.client.probe_worker()).ok()
+            }
+            _ => None,
+        };
+
+        let info = if let Some(info) = reused_probe {
+            Some(info)
+        } else {
+            *slot = None;
+            let reachable = target
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut addrs| addrs.next())
+                .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok())
+                .is_some();
+            if !reachable {
+                None
+            } else {
                 runtime.block_on(async {
                     let mut client = DistributedCoordinatorClient::connect_with_token(
-                        normalized_url,
-                        crate::rpc_token::get(),
+                        normalized_url.clone(),
+                        token.clone(),
                     )
                     .await
                     .ok()?;
-                    client.probe_worker().await.ok()
+                    let info = client.probe_worker().await.ok()?;
+                    *slot = Some(CachedWorkerPoller {
+                        endpoint: normalized_url,
+                        token,
+                        client,
+                    });
+                    Some(info)
                 })
-            })
-            .filter(|info| info.ram_total_bytes > 0)
+            }
+        };
+
+        info.filter(|info| info.ram_total_bytes > 0)
             .map(|info| super::WorkerStatsSnapshot {
                 node_id: info.node_id,
                 cpu_percent: info.cpu_percent,
@@ -417,8 +462,6 @@ pub(super) fn handle_poll_worker_stats(endpoint: String, tx: mpsc::Sender<UiEven
                     info.vram_bytes,
                 )),
             })
-    } else {
-        None
-    };
+    });
     let _ = tx.send(UiEvent::WorkerStats(snapshot));
 }

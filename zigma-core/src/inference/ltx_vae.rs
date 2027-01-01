@@ -223,11 +223,18 @@ impl LtxCausalVideoVae {
         let mmap = unsafe { candle::safetensors::MmapedSafetensors::new(path) }
             .map_err(|e| format!("Failed opening LTX VAE {}: {e}", path.display()))?;
         let mut map = HashMap::new();
+        let mut loaded = 0usize;
         for (name, _) in mmap.tensors() {
+            // Only load decoder + latent statistics; skip unused `encoder.*` weights.
+            if name.starts_with("encoder.")
+                || name.starts_with("vae.encoder.")
+                || name.starts_with("first_stage_model.encoder.")
+            {
+                continue;
+            }
             let is_vae_key = name.starts_with("vae.")
                 || name.starts_with("first_stage_model.")
                 || name.starts_with("decoder.")
-                || name.starts_with("encoder.")
                 || name == "latents_mean"
                 || name == "latents_std";
             if !is_vae_key {
@@ -249,6 +256,14 @@ impl LtxCausalVideoVae {
                 })
                 .map_err(|e| format!("Failed loading VAE tensor {name}: {e}"))?;
             map.insert(clean, t);
+            loaded += 1;
+            if device.is_metal() && loaded.is_multiple_of(32) {
+                let _ = device.synchronize();
+            }
+        }
+        drop(mmap);
+        if device.is_metal() {
+            let _ = device.synchronize();
         }
         if map.is_empty() {
             return Err(format!(
@@ -461,7 +476,8 @@ impl LtxCausalVideoVae {
     }
 }
 
-/// Converts a `[1, 3, T, H, W]` tensor in `[-1, 1]` into `Vec<SdImageBuffer>`.
+/// Converts a `[1, 3, T, H, W]` tensor in `[-1, 1]` into `Vec<SdImageBuffer>`,
+/// moving one frame at a time to CPU F32 to avoid allocating the entire 5D video on CPU at once.
 fn video_tensor_to_frames(
     video: &Tensor,
     target_w: usize,
@@ -470,16 +486,14 @@ fn video_tensor_to_frames(
 ) -> std::result::Result<Vec<SdImageBuffer>, String> {
     let (_b, _c, t, h, w) = video.dims5().map_err(|e| e.to_string())?;
     let count = t.min(max_frames.max(1));
-    let vid_f32 = video
-        .to_dtype(DType::F32)
-        .and_then(|x| x.to_device(&Device::Cpu))
-        .map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(count);
     for fi in 0..count {
-        let frame = vid_f32
+        let frame = video
             .narrow(2, fi, 1)
             .and_then(|x| x.squeeze(2))
             .and_then(|x| x.squeeze(0))
+            .and_then(|x| x.to_dtype(DType::F32))
+            .and_then(|x| x.to_device(&Device::Cpu))
             .map_err(|e| e.to_string())?; // [3, H, W]
         let flat: Vec<f32> = frame
             .flatten_all()

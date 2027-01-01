@@ -4,7 +4,44 @@ use crate::file_dialog;
 use crate::state::UiState;
 use crate::ui_kit::{section_card, status_pill, surface_header, CardTone};
 use eframe::egui::{self, RichText, TextEdit};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+struct ScratchLivePollResult {
+    summary: String,
+    has_live_cli: bool,
+    preview: Option<(PathBuf, Vec<u8>)>,
+}
+
+fn scratch_poll_in_flight() -> &'static AtomicBool {
+    static FLAG: AtomicBool = AtomicBool::new(false);
+    &FLAG
+}
+
+fn scratch_poll_slot() -> &'static Mutex<Option<ScratchLivePollResult>> {
+    static SLOT: OnceLock<Mutex<Option<ScratchLivePollResult>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Reads only the final 4 KiB of a `.metrics.jsonl` file so large training logs are never
+/// loaded wholly into RAM just to parse the last JSON line.
+fn read_tail_last_line(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    const MAX_TAIL: u64 = 4096;
+    if len > MAX_TAIL {
+        let _ = file.seek(SeekFrom::End(-(MAX_TAIL as i64)));
+    }
+    let mut buf = Vec::with_capacity(len.min(MAX_TAIL) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    text.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(str::to_string)
+}
 
 fn consume_file_dialogs(state: &mut UiState) {
     let sd = &mut state.image_studio.scratch_dit;
@@ -59,89 +96,129 @@ fn find_latest_preview_png(roots: &[&str]) -> Option<PathBuf> {
 }
 
 fn poll_live_cli_scratch(state: &mut UiState, ctx: &egui::Context) {
-    let now = zigma_core::db::now_ms();
     let sd = &mut state.image_studio.scratch_dit;
-    if now - sd.live_last_poll_ms < 1_500 {
+
+    // Drain any completed background poll without blocking the UI thread.
+    if let Ok(mut guard) = scratch_poll_slot().try_lock() {
+        if let Some(res) = guard.take() {
+            sd.live_cli_summary = res.summary;
+            if let Some((path, bytes)) = res.preview {
+                sd.preview_png_bytes = Some(bytes);
+                sd.live_preview_path = Some(path);
+            }
+            if res.has_live_cli {
+                ctx.request_repaint_after(std::time::Duration::from_millis(2_500));
+            }
+        }
+    }
+
+    let now = zigma_core::db::now_ms();
+    if now - sd.live_last_poll_ms < 2_500 {
+        if sd.live_cli_summary.contains("LIVE CLI:") {
+            ctx.request_repaint_after(std::time::Duration::from_millis(2_500));
+        }
+        return;
+    }
+    if scratch_poll_in_flight()
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
         return;
     }
     sd.live_last_poll_ms = now;
 
-    let mut lines = Vec::new();
-    if let Ok(out) = std::process::Command::new("pgrep")
-        .args(["-fl", "zigma-cli.*--train-image-scratch"])
-        .output()
-    {
-        let txt = String::from_utf8_lossy(&out.stdout);
-        for line in txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            lines.push(format!("LIVE CLI: {line}"));
-        }
-    }
+    let checkpoint_dir = sd.checkpoint_dir.clone();
+    let prev_preview_path = sd.live_preview_path.clone();
+    let ctx_clone = ctx.clone();
 
-    // Check .zigma/runs/*scratch*.metrics.jsonl for latest telemetry line
-    let runs_dir = Path::new(".zigma/runs");
-    if let Ok(rd) = std::fs::read_dir(runs_dir) {
-        let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-        for entry in rd.flatten() {
-            let p = entry.path();
-            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if name.contains("scratch") && name.ends_with(".metrics.jsonl") {
-                if let Ok(m) = entry.metadata().and_then(|md| md.modified()) {
-                    if newest.as_ref().is_none_or(|(t, _)| m > *t) {
-                        newest = Some((m, p));
+    let spawned = std::thread::Builder::new()
+        .name("zigma-scratch-poll".into())
+        .spawn(move || {
+            let mut lines = Vec::new();
+            let mut has_live_cli = false;
+            if let Ok(out) = std::process::Command::new("pgrep")
+                .args(["-fl", "zigma-cli.*--train-image-scratch"])
+                .output()
+            {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                for line in txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    has_live_cli = true;
+                    lines.push(format!("LIVE CLI: {line}"));
+                }
+            }
+
+            let runs_dir = Path::new(".zigma/runs");
+            if let Ok(rd) = std::fs::read_dir(runs_dir) {
+                let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if name.contains("scratch") && name.ends_with(".metrics.jsonl") {
+                        if let Ok(m) = entry.metadata().and_then(|md| md.modified()) {
+                            if newest.as_ref().is_none_or(|(t, _)| m > *t) {
+                                newest = Some((m, p));
+                            }
+                        }
+                    }
+                }
+                if let Some((_, path)) = newest {
+                    if let Some(last) = read_tail_last_line(&path) {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&last) {
+                            let step = v.get("step").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let max_steps =
+                                v.get("max_steps").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let loss = v.get("train_loss").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            let ms = v
+                                .get("step_time_ms")
+                                .and_then(|x| x.as_f64())
+                                .unwrap_or(0.0);
+                            lines.push(format!(
+                                "Telemetry: step {step}/{max_steps} | loss {loss:.4} | {ms:.0} ms/step"
+                            ));
+                        }
                     }
                 }
             }
-        }
-        if let Some((_, path)) = newest {
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Some(last) = raw.lines().rev().find(|l| !l.trim().is_empty()) {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(last) {
-                        let step = v.get("step").and_then(|x| x.as_u64()).unwrap_or(0);
-                        let max_steps = v.get("max_steps").and_then(|x| x.as_u64()).unwrap_or(0);
-                        let loss = v.get("train_loss").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                        let ms = v
-                            .get("step_time_ms")
-                            .and_then(|x| x.as_f64())
-                            .unwrap_or(0.0);
-                        lines.push(format!(
-                            "Telemetry: step {step}/{max_steps} | loss {loss:.4} | {ms:.0} ms/step"
-                        ));
+
+            let mut ckpt_roots = vec![
+                checkpoint_dir,
+                "checkpoints/zigma_image_scratch_v1".to_string(),
+            ];
+            if let Ok(rd) = std::fs::read_dir("checkpoints") {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                            if name.contains("scratch") {
+                                ckpt_roots.push(p.display().to_string());
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
-
-    let mut ckpt_roots = vec![
-        sd.checkpoint_dir.clone(),
-        "checkpoints/zigma_image_scratch_v1".to_string(),
-    ];
-    if let Ok(rd) = std::fs::read_dir("checkpoints") {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                    if name.contains("scratch") {
-                        ckpt_roots.push(p.display().to_string());
+            let ckpt_refs: Vec<&str> = ckpt_roots.iter().map(|s| s.as_str()).collect();
+            let mut preview = None;
+            if let Some(prev) = find_latest_preview_png(&ckpt_refs) {
+                if prev_preview_path.as_ref() != Some(&prev) {
+                    if let Ok(bytes) = std::fs::read(&prev) {
+                        preview = Some((prev.clone(), bytes));
                     }
                 }
+                lines.push(format!("Latest preview: {}", prev.display()));
             }
-        }
-    }
-    let ckpt_refs: Vec<&str> = ckpt_roots.iter().map(|s| s.as_str()).collect();
-    if let Some(prev) = find_latest_preview_png(&ckpt_refs) {
-        if sd.live_preview_path.as_ref() != Some(&prev) {
-            if let Ok(bytes) = std::fs::read(&prev) {
-                sd.preview_png_bytes = Some(bytes);
-                sd.live_preview_path = Some(prev.clone());
-            }
-        }
-        lines.push(format!("Latest preview: {}", prev.display()));
-    }
 
-    sd.live_cli_summary = lines.join("\n");
-    if !sd.live_cli_summary.is_empty() {
-        ctx.request_repaint_after(std::time::Duration::from_millis(1500));
+            if let Ok(mut guard) = scratch_poll_slot().lock() {
+                *guard = Some(ScratchLivePollResult {
+                    summary: lines.join("\n"),
+                    has_live_cli,
+                    preview,
+                });
+            }
+            scratch_poll_in_flight().store(false, Ordering::SeqCst);
+            ctx_clone.request_repaint();
+        });
+    if spawned.is_err() {
+        scratch_poll_in_flight().store(false, Ordering::SeqCst);
     }
 }
 
@@ -614,12 +691,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                     ui.add_space(6.0);
                     ui.label(RichText::new(&sd.status_line).small());
 
+                    thread_local! {
+                        static PREVIEW_TEX: std::cell::RefCell<
+                            Option<((usize, u64), egui::TextureHandle)>,
+                        > = const { std::cell::RefCell::new(None) };
+                    }
                     if let Some(ref bytes) = sd.preview_png_bytes {
-                        let cache_key = (bytes.as_ptr() as usize, bytes.len());
-                        thread_local! {
-                            static PREVIEW_TEX: std::cell::RefCell<Option<((usize, usize), egui::TextureHandle)>> =
-                                const { std::cell::RefCell::new(None) };
-                        }
+                        let cache_key = crate::app::bytes_fingerprint(bytes);
                         let tex_opt = PREVIEW_TEX.with(|cell| {
                             let mut slot = cell.borrow_mut();
                             if slot.as_ref().map(|(k, _)| *k) != Some(cache_key) {
@@ -646,6 +724,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut UiState, bridge: &Bridge) {
                                 egui::Image::new(&tex).fit_to_exact_size(egui::vec2(256.0, 256.0)),
                             );
                         }
+                    } else {
+                        // Evict cached GPU texture when preview bytes are cleared.
+                        PREVIEW_TEX.with(|cell| {
+                            *cell.borrow_mut() = None;
+                        });
                     }
                 },
             );

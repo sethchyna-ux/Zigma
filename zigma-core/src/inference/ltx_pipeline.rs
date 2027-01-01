@@ -126,14 +126,80 @@ fn encode_ltx_prompt(
     Ok((t, false))
 }
 
-fn encode_with_quantized_t5_gguf(
+/// Encodes both positive and optional negative prompts in a SINGLE T5-XXL GGUF load,
+/// cutting disk I/O and Metal allocator churn in half (saves ~3–5 GB of allocation traffic).
+#[allow(clippy::too_many_arguments)]
+fn encode_ltx_prompt_pair(
     prompt: &str,
+    negative_prompt: &str,
+    need_negative: bool,
+    t5_path: Option<&Path>,
+    tokenizer_path: Option<&Path>,
+    caption_channels: usize,
+    max_len: usize,
+    dtype: DType,
+    device: &Device,
+) -> Result<(Tensor, Tensor, bool), String> {
+    if let Some(t5_gguf) = t5_path.filter(|p| p.is_file()) {
+        match encode_pair_with_quantized_t5_gguf(
+            prompt,
+            negative_prompt,
+            need_negative,
+            t5_gguf,
+            tokenizer_path,
+            max_len,
+            dtype,
+            device,
+        ) {
+            Ok((pos, neg)) => return Ok((pos, neg, true)),
+            Err(err) => {
+                if !allow_synthetic_ltx_fallback() {
+                    return Err(format!(
+                        "T5-XXL GGUF prompt encoding failed ({err}). \
+                         Fix the T5 GGUF/tokenizer path (or set ZIGMA_ALLOW_SYNTHETIC_LTX_FALLBACK=1 for smoke tests only)."
+                    ));
+                }
+                tracing::warn!("LTX T5 GGUF encode failed ({err}); falling back to synthetic hash embeddings");
+            }
+        }
+    }
+    let (pos, _) = encode_ltx_prompt(
+        prompt,
+        None,
+        tokenizer_path,
+        caption_channels,
+        max_len,
+        dtype,
+        device,
+    )?;
+    let neg = if need_negative {
+        encode_ltx_prompt(
+            negative_prompt,
+            None,
+            tokenizer_path,
+            caption_channels,
+            max_len,
+            dtype,
+            device,
+        )?
+        .0
+    } else {
+        pos.clone()
+    };
+    Ok((pos, neg, false))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_pair_with_quantized_t5_gguf(
+    prompt: &str,
+    negative_prompt: &str,
+    need_negative: bool,
     t5_gguf: &Path,
     tokenizer_path: Option<&Path>,
     max_len: usize,
     dtype: DType,
     device: &Device,
-) -> Result<Tensor, String> {
+) -> Result<(Tensor, Tensor), String> {
     use candle_transformers::models::quantized_t5::{Config as T5Config, T5EncoderModel};
     use candle_transformers::quantized_var_builder::VarBuilder as QVarBuilder;
 
@@ -144,16 +210,26 @@ fn encode_with_quantized_t5_gguf(
         .ok_or_else(|| "T5 tokenizer.json not found beside T5 GGUF".to_string())?;
     let tokenizer = tokenizers::Tokenizer::from_file(&tok_file)
         .map_err(|e| format!("Failed loading T5 tokenizer {}: {e}", tok_file.display()))?;
-    let encoding = tokenizer
-        .encode(prompt, true)
-        .map_err(|e| format!("T5 tokenization failed: {e}"))?;
-    let mut ids: Vec<u32> = encoding.get_ids().iter().take(max_len).copied().collect();
-    if ids.is_empty() {
-        ids.push(1); // T5 EOS
-    }
-    while ids.len() < max_len {
-        ids.push(0); // T5 PAD
-    }
+
+    let tokenize_one = |text: &str| -> Result<Vec<u32>, String> {
+        let encoding = tokenizer
+            .encode(text, true)
+            .map_err(|e| format!("T5 tokenization failed: {e}"))?;
+        let mut ids: Vec<u32> = encoding.get_ids().iter().take(max_len).copied().collect();
+        if ids.is_empty() {
+            ids.push(1); // T5 EOS
+        }
+        while ids.len() < max_len {
+            ids.push(0); // T5 PAD
+        }
+        Ok(ids)
+    };
+    let pos_ids = tokenize_one(prompt)?;
+    let neg_ids = if need_negative {
+        Some(tokenize_one(negative_prompt)?)
+    } else {
+        None
+    };
 
     // Standard T5-XXL (v1.1) config JSON
     let t5_xxl_cfg: T5Config = serde_json::from_str(
@@ -186,19 +262,43 @@ fn encode_with_quantized_t5_gguf(
     })?;
     let mut encoder = T5EncoderModel::load(vb, &t5_xxl_cfg)
         .map_err(|e| format!("Failed building quantized T5EncoderModel: {e}"))?;
-    let input_ids = Tensor::from_vec(ids, (1, max_len), device).map_err(|e| e.to_string())?;
-    let emb = encoder
-        .forward(&input_ids)
-        .and_then(|t| {
-            if t.dtype() != dtype {
-                t.to_dtype(dtype)
-            } else {
-                Ok(t)
-            }
-        })
-        .map_err(|e| format!("T5-XXL forward error: {e}"))?;
+
+    let run_t5 = |enc: &mut T5EncoderModel, ids: Vec<u32>| -> Result<Tensor, String> {
+        let input_ids = Tensor::from_vec(ids, (1, max_len), device).map_err(|e| e.to_string())?;
+        enc.forward(&input_ids)
+            .and_then(|t| {
+                if t.dtype() != dtype {
+                    t.to_dtype(dtype)
+                } else {
+                    Ok(t)
+                }
+            })
+            .map_err(|e| format!("T5-XXL forward error: {e}"))
+    };
+
+    let pos_emb = run_t5(&mut encoder, pos_ids)?;
+    let neg_emb = if let Some(n_ids) = neg_ids {
+        run_t5(&mut encoder, n_ids)?
+    } else {
+        pos_emb.clone()
+    };
     drop(encoder);
-    Ok(emb)
+    if device.is_metal() {
+        let _ = device.synchronize();
+    }
+    Ok((pos_emb, neg_emb))
+}
+
+fn encode_with_quantized_t5_gguf(
+    prompt: &str,
+    t5_gguf: &Path,
+    tokenizer_path: Option<&Path>,
+    max_len: usize,
+    dtype: DType,
+    device: &Device,
+) -> Result<Tensor, String> {
+    encode_pair_with_quantized_t5_gguf(prompt, "", false, t5_gguf, tokenizer_path, max_len, dtype, device)
+        .map(|(pos, _)| pos)
 }
 
 /// Runs the full LTX-Video 2B T2V or I2V rectified-flow diffusion pipeline.
@@ -232,14 +332,24 @@ where
     let vae_cfg = LtxVaeConfig::default();
     let mut stage_timings = SdStageTimings::default();
 
-    // 1. Prompt Encoding (T5-XXL GGUF -> immediately dropped!)
+    // 1. Prompt Encoding (single T5-XXL GGUF load for pos + optional neg -> immediately dropped!)
+    if params
+        .cancel_flag
+        .as_ref()
+        .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+    {
+        return Err("LTX-Video generation cancelled by user.".into());
+    }
     on_event(SdPipelineEvent::StageStarted {
         stage: SdPipelineStage::ClipPositive,
         status: "Encoding prompts with T5-XXL (GGUF) and freeing encoder VRAM...".into(),
     });
+    let need_negative = (params.cfg_scale - 1.0).abs() >= 1e-4;
     let t_pos = std::time::Instant::now();
-    let (pos_emb, used_real_t5) = encode_ltx_prompt(
+    let (pos_emb, neg_emb, used_real_t5) = encode_ltx_prompt_pair(
         &params.prompt,
+        &params.negative_prompt,
+        need_negative,
         params.t5_path.as_deref(),
         params.t5_tokenizer_path.as_deref(),
         cfg.caption_channels,
@@ -248,18 +358,7 @@ where
         &device,
     )?;
     stage_timings.clip_pos_ms = t_pos.elapsed().as_secs_f64() * 1000.0;
-
-    let t_neg = std::time::Instant::now();
-    let (neg_emb, _) = encode_ltx_prompt(
-        &params.negative_prompt,
-        params.t5_path.as_deref(),
-        params.t5_tokenizer_path.as_deref(),
-        cfg.caption_channels,
-        128,
-        dtype,
-        &device,
-    )?;
-    stage_timings.clip_neg_ms = t_neg.elapsed().as_secs_f64() * 1000.0;
+    stage_timings.clip_neg_ms = 0.0;
     on_event(SdPipelineEvent::StageCompleted {
         stage: SdPipelineStage::ClipPositive,
         elapsed_ms: stage_timings.clip_pos_ms,
@@ -268,6 +367,13 @@ where
         stage: SdPipelineStage::ClipNegative,
         elapsed_ms: stage_timings.clip_neg_ms,
     });
+    if params
+        .cancel_flag
+        .as_ref()
+        .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+    {
+        return Err("LTX-Video generation cancelled by user.".into());
+    }
 
     // 2. Optional I2V Frame-0 Latent Anchor
     let anchor_latent = if let Some(ref img_path) = params.i2v_source_image {
@@ -477,8 +583,18 @@ where
         elapsed_ms: stage_timings.denoise_ms,
     });
 
-    // Drop LTX DiT immediately before loading Causal Video VAE decoder!
+    // Drop LTX DiT immediately and flush Metal pool before loading Causal Video VAE decoder!
     drop(dit);
+    if device.is_metal() {
+        let _ = device.synchronize();
+    }
+    if params
+        .cancel_flag
+        .as_ref()
+        .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+    {
+        return Err("LTX-Video generation cancelled by user.".into());
+    }
 
     // 6. Reshape [1, F*H*W, 128] -> [1, 128, F, H, W] & Decode via 3D Causal Video VAE
     on_event(SdPipelineEvent::StageStarted {

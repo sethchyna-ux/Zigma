@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS training_runs (
     heartbeat_ms    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_runs_status_hb ON training_runs(status, heartbeat_ms);
+CREATE INDEX IF NOT EXISTS idx_runs_started_at ON training_runs(started_at_ms DESC);
 
 -- 2. Time-Series Step Telemetry
 CREATE TABLE IF NOT EXISTS training_metrics (

@@ -6,7 +6,7 @@
 //! while injecting the exact SDXL micro-conditioning (`pooled_text_embeds` +
 //! 256-dim sinusoidal `time_ids`) into `emb`.
 
-use candle::{Module, Result, Tensor};
+use candle::{DType, Module, Result, Tensor};
 use candle_nn as nn;
 use candle_transformers::models::stable_diffusion::{
     embeddings::{TimestepEmbedding, Timesteps},
@@ -263,14 +263,17 @@ impl SdxlUNet2D {
             xs.clone()
         };
 
-        let emb = (Tensor::ones(bsize, xs.dtype(), device)? * timestep)?;
-        let emb = self.time_proj.forward(&emb)?;
+        // Compute sinusoidal timestep and SDXL micro-conditioning projections in F32
+        // before casting to `xs.dtype()` (FP16) to avoid radian quantization errors
+        // on large values (`timestep` up to 999, `time_ids` up to 2048).
+        let emb = (Tensor::ones(bsize, DType::F32, device)? * timestep)?;
+        let emb = self.time_proj.forward(&emb)?.to_dtype(xs.dtype())?;
         let mut emb = self.time_embedding.forward(&emb)?;
 
         if let (Some(add_time_proj), Some(add_embedding), Some((pooled_text, time_ids))) =
             (&self.add_time_proj, &self.add_embedding, added_cond)
         {
-            let flat_ids = time_ids.flatten_all()?.to_dtype(xs.dtype())?;
+            let flat_ids = time_ids.flatten_all()?.to_dtype(DType::F32)?;
             let time_embeds = add_time_proj
                 .forward(&flat_ids)?
                 .reshape((bsize, 6 * 256))?

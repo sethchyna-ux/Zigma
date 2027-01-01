@@ -15,6 +15,7 @@ use candle_transformers::models::stable_diffusion::{
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tokenizers::models::bpe::BPE;
 use tokenizers::AddedToken;
@@ -75,24 +76,173 @@ struct CachedSdModels {
 }
 
 static SD_MODEL_CACHE: OnceLock<Mutex<Option<CachedSdModels>>> = OnceLock::new();
+/// Monotonic invalidation epoch bumped by `clear_sd_model_cache()`.
+/// Prevents an in-flight generation that checked out the model from re-inserting it
+/// after the user explicitly requested a cache clear.
+static SD_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Sweeps dropped Metal temporary buffers (`drop_unused_buffers()`) during weight
+/// loading, dtype casting, LoRA merging, and denoising so peak unified memory stays bounded.
+#[inline]
+fn sync_metal_buffers(device: &Device) {
+    if device.is_metal() {
+        let _ = device.synchronize();
+    }
+}
 
 /// Drops any GPU-resident SD1.5/SDXL pipeline weights from the in-process cache to reclaim VRAM/RAM.
-/// Uses `try_lock()` so clearing cache never stalls the UI bridge thread while a generation is active.
+/// Bumps `SD_CACHE_EPOCH` unconditionally so an in-flight generation will also drop its checked-out
+/// model on exit instead of putting it back. Uses `try_lock()` so clearing never stalls callers.
 pub fn clear_sd_model_cache() -> bool {
+    SD_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
     if let Some(lock) = SD_MODEL_CACHE.get() {
-        if let Ok(mut guard) = lock.try_lock() {
-            return guard.take().is_some();
+        match lock.try_lock() {
+            Ok(mut guard) => return guard.take().is_some(),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                return poisoned.into_inner().take().is_some();
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
         }
     }
     false
 }
 
-/// Returns true if an SD1.5/SDXL pipeline is currently resident in GPU memory.
+/// Returns true if an SD1.5/SDXL pipeline is currently resident in the idle cache.
+/// Never blocks if the cache mutex is transiently contended.
 pub fn is_sd_model_cached() -> bool {
     SD_MODEL_CACHE
         .get()
-        .and_then(|lock| lock.lock().ok())
-        .is_some_and(|guard| guard.is_some())
+        .and_then(|lock| match lock.try_lock() {
+            Ok(guard) => Some(guard.is_some()),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner().is_some()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        })
+        .unwrap_or(false)
+}
+
+/// RAII guard that holds a checked-out `CachedSdModels` outside `SD_MODEL_CACHE`'s mutex
+/// during generation and returns it on drop unless explicitly discarded or invalidated
+/// by a concurrent `clear_sd_model_cache()` call.
+struct SdCacheReturnGuard {
+    model: Option<CachedSdModels>,
+    epoch: u64,
+}
+
+impl SdCacheReturnGuard {
+    fn new(model: CachedSdModels, epoch: u64) -> Self {
+        Self {
+            model: Some(model),
+            epoch,
+        }
+    }
+
+    fn get(&self) -> Result<&CachedSdModels, String> {
+        self.model
+            .as_ref()
+            .ok_or_else(|| "SD model cache guard unexpectedly empty".to_string())
+    }
+}
+
+impl Drop for SdCacheReturnGuard {
+    fn drop(&mut self) {
+        let Some(model) = self.model.take() else {
+            return;
+        };
+        if SD_CACHE_EPOCH.load(Ordering::SeqCst) != self.epoch {
+            let dev = model.device.clone();
+            drop(model);
+            sync_metal_buffers(&dev);
+            return;
+        }
+        let cache_lock = SD_MODEL_CACHE.get_or_init(|| Mutex::new(None));
+        let mut guard = match cache_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if SD_CACHE_EPOCH.load(Ordering::SeqCst) == self.epoch {
+            *guard = Some(model);
+        }
+    }
+}
+
+/// Wraps a `Scheduler` whose internal math uses F64 tensors unsupported on Metal (such as
+/// Candle's `UniPCScheduler`) by running scheduler arithmetic on CPU F32 for the small
+/// `[1, 4, H/8, W/8]` latent tensor (~256 KB at 1024px) and transferring back to the active device.
+struct CpuRoundTripScheduler {
+    inner: Box<dyn Scheduler>,
+}
+
+impl Scheduler for CpuRoundTripScheduler {
+    fn timesteps(&self) -> &[usize] {
+        self.inner.timesteps()
+    }
+
+    fn add_noise(&self, original: &Tensor, noise: Tensor, timestep: usize) -> candle::Result<Tensor> {
+        let orig_dev = original.device().clone();
+        let orig_dtype = original.dtype();
+        if !orig_dev.is_metal() {
+            return self.inner.add_noise(original, noise, timestep);
+        }
+        let orig_cpu = original.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+        let noise_cpu = noise.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+        let out = self.inner.add_noise(&orig_cpu, noise_cpu, timestep)?;
+        out.to_device(&orig_dev)?.to_dtype(orig_dtype)
+    }
+
+    fn init_noise_sigma(&self) -> f64 {
+        self.inner.init_noise_sigma()
+    }
+
+    fn scale_model_input(&self, sample: Tensor, timestep: usize) -> candle::Result<Tensor> {
+        let orig_dev = sample.device().clone();
+        let orig_dtype = sample.dtype();
+        if !orig_dev.is_metal() {
+            return self.inner.scale_model_input(sample, timestep);
+        }
+        let sample_cpu = sample.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+        let out = self.inner.scale_model_input(sample_cpu, timestep)?;
+        out.to_device(&orig_dev)?.to_dtype(orig_dtype)
+    }
+
+    fn step(
+        &mut self,
+        model_output: &Tensor,
+        timestep: usize,
+        sample: &Tensor,
+    ) -> candle::Result<Tensor> {
+        let orig_dev = sample.device().clone();
+        let orig_dtype = sample.dtype();
+        if !orig_dev.is_metal() {
+            return self.inner.step(model_output, timestep, sample);
+        }
+        let pred_cpu = model_output.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+        let sample_cpu = sample.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+        let out = self.inner.step(&pred_cpu, timestep, &sample_cpu)?;
+        out.to_device(&orig_dev)?.to_dtype(orig_dtype)
+    }
+}
+
+/// Computes classifier-free guidance in F32 to prevent FP16 overflow at high CFG scales.
+fn apply_cfg_f32(
+    noise_uncond: &Tensor,
+    noise_text: &Tensor,
+    cfg_scale: f64,
+    out_dtype: DType,
+) -> Result<Tensor, String> {
+    let uncond = noise_uncond
+        .to_dtype(DType::F32)
+        .map_err(|e| e.to_string())?;
+    let text = noise_text
+        .to_dtype(DType::F32)
+        .map_err(|e| e.to_string())?;
+    let diff = (&text - &uncond).map_err(|e| e.to_string())?;
+    let guided = (&uncond + (diff * cfg_scale).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if out_dtype != DType::F32 {
+        guided.to_dtype(out_dtype).map_err(|e| e.to_string())
+    } else {
+        Ok(guided)
+    }
 }
 
 fn file_mtime_secs(path: &Path) -> u64 {
@@ -991,11 +1141,15 @@ pub fn build_sd_scheduler_seeded(
                     SigmaSchedule::Karras(sd_karras),
                     TimestepSchedule::FromSigmas,
                 ),
+                // Candle's `ExponentialSigmaSchedule` has private EDM-only bounds (0.1..80.0),
+                // while `KarrasSigmaSchedule` with large `rho` converges to the exact geometric
+                // (log-linear exponential) curve on `[0.0292, 14.6146]` (within 0.4% at rho=1000,
+                // vs rho=1.0 which is linear).
                 "exponential" => (
                     SigmaSchedule::Karras(KarrasSigmaSchedule {
                         sigma_min: 0.0292,
                         sigma_max: 14.6146,
-                        rho: 1.0,
+                        rho: 1000.0,
                     }),
                     TimestepSchedule::FromSigmas,
                 ),
@@ -1009,13 +1163,15 @@ pub fn build_sd_scheduler_seeded(
                     ));
                 }
             };
-            UniPCSchedulerConfig {
+            let inner = UniPCSchedulerConfig {
                 sigma_schedule,
                 timestep_schedule,
                 ..Default::default()
             }
             .build(steps)
-            .map_err(|e| format!("Scheduler error: {e}"))
+            .map_err(|e| format!("Scheduler error: {e}"))?;
+            // Wrap in CpuRoundTripScheduler so Candle's F64 UniPC ops never crash Metal.
+            Ok(Box::new(CpuRoundTripScheduler { inner }))
         }
         "flow_match_euler" => {
             let shift = match sched_norm.as_str() {
@@ -1334,6 +1490,7 @@ pub fn load_unet_from_safetensors(
         .any(|n| n.starts_with("conditioner.embedders.1.") || n.contains("add_embedding"));
 
     let mut unet_map = HashMap::new();
+    let mut loaded_count = 0usize;
     for name in &all_names {
         if name.starts_with("model.diffusion_model.") {
             let tensor = mmap.load(name, device).map_err(|e| e.to_string())?;
@@ -1355,8 +1512,14 @@ pub fn load_unet_from_safetensors(
                 remap_unet_key(name)
             };
             unet_map.insert(mapped, t);
+            loaded_count += 1;
+            if loaded_count.is_multiple_of(32) {
+                sync_metal_buffers(device);
+            }
         }
     }
+    drop(mmap);
+    sync_metal_buffers(device);
     if unet_map.is_empty() {
         return Err(format!(
             "No model.diffusion_model.* tensors in {}",
@@ -1405,6 +1568,7 @@ pub fn load_sdxl_unet_from_safetensors(
         .any(|n| n.starts_with("conditioner.embedders.1.") || n.contains("add_embedding"));
 
     let mut unet_map = HashMap::new();
+    let mut loaded_count = 0usize;
     for name in &all_names {
         if name.starts_with("model.diffusion_model.") {
             let tensor = mmap.load(name, device).map_err(|e| e.to_string())?;
@@ -1426,9 +1590,14 @@ pub fn load_sdxl_unet_from_safetensors(
                 remap_unet_key(name)
             };
             unet_map.insert(mapped, t);
+            loaded_count += 1;
+            if loaded_count.is_multiple_of(32) {
+                sync_metal_buffers(device);
+            }
         }
     }
     drop(mmap);
+    sync_metal_buffers(device);
     if unet_map.is_empty() {
         return Err(format!(
             "No model.diffusion_model.* tensors in {}",
@@ -2158,34 +2327,89 @@ pub(crate) fn apply_lora_to_maps(
     if scale.abs() < 1e-6 {
         return Ok(0);
     }
-    let lora_tensors = candle::safetensors::load(lora_path, device)
-        .map_err(|e| format!("Failed to load LoRA {}: {e}", lora_path.display()))?;
-
-    let mut applied = 0usize;
-    let mut bases = Vec::new();
-    for k in lora_tensors.keys() {
-        if let Some(base) = k.strip_suffix(".lora_down.weight") {
-            bases.push(base.to_string());
-        }
+    if clip_map.is_empty() && clip2_map.is_empty() && unet_map.is_empty() {
+        return Ok(0);
     }
 
+    // Mmap the LoRA file instead of eager `candle::safetensors::load` (which reads the whole
+    // file into a heap `Vec<u8>` AND copies every tensor to GPU simultaneously).
+    let mmap = unsafe { candle::safetensors::MmapedSafetensors::new(lora_path) }
+        .map_err(|e| format!("Failed to mmap LoRA {}: {e}", lora_path.display()))?;
+    let tensor_names: std::collections::HashSet<String> =
+        mmap.tensors().into_iter().map(|(n, _)| n).collect();
+
+    enum LoraTarget {
+        Unet(String),
+        Clip1(String),
+        Clip2(String),
+    }
+
+    let mut applied = 0usize;
+    let mut bases: Vec<String> = tensor_names
+        .iter()
+        .filter_map(|k| k.strip_suffix(".lora_down.weight").map(str::to_string))
+        .collect();
+    bases.sort();
+
     for base in bases {
-        let Some(down) = lora_tensors.get(&format!("{base}.lora_down.weight")) else {
+        // Resolve and verify target weight presence BEFORE loading tensors or running F32 matmuls.
+        // In SDXL staged runs, Stage 1 skips ~90% of UNet weights and Stage 2 skips all CLIP weights.
+        let target = if let Some(w_key) = kohya_base_to_unet_weight_key_for_arch(&base, is_sdxl) {
+            if unet_map.contains_key(&w_key) {
+                Some(LoraTarget::Unet(w_key))
+            } else {
+                None
+            }
+        } else if let Some(rest) = base
+            .strip_prefix("lora_te1_text_model_")
+            .or_else(|| base.strip_prefix("lora_te_text_model_"))
+        {
+            let w_key = kohya_base_to_clip_weight_key(rest);
+            if clip_map.contains_key(&w_key) {
+                Some(LoraTarget::Clip1(w_key))
+            } else {
+                None
+            }
+        } else if let Some(rest) = base.strip_prefix("lora_te2_text_model_") {
+            let w_key = kohya_base_to_clip_weight_key(rest);
+            if clip2_map.contains_key(&w_key) {
+                Some(LoraTarget::Clip2(w_key))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some(target) = target else {
             continue;
         };
-        let Some(up) = lora_tensors.get(&format!("{base}.lora_up.weight")) else {
+
+        let down_name = format!("{base}.lora_down.weight");
+        let up_name = format!("{base}.lora_up.weight");
+        if !tensor_names.contains(&up_name) {
+            continue;
+        }
+        let Ok(down) = mmap.load(&down_name, device) else {
             continue;
         };
-        let rank = down.dims()[0].max(1) as f64;
-        let alpha = lora_tensors
-            .get(&format!("{base}.alpha"))
-            .and_then(|t| t.to_dtype(DType::F32).ok())
-            .and_then(|t| t.to_scalar::<f32>().ok())
-            .map(f64::from)
-            .unwrap_or(rank);
+        let Ok(up) = mmap.load(&up_name, device) else {
+            continue;
+        };
+        let rank = down.dims().first().copied().unwrap_or(1).max(1) as f64;
+        let alpha_name = format!("{base}.alpha");
+        let alpha = if tensor_names.contains(&alpha_name) {
+            mmap.load(&alpha_name, &Device::Cpu)
+                .ok()
+                .and_then(|t| t.to_dtype(DType::F32).ok())
+                .and_then(|t| t.to_scalar::<f32>().ok())
+                .map(f64::from)
+                .unwrap_or(rank)
+        } else {
+            rank
+        };
         let factor = (alpha / rank) * f64::from(scale);
 
-        // Compute delta = (up @ down) * factor for Linear, 1x1 Conv2d, and 3x3 Conv2d LoRAs
+        // Compute delta = (up @ down) * factor for Linear and 1x1 Conv2d LoRAs
         let delta = if up.rank() == 2 && down.rank() == 2 {
             up.to_dtype(DType::F32)
                 .and_then(|u| u.matmul(&down.to_dtype(DType::F32)?))
@@ -2210,34 +2434,34 @@ pub(crate) fn apply_lora_to_maps(
         } else {
             continue;
         };
+        drop(up);
+        drop(down);
         let Ok(delta) = delta else {
             continue;
         };
 
-        if let Some(w_key) = kohya_base_to_unet_weight_key_for_arch(&base, is_sdxl) {
-            if let Some(orig) = unet_map.get_mut(&w_key) {
-                if add_lora_delta_to_tensor(orig, &delta) {
-                    applied += 1;
-                }
-            }
-        } else if let Some(rest) = base
-            .strip_prefix("lora_te1_text_model_")
-            .or_else(|| base.strip_prefix("lora_te_text_model_"))
-        {
-            let w_key = kohya_base_to_clip_weight_key(rest);
-            if let Some(orig) = clip_map.get_mut(&w_key) {
-                if add_lora_delta_to_tensor(orig, &delta) {
-                    applied += 1;
-                }
-            }
-        } else if let Some(rest) = base.strip_prefix("lora_te2_text_model_") {
-            let w_key = kohya_base_to_clip_weight_key(rest);
-            if let Some(orig) = clip2_map.get_mut(&w_key) {
-                if add_lora_delta_to_tensor(orig, &delta) {
-                    applied += 1;
-                }
+        let merged = match target {
+            LoraTarget::Unet(w_key) => unet_map
+                .get_mut(&w_key)
+                .is_some_and(|orig| add_lora_delta_to_tensor(orig, &delta)),
+            LoraTarget::Clip1(w_key) => clip_map
+                .get_mut(&w_key)
+                .is_some_and(|orig| add_lora_delta_to_tensor(orig, &delta)),
+            LoraTarget::Clip2(w_key) => clip2_map
+                .get_mut(&w_key)
+                .is_some_and(|orig| add_lora_delta_to_tensor(orig, &delta)),
+        };
+        drop(delta);
+        if merged {
+            applied += 1;
+            if applied.is_multiple_of(24) {
+                sync_metal_buffers(device);
             }
         }
+    }
+    drop(mmap);
+    if applied > 0 {
+        sync_metal_buffers(device);
     }
 
     if applied == 0 {
@@ -2373,30 +2597,44 @@ where
     let first = run_safetensors_sd_pipeline_on_device(params, None, &mut on_event);
     match first {
         Err(err) if is_metal_out_of_memory(&err) && !is_cancelled(&params.cancel_flag) => {
-            // Drop any partially loaded Metal weights before retrying. The CPU path uses FP32,
-            // so it needs more host memory and runs more slowly, but avoids another GPU allocation.
-            clear_sd_model_cache();
-            let reason = format!(
-                "Metal ran out of memory; retrying image generation on CPU (original error: {err})"
-            );
-            on_event(SdPipelineEvent::StageStarted {
-                stage: SdPipelineStage::CheckpointLoad,
-                status: reason.clone(),
-            });
-            match run_safetensors_sd_pipeline_on_device(
-                params,
-                Some((
-                    Device::Cpu,
-                    DType::F32,
-                    "CPU (Metal OOM fallback, Candle FP32)",
-                )),
-                &mut on_event,
-            ) {
-                Ok(mut output) => {
-                    output.fallback_events.insert(0, reason);
-                    Ok(output)
+            // Evict all in-process model caches to reclaim unified/GPU memory immediately.
+            let _ = clear_sd_model_cache();
+            let _ = crate::inference::gguf_loader::clear_gguf_model_cache();
+            let _ = crate::inference::model_loader::clear_qwen2_model_cache();
+
+            // On Apple Silicon unified memory, CPU and Metal share the exact same physical RAM.
+            // Retrying in CPU FP32 doubles weight memory (~2x FP16) and triggers severe swap
+            // thrashing at 50-100x slower speed, so fail cleanly with actionable guidance instead.
+            #[cfg(target_os = "macos")]
+            {
+                Err(format!(
+                    "Apple Metal ran out of unified memory (all model caches have been cleared; CPU FP32 fallback is disabled on macOS unified memory because it doubles RAM usage). Try lowering resolution, closing other memory-heavy apps, or offloading to a remote worker. Original error: {err}"
+                ))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let reason = format!(
+                    "GPU ran out of memory; retrying image generation on CPU (original error: {err})"
+                );
+                on_event(SdPipelineEvent::StageStarted {
+                    stage: SdPipelineStage::CheckpointLoad,
+                    status: reason.clone(),
+                });
+                match run_safetensors_sd_pipeline_on_device(
+                    params,
+                    Some((
+                        Device::Cpu,
+                        DType::F32,
+                        "CPU (GPU OOM fallback, Candle FP32)",
+                    )),
+                    &mut on_event,
+                ) {
+                    Ok(mut output) => {
+                        output.fallback_events.insert(0, reason);
+                        Ok(output)
+                    }
+                    Err(retry_err) => Err(format!("{err}; CPU fallback also failed: {retry_err}")),
                 }
-                Err(retry_err) => Err(format!("{err}; CPU fallback also failed: {retry_err}")),
             }
         }
         result => result,
@@ -2570,17 +2808,49 @@ where
     };
 
     let cache_lock = SD_MODEL_CACHE.get_or_init(|| Mutex::new(None));
-    let mut cache_guard = cache_lock
-        .lock()
-        .map_err(|_| "SD model cache lock poisoned".to_string())?;
+    let (checked_out, cache_epoch) = {
+        let mut cache_guard = match cache_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let epoch = SD_CACHE_EPOCH.load(Ordering::SeqCst);
+        if cache_guard
+            .as_ref()
+            .is_some_and(|cached| cached.key == cache_key)
+        {
+            // Check out the model and release the mutex immediately so `clear_sd_model_cache()`
+            // and `is_sd_model_cached()` never block or silently fail during generation.
+            (cache_guard.take(), epoch)
+        } else {
+            // Drop any previous cached diffusion weights before loading the new model.
+            if let Some(old) = cache_guard.take() {
+                let old_dev = old.device.clone();
+                drop(old);
+                sync_metal_buffers(&old_dev);
+            }
+            (None, epoch)
+        }
+    };
 
-    let cache_hit = cache_guard
-        .as_ref()
-        .is_some_and(|cached| cached.key == cache_key);
-
-    if !cache_hit {
-        // Drop any previous cached model first to free GPU memory before allocating new weights
-        *cache_guard = None;
+    let cache_hit = checked_out.is_some();
+    let cached_model = if let Some(hit) = checked_out {
+        let cache_contents = if local_vae_required {
+            "CLIP, UNet & VAE"
+        } else {
+            "CLIP & UNet"
+        };
+        on_event(SdPipelineEvent::StageStarted {
+            stage: SdPipelineStage::CheckpointLoad,
+            status: format!("GPU cache hit — reusing resident {cache_contents}!"),
+        });
+        on_event(SdPipelineEvent::StageCompleted {
+            stage: SdPipelineStage::CheckpointLoad,
+            elapsed_ms: 0.1,
+        });
+        hit
+    } else {
+        let _ = crate::inference::gguf_loader::clear_gguf_model_cache();
+        let _ = crate::inference::model_loader::clear_qwen2_model_cache();
         let (device, dtype, device_label) =
             device_override.unwrap_or_else(|| select_coordinator_device(remote_worker_active));
 
@@ -2604,7 +2874,6 @@ where
 
         if is_sdxl {
             drop(mmap);
-            drop(cache_guard);
             return run_sdxl_staged_pipeline(
                 params,
                 width,
@@ -2621,6 +2890,7 @@ where
         let mut clip_map = HashMap::new();
         let mut clip2_map = HashMap::new();
         let mut clip2_text_projection: Option<Tensor> = None;
+        let mut clip_loaded = 0usize;
         for (i, name) in all_names.iter().enumerate() {
             if i % 16 == 0 {
                 check_cancelled(&params.cancel_flag)?;
@@ -2636,6 +2906,10 @@ where
                     tensor
                 };
                 clip_map.insert(rest.to_string(), t);
+                clip_loaded += 1;
+                if clip_loaded.is_multiple_of(32) {
+                    sync_metal_buffers(&device);
+                }
             } else if is_sdxl && name == "conditioner.embedders.1.model.text_projection" {
                 let tensor = mmap.load(name, &device).map_err(|e| e.to_string())?;
                 let t = if tensor.dtype() != dtype {
@@ -2644,6 +2918,7 @@ where
                     tensor
                 };
                 clip2_text_projection = Some(t);
+                clip_loaded += 1;
             } else if is_sdxl && name.starts_with("conditioner.embedders.1.model.") {
                 let tensor = mmap.load(name, &device).map_err(|e| e.to_string())?;
                 let t = if tensor.dtype() != dtype {
@@ -2652,8 +2927,13 @@ where
                     tensor
                 };
                 insert_sdxl_clip2_tensor(&mut clip2_map, name, t)?;
+                clip_loaded += 1;
+                if clip_loaded.is_multiple_of(32) {
+                    sync_metal_buffers(&device);
+                }
             }
         }
+        sync_metal_buffers(&device);
 
         let has_unet = all_names
             .iter()
@@ -2694,6 +2974,7 @@ where
         });
         let t_unet = std::time::Instant::now();
         let mut unet_map = HashMap::new();
+        let mut unet_loaded = 0usize;
         for (i, name) in all_names.iter().enumerate() {
             if i % 16 == 0 {
                 check_cancelled(&params.cancel_flag)?;
@@ -2718,9 +2999,43 @@ where
                     remap_unet_key(name)
                 };
                 unet_map.insert(mapped, t);
+                unet_loaded += 1;
+                if unet_loaded.is_multiple_of(32) {
+                    sync_metal_buffers(&device);
+                }
             }
         }
+        sync_metal_buffers(&device);
         stage_timings.unet_load_ms = t_unet.elapsed().as_secs_f64() * 1000.0;
+
+        let vae_map_opt = if local_vae_required {
+            let mut vae_map = HashMap::new();
+            let mut vae_loaded = 0usize;
+            for (i, name) in all_names.iter().enumerate() {
+                if i % 16 == 0 {
+                    check_cancelled(&params.cancel_flag)?;
+                }
+                if name.starts_with("first_stage_model.") {
+                    let tensor = mmap.load(name, &device).map_err(|e| e.to_string())?;
+                    let t = if tensor.dtype() != DType::F32 {
+                        tensor.to_dtype(DType::F32).map_err(|e| e.to_string())?
+                    } else {
+                        tensor
+                    };
+                    vae_map.insert(remap_vae_key(name), t);
+                    vae_loaded += 1;
+                    if vae_loaded.is_multiple_of(32) {
+                        sync_metal_buffers(&device);
+                    }
+                }
+            }
+            sync_metal_buffers(&device);
+            Some(vae_map)
+        } else {
+            None
+        };
+        // Release the checkpoint mmap before LoRA merging and model construction.
+        drop(mmap);
 
         if !active_loras.is_empty() {
             on_event(SdPipelineEvent::StageStarted {
@@ -2788,22 +3103,7 @@ where
             elapsed_ms: stage_timings.unet_load_ms,
         });
 
-        let vae = if local_vae_required {
-            let mut vae_map = HashMap::new();
-            for (i, name) in all_names.iter().enumerate() {
-                if i % 16 == 0 {
-                    check_cancelled(&params.cancel_flag)?;
-                }
-                if name.starts_with("first_stage_model.") {
-                    let tensor = mmap.load(name, &device).map_err(|e| e.to_string())?;
-                    let t = if tensor.dtype() != DType::F32 {
-                        tensor.to_dtype(DType::F32).map_err(|e| e.to_string())?
-                    } else {
-                        tensor
-                    };
-                    vae_map.insert(remap_vae_key(name), t);
-                }
-            }
+        let vae = if let Some(vae_map) = vae_map_opt {
             let vae_cfg = candle_transformers::models::stable_diffusion::vae::AutoEncoderKLConfig {
                 block_out_channels: vec![128, 256, 512, 512],
                 layers_per_block: 2,
@@ -2821,7 +3121,7 @@ where
             None
         };
 
-        *cache_guard = Some(CachedSdModels {
+        CachedSdModels {
             key: cache_key,
             is_sdxl,
             device,
@@ -2833,26 +3133,11 @@ where
             clip2_text_projection,
             unet,
             vae,
-        });
-    } else {
-        let cache_contents = if local_vae_required {
-            "CLIP, UNet & VAE"
-        } else {
-            "CLIP & UNet"
-        };
-        on_event(SdPipelineEvent::StageStarted {
-            stage: SdPipelineStage::CheckpointLoad,
-            status: format!("GPU cache hit — reusing resident {cache_contents}!"),
-        });
-        on_event(SdPipelineEvent::StageCompleted {
-            stage: SdPipelineStage::CheckpointLoad,
-            elapsed_ms: 0.1,
-        });
-    }
+        }
+    };
 
-    let cached = cache_guard
-        .as_ref()
-        .ok_or_else(|| "SD model cache unexpectedly empty".to_string())?;
+    let cache_return_guard = SdCacheReturnGuard::new(cached_model, cache_epoch);
+    let cached = cache_return_guard.get()?;
     let is_sdxl = cached.is_sdxl;
     let device = cached.device.clone();
     let dtype = cached.dtype;
@@ -3197,6 +3482,7 @@ where
     });
 
     // 4. Denoising Loop
+    let use_cfg = (params.cfg_scale - 1.0).abs() >= 1e-4;
     let total_steps = timesteps.len().max(1);
     on_event(SdPipelineEvent::StageStarted {
         stage: SdPipelineStage::Denoise,
@@ -3209,106 +3495,123 @@ where
     for (idx, &t) in timesteps.iter().enumerate() {
         check_cancelled(&params.cancel_flag)?;
         let step_t0 = std::time::Instant::now();
-        let (noise_uncond, noise_text) = if let (Some((ref mut client, ref sid)), Some(runtime)) =
-            (&mut remote_session, &rt)
-        {
+        let guided = if !use_cfg {
+            // CFG == 1.0 fast path (LCM / Turbo / Lightning): skip unconditional branch (2x faster).
             let scaled_single = scheduler
                 .scale_model_input(latents.clone(), t)
                 .map_err(|e| e.to_string())?;
-            let lat_bytes = tensor_to_f32_le_bytes(&scaled_single)?;
+            let pos_added = if is_sdxl {
+                sdxl_pos_pooled.as_ref().zip(sdxl_time_ids.as_ref())
+            } else {
+                None
+            };
+            cached
+                .unet
+                .forward(&scaled_single, t as f64, &pos_emb, pos_added)
+                .map_err(|e| format!("UNet forward error at step {idx}: {e}"))?
+        } else {
+            let (noise_uncond, noise_text) = if let (
+                Some((ref mut client, ref sid)),
+                Some(runtime),
+            ) = (&mut remote_session, &rt)
+            {
+                let scaled_single = scheduler
+                    .scale_model_input(latents.clone(), t)
+                    .map_err(|e| e.to_string())?;
+                let lat_bytes = tensor_to_f32_le_bytes(&scaled_single)?;
 
-            let (remote_res, local_res) = std::thread::scope(|s| {
-                let r_handle =
-                    s.spawn(|| {
+                let (remote_res, local_res) = std::thread::scope(|s| {
+                    let r_handle = s.spawn(|| {
                         runtime.block_on(client.step_diffusion_unet(
                             sid, t as f64, 1, 4, lh as u32, lw as u32, lat_bytes,
                         ))
                     });
-                let l_res = cached
-                    .unet
-                    .forward(&scaled_single, t as f64, &pos_emb, None);
-                let r_res = r_handle.join().unwrap_or_else(|_| {
-                    Err(crate::training::distributed::DistributedError::Worker(
-                        "remote thread panicked".into(),
-                    ))
+                    let l_res = cached
+                        .unet
+                        .forward(&scaled_single, t as f64, &pos_emb, None);
+                    let r_res = r_handle.join().unwrap_or_else(|_| {
+                        Err(crate::training::distributed::DistributedError::Worker(
+                            "remote thread panicked".into(),
+                        ))
+                    });
+                    (r_res, l_res)
                 });
-                (r_res, l_res)
-            });
 
-            match resolve_cfg_split_outcome(remote_res, local_res)? {
-                CfgSplitOutcome::BothOk(resp, text_pred) => {
-                    let uncond_pred = f32_le_bytes_to_tensor(
-                        &resp.noise_pred_f32,
-                        &[1, 4, lh, lw],
-                        &device,
-                        dtype,
-                    )?;
-                    (uncond_pred, text_pred)
-                }
-                CfgSplitOutcome::RemoteFailedLocalOk {
-                    remote_err,
-                    local: text_pred,
-                } => {
-                    remote_session = None;
-                    let reason = format!(
+                match resolve_cfg_split_outcome(remote_res, local_res)? {
+                    CfgSplitOutcome::BothOk(resp, text_pred) => {
+                        let uncond_pred = f32_le_bytes_to_tensor(
+                            &resp.noise_pred_f32,
+                            &[1, 4, lh, lw],
+                            &device,
+                            dtype,
+                        )?;
+                        (uncond_pred, text_pred)
+                    }
+                    CfgSplitOutcome::RemoteFailedLocalOk {
+                        remote_err,
+                        local: text_pred,
+                    } => {
+                        remote_session = None;
+                        let reason = format!(
                             "Remote diffusion worker failed at step {}: {remote_err}; computing remaining CFG branches locally",
                             idx + 1
                         );
-                    tracing::warn!("{reason}");
-                    final_device_label =
-                        format!("{device_label} (local fallback after step {})", idx + 1);
-                    fallback_events.push(reason.clone());
-                    on_event(SdPipelineEvent::RemoteFallback {
-                        reason,
-                        device_label: final_device_label.clone(),
-                    });
-                    let uncond_pred = cached
-                        .unet
-                        .forward(&scaled_single, t as f64, &neg_emb, None)
-                        .map_err(|e| format!("Local UNet fallback error at step {idx}: {e}"))?;
-                    (uncond_pred, text_pred)
+                        tracing::warn!("{reason}");
+                        final_device_label =
+                            format!("{device_label} (local fallback after step {})", idx + 1);
+                        fallback_events.push(reason.clone());
+                        on_event(SdPipelineEvent::RemoteFallback {
+                            reason,
+                            device_label: final_device_label.clone(),
+                        });
+                        let uncond_pred = cached
+                            .unet
+                            .forward(&scaled_single, t as f64, &neg_emb, None)
+                            .map_err(|e| format!("Local UNet fallback error at step {idx}: {e}"))?;
+                        (uncond_pred, text_pred)
+                    }
                 }
-            }
-        } else if is_sdxl {
-            // Run SDXL CFG branches sequentially so Cancel responds mid-step and
-            // peak unified-memory activation footprint is halved on 16 GiB Apple Silicon.
-            let scaled_single = scheduler
-                .scale_model_input(latents.clone(), t)
-                .map_err(|e| e.to_string())?;
-            let neg_added = sdxl_neg_pooled.as_ref().zip(sdxl_time_ids.as_ref());
-            let pos_added = sdxl_pos_pooled.as_ref().zip(sdxl_time_ids.as_ref());
-            let noise_uncond = cached
-                .unet
-                .forward(&scaled_single, t as f64, &neg_emb, neg_added)
-                .map_err(|e| format!("UNet uncond forward error at step {idx}: {e}"))?;
+            } else if is_sdxl {
+                // Run SDXL CFG branches sequentially so Cancel responds mid-step and
+                // peak unified-memory activation footprint is halved on 16 GiB Apple Silicon.
+                let scaled_single = scheduler
+                    .scale_model_input(latents.clone(), t)
+                    .map_err(|e| e.to_string())?;
+                let neg_added = sdxl_neg_pooled.as_ref().zip(sdxl_time_ids.as_ref());
+                let pos_added = sdxl_pos_pooled.as_ref().zip(sdxl_time_ids.as_ref());
+                let noise_uncond = cached
+                    .unet
+                    .forward(&scaled_single, t as f64, &neg_emb, neg_added)
+                    .map_err(|e| format!("UNet uncond forward error at step {idx}: {e}"))?;
+                check_cancelled(&params.cancel_flag)?;
+                let noise_text = cached
+                    .unet
+                    .forward(&scaled_single, t as f64, &pos_emb, pos_added)
+                    .map_err(|e| format!("UNet cond forward error at step {idx}: {e}"))?;
+                (noise_uncond, noise_text)
+            } else {
+                let latent_model_input =
+                    Tensor::cat(&[&latents, &latents], 0).map_err(|e| e.to_string())?;
+                let latent_model_input = scheduler
+                    .scale_model_input(latent_model_input, t)
+                    .map_err(|e| e.to_string())?;
+                let noise_pred = cached
+                    .unet
+                    .forward(&latent_model_input, t as f64, &text_embeddings, None)
+                    .map_err(|e| format!("UNet forward error at step {idx}: {e}"))?;
+                let chunks = noise_pred.chunk(2, 0).map_err(|e| e.to_string())?;
+                (chunks[0].clone(), chunks[1].clone())
+            };
             check_cancelled(&params.cancel_flag)?;
-            let noise_text = cached
-                .unet
-                .forward(&scaled_single, t as f64, &pos_emb, pos_added)
-                .map_err(|e| format!("UNet cond forward error at step {idx}: {e}"))?;
-            (noise_uncond, noise_text)
-        } else {
-            let latent_model_input =
-                Tensor::cat(&[&latents, &latents], 0).map_err(|e| e.to_string())?;
-            let latent_model_input = scheduler
-                .scale_model_input(latent_model_input, t)
-                .map_err(|e| e.to_string())?;
-            let noise_pred = cached
-                .unet
-                .forward(&latent_model_input, t as f64, &text_embeddings, None)
-                .map_err(|e| format!("UNet forward error at step {idx}: {e}"))?;
-            let chunks = noise_pred.chunk(2, 0).map_err(|e| e.to_string())?;
-            (chunks[0].clone(), chunks[1].clone())
+            apply_cfg_f32(&noise_uncond, &noise_text, params.cfg_scale, dtype)?
         };
         check_cancelled(&params.cancel_flag)?;
-
-        let diff = (&noise_text - &noise_uncond).map_err(|e| e.to_string())?;
-        let guided = (&noise_uncond + (diff * params.cfg_scale).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
 
         latents = scheduler
             .step(&guided, t, &latents)
             .map_err(|e| format!("Scheduler step error: {e}"))?;
+        // Sweep dropped Metal activation buffers on every step, not only on preview steps.
+        sync_metal_buffers(&device);
 
         if let (Some(ref init_lat), Some((ref mask_t, ref inv_mask_t))) =
             (&init_latent_opt, &inpaint_masks)
@@ -3508,6 +3811,7 @@ where
         let mut clip_map = HashMap::new();
         let mut clip2_map = HashMap::new();
         let mut clip2_text_projection: Option<Tensor> = None;
+        let mut clip_loaded = 0usize;
         for (i, name) in all_names.iter().enumerate() {
             if i % 16 == 0 {
                 check_cancelled(&params.cancel_flag)?;
@@ -3523,6 +3827,10 @@ where
                     tensor
                 };
                 clip_map.insert(rest.to_string(), t);
+                clip_loaded += 1;
+                if clip_loaded.is_multiple_of(32) {
+                    sync_metal_buffers(&device);
+                }
             } else if name == "conditioner.embedders.1.model.text_projection" {
                 let tensor = mmap.load(name, &device).map_err(|e| e.to_string())?;
                 let t = if tensor.dtype() != dtype {
@@ -3531,6 +3839,7 @@ where
                     tensor
                 };
                 clip2_text_projection = Some(t);
+                clip_loaded += 1;
             } else if name.starts_with("conditioner.embedders.1.model.") {
                 let tensor = mmap.load(name, &device).map_err(|e| e.to_string())?;
                 let t = if tensor.dtype() != dtype {
@@ -3539,9 +3848,14 @@ where
                     tensor
                 };
                 insert_sdxl_clip2_tensor(&mut clip2_map, name, t)?;
+                clip_loaded += 1;
+                if clip_loaded.is_multiple_of(32) {
+                    sync_metal_buffers(&device);
+                }
             }
         }
         drop(mmap);
+        sync_metal_buffers(&device);
 
         if clip_map.is_empty() || clip2_map.is_empty() {
             return Err(format!(
@@ -3711,16 +4025,29 @@ where
     let base_noise = Tensor::from_vec(noise_vec, (1, 4, lh, lw), &device)
         .map_err(|e| format!("Latent noise error: {e}"))?;
 
+    // Share a single FP32 VAE load when both `init_image` and `control_image` are present,
+    // then drop it and synchronize Metal BEFORE Stage 2 loads the ~5.1 GB SDXL UNet.
+    let active_ctrl_path = params
+        .control_image
+        .as_ref()
+        .filter(|p| params.control_strength > 1e-3 && p.is_file());
+    let shared_encode_vae = if params.init_image.is_some() || active_ctrl_path.is_some() {
+        Some(load_fp32_vae(&params.model_path, &device, &params.cancel_flag)?)
+    } else {
+        None
+    };
+
     let (mut latents, timesteps, init_latent_opt) = if let Some(ref init_path) = params.init_image {
         let denoise = params.denoise.clamp(0.05, 1.0);
         let total = all_timesteps.len().max(1);
         let active_steps = ((total as f32 * denoise).round() as usize).clamp(1, total);
         let start_idx = total.saturating_sub(active_steps);
         let sliced = all_timesteps[start_idx..].to_vec();
-        let init_lat = {
-            let vae = load_fp32_vae(&params.model_path, &device, &params.cancel_flag)?;
-            encode_init_image_latent(init_path, &vae, width, height, vae_scale, dtype, &device)?
-        };
+        let vae = shared_encode_vae
+            .as_ref()
+            .ok_or_else(|| "FP32 VAE unavailable for img2img encode".to_string())?;
+        let init_lat =
+            encode_init_image_latent(init_path, vae, width, height, vae_scale, dtype, &device)?;
         let t_start = sliced[0];
         let noise_cast = base_noise.to_dtype(dtype).map_err(|e| e.to_string())?;
         let noised = scheduler
@@ -3748,28 +4075,28 @@ where
     } else {
         None
     };
-    let control_latent_opt = if let Some(ref ctrl_path) = params.control_image {
-        if params.control_strength > 1e-3 && ctrl_path.is_file() {
-            let vae = load_fp32_vae(&params.model_path, &device, &params.cancel_flag)?;
-            let ctrl = encode_control_image_latent(
-                ctrl_path,
-                &params.control_mode,
-                &vae,
-                width,
-                height,
-                vae_scale,
-                dtype,
-                &device,
-            )?;
-            drop(vae);
-            let _ = device.synchronize();
-            Some(ctrl)
-        } else {
-            None
-        }
+    let control_latent_opt = if let Some(ctrl_path) = active_ctrl_path {
+        let vae = shared_encode_vae
+            .as_ref()
+            .ok_or_else(|| "FP32 VAE unavailable for control image encode".to_string())?;
+        let ctrl = encode_control_image_latent(
+            ctrl_path,
+            &params.control_mode,
+            vae,
+            width,
+            height,
+            vae_scale,
+            dtype,
+            &device,
+        )?;
+        Some(ctrl)
     } else {
         None
     };
+    if shared_encode_vae.is_some() {
+        drop(shared_encode_vae);
+        sync_metal_buffers(&device);
+    }
     stage_timings.latent_init_ms = t_latent.elapsed().as_secs_f64() * 1000.0;
     on_event(SdPipelineEvent::StageCompleted {
         stage: SdPipelineStage::LatentInit,
@@ -3795,6 +4122,7 @@ where
             })?;
         let all_names: Vec<String> = mmap.tensors().into_iter().map(|(n, _)| n).collect();
         let mut unet_map = HashMap::new();
+        let mut unet_loaded = 0usize;
         for (i, name) in all_names.iter().enumerate() {
             if i % 16 == 0 {
                 check_cancelled(&params.cancel_flag)?;
@@ -3814,9 +4142,14 @@ where
                     }
                 }
                 unet_map.insert(remap_sdxl_unet_key(name), t);
+                unet_loaded += 1;
+                if unet_loaded.is_multiple_of(32) {
+                    sync_metal_buffers(&device);
+                }
             }
         }
         drop(mmap);
+        sync_metal_buffers(&device);
 
         if !active_loras.is_empty() {
             on_event(SdPipelineEvent::StageStarted {
@@ -3952,6 +4285,7 @@ where
                 total_steps, params.sampler, params.scheduler, final_device_label
             ),
         });
+        let use_cfg = (params.cfg_scale - 1.0).abs() >= 1e-4;
         let t_denoise = std::time::Instant::now();
         for (idx, &t) in timesteps.iter().enumerate() {
             check_cancelled(&params.cancel_flag)?;
@@ -3959,100 +4293,109 @@ where
             let scaled_single = scheduler
                 .scale_model_input(latents.clone(), t)
                 .map_err(|e| e.to_string())?;
-            let (noise_uncond, noise_text) = if let (
-                Some((ref mut client, ref sid)),
-                Some(ref runtime),
-            ) = (&mut remote_session, &rt)
-            {
-                let lat_bytes = tensor_to_f32_le_bytes(&scaled_single)?;
-                let (remote_res, local_res) = std::thread::scope(|s| {
-                    let r_handle = s.spawn(|| {
-                        runtime.block_on(client.step_diffusion_unet(
-                            sid, t as f64, 1, 4, lh as u32, lw as u32, lat_bytes,
-                        ))
-                    });
-                    let l_res = unet.forward(
-                        &scaled_single,
-                        t as f64,
-                        &pos_emb,
-                        Some((&pos_pooled, &time_ids)),
-                    );
-                    let r_res = r_handle.join().unwrap_or_else(|_| {
-                        Err(crate::training::distributed::DistributedError::Worker(
-                            "remote SDXL thread panicked".into(),
-                        ))
-                    });
-                    (r_res, l_res)
-                });
-                match resolve_cfg_split_outcome(remote_res, local_res)? {
-                    CfgSplitOutcome::BothOk(resp, text_pred) => {
-                        let uncond_pred = f32_le_bytes_to_tensor(
-                            &resp.noise_pred_f32,
-                            &[1, 4, lh, lw],
-                            &device,
-                            dtype,
-                        )?;
-                        (uncond_pred, text_pred)
-                    }
-                    CfgSplitOutcome::RemoteFailedLocalOk {
-                        remote_err,
-                        local: text_pred,
-                    } => {
-                        remote_session = None;
-                        let reason = format!(
-                            "Remote SDXL worker failed at step {}: {remote_err}; continuing locally",
-                            idx + 1
-                        );
-                        tracing::warn!("{reason}");
-                        final_device_label = format!("{device_label} (SDXL local fallback)");
-                        fallback_events.push(reason.clone());
-                        on_event(SdPipelineEvent::RemoteFallback {
-                            reason,
-                            device_label: final_device_label.clone(),
-                        });
-                        let uncond_pred = unet
-                            .forward(
-                                &scaled_single,
-                                t as f64,
-                                &neg_emb,
-                                Some((&neg_pooled, &time_ids)),
-                            )
-                            .map_err(|e| {
-                                format!("SDXL UNet local fallback error at step {idx}: {e}")
-                            })?;
-                        (uncond_pred, text_pred)
-                    }
-                }
+            let guided = if !use_cfg {
+                // CFG == 1.0 fast path (SDXL-Turbo / Lightning / LCM): single UNet forward per step.
+                unet.forward(
+                    &scaled_single,
+                    t as f64,
+                    &pos_emb,
+                    Some((&pos_pooled, &time_ids)),
+                )
+                .map_err(|e| format!("SDXL UNet forward error at step {idx}: {e}"))?
             } else {
-                let noise_uncond = unet
-                    .forward(
-                        &scaled_single,
-                        t as f64,
-                        &neg_emb,
-                        Some((&neg_pooled, &time_ids)),
-                    )
-                    .map_err(|e| format!("SDXL UNet uncond forward error at step {idx}: {e}"))?;
+                let (noise_uncond, noise_text) = if let (
+                    Some((ref mut client, ref sid)),
+                    Some(ref runtime),
+                ) = (&mut remote_session, &rt)
+                {
+                    let lat_bytes = tensor_to_f32_le_bytes(&scaled_single)?;
+                    let (remote_res, local_res) = std::thread::scope(|s| {
+                        let r_handle = s.spawn(|| {
+                            runtime.block_on(client.step_diffusion_unet(
+                                sid, t as f64, 1, 4, lh as u32, lw as u32, lat_bytes,
+                            ))
+                        });
+                        let l_res = unet.forward(
+                            &scaled_single,
+                            t as f64,
+                            &pos_emb,
+                            Some((&pos_pooled, &time_ids)),
+                        );
+                        let r_res = r_handle.join().unwrap_or_else(|_| {
+                            Err(crate::training::distributed::DistributedError::Worker(
+                                "remote SDXL thread panicked".into(),
+                            ))
+                        });
+                        (r_res, l_res)
+                    });
+                    match resolve_cfg_split_outcome(remote_res, local_res)? {
+                        CfgSplitOutcome::BothOk(resp, text_pred) => {
+                            let uncond_pred = f32_le_bytes_to_tensor(
+                                &resp.noise_pred_f32,
+                                &[1, 4, lh, lw],
+                                &device,
+                                dtype,
+                            )?;
+                            (uncond_pred, text_pred)
+                        }
+                        CfgSplitOutcome::RemoteFailedLocalOk {
+                            remote_err,
+                            local: text_pred,
+                        } => {
+                            remote_session = None;
+                            let reason = format!(
+                                "Remote SDXL worker failed at step {}: {remote_err}; continuing locally",
+                                idx + 1
+                            );
+                            tracing::warn!("{reason}");
+                            final_device_label = format!("{device_label} (SDXL local fallback)");
+                            fallback_events.push(reason.clone());
+                            on_event(SdPipelineEvent::RemoteFallback {
+                                reason,
+                                device_label: final_device_label.clone(),
+                            });
+                            let uncond_pred = unet
+                                .forward(
+                                    &scaled_single,
+                                    t as f64,
+                                    &neg_emb,
+                                    Some((&neg_pooled, &time_ids)),
+                                )
+                                .map_err(|e| {
+                                    format!("SDXL UNet local fallback error at step {idx}: {e}")
+                                })?;
+                            (uncond_pred, text_pred)
+                        }
+                    }
+                } else {
+                    let noise_uncond = unet
+                        .forward(
+                            &scaled_single,
+                            t as f64,
+                            &neg_emb,
+                            Some((&neg_pooled, &time_ids)),
+                        )
+                        .map_err(|e| format!("SDXL UNet uncond forward error at step {idx}: {e}"))?;
+                    check_cancelled(&params.cancel_flag)?;
+                    let noise_text = unet
+                        .forward(
+                            &scaled_single,
+                            t as f64,
+                            &pos_emb,
+                            Some((&pos_pooled, &time_ids)),
+                        )
+                        .map_err(|e| format!("SDXL UNet cond forward error at step {idx}: {e}"))?;
+                    (noise_uncond, noise_text)
+                };
                 check_cancelled(&params.cancel_flag)?;
-                let noise_text = unet
-                    .forward(
-                        &scaled_single,
-                        t as f64,
-                        &pos_emb,
-                        Some((&pos_pooled, &time_ids)),
-                    )
-                    .map_err(|e| format!("SDXL UNet cond forward error at step {idx}: {e}"))?;
-                (noise_uncond, noise_text)
+                apply_cfg_f32(&noise_uncond, &noise_text, params.cfg_scale, dtype)?
             };
             check_cancelled(&params.cancel_flag)?;
-
-            let diff = (&noise_text - &noise_uncond).map_err(|e| e.to_string())?;
-            let guided = (&noise_uncond + (diff * params.cfg_scale).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
             latents = scheduler
                 .step(&guided, t, &latents)
                 .map_err(|e| format!("Scheduler step error: {e}"))?;
             // Synchronize Metal per step so SDXL activation buffers recycle cleanly on 16 GiB M4.
-            let _ = device.synchronize();
+            sync_metal_buffers(&device);
 
             if let (Some(ref init_lat), Some((ref mask_t, ref inv_mask_t))) =
                 (&init_latent_opt, &inpaint_masks)
@@ -4231,6 +4574,7 @@ fn load_fp32_vae(
         .map_err(|e| format!("Failed to mmap safetensors {}: {e}", model_path.display()))?;
     let all_names: Vec<String> = mmap.tensors().into_iter().map(|(n, _)| n).collect();
     let mut vae_map = HashMap::new();
+    let mut vae_loaded = 0usize;
     for (i, name) in all_names.iter().enumerate() {
         if i % 16 == 0 {
             check_cancelled(cancel_flag)?;
@@ -4243,9 +4587,14 @@ fn load_fp32_vae(
                 tensor
             };
             vae_map.insert(remap_vae_key(name), t);
+            vae_loaded += 1;
+            if vae_loaded.is_multiple_of(32) {
+                sync_metal_buffers(device);
+            }
         }
     }
     drop(mmap);
+    sync_metal_buffers(device);
     let vae_cfg = candle_transformers::models::stable_diffusion::vae::AutoEncoderKLConfig {
         block_out_channels: vec![128, 256, 512, 512],
         layers_per_block: 2,
@@ -4623,5 +4972,76 @@ mod tests {
         assert!(matches!(dev, Device::Cpu));
         assert_eq!(dtype, DType::F32);
         assert!(label.contains("Remote Offload"));
+    }
+
+    #[test]
+    fn unipc_exponential_schedule_is_log_linear_and_steps_cleanly() {
+        let mut sched = build_sd_scheduler_seeded("unipc", "exponential", 20, 42)
+            .expect("build unipc exponential");
+        let karras =
+            build_sd_scheduler_seeded("unipc", "karras", 20, 42).expect("build unipc karras");
+        let ts = sched.timesteps().to_vec();
+        assert_eq!(ts.len(), 20);
+        assert_ne!(ts, karras.timesteps());
+        // UniPC's `FromSigmas` maps log(sigma) linearly onto 0..=999, so a true exponential
+        // (log-linear) sigma schedule spaces timesteps evenly (~472 at midpoint), whereas the
+        // old linear rho=1.0 schedule clustered midpoint timesteps around ~890.
+        let mid_t = ts[ts.len() / 2];
+        assert!(
+            (440..=520).contains(&mid_t),
+            "expected log-linear exponential midpoint timestep in 440..=520, got {mid_t} (timesteps: {ts:?})"
+        );
+        let sample = Tensor::zeros((1, 4, 8, 8), DType::F32, &Device::Cpu).unwrap();
+        let pred = Tensor::ones((1, 4, 8, 8), DType::F32, &Device::Cpu).unwrap();
+        let next = sched.step(&pred, ts[0], &sample).expect("unipc cpu step");
+        assert_eq!(next.dims(), &[1, 4, 8, 8]);
+
+        // Verify Metal FP16 round-trip succeeds without Metal F64 kernel errors.
+        #[cfg(target_os = "macos")]
+        if let Ok(metal_dev) = Device::new_metal(0) {
+            let mut metal_sched = build_sd_scheduler_seeded("unipc", "karras", 10, 42)
+                .expect("build unipc karras for metal");
+            let mts = metal_sched.timesteps().to_vec();
+            let ms = Tensor::zeros((1, 4, 8, 8), DType::F16, &metal_dev).unwrap();
+            let mp = Tensor::ones((1, 4, 8, 8), DType::F16, &metal_dev).unwrap();
+            let mnext = metal_sched
+                .step(&mp, mts[0], &ms)
+                .expect("unipc metal step");
+            assert!(mnext.device().is_metal());
+            assert_eq!(mnext.dtype(), DType::F16);
+            assert_eq!(mnext.dims(), &[1, 4, 8, 8]);
+        }
+    }
+
+    #[test]
+    fn apply_cfg_f32_preserves_precision_and_casts_output() {
+        let uncond = Tensor::full(1.0f32, (1, 4, 2, 2), &Device::Cpu)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+        let text = Tensor::full(3.0f32, (1, 4, 2, 2), &Device::Cpu)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+        let out = apply_cfg_f32(&uncond, &text, 7.5, DType::F16).unwrap();
+        assert_eq!(out.dtype(), DType::F16);
+        let v = out
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        // 1.0 + (3.0 - 1.0) * 7.5 = 16.0
+        assert!((v[0] - 16.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn clear_sd_model_cache_bumps_epoch_without_blocking() {
+        let before = SD_CACHE_EPOCH.load(Ordering::SeqCst);
+        let _ = clear_sd_model_cache();
+        let after = SD_CACHE_EPOCH.load(Ordering::SeqCst);
+        assert!(after > before);
+        assert!(!is_sd_model_cached());
     }
 }

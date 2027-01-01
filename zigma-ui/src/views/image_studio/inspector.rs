@@ -1436,27 +1436,51 @@ fn draw_selected_node_customization_panel(ui: &mut egui::Ui, state: &mut UiState
                                         .desired_width(f32::INFINITY)
                                         .desired_rows(6),
                                 );
-                                match zigma_core::compute::cubecl::wgsl::validate_raw_wgsl(src) {
-                                    Ok(compiled) => {
+                                // Cache Naga WGSL validation by content fingerprint so editing
+                                // other widgets doesn't re-parse WGSL every frame.
+                                type WgslValidEntry =
+                                    ((usize, (usize, u64)), Result<String, String>);
+                                let wgsl_key = (sel_id, crate::app::bytes_fingerprint(src.as_bytes()));
+                                thread_local! {
+                                    static WGSL_VALID_CACHE: std::cell::RefCell<Option<WgslValidEntry>> =
+                                        const { std::cell::RefCell::new(None) };
+                                }
+                                let cached_status = WGSL_VALID_CACHE.with(|cell| {
+                                    let mut slot = cell.borrow_mut();
+                                    if slot.as_ref().map(|(k, _)| *k) != Some(wgsl_key) {
+                                        let res =
+                                            zigma_core::compute::cubecl::wgsl::validate_raw_wgsl(src)
+                                                .map(|compiled| {
+                                                    format!(
+                                                        "✅ Valid WGSL (wg={:?}, hash={}…)",
+                                                        compiled.workgroup_size(),
+                                                        &compiled.hash()
+                                                            [..10.min(compiled.hash().len())]
+                                                    )
+                                                })
+                                                .map_err(|diag| format!("⚠ WGSL Error: {diag}"));
+                                        *slot = Some((wgsl_key, res));
+                                    }
+                                    slot.as_ref().map(|(_, r)| r.clone())
+                                });
+                                match cached_status {
+                                    Some(Ok(ok_msg)) => {
                                         ui.label(
-                                            RichText::new(format!(
-                                                "✅ Valid WGSL (wg={:?}, hash={}…)",
-                                                compiled.workgroup_size(),
-                                                &compiled.hash()[..10.min(compiled.hash().len())]
-                                            ))
-                                            .monospace()
-                                            .small()
-                                            .color(palette::EMERALD),
+                                            RichText::new(ok_msg)
+                                                .monospace()
+                                                .small()
+                                                .color(palette::EMERALD),
                                         );
                                     }
-                                    Err(diag) => {
+                                    Some(Err(err_msg)) => {
                                         ui.label(
-                                            RichText::new(format!("⚠ WGSL Error: {diag}"))
+                                            RichText::new(err_msg)
                                                 .monospace()
                                                 .small()
                                                 .color(palette::CORAL),
                                         );
                                     }
+                                    None => {}
                                 }
                             }
                             ParamValue::Choice { selected, options } => {
@@ -1524,73 +1548,89 @@ fn draw_selected_node_customization_panel(ui: &mut egui::Ui, state: &mut UiState
     }
 
     for (kind, key, val) in state_sync_edits {
-        match (kind, key.as_str(), val) {
-            (StudioNodeKind::KSampler, "steps", ParamValue::Int(v)) => {
-                state.image_studio.steps = v.clamp(1, 150).to_string();
-            }
-            (StudioNodeKind::KSampler, "cfg_scale", ParamValue::Float(v)) => {
-                state.image_studio.cfg_scale = format!("{v:.1}");
-            }
-            (StudioNodeKind::KSampler, "denoise", ParamValue::Float(v)) => {
-                state.image_studio.denoise = format!("{v:.2}");
-            }
-            (StudioNodeKind::KSampler, "seed", ParamValue::Int(v)) => {
-                state.image_studio.seed = v.max(0).to_string();
-            }
-            (StudioNodeKind::KSampler, "sampler", ParamValue::Choice { selected, .. }) => {
-                state.image_studio.sampler = selected;
-            }
-            (StudioNodeKind::KSampler, "scheduler", ParamValue::Choice { selected, .. }) => {
-                state.image_studio.scheduler = selected;
-            }
-            (StudioNodeKind::EmptyLatentImage, "width", ParamValue::Int(v)) => {
-                state.image_studio.width = v.clamp(256, 2048).to_string();
-            }
-            (StudioNodeKind::EmptyLatentImage, "height", ParamValue::Int(v)) => {
-                state.image_studio.height = v.clamp(256, 2048).to_string();
-            }
-            (StudioNodeKind::LoraPatcher, "lora_scale", ParamValue::Float(v)) => {
-                state.image_studio.lora_scale = format!("{v:.2}");
-            }
-            (StudioNodeKind::ZigmaLlmExpander, "temperature", ParamValue::Float(v)) => {
-                state.image_studio.temperature = format!("{v:.2}");
-            }
-            (StudioNodeKind::MotionModuleLoader, "motion_scale", ParamValue::Float(v)) => {
-                state.image_studio.motion_scale = format!("{v:.2}");
-            }
-            (StudioNodeKind::VideoCombineSave, "num_frames", ParamValue::Int(v)) => {
-                state.image_studio.num_frames = v.clamp(2, 65).to_string();
-            }
-            (StudioNodeKind::VideoCombineSave, "fps", ParamValue::Int(v)) => {
-                state.image_studio.fps = v.clamp(1, 60).to_string();
-            }
-            (StudioNodeKind::ClipTextEncodePos, "prompt", ParamValue::Text(s)) => {
-                state.image_studio.prompt = s;
-            }
-            (StudioNodeKind::ClipTextEncodeNeg, "negative_prompt", ParamValue::Text(s)) => {
-                state.image_studio.negative_prompt = s;
-            }
-            (StudioNodeKind::CustomWgsl, "preset", ParamValue::Choice { selected, .. }) => {
-                if let Some(preset) = zigma_core::compute::cubecl::wgsl::studio_wgsl_presets()
-                    .into_iter()
-                    .find(|p| p.id == selected)
+        sync_node_param_to_studio_state(state, sel_id, kind, &key, val);
+    }
+}
+
+/// Synchronizes an edited declarative node `ParamSpec` back to `state.image_studio` so both
+/// the Node Inspector and Simple Form Workbench apply edits consistently at execution time.
+pub(super) fn sync_node_param_to_studio_state(
+    state: &mut UiState,
+    node_id: usize,
+    kind: StudioNodeKind,
+    key: &str,
+    val: ParamValue,
+) {
+    match (kind, key, val) {
+        (StudioNodeKind::KSampler, "steps", ParamValue::Int(v)) => {
+            state.image_studio.steps = v.clamp(1, 150).to_string();
+        }
+        (StudioNodeKind::KSampler, "cfg_scale", ParamValue::Float(v)) => {
+            state.image_studio.cfg_scale = format!("{v:.1}");
+        }
+        (StudioNodeKind::KSampler, "denoise", ParamValue::Float(v)) => {
+            state.image_studio.denoise = format!("{v:.2}");
+        }
+        (StudioNodeKind::KSampler, "seed", ParamValue::Int(v)) => {
+            state.image_studio.seed = v.max(0).to_string();
+        }
+        (StudioNodeKind::KSampler, "sampler", ParamValue::Choice { selected, .. }) => {
+            state.image_studio.sampler = selected;
+        }
+        (StudioNodeKind::KSampler, "scheduler", ParamValue::Choice { selected, .. }) => {
+            state.image_studio.scheduler = selected;
+        }
+        (StudioNodeKind::EmptyLatentImage, "width", ParamValue::Int(v)) => {
+            state.image_studio.width = v.clamp(256, 2048).to_string();
+        }
+        (StudioNodeKind::EmptyLatentImage, "height", ParamValue::Int(v)) => {
+            state.image_studio.height = v.clamp(256, 2048).to_string();
+        }
+        (StudioNodeKind::LoraPatcher, "lora_scale", ParamValue::Float(v)) => {
+            state.image_studio.lora_scale = format!("{v:.2}");
+        }
+        (StudioNodeKind::ZigmaLlmExpander, "temperature", ParamValue::Float(v)) => {
+            state.image_studio.temperature = format!("{v:.2}");
+        }
+        (StudioNodeKind::MotionModuleLoader, "motion_scale", ParamValue::Float(v)) => {
+            state.image_studio.motion_scale = format!("{v:.2}");
+        }
+        (StudioNodeKind::VideoCombineSave, "num_frames", ParamValue::Int(v)) => {
+            state.image_studio.num_frames = v.clamp(2, 65).to_string();
+        }
+        (StudioNodeKind::VideoCombineSave, "fps", ParamValue::Int(v)) => {
+            state.image_studio.fps = v.clamp(1, 60).to_string();
+        }
+        (StudioNodeKind::ClipTextEncodePos, "prompt", ParamValue::Text(s)) => {
+            state.image_studio.prompt = s;
+        }
+        (StudioNodeKind::ClipTextEncodeNeg, "negative_prompt", ParamValue::Text(s)) => {
+            state.image_studio.negative_prompt = s;
+        }
+        (StudioNodeKind::CustomWgsl, "preset", ParamValue::Choice { selected, .. }) => {
+            if let Some(preset) = zigma_core::compute::cubecl::wgsl::studio_wgsl_presets()
+                .into_iter()
+                .find(|p| p.id == selected)
+            {
+                if let Some(n) = state
+                    .image_studio
+                    .nodes
+                    .iter_mut()
+                    .find(|n| n.id == node_id)
                 {
-                    if let Some(n) = state.image_studio.nodes.iter_mut().find(|n| n.id == sel_id) {
-                        for (idx, u_key) in ["u0", "u1", "u2", "u3"].iter().enumerate() {
-                            if let Some(p) = n.params.iter_mut().find(|p| p.key == *u_key) {
-                                p.label = preset.uniform_labels[idx].into();
-                                p.value =
-                                    ParamValue::Float(f64::from(preset.default_uniforms[idx]));
-                            }
+                    for (idx, u_key) in ["u0", "u1", "u2", "u3"].iter().enumerate() {
+                        if let Some(p) = n.params.iter_mut().find(|p| p.key == *u_key) {
+                            p.label = preset.uniform_labels[idx].into();
+                            p.value = ParamValue::Float(f64::from(preset.default_uniforms[idx]));
                         }
-                        if let Some(p) = n.params.iter_mut().find(|p| p.key == "wgsl_source") {
-                            p.value = ParamValue::CodeWgsl(preset.source.into());
-                        }
-                        n.placement_badge = format!("WGSL • {}", preset.label);
                     }
+                    if let Some(p) = n.params.iter_mut().find(|p| p.key == "wgsl_source") {
+                        p.value = ParamValue::CodeWgsl(preset.source.into());
+                    }
+                    n.placement_badge = format!("WGSL • {}", preset.label);
                 }
             }
-            _ => {}
         }
+        _ => {}
     }
 }
